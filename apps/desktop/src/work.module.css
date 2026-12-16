@@ -81,7 +81,7 @@ svg {
 .shell {
   display: grid;
   grid-template-columns: clamp(224px, 24vw, 300px) minmax(0, 1fr);
-  height: 100dvh;
+  height: calc(100dvh - var(--caption, 0px));
 }
 .shell[data-empty="true"] {
   display: block;

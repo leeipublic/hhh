@@ -1,3 +1,4 @@
+import { tr } from "./i18n.js";
 import { invoke } from "@tauri-apps/api/core";
 import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import { clean, inLocation, type Project } from "./log";
@@ -148,13 +149,15 @@ export function Pending({
           }}
           onClick={error ? again : () => open(true)}
         >
-          {error ? "대기 목록 다시 확인" : "분석 중 · " + visibleTotal + "건"}
+          {error
+            ? tr("대기 목록 다시 확인", "Recheck queue")
+            : tr("분석 중 · ", "Analyzing · ") + visibleTotal + tr("건", "")}
         </button>
       )}
       <dialog
         className={s.queue}
         ref={dialog}
-        aria-label="분석 대기 목록"
+        aria-label={tr("분석 대기 목록", "Analysis queue")}
         onClose={() => {
           open(false);
           reset();
@@ -163,28 +166,38 @@ export function Pending({
           else returnToLog();
         }}
       >
-        <h2>분석 대기 목록</h2>
+        <h2>{tr("분석 대기 목록", "Analysis queue")}</h2>
         {opened &&
           (done ? (
-            <p role="status">대기 중인 파일이 없습니다.</p>
+            <p role="status">
+              {tr("대기 중인 파일이 없습니다.", "No files queued.")}
+            </p>
           ) : error ? (
             <>
-              <p role="alert">목록을 확인할 수 없습니다.</p>
+              <p role="alert">
+                {tr("목록을 확인할 수 없습니다.", "Queue unavailable.")}
+              </p>
               <button
                 onClick={() => {
                   close.current?.focus();
                   again();
                 }}
               >
-                대기 목록 다시 확인
+                {tr("대기 목록 다시 확인", "Recheck queue")}
               </button>
             </>
           ) : !page ? (
-            <p role="status">목록 확인 중…</p>
+            <p role="status">{tr("목록 확인 중…", "Checking queue…")}</p>
           ) : (
             <>
-              <p>분석 중 · {page.total}건</p>
-              <ul tabIndex={0} aria-label="분석할 파일">
+              <p>
+                {tr("분석 중 ·", "Analyzing ·")} {page.total}
+                {tr("건", "")}
+              </p>
+              <ul
+                tabIndex={0}
+                aria-label={tr("분석할 파일", "Files to analyze")}
+              >
                 {page.files.map((file) => (
                   <li key={file}>{clean(file)}</li>
                 ))}
@@ -193,16 +206,16 @@ export function Pending({
           ))}
         <div>
           <button aria-disabled={!after} onClick={first}>
-            처음
+            {tr("처음", "First")}
           </button>
           <button
             aria-disabled={!page?.next}
             onClick={() => page?.next && reset(page.next)}
           >
-            다음
+            {tr("다음", "Next")}
           </button>
           <button ref={close} onClick={() => dialog.current?.close()}>
-            닫기
+            {tr("닫기", "Close")}
           </button>
         </div>
       </dialog>

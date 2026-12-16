@@ -29,6 +29,8 @@ fn main() {
         println!("cargo:rustc-env=HHH_CHECKED_MAC_BUILD={}", build.trim());
     }
     let manifest = tauri_build::AppManifest::new().commands(&[
+        "set_language",
+        "window_control",
         "project_files",
         "state",
         "history_storage",

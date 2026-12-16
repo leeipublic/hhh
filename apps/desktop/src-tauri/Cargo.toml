@@ -28,7 +28,7 @@ hhh-core = {path="../../../crates/core"}
 
 [target.'cfg(windows)'.dependencies]
 png = "=0.18.1"
-windows-sys = { version = "0.61", features = ["Win32_Storage_Packaging_Appx", "Win32_UI_Accessibility", "Win32_Graphics_Gdi", "Win32_System_LibraryLoader", "Win32_Foundation", "Win32_UI_WindowsAndMessaging", "Win32_System_Threading", "Win32_System_RemoteDesktop", "Win32_System_ProcessStatus", "Win32_Graphics_Dwm", "Win32_System_SystemInformation", "Win32_UI_Input_KeyboardAndMouse"] }
+windows-sys = { version = "0.61", features = ["Win32_System_Registry","Win32_Storage_Packaging_Appx", "Win32_UI_Accessibility", "Win32_Graphics_Gdi", "Win32_System_LibraryLoader", "Win32_Foundation", "Win32_UI_WindowsAndMessaging", "Win32_System_Threading", "Win32_System_RemoteDesktop", "Win32_System_ProcessStatus", "Win32_Graphics_Dwm", "Win32_System_SystemInformation", "Win32_UI_Input_KeyboardAndMouse"] }
 
 [target.'cfg(target_os = "macos")'.dependencies]
 core-foundation="0.10"

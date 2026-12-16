@@ -1,3 +1,4 @@
+import { tr } from "./i18n.js";
 import { useLayoutEffect, useRef, useState, type RefObject } from "react";
 import type { Session } from "./log";
 import { Icon } from "./Icons";
@@ -27,7 +28,10 @@ export function usePanel(
     return (
       !hasDraft.current ||
       window.confirm(
-        "다른 프로젝트를 열면 편집 중인 작품 이야기 초안이 사라져요. 계속할까요?",
+        tr(
+          "다른 프로젝트를 열면 편집 중인 작품 이야기 초안이 사라져요. 계속할까요?",
+          "Switching projects will discard your current story draft. Continue?",
+        ),
       )
     );
   }
@@ -88,33 +92,36 @@ export function ProjectNav({
   const { view, move } = panel;
   const record = view.screen === "record";
   return (
-    <nav className="projectNav" aria-label="프로젝트 화면">
+    <nav
+      className="projectNav"
+      aria-label={tr("프로젝트 화면", "Project views")}
+    >
       <button
         aria-current={record ? "page" : undefined}
         onClick={() => move(home, true)}
       >
         <Icon name="play" />
-        기록
+        {tr("기록", "Record")}
       </button>
       <button
         aria-current={!record ? "page" : undefined}
         onClick={() => move({ screen: "sessions" }, true)}
       >
         <Icon name="history" />
-        탐색
+        {tr("탐색", "Explore")}
       </button>
       {live && !record && (
         <button
           className="returnLive"
           onClick={() => move(home, true)}
-          aria-label="기록으로 돌아가기"
+          aria-label={tr("기록으로 돌아가기", "Back to recording")}
         >
           <i className="dot" />
           {live.state === "running"
-            ? "기록 중"
+            ? tr("기록 중", "Recording")
             : live.state === "auto"
-              ? "자동 일시정지"
-              : "일시정지"}{" "}
+              ? tr("자동 일시정지", "Auto-pause")
+              : tr("일시정지", "Pause")}{" "}
           · {time}
           <Icon name="arrow" />
         </button>

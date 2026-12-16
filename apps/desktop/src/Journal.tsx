@@ -1,3 +1,4 @@
+import { tr, displayDate, quantity, locale, language } from "./i18n.js";
 import { useLayoutEffect } from "react";
 import type { Panel } from "./ProjectPanel";
 import { useEffect, useState, useMemo, useRef, type ReactNode } from "react";
@@ -27,7 +28,7 @@ type Action = (name: string, args?: Record<string, unknown>) => void;
 const began = (s: Session) => s.parts[0].at;
 const end = (s: Session) => s.parts.at(-1)!.to;
 const stamp = (t: number) =>
-  new Date(t).toLocaleTimeString("ko-KR", {
+  new Date(t).toLocaleTimeString(locale(), {
     hourCycle: "h23",
     hour: "2-digit",
     minute: "2-digit",
@@ -42,9 +43,13 @@ function date(t: number) {
 }
 function day(t: number) {
   const d = new Date();
-  if (date(t) === date(+d)) return "오늘";
+  if (date(t) === date(+d)) return tr("오늘", "Today");
   d.setDate(d.getDate() - 1);
-  return date(t) === date(+d) ? "어제" : date(t);
+  return date(t) === date(+d)
+    ? tr("어제", "Yesterday")
+    : language() === "ko"
+      ? date(t)
+      : new Date(t).toLocaleDateString(locale());
 }
 export const duration = (s: Session, work = true) =>
   s.parts.reduce(
@@ -65,23 +70,26 @@ function timer(ms: number) {
     .join(":");
 }
 export const elapsed = (s: Session) => timer(duration(s));
-const labels = {
-  running: "기록 중",
-  manual: "일시정지",
-  auto: "자동 일시정지",
-  gap: "확인 불가",
-  ended: "기록 완료",
-  recovered: "중단된 기록",
-};
+const labels = () => ({
+  running: tr("기록 중", "Recording"),
+  manual: tr("일시정지", "Paused"),
+  auto: tr("자동 일시정지", "Auto-pause"),
+  gap: tr("확인 불가", "Unknown"),
+  ended: tr("기록 완료", "Completed"),
+  recovered: tr("중단된 기록", "Interrupted"),
+});
 function Strip({ s }: { s: Session }) {
   return (
-    <div className="ribbon" aria-label="작업과 휴식 구간">
+    <div
+      className="ribbon"
+      aria-label={tr("작업과 휴식 구간", "Work and break periods")}
+    >
       {s.parts.map((v, i) => (
         <i
           key={i}
           data-kind={v.kind}
           style={{ flexGrow: Math.max(1, v.to - v.at) }}
-          title={labels[v.kind] + " · " + stamp(v.at) + " – " + stamp(v.to)}
+          title={labels()[v.kind] + " · " + stamp(v.at) + " – " + stamp(v.to)}
         />
       ))}
     </div>
@@ -128,44 +136,62 @@ export function SessionControl({
           <div className="row">
             <h2 aria-live="polite">
               {stale ? (
-                "연결 확인 중"
+                tr("연결 확인 중", "Connecting")
               ) : s ? (
                 <>
                   <i className={p.tracking ? "dot live" : "dot rest"} />
-                  {labels[s.state]}
+                  {labels()[s.state]}
                 </>
               ) : (
-                "기록 준비"
+                tr("기록 준비", "Ready to record")
               )}
             </h2>
-            <Help label="기록 범위와 지원 형식">
-              선택한 프로젝트와 하위 폴더 전체에서 저장을 확인해요. 제외한
-              경로는 건너뛰어요.
+            <Help
+              label={tr("기록 범위와 지원 형식", "Scope and supported formats")}
+            >
+              {tr(
+                "선택한 프로젝트와 하위 폴더 전체에서 저장을 확인해요. 제외한 경로는 건너뛰어요.",
+                "Records saves in this project and its subfolders, skipping excluded paths.",
+              )}
               <p>
-                지원 형식 · AI, BLEND, CLIP, DOCX, DWG, HWPX, KRA, PPTX, PRPROJ,
-                PSD, RPP, TSCN, XLSX
+                {tr(
+                  "지원 형식 · AI, BLEND, CLIP, DOCX, DWG, HWPX, KRA, PPTX, PRPROJ, PSD, RPP, TSCN, XLSX",
+                  "Formats · AI, BLEND, CLIP, DOCX, DWG, HWPX, KRA, PPTX, PRPROJ, PSD, RPP, TSCN, XLSX",
+                )}
               </p>
               {!!counts?.formats.length && (
-                <p>이 폴더 · {counts.formats.join(", ")}</p>
+                <p>
+                  {tr("이 폴더 ·", "This folder ·")} {counts.formats.join(", ")}
+                </p>
               )}
             </Help>
           </div>
           {!s ? (
             <small>
               {counts === null ? (
-                <button onClick={refresh}>폴더 확인 실패 · 다시 확인</button>
+                <button onClick={refresh}>
+                  {tr(
+                    "폴더 확인 실패 · 다시 확인",
+                    "Folder check failed · Retry",
+                  )}
+                </button>
               ) : counts === undefined ? (
-                "파일 확인 중…"
+                tr("파일 확인 중…", "Checking files…")
               ) : (
                 <>
-                  <Icon name="doc" /> 지원 파일{" "}
-                  {counts.candidates.toLocaleString()}개
+                  <Icon name="doc" /> {tr("지원 파일", "Supported files")}{" "}
+                  {counts.candidates.toLocaleString(locale())}
+                  {tr("개", "")}
                 </>
               )}
             </small>
           ) : (
             <small>
-              {stamp(began(s))} 시작 · {s.apps ? "파일과 앱" : "파일만"} 기록
+              {stamp(began(s))} {tr("시작 ·", "·")}{" "}
+              {s.apps
+                ? tr("파일과 앱", "Files and apps")
+                : tr("파일만", "Files only")}
+              {tr(" 기록", "")}
             </small>
           )}
         </div>
@@ -173,19 +199,29 @@ export function SessionControl({
           <div className="actions">
             {s ? (
               <>
-                <strong className="readout" aria-label="작업 시간">
+                <strong
+                  className="readout"
+                  aria-label={tr("작업 시간", "Work time")}
+                >
                   {timer(duration(s))}
                 </strong>
                 <small>
-                  휴식 {seconds(duration(s, false))} · 저장 {s.rows.length}건
+                  {tr("휴식", "Break")} {seconds(duration(s, false))}{" "}
+                  {tr("· 저장", "· Saves")} {s.rows.length}
+                  {tr("건", "")}
                 </small>
               </>
             ) : (
               <small>
-                폴더 전체 · 앱 활동 {scope}
+                {tr("폴더 전체 · 앱 활동", "Entire folder · App activity")}{" "}
+                {scope}
                 {scenes !== undefined &&
-                  " · 중간 이미지 " +
-                    (scenes === null ? "확인 중" : scenes ? "보관 중" : "꺼짐")}
+                  tr(" · 중간 이미지 ", " · Progress images ") +
+                    (scenes === null
+                      ? tr("확인 중", "Checking")
+                      : scenes
+                        ? tr("보관 중", "Enabled")
+                        : tr("꺼짐", "Off"))}
               </small>
             )}
           </div>
@@ -204,7 +240,7 @@ export function SessionControl({
                   }
                 >
                   <Icon name={p.tracking ? "pause" : "play"} />
-                  {p.tracking ? "일시정지" : "재개"}
+                  {p.tracking ? tr("일시정지", "Pause") : tr("재개", "Resume")}
                 </button>
                 <button
                   className="border finish"
@@ -218,7 +254,7 @@ export function SessionControl({
                   }
                 >
                   <Icon name="stop" />
-                  기록 중지
+                  {tr("기록 중지", "Stop recording")}
                 </button>
               </>
             ) : (
@@ -230,8 +266,14 @@ export function SessionControl({
         {s?.state === "auto" && (
           <small>
             {j.settings.enabled && j.settings.resume
-              ? "활동이 감지되면 이어서 기록해요."
-              : "재개를 누르면 이어서 기록해요."}
+              ? tr(
+                  "활동이 감지되면 이어서 기록해요.",
+                  "Recording resumes when activity is detected.",
+                )
+              : tr(
+                  "재개를 누르면 이어서 기록해요.",
+                  "Press Resume to keep recording.",
+                )}
           </small>
         )}
         {apps && (
@@ -240,29 +282,37 @@ export function SessionControl({
             className="appOnly"
             onClick={() => act("stop_session_apps", { projectId: p.id })}
           >
-            <Icon name="tile" />앱 기록만 중단
+            <Icon name="tile" />
+            {tr("앱 기록만 중단", "Stop app recording")}
           </button>
         )}
         {!s && counts?.candidates === 0 && (
-          <small>지원하는 파일을 저장하면 여기에 표시돼요.</small>
+          <small>
+            {tr(
+              "지원하는 파일을 저장하면 여기에 표시돼요.",
+              "Supported files appear here when saved.",
+            )}
+          </small>
         )}
       </section>
       {!s ? (
         <div className="scopeLinks">
           <button onClick={settings}>
             <Icon name="settings" />
-            기록 범위 설정
+            {tr("기록 범위 설정", "Recording settings")}
           </button>
           {scenes !== undefined && (
             <button onClick={() => panel.move({ screen: "scenes" })}>
-              중간 이미지 보관 설정
+              {tr("중간 이미지 보관 설정", "Progress image settings")}
             </button>
           )}
         </div>
       ) : (
         <div className="journal recent">
-          <h3>최근 저장</h3>
-          {!!p.pending && <small>파일 분석 중…</small>}
+          <h3>{tr("최근 저장", "Recent saves")}</h3>
+          {!!p.pending && (
+            <small>{tr("파일 분석 중…", "Analyzing files…")}</small>
+          )}
           {recent?.map(
             (r) =>
               r && (
@@ -274,7 +324,12 @@ export function SessionControl({
               ),
           )}
           {!recent?.length && !p.pending && (
-            <small>파일을 저장하면 여기에 표시돼요.</small>
+            <small>
+              {tr(
+                "파일을 저장하면 여기에 표시돼요.",
+                "Files will appear here when you save.",
+              )}
+            </small>
           )}
         </div>
       )}
@@ -284,7 +339,8 @@ export function SessionControl({
 const historical = (r: Row) =>
   r.record.observation.source === "historical_import";
 const filename = (r: Row) => currentPath(r).split("/").at(-1)!;
-const ext = (r: Row) => r.record.observation.format?.toUpperCase() || "기타";
+const ext = (r: Row) =>
+  r.record.observation.format?.toUpperCase() || tr("기타", "Other");
 function Chips({ r }: { r: Row }) {
   const o = r.record.observation,
     c = o.changes,
@@ -295,15 +351,30 @@ function Chips({ r }: { r: Row }) {
     <div className="chips">
       {safe &&
         o.state === "baseline" &&
-        !summary(r).startsWith("첫 저장본") && (
+        !summary(r).startsWith(tr("첫 저장본", "First save")) && (
           <span data-tone="blue">
-            <Icon name="save" />첫 저장본
+            <Icon name="save" />
+            {tr("첫 저장본", "First save")}
           </span>
         )}
       {safe && (add || del) ? (
         <>
-          {!!add && <span data-tone="green">+{add}자 추가</span>}
-          {!!del && <span data-tone="red">−{del}자 삭제</span>}
+          {!!add && (
+            <span data-tone="green">
+              +{quantity(add, "자 추가", "character added", "characters added")}
+            </span>
+          )}
+          {!!del && (
+            <span data-tone="red">
+              −
+              {quantity(
+                del,
+                "자 삭제",
+                "character deleted",
+                "characters deleted",
+              )}
+            </span>
+          )}
         </>
       ) : (
         <span
@@ -313,8 +384,10 @@ function Chips({ r }: { r: Row }) {
           {summary(r)}
         </span>
       )}
-      {currentPath(r) !== r.relative && <span data-tone="purple">↗ 이동</span>}
-      {historical(r) && <span>가져옴</span>}
+      {currentPath(r) !== r.relative && (
+        <span data-tone="purple">{tr("↗ 이동", "↗ Moved")}</span>
+      )}
+      {historical(r) && <span>{tr("가져옴", "Imported")}</span>}
     </div>
   );
 }
@@ -328,9 +401,9 @@ function FileLine({
   count?: number;
 }) {
   const when =
-    rowTime(r.record)?.replace("T", " ").slice(0, 16) ??
+    displayDate(rowTime(r.record)?.replace("T", " ").slice(0, 16)) ??
     r.record.observation.date ??
-    "날짜 미상";
+    tr("날짜 미상", "Unknown date");
   return (
     <button
       data-return-key={"file-" + r.id}
@@ -354,7 +427,7 @@ function FileLine({
         <b title={currentPath(r)}>{filename(r)}</b>
         <small>
           {when}
-          {count != null && " · 저장 " + count + "건"}
+          {count != null && tr(" · 저장 ", " · Saves ") + count + tr("건", "")}
         </small>
       </span>
       <Chips r={r} />
@@ -381,23 +454,25 @@ function Chart({ rows }: { rows: Row[] }) {
       <b>
         {
           [
-            "본문 글자 수",
-            "레이어 수",
-            "슬라이드 수",
-            "노드 수",
-            "워크시트 수",
+            tr("본문 글자 수", "Characters"),
+            tr("레이어 수", "Layers"),
+            tr("슬라이드 수", "Slides"),
+            tr("노드 수", "Nodes"),
+            tr("워크시트 수", "Worksheets"),
           ][i]
         }
       </b>
       <small>
-        최근 {values.length}개 저장본 · 최대{" "}
-        {Math.max(...values.map((v) => v ?? 0))}
+        {tr("최근", "Latest")} {quantity(values.length, "개 저장본", "save")}{" "}
+        {tr("· 최대", "· Peak")} {Math.max(...values.map((v) => v ?? 0))}
       </small>
       <div>
         {values.map((v, k) => (
           <span
             key={k}
-            title={k + 1 + "번째 · " + (v ?? "미확인")}
+            title={
+              k + 1 + tr("번째 · ", " · ") + (v ?? tr("미확인", "Unknown"))
+            }
             style={{
               height:
                 (v === undefined ? 0 : Math.max(2, (100 * v) / max)) + "%",
@@ -438,8 +513,11 @@ function AppDetail({ id, project }: { id: string; project: string }) {
   ) : (
     <p>
       {view === null
-        ? "삭제되었거나 확인할 수 없는 앱 기록이에요."
-        : "앱 기록을 불러오는 중…"}
+        ? tr(
+            "삭제되었거나 확인할 수 없는 앱 기록이에요.",
+            "App record deleted or unavailable.",
+          )
+        : tr("앱 기록을 불러오는 중…", "Loading app records…")}
     </p>
   );
 }
@@ -500,26 +578,32 @@ function Detail({
   return (
     <section
       className="sheetDetail resultPage"
-      aria-label={s ? "세션 상세" : "파일 상세"}
+      aria-label={
+        s ? tr("세션 상세", "Session details") : tr("파일 상세", "File details")
+      }
     >
       <div className="spread">
         <h2>
           {row
             ? filename(row)
-            : s?.title || (finished ? "이번 세션 결과" : "세션 결과")}
+            : s?.title ||
+              (finished
+                ? tr("이번 세션 결과", "This session")
+                : tr("세션 결과", "Session results"))}
         </h2>
         <button className={finished ? "solid" : "border"} onClick={back}>
           {finished
-            ? "완료"
+            ? tr("완료", "Done")
             : panel.previous?.screen === "sessions"
-              ? "탐색으로"
-              : "돌아가기"}
+              ? tr("탐색으로", "Back to Explore")
+              : tr("돌아가기", "Back")}
         </button>
       </div>
       {row && (
         <>
           <small>
-            {currentPath(row)} · 저장 {versions.length}건
+            {currentPath(row)} {tr("· 저장", "· Saves")} {versions.length}
+            {tr("건", "")}
           </small>
           <Chart rows={versions} />
         </>
@@ -527,14 +611,14 @@ function Detail({
       {s && (
         <>
           <small>
-            {date(began(s))} · {stamp(began(s))} – {stamp(end(s))} ·{" "}
-            {labels[s.state]}
+            {new Date(began(s)).toLocaleDateString(locale())} ·{" "}
+            {stamp(began(s))} – {stamp(end(s))} · {labels()[s.state]}
           </small>
           <div className="actions shareLine">
             {!editing ? (
               <button onClick={() => edit(true)}>
                 <Icon name="pencil" />
-                이름 변경
+                {tr("이름 변경", "Rename")}
               </button>
             ) : (
               <form
@@ -551,14 +635,14 @@ function Detail({
               >
                 <input
                   autoFocus
-                  aria-label="세션 이름"
+                  aria-label={tr("세션 이름", "Session name")}
                   maxLength={64}
-                  placeholder="세션 이름"
+                  placeholder={tr("세션 이름", "Session name")}
                   value={title}
                   onChange={(e) => rename(e.target.value)}
                 />
                 <button disabled={title === s.title} className="border">
-                  이름 저장
+                  {tr("이름 저장", "Save name")}
                 </button>
                 <button
                   type="button"
@@ -567,27 +651,44 @@ function Detail({
                     rename(s.title);
                   }}
                 >
-                  취소
+                  {tr("취소", "Cancel")}
                 </button>
               </form>
             )}
           </div>
           <div className="summaryLine">
             <strong>{timer(duration(s))}</strong>
-            <span>휴식 {seconds(duration(s, false))}</span>
             <span>
-              {pending ? "분석 중…" : "파일 저장 " + s.rows.length + "건"}
+              {tr("휴식", "Break")} {seconds(duration(s, false))}
+            </span>
+            <span>
+              {pending
+                ? tr("분석 중…", "Analyzing…")
+                : tr("파일 저장 ", "File saves: ") +
+                  s.rows.length +
+                  tr("건", "")}
             </span>
           </div>
           <Strip s={s} />
-          {finished && <small role="status">이 기기에 저장됨</small>}
+          {finished && (
+            <small role="status">
+              {tr("이 기기에 저장됨", "Saved on this device")}
+            </small>
+          )}
           {!pending && !s.rows.length && (
             <p>
-              이번 세션에서 확인한 파일 저장은 없어요. 작업 시간은 기록됐어요.
+              {tr(
+                "이번 세션에서 확인한 파일 저장은 없어요. 작업 시간은 기록됐어요.",
+                "No files were saved during this session. Your work time was recorded.",
+              )}
             </p>
           )}{" "}
           <div className="switches">
-            {["타임라인", "파일", "앱"].map((v, i) => (
+            {[
+              tr("타임라인", "Timeline"),
+              tr("파일", "Files"),
+              tr("앱", "Apps"),
+            ].map((v, i) => (
               <button key={i} aria-pressed={tab === i} onClick={() => pick(i)}>
                 {v}
               </button>
@@ -598,24 +699,30 @@ function Detail({
       {s && tab === 2 ? (
         <>
           {live && <LiveTable live={live} stale={stale} />}
-          {!s.captures.length && !live && <p>함께 기록된 앱이 없어요.</p>}
+          {!s.captures.length && !live && (
+            <p>{tr("함께 기록된 앱이 없어요.", "No apps recorded.")}</p>
+          )}
           {s.captures
             .filter((id) => id !== live?.id)
             .map((id, i) => (
               <section className="breakdown" key={id}>
-                <h3>앱 기록 · 구간 {i + 1}</h3>
+                <h3>
+                  {tr("앱 기록 · 구간", "App activity · Periods")} {i + 1}
+                </h3>
                 <AppDetail id={id} project={s.project} />
               </section>
             ))}
         </>
       ) : (
         <>
-          {!timeline.length && !!pending && <p>파일 분석 중…</p>}
+          {!timeline.length && !!pending && (
+            <p>{tr("파일 분석 중…", "Analyzing files…")}</p>
+          )}
           <div className="trace">
             {timeline.slice(0, limit).map(({ r, part }, i) =>
               part ? (
                 <div className="moment" key={"part" + i}>
-                  {stamp(part.at)} · {labels[part.kind]} ·{" "}
+                  {stamp(part.at)} · {labels()[part.kind]} ·{" "}
                   {seconds(part.to - part.at)}
                 </div>
               ) : !r ? null : (
@@ -625,20 +732,25 @@ function Detail({
                   ) : (
                     <>
                       <small>
-                        {rowTime(r.record)?.replace("T", " ").slice(0, 19) ??
+                        {displayDate(
+                          rowTime(r.record)?.replace("T", " ").slice(0, 19),
+                        ) ??
                           r.record.observation.date ??
-                          "날짜 미상"}
+                          tr("날짜 미상", "Unknown date")}
                       </small>
                       <Chips r={r} />
                       {byRow.has(r.id) ? (
                         <button
                           onClick={() => go({ session: byRow.get(r.id)!.id })}
                         >
-                          이 세션 보기 <Icon name="arrow" />
+                          {tr("이 세션 보기", "View this session")}{" "}
+                          <Icon name="arrow" />
                         </button>
                       ) : (
                         <small>
-                          {historical(r) ? "과거 작업" : "연결된 세션 없음"}
+                          {historical(r)
+                            ? tr("과거 작업", "Past work")
+                            : tr("연결된 세션 없음", "No linked session")}
                         </small>
                       )}
                     </>
@@ -648,7 +760,9 @@ function Detail({
             )}
           </div>
           {timeline.length > limit && (
-            <button onClick={() => more(limit + 30)}>이전 기록 더 보기</button>
+            <button onClick={() => more(limit + 30)}>
+              {tr("이전 기록 더 보기", "Load earlier records")}
+            </button>
           )}
         </>
       )}
@@ -767,18 +881,27 @@ function AppTotals({ list }: { list: Session[] }) {
   }, [identity, project, open]);
   return (
     <details className="archive" onToggle={(e) => toggle(e.currentTarget.open)}>
-      <summary>앱별 합계 실행 시간</summary>
+      <summary>{tr("앱별 합계 실행 시간", "Total runtime by app")}</summary>
       {open && (
         <>
           <small>
-            완료한 앱 기록을 이름별로 합산해요. 앱을 동시에 실행한 시간은 겹칠
-            수 있어요.
+            {tr(
+              "완료한 앱 기록을 이름별로 합산해요. 앱을 동시에 실행한 시간은 겹칠 수 있어요.",
+              "Totals completed records by app name. Runtime can overlap across apps.",
+            )}
           </small>
-          {missed && <p>삭제되었거나 열 수 없는 구간은 제외했어요.</p>}
+          {missed && (
+            <p>
+              {tr(
+                "삭제되었거나 열 수 없는 구간은 제외했어요.",
+                "Deleted or unreadable intervals are excluded.",
+              )}
+            </p>
+          )}
           {!totals ? (
-            <p>시간을 계산하고 있어요…</p>
+            <p>{tr("시간을 계산하고 있어요…", "Calculating time…")}</p>
           ) : !totals.length ? (
-            <p>확인된 앱 기록이 없어요.</p>
+            <p>{tr("확인된 앱 기록이 없어요.", "No app records found.")}</p>
           ) : (
             totals.map((a) => (
               <div className="row appname" key={a.name}>
@@ -821,10 +944,16 @@ function Stats({
     <>
       <div className="figures">
         {[
-          [list.length + "회", "세션"],
-          [seconds(list.reduce((v, s) => v + duration(s), 0)), "작업 시간"],
-          [seconds(list.reduce((v, s) => v + duration(s, false), 0)), "휴식"],
-          [rows.length + "건", "저장본"],
+          [list.length + tr("회", ""), tr("세션", "Sessions")],
+          [
+            seconds(list.reduce((v, s) => v + duration(s), 0)),
+            tr("작업 시간", "Work time"),
+          ],
+          [
+            seconds(list.reduce((v, s) => v + duration(s, false), 0)),
+            tr("휴식", "Break"),
+          ],
+          [rows.length + tr("건", ""), tr("저장본", "Saves")],
         ].map(([v, label]) => (
           <div key={label}>
             <small>{label}</small>
@@ -832,7 +961,7 @@ function Stats({
           </div>
         ))}
       </div>
-      <h3>시작일별 작업 시간</h3>
+      <h3>{tr("시작일별 작업 시간", "Work time by start date")}</h3>
       {all.length ? (
         all.slice(0, 31).map(([d, v]) => (
           <button className="daybar" key={d} onClick={() => select(d)}>
@@ -844,9 +973,11 @@ function Stats({
           </button>
         ))
       ) : (
-        <small>아직 기록된 작업 시간이 없어요.</small>
+        <small>
+          {tr("아직 기록된 작업 시간이 없어요.", "No work time recorded yet.")}
+        </small>
       )}
-      <h3>자주 저장한 파일</h3>
+      <h3>{tr("자주 저장한 파일", "Frequently saved files")}</h3>
       {grouped(rows)
         .sort((a, b) => b.length - a.length)
         .slice(0, 5)
@@ -1028,12 +1159,14 @@ export function JournalView({
         <div className="journal">
           <p role="status">
             {!error && !j.error && !stale && waiting
-              ? "세션 확인 중…"
-              : "기록을 확인할 수 없어요."}
+              ? tr("세션 확인 중…", "Checking session…")
+              : tr("기록을 확인할 수 없어요.", "Couldn’t load this record.")}
           </p>
           <div className="actions">
-            <button onClick={() => again(retry + 1)}>다시 확인</button>
-            <button onClick={panel.back}>돌아가기</button>
+            <button onClick={() => again(retry + 1)}>
+              {tr("다시 확인", "Recheck")}
+            </button>
+            <button onClick={panel.back}>{tr("돌아가기", "Back")}</button>
           </div>
         </div>
       );
@@ -1056,46 +1189,53 @@ export function JournalView({
   }
   if (!browsing) return null;
   if (loaded === undefined && !error)
-    return <p role="status">기록 불러오는 중…</p>;
+    return <p role="status">{tr("기록 불러오는 중…", "Loading records…")}</p>;
   return (
     <section className="journal">
       <div className="spread">
-        <div className="switches" role="group" aria-label="작업 기록 보기">
-          {["세션별", "파일별", "통계", ...(scenes ? ["장면"] : [])].map(
-            (label, i) => (
-              <button
-                key={label}
-                aria-pressed={screen === "scenes" ? i === 3 : i === page}
-                onClick={() => {
-                  panel.move(
-                    {
-                      screen: (
-                        ["sessions", "files", "stats", "scenes"] as const
-                      )[i],
-                    },
-                    true,
-                  );
-                  filter("");
-                  choose("");
-                  search("");
-                  open(false);
-                }}
-              >
-                <Icon
-                  name={
-                    i === 0
-                      ? "history"
-                      : i === 1
-                        ? "doc"
-                        : i === 3
-                          ? "tile"
-                          : "chart"
-                  }
-                />
-                {label}
-              </button>
-            ),
-          )}
+        <div
+          className="switches"
+          role="group"
+          aria-label={tr("작업 기록 보기", "View work log")}
+        >
+          {[
+            tr("세션별", "Sessions"),
+            tr("파일별", "By file"),
+            tr("통계", "Stats"),
+            ...(scenes ? [tr("장면", "Scenes")] : []),
+          ].map((label, i) => (
+            <button
+              key={label}
+              aria-pressed={screen === "scenes" ? i === 3 : i === page}
+              onClick={() => {
+                panel.move(
+                  {
+                    screen: (["sessions", "files", "stats", "scenes"] as const)[
+                      i
+                    ],
+                  },
+                  true,
+                );
+                filter("");
+                choose("");
+                search("");
+                open(false);
+              }}
+            >
+              <Icon
+                name={
+                  i === 0
+                    ? "history"
+                    : i === 1
+                      ? "doc"
+                      : i === 3
+                        ? "tile"
+                        : "chart"
+                }
+              />
+              {label}
+            </button>
+          ))}
         </div>
         {screen === "sessions" && !active && importButton}
         {screen === "files" && (
@@ -1105,16 +1245,20 @@ export function JournalView({
             aria-expanded={tools}
           >
             <Icon name="settings" />
-            저장본 분석
+            {tr("저장본 분석", "Save analysis")}
           </button>
         )}
       </div>
       {imp && screen === "sessions" && (
         <div className="notice">
           {importResult(imp)}
-          <button onClick={openImport}>처리 내역 보기</button>
+          <button onClick={openImport}>
+            {tr("처리 내역 보기", "View processing details")}
+          </button>
           {!!imp.report.new_versions && (
-            <button onClick={view}>가져온 파일 보기</button>
+            <button onClick={view}>
+              {tr("가져온 파일 보기", "View imported files")}
+            </button>
           )}
         </div>
       )}
@@ -1131,36 +1275,41 @@ export function JournalView({
             {page !== 2 && (
               <input
                 type="search"
-                aria-label="기록 검색"
+                aria-label={tr("기록 검색", "Search records")}
                 placeholder={
-                  page ? "파일 이름 또는 폴더" : "세션 이름 또는 파일 검색"
+                  page
+                    ? tr("파일 이름 또는 폴더", "File or folder name")
+                    : tr(
+                        "세션 이름 또는 파일 검색",
+                        "Search session names or files",
+                      )
                 }
                 value={query}
                 onChange={(e) => search(e.target.value)}
               />
             )}
             <select
-              aria-label="기간"
+              aria-label={tr("기간", "Period")}
               value={period}
               onChange={(e) => range(e.target.value)}
             >
-              <option value="">전체 기간</option>
-              <option value="1">오늘</option>
-              <option value="7">최근 7일</option>
-              <option value="30">최근 30일</option>
-              <option value="custom">직접 선택</option>
+              <option value="">{tr("전체 기간", "All time")}</option>
+              <option value="1">{tr("오늘", "Today")}</option>
+              <option value="7">{tr("최근 7일", "Last 7 days")}</option>
+              <option value="30">{tr("최근 30일", "Last 30 days")}</option>
+              <option value="custom">{tr("직접 선택", "Custom")}</option>
             </select>
             {period === "custom" && (
               <>
                 <input
                   type="date"
-                  aria-label="시작일"
+                  aria-label={tr("시작일", "Start date")}
                   value={start}
                   onChange={(e) => from(e.target.value)}
                 />
                 <input
                   type="date"
-                  aria-label="종료일"
+                  aria-label={tr("종료일", "End date")}
                   value={stop}
                   onChange={(e) => to(e.target.value)}
                 />
@@ -1170,39 +1319,55 @@ export function JournalView({
               <>
                 <select
                   value={format}
-                  aria-label="파일 형식"
+                  aria-label={tr("파일 형식", "File format")}
                   onChange={(e) => filter(e.target.value)}
                 >
-                  <option value="">모든 형식</option>
+                  <option value="">{tr("모든 형식", "All formats")}</option>
                   {[...new Set(p.rows.map(ext))].map((v) => (
                     <option key={v}>{v}</option>
                   ))}
                 </select>
                 <select
                   value={source}
-                  aria-label="기록 종류"
+                  aria-label={tr("기록 종류", "Record type")}
                   onChange={(e) => choose(e.target.value)}
                 >
-                  <option value="">전체 기록</option>
-                  <option value="session">세션 기록</option>
-                  <option value="old">세션 밖 기록</option>
-                  <option value="import">가져온 기록</option>
+                  <option value="">{tr("전체 기록", "All records")}</option>
+                  <option value="session">
+                    {tr("세션 기록", "Session records")}
+                  </option>
+                  <option value="old">
+                    {tr("세션 밖 기록", "Outside sessions")}
+                  </option>
+                  <option value="import">
+                    {tr("가져온 기록", "Imported records")}
+                  </option>
                 </select>
               </>
             )}
             {page !== 2 && (
               <button onClick={() => sort(!reverse)}>
-                {reverse ? "오래된순" : "최신순"}
+                {reverse
+                  ? tr("오래된순", "Oldest first")
+                  : tr("최신순", "Newest first")}
                 <Icon name={reverse ? "up" : "down"} />
               </button>
             )}
           </div>
           {error && (
             <button onClick={() => again(retry + 1)}>
-              세션을 불러오지 못했어요 · 다시 시도
+              {tr(
+                "세션을 불러오지 못했어요 · 다시 시도",
+                "Could not load sessions · Retry",
+              )}
             </button>
           )}
-          {!!p.pending && <p role="status">파일 {p.pending}개 분석 중…</p>}
+          {!!p.pending && (
+            <p role="status">
+              {tr("파일", "Files")} {p.pending}
+              {tr("개 분석 중…", " being analyzed…")}
+            </p>
+          )}
           {page === 0 ? (
             sessions.slice(0, limit).map((s, i) => (
               <div key={s.id}>
@@ -1230,13 +1395,16 @@ export function JournalView({
                       {s.title ||
                         stamp(began(s)) +
                           " – " +
-                          (active === s ? "지금" : stamp(end(s)))}
+                          (active === s ? tr("지금", "Now") : stamp(end(s)))}
                     </b>
                     <small>
                       {s.title && stamp(began(s)) + " · "}
-                      {labels[s.state]} · 저장 {s.rows.length}건
+                      {labels()[s.state]} {tr("· 저장", "· Saves")}{" "}
+                      {s.rows.length}
+                      {tr("건", "")}
                       {duration(s, false) > 0 &&
-                        " · 휴식 " + seconds(duration(s, false))}
+                        tr(" · 휴식 ", " · Break ") +
+                          seconds(duration(s, false))}
                     </small>
                   </span>
                   {active === s &&
@@ -1285,15 +1453,21 @@ export function JournalView({
               <div className="noData">
                 <Icon name="history" />
                 {q || period || path || format || source
-                  ? "조건에 맞는 기록이 없어요."
+                  ? tr("조건에 맞는 기록이 없어요.", "No matching records.")
                   : page
-                    ? "저장한 파일이 여기에 표시돼요."
-                    : "기록을 시작하면 첫 세션이 생겨요."}
+                    ? tr(
+                        "저장한 파일이 여기에 표시돼요.",
+                        "Saved files appear here.",
+                      )
+                    : tr(
+                        "기록을 시작하면 첫 세션이 생겨요.",
+                        "Start recording to create your first session.",
+                      )}
               </div>
             ) : (
               (page ? groups : sessions).length > limit && (
                 <button className="border" onClick={() => more(limit + 16)}>
-                  기록 더 보기
+                  {tr("기록 더 보기", "Show more records")}
                 </button>
               )
             ))}
@@ -1308,7 +1482,13 @@ export function JournalView({
               }}
             >
               <Icon name="folder" />
-              이전·가져온 기록 등 세션 밖 저장본 {extra}건<Icon name="arrow" />
+              {tr(
+                "이전·가져온 기록 등 세션 밖 저장본",
+                "Saves outside sessions, including earlier and imported records",
+              )}{" "}
+              {extra}
+              {tr("건", "")}
+              <Icon name="arrow" />
             </button>
           )}
         </>
