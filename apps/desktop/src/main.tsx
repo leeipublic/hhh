@@ -1,4 +1,8 @@
-import { SessionControl, JournalView } from "./Journal";
+import "./shell";
+import { tr } from "./i18n.js";
+import { useAppLanguage, Language } from "./Language";
+import { ProjectNav, usePanel } from "./ProjectPanel";
+import { SessionControl, JournalView, elapsed } from "./Journal";
 import { Preferences } from "./Preferences";
 
 import { useEffect, useLayoutEffect, useRef, useState } from "react";
@@ -19,6 +23,7 @@ import { Control, FileLog, useSurvey } from "./Recording";
 import "./studio.css";
 import "./history.css";
 import "./journal.css";
+import "./project.css";
 import panel from "./storage.module.css";
 import { HistoryStorage } from "./HistoryStorage";
 import { Import } from "./Import";
@@ -29,62 +34,141 @@ import { Tree } from "./Tree";
 import { WorkLog, type ScrollPositions } from "./WorkLog";
 import s from "./work.module.css";
 
-const fileIssues: Record<string, [string, string]> = {
+const fileIssues: () => Record<string, [string, string]> = () => ({
   mismatch: [
-    "일부 파일의 형식이 확장자와 일치하지 않습니다.",
-    "제작 프로그램에서 파일 형식과 확장자를 확인하세요. 다시 저장하면 자동으로 확인합니다.",
+    tr(
+      "일부 파일의 형식이 확장자와 일치하지 않습니다.",
+      "Some file formats do not match their extensions.",
+    ),
+    tr(
+      "제작 프로그램에서 파일 형식과 확장자를 확인하세요. 다시 저장하면 자동으로 확인합니다.",
+      "Check formats and extensions in the original app. Saving again triggers a new check.",
+    ),
   ],
   damaged: [
-    "일부 파일이 불완전합니다.",
-    "저장이 끝난 뒤 제작 프로그램에서 파일이 열리는지 확인하세요. 다시 저장하면 자동으로 확인합니다.",
+    tr("일부 파일이 불완전합니다.", "Some files are incomplete."),
+    tr(
+      "저장이 끝난 뒤 제작 프로그램에서 파일이 열리는지 확인하세요. 다시 저장하면 자동으로 확인합니다.",
+      "Once saving is complete, check that the files open in their original app. Saving again triggers a new check.",
+    ),
   ],
   limited: [
-    "일부 파일이 분석 한도를 넘었습니다.",
-    "파일 크기나 압축을 푼 용량을 확인하세요. 더 작은 작업본을 저장하면 다시 분석합니다.",
+    tr(
+      "일부 파일이 분석 한도를 넘었습니다.",
+      "Some files exceed analysis limits.",
+    ),
+    tr(
+      "파일 크기나 압축을 푼 용량을 확인하세요. 더 작은 작업본을 저장하면 다시 분석합니다.",
+      "Check file sizes, including uncompressed size. Save a smaller copy to retry.",
+    ),
   ],
   unreadable: [
-    "일부 파일을 읽지 못했습니다.",
-    "파일 형식과 접근 권한을 확인하세요. 다시 저장하면 자동으로 확인합니다.",
+    tr("일부 파일을 읽지 못했습니다.", "Some files could not be read."),
+    tr(
+      "파일 형식과 접근 권한을 확인하세요. 다시 저장하면 자동으로 확인합니다.",
+      "Check file formats and access permissions. Saving again triggers a new check.",
+    ),
   ],
-};
-const messages: Record<string, string> = {
-  stale: "기록 상태가 바뀌었어요. 현재 상태를 확인해 주세요.",
-  journal: "세션을 저장하지 못했어요. 저장 권한과 여유 공간을 확인해 주세요.",
-  watch:
+});
+const messages: () => Record<string, string> = () => ({
+  stale: tr(
+    "기록 상태가 바뀌었어요. 현재 상태를 확인해 주세요.",
+    "Recording status changed. Check the current status.",
+  ),
+  journal: tr(
+    "세션을 저장하지 못했어요. 저장 권한과 여유 공간을 확인해 주세요.",
+    "Could not save session. Check permissions and free space.",
+  ),
+  watch: tr(
     "폴더의 변경을 확인할 수 없어요. 연결과 접근 권한을 확인하고 다시 시도하세요.",
-  busy: "가져오기가 끝난 다음 기록을 시작하세요.",
-  incomplete: "일부 파일에 접근할 수 없어요. 폴더 권한을 확인하세요.",
-  ambiguous:
+    "Cannot watch this folder. Check the connection and access, then try again.",
+  ),
+  busy: tr(
+    "가져오기가 끝난 다음 기록을 시작하세요.",
+    "Finish importing before you start recording.",
+  ),
+  incomplete: tr(
+    "일부 파일에 접근할 수 없어요. 폴더 권한을 확인하세요.",
+    "Some files are inaccessible. Check folder permissions.",
+  ),
+  ambiguous: tr(
     "연결 가능한 이력이 여러 개여서 중단했습니다. 원래 프로젝트의 이력을 확인하세요.",
-  overlap:
+    "Stopped because more than one history could be linked. Check the original project.",
+  ),
+  overlap: tr(
     "선택한 위치에 다른 이력이 있습니다. 이력이 겹치지 않는 위치로 원본 폴더를 옮긴 뒤 다시 선택하세요.",
-  decrypt:
+    "This location contains another history. Move the original folder to a separate location and select it again.",
+  ),
+  decrypt: tr(
     "이력의 잠금을 해제할 수 없습니다. 이 기기의 원래 사용자 계정을 확인하세요.",
-  root_changed:
+    "Cannot unlock history. Check the original user account on this device.",
+  ),
+  root_changed: tr(
     "폴더가 다른 폴더로 바뀌어 기록을 중지했습니다. 원래 폴더를 복원하세요.",
-  pause_storage:
+    "The folder was replaced. Recording stopped. Restore the original folder.",
+  ),
+  pause_storage: tr(
     "기록을 중지했지만 설정을 저장하지 못했습니다. 앱을 다시 열면 기록이 시작될 수 있습니다. 저장 권한을 확인하세요.",
-  restore_failed:
+    "Recording stopped but the setting could not be saved. Recording may resume when you reopen the app. Check write permissions.",
+  ),
+  restore_failed: tr(
     "일부 프로젝트를 불러오지 못했습니다. 폴더와 자격 증명 접근 권한을 확인하세요.",
-  autostart:
+    "Could not restore some projects. Check folder and credential access.",
+  ),
+  autostart: tr(
     "로그인할 때 실행 설정을 저장하지 못했습니다. 시스템 권한을 확인하세요.",
-  nested_root: "이미 선택한 폴더와 겹칩니다. 다른 폴더를 선택하세요.",
-  scope: "폴더에 접근할 수 없습니다. 권한을 확인하세요.",
-  outside_scope: "로컬 폴더를 다시 선택하세요.",
-  already_tracking: "다른 창에서 기록 중입니다. 먼저 중지하세요.",
-  key_missing: "저장 키가 없습니다. 이 기기의 원래 사용자로 로그인하세요.",
-  key_unavailable: "자격 증명 저장소를 잠금 해제하세요.",
-  storage: "저장 위치의 권한과 여유 공간을 확인하세요.",
-  full: "저장 공간을 확보한 뒤 다시 시작하세요.",
-  export_extension: "파일 확장자를 .json으로 지정하세요.",
-  export_exists: "새 파일 이름을 선택하세요.",
-  unreadable:
+    "Could not save launch preference. Check system permissions.",
+  ),
+  nested_root: tr(
+    "이미 선택한 폴더와 겹칩니다. 다른 폴더를 선택하세요.",
+    "Overlaps a selected folder. Choose another.",
+  ),
+  scope: tr(
+    "폴더에 접근할 수 없습니다. 권한을 확인하세요.",
+    "Cannot access folder. Check permissions.",
+  ),
+  outside_scope: tr(
+    "로컬 폴더를 다시 선택하세요.",
+    "Select the local folder again.",
+  ),
+  already_tracking: tr(
+    "다른 창에서 기록 중입니다. 먼저 중지하세요.",
+    "Recording in another window. Stop there first.",
+  ),
+  key_missing: tr(
+    "저장 키가 없습니다. 이 기기의 원래 사용자로 로그인하세요.",
+    "Storage key missing. Sign in as the original device user.",
+  ),
+  key_unavailable: tr(
+    "자격 증명 저장소를 잠금 해제하세요.",
+    "Unlock your credential store.",
+  ),
+  storage: tr(
+    "저장 위치의 권한과 여유 공간을 확인하세요.",
+    "Check write permissions and free space.",
+  ),
+  full: tr(
+    "저장 공간을 확보한 뒤 다시 시작하세요.",
+    "Free up storage and restart.",
+  ),
+  export_extension: tr(
+    "파일 확장자를 .json으로 지정하세요.",
+    "Use the .json file extension.",
+  ),
+  export_exists: tr("새 파일 이름을 선택하세요.", "Choose a new file name."),
+  unreadable: tr(
     "일부 파일을 읽지 못했습니다. 파일 형식과 접근 권한을 확인하세요.",
-};
+    "Some files could not be read. Check formats and permissions.",
+  ),
+});
 const message = (key: unknown) =>
-  messages[String(key)] ??
-  "작업을 완료하지 못했습니다. 폴더 권한을 확인하고 다시 시도하세요.";
+  messages()[String(key)] ??
+  tr(
+    "작업을 완료하지 못했습니다. 폴더 권한을 확인하고 다시 시도하세요.",
+    "Could not complete the operation. Check folder access and try again.",
+  );
 function App() {
+  useAppLanguage();
   const [ready, markReady] = useState(false);
   const [data, set] = useState<Snapshot>({
     projects: [],
@@ -102,6 +186,7 @@ function App() {
   >({});
   const [excluded, exclude] = useState<Record<string, string>>({});
   const [settings, show] = useState(false);
+  const [scopePage, openScope] = useState(false);
   const [importId, openImport] = useState("");
   const [drawer, toggle] = useState(false);
   const drawerButton = useRef<HTMLButtonElement>(null);
@@ -114,10 +199,22 @@ function App() {
     if (drawer) requestAnimationFrame(() => drawerButton.current?.focus());
   }
   const [restored, reconnect] = useState("");
-  const [error, fail] = useState("");
+  const [failure, fail] = useState<{ command: string; code: unknown }>();
+  const error = !failure
+    ? ""
+    : failure.command === "reconnect_folder" && failure.code === "root_changed"
+      ? tr(
+          "원래 폴더가 아닙니다. 이동한 원본 폴더를 선택하세요.",
+          "This is a different folder. Select the original folder you moved.",
+        )
+      : message(failure.code);
   const [busy, block] = useState(false);
   const current =
     data.projects.find((p) => p.id === active) ?? data.projects[0];
+  const flow = usePanel(current?.id, work);
+  const screen = flow.view.screen;
+  const activeSession = current && data.journal?.active[current.id];
+  const recordingScreen = !data.journal || screen === "record";
   // The folder chooser can remove its own trigger. Return focus to the
   // selected project's action once the refreshed snapshot has mounted.
   useLayoutEffect(() => {
@@ -146,6 +243,7 @@ function App() {
     browsing,
   );
   function viewLog() {
+    if (data.journal) flow.move({ screen: "files" }, true);
     if (!current) return;
     filter((prev) => ({ ...prev, [current.id]: { path: "", past: false } }));
     openImport("");
@@ -187,7 +285,7 @@ function App() {
       );
     }
     work.current
-      ?.querySelector<HTMLElement>('[aria-label="작업 이력"]')
+      ?.querySelector<HTMLElement>("[data-work-history]")
       ?.focus({ preventScroll: true });
   }, [selection]);
   const request = useRef(0);
@@ -263,9 +361,20 @@ function App() {
       setLaunchIntent(args.enabled);
     block(true);
     setCommand({ name, id: String(args?.id ?? args?.projectId ?? "") });
-    fail("");
+    fail(undefined);
     try {
       const selected = await invoke<unknown>(name, args);
+      if (
+        name === "work_action" &&
+        args?.kind === "stop" &&
+        typeof args.session === "string" &&
+        typeof args.id === "string"
+      )
+        flow.move(
+          { screen: "result", session: args.session, finished: true },
+          true,
+          args.id,
+        );
       if (name === "start_tracking" && typeof args?.id === "string") {
         const id = args.id;
         if ((args.apps as Choice | undefined)?.enabled)
@@ -278,6 +387,7 @@ function App() {
       if (name === "choose_folder" || name === "reconnect_folder") {
         if (typeof selected === "string") {
           select(selected);
+          flow.move({ screen: "record" }, true, selected);
           if (name === "reconnect_folder") {
             reconnect(selected);
             filter((prev) => ({
@@ -293,11 +403,7 @@ function App() {
         toggle(false);
       }
     } catch (e) {
-      fail(
-        name === "reconnect_folder" && e === "root_changed"
-          ? "원래 폴더가 아닙니다. 이동한 원본 폴더를 선택하세요."
-          : message(e),
-      );
+      fail({ command: name, code: e });
     } finally {
       // A command can fail after changing host state (for example a pause preference).
       try {
@@ -311,7 +417,9 @@ function App() {
       block(false);
     }
   }
-  const choose = () => act("choose_folder");
+  const choose = async () => {
+    if (flow.leaveProject()) await act("choose_folder");
+  };
   const importButton = (
     <button
       className="border"
@@ -327,7 +435,7 @@ function App() {
       }}
     >
       <Icon name="history" />
-      과거 작업 가져오기
+      {tr("과거 작업 가져오기", "Import past work")}
     </button>
   );
   const [asking, ask] = useState("");
@@ -356,27 +464,31 @@ function App() {
     >
       <Icon name={current.tracking ? "pause" : "play"} />
       {current.tracking
-        ? "작업 기록 일시 정지"
+        ? tr("작업 기록 일시 정지", "Pause recording")
         : !data.journal && current.startedAt != null
-          ? "작업 기록 다시 시작"
+          ? tr("작업 기록 다시 시작", "Restart recording")
           : data.journal
-            ? "기록 시작"
-            : "작업 기록 시작"}
+            ? tr("기록 시작", "Start recording")
+            : tr("작업 기록 시작", "Start recording")}
     </button>
   );
   const fileIssue =
     !error && !offline && current?.error
-      ? fileIssues[current.error]
+      ? fileIssues()[current.error]
       : undefined;
   const problem =
     error ||
-    (offline && "앱에 연결할 수 없습니다. hhh를 다시 열어 주세요.") ||
+    (offline &&
+      tr(
+        "앱에 연결할 수 없습니다. hhh를 다시 열어 주세요.",
+        "Cannot connect. Reopen hhh.",
+      )) ||
     (current?.error && message(current.error)) ||
-    (data.restoreFailed && messages.restore_failed);
+    (data.restoreFailed && messages().restore_failed);
   const setup = (
     <button
       className="gear"
-      aria-label="설정"
+      aria-label={tr("설정", "Settings")}
       aria-expanded={settings}
       onClick={() => show(!settings)}
     >
@@ -419,7 +531,8 @@ function App() {
   if (!ready && !offline)
     return (
       <div className="studio" role="status">
-        <b className="logo">hhh</b> 기록 불러오는 중…
+        <b className="logo">hhh</b>{" "}
+        {tr("기록 불러오는 중…", "Loading records…")}
       </div>
     );
   return (
@@ -430,16 +543,16 @@ function App() {
           <section
             key={id}
             className={s.appStatus}
-            aria-label="실행 앱 기록 상태"
+            aria-label={tr("실행 앱 기록 상태", "App recording status")}
           >
-            {data.projects.find((p) => p.id === id)?.name} · 실행 앱 함께 기록
-            중
+            {data.projects.find((p) => p.id === id)?.name}{" "}
+            {tr("· 실행 앱 함께 기록 중", "· Recording apps")}
             <button
               disabled={busy}
               className={s.secondary}
               onClick={() => act("stop_session_apps", { projectId: id })}
             >
-              앱 기록만 중단
+              {tr("앱 기록만 중단", "Stop app recording")}
             </button>
           </section>
         ))}
@@ -456,16 +569,22 @@ function App() {
               <div className="spread">
                 <b className="logo">hhh</b>
                 <button
-                  aria-label={current ? "폴더 선택" : "프로젝트 폴더 추가"}
-                  title="폴더 선택"
+                  aria-label={
+                    current
+                      ? tr("폴더 선택", "Choose folder")
+                      : tr("프로젝트 폴더 추가", "Add project folder")
+                  }
+                  title={tr("폴더 선택", "Choose folder")}
                   onClick={choose}
                 >
                   <Icon name="plus" />
-                  {current ? "폴더 선택" : "폴더 추가"}
+                  {current
+                    ? tr("폴더 선택", "Choose folder")
+                    : tr("폴더 추가", "Add folder")}
                 </button>
                 <button
                   ref={drawerClose}
-                  aria-label="파일 목록 닫기"
+                  aria-label={tr("파일 목록 닫기", "Close file list")}
                   className="mobile"
                   onClick={closeDrawer}
                 >
@@ -474,6 +593,7 @@ function App() {
               </div>
               {journal && settings && (
                 <Preferences
+                  scopePage={scopePage}
                   {...{
                     act,
                     data,
@@ -483,15 +603,18 @@ function App() {
                     offline,
                   }}
                   error={error}
-                  close={() => show(false)}
+                  close={() => {
+                    show(false);
+                    openScope(false);
+                  }}
                   value={current ? (excluded[current.id] ?? "") : ""}
                   onChange={(value) =>
                     current && exclude({ ...excluded, [current.id]: value })
                   }
                 />
               )}
-              <nav className="tree" aria-label="프로젝트">
-                <h2>프로젝트</h2>
+              <nav className="tree" aria-label={tr("프로젝트", "Projects")}>
+                <h2>{tr("프로젝트", "Projects")}</h2>
                 {data.projects.map((p) => (
                   <Tree
                     key={p.id}
@@ -501,7 +624,14 @@ function App() {
                     selected={path}
                     past={past}
                     onSelect={(v, old = false) => {
+                      if (p !== current && !flow.leaveProject()) return;
                       select(p.id);
+                      if (journal)
+                        flow.move(
+                          { screen: v ? "files" : "record" },
+                          true,
+                          p.id,
+                        );
                       if (v || p === current) {
                         const anchor = v
                           ? p.rows.find((r) => inLocation(r, v, old))?.id
@@ -516,11 +646,18 @@ function App() {
                   />
                 ))}
                 {!current && (
-                  <p className="appname">아직 선택한 폴더가 없어요.</p>
+                  <p className="appname">
+                    {tr("아직 선택한 폴더가 없어요.", "No folder selected.")}
+                  </p>
                 )}
               </nav>
               {current && !journal && importButton}
-              <RunningApps apps={data.apps} recording={apps} offline={stale} />
+              <RunningApps
+                collapsible={!!journal}
+                apps={data.apps}
+                recording={apps}
+                offline={stale}
+              />
               {journal && (
                 <button
                   className="identity"
@@ -528,7 +665,7 @@ function App() {
                   onClick={() => show(true)}
                 >
                   <Icon name="settings" />
-                  설정
+                  {tr("설정", "Settings")}
                 </button>
               )}
             </aside>
@@ -538,7 +675,7 @@ function App() {
               <div className="row">
                 <button
                   className="mobile"
-                  aria-label="파일 목록"
+                  aria-label={tr("파일 목록", "File list")}
                   ref={drawerButton}
                   onClick={() => {
                     toggle(true);
@@ -546,38 +683,56 @@ function App() {
                   }}
                 >
                   <Icon name="folder" />
-                  파일 목록
+                  {tr("파일 목록", "File list")}
                 </button>
                 {current ? (
                   <>
-                    <h1 title={path || current.name}>
+                    <h1
+                      tabIndex={-1}
+                      title={(screen === "files" && path) || current.name}
+                    >
                       {current.name}
-                      {path &&
+                      {(!journal || screen === "files") &&
+                        path &&
                         " / " +
-                          (past ? "이전 위치 · " : "") +
+                          (past
+                            ? tr("이전 위치 · ", "Previous location · ")
+                            : "") +
                           path.split("/").at(-1)}
                     </h1>
                     <span id="project-recording-scope" hidden>
-                      선택한 파일과 관계없이 프로젝트 전체의 저장을 기록합니다.
-                      제외한 경로는 기록하지 않습니다.
+                      {tr(
+                        "선택한 파일과 관계없이 프로젝트 전체의 저장을 기록합니다. 제외한 경로는 기록하지 않습니다.",
+                        "Records saves across the project regardless of selected file. Excluded paths are skipped.",
+                      )}
                     </span>
                   </>
                 ) : (
-                  <h1>작업 기록</h1>
+                  <h1>{tr("작업 기록", "Work log")}</h1>
                 )}
               </div>
               <small className="row">
-                <Icon name="lock" />이 기기에만 저장
+                <Icon name="lock" />
+                {tr("이 기기에만 저장", "Stored locally")}
               </small>
               {!journal && setup}
             </header>
             <article className="deskBody">
+              {" "}
+              {journal && current && (
+                <ProjectNav
+                  panel={flow}
+                  live={activeSession}
+                  time={activeSession && elapsed(activeSession)}
+                />
+              )}
               {settings && !journal && (
                 <section
                   className={panel.settings + " legacy"}
                   tabIndex={-1}
-                  aria-label="기록 설정"
+                  aria-label={tr("기록 설정", "Recording settings")}
                 >
+                  <Language />
                   <label className={s.setting}>
                     <input
                       type="checkbox"
@@ -587,10 +742,10 @@ function App() {
                         act("set_autostart", { enabled: e.target.checked })
                       }
                     />
-                    로그인할 때 실행
+                    {tr("로그인할 때 실행", "Launch at sign-in")}
                   </label>
                   <h2 tabIndex={-1} className="privacy">
-                    개인정보 및 기록
+                    {tr("개인정보 및 기록", "Privacy and recording")}
                   </h2>
                   {recording && (
                     <RecordingSettings
@@ -609,7 +764,9 @@ function App() {
                   )}
                   {current && !current.tracking && (
                     <div className={s.exclusions}>
-                      <label htmlFor="exclude">제외 경로 추가</label>
+                      <label htmlFor="exclude">
+                        {tr("제외 경로 추가", "Add exclusions")}
+                      </label>
                       <textarea
                         id="exclude"
                         rows={2}
@@ -621,12 +778,17 @@ function App() {
                             [current.id]: e.target.value,
                           })
                         }
-                        placeholder="예시 폴더/개인 문서.docx"
+                        placeholder={tr(
+                          "예시 폴더/개인 문서.docx",
+                          "Example/Personal document.docx",
+                        )}
                         aria-describedby="scope-help"
                       />
                       <small id="scope-help">
-                        프로젝트 안의 경로를 한 줄에 하나씩 입력하세요. 기록을
-                        시작하면 기존 제외 목록에 추가되며 해제할 수 없습니다.
+                        {tr(
+                          "프로젝트 안의 경로를 한 줄에 하나씩 입력하세요. 기록을 시작하면 기존 제외 목록에 추가되며 해제할 수 없습니다.",
+                          "Enter one project path per line. Exclusions become permanent when recording starts.",
+                        )}
                       </small>
                     </div>
                   )}
@@ -646,18 +808,39 @@ function App() {
               )}
               {journal?.error && (
                 <div className="warn" role="alert">
-                  세션 저장에 문제가 있어요. 저장 공간과 잠금 해제 상태를
-                  확인하세요.
+                  {tr(
+                    "세션 저장에 문제가 있어요. 저장 공간과 잠금 해제 상태를 확인하세요.",
+                    "Could not save the session. Check free space and make sure storage is unlocked.",
+                  )}
                 </div>
               )}
-              {journal && current && (
+              {journal && current && recordingScreen && (
                 <SessionControl
                   {...{ act, counts, busy, stale, apps }}
                   p={current}
                   j={journal}
-                  open={() => openImport(current.id)}
+                  settings={() => {
+                    openScope(true);
+                    show(true);
+                  }}
+                  scope={
+                    recording?.available
+                      ? recording.mode === "ask"
+                        ? tr("시작할 때 선택", "Ask when starting")
+                        : recording.mode === "always"
+                          ? tr("켜짐", "On")
+                          : tr("꺼짐", "Off")
+                      : tr("사용 불가", "Unavailable")
+                  }
+                  scenes={
+                    data.scenes
+                      ? album?.project === current.id
+                        ? album.enabled
+                        : null
+                      : undefined
+                  }
+                  panel={flow}
                   refresh={() => reload((v) => v + 1)}
-                  view={viewLog}
                 >
                   {action}
                 </SessionControl>
@@ -691,8 +874,14 @@ function App() {
               {!journal && current && path && (
                 <small className={panel.scopeHint}>
                   {current.tracking
-                    ? "프로젝트 전체 기록 중 · 선택한 위치만 표시"
-                    : "기록을 시작하면 프로젝트 전체를 감시합니다."}
+                    ? tr(
+                        "프로젝트 전체 기록 중 · 선택한 위치만 표시",
+                        "Recording project · Showing selected location",
+                      )
+                    : tr(
+                        "기록을 시작하면 프로젝트 전체를 감시합니다.",
+                        "Recording monitors the entire project.",
+                      )}
                 </small>
               )}
               {asking && (
@@ -706,29 +895,36 @@ function App() {
               )}
               {recording?.error && (
                 <p role="alert">
-                  앱 기록 저장소를 확인할 수 없습니다. 파일 기록은 계속됩니다.
+                  {tr(
+                    "앱 기록 저장소를 확인할 수 없습니다. 파일 기록은 계속됩니다.",
+                    "App record storage unavailable. File recording continues.",
+                  )}
                 </p>
               )}
-              {current && recording && (!journal || !!live) && (
-                <SessionApps
-                  key={`sessions:${current.id}`}
-                  running={data.apps}
-                  project={current.id}
-                  live={live}
-                  tracking={current.tracking}
-                  stale={stale}
-                  expanded={expanded}
-                  onExpand={(value) =>
-                    fold((prev) => ({ ...prev, [current.id]: value }))
-                  }
-                />
-              )}
+              {recordingScreen &&
+                current &&
+                recording &&
+                (!journal || !!live) && (
+                  <SessionApps
+                    key={`sessions:${current.id}`}
+                    running={data.apps}
+                    project={current.id}
+                    live={live}
+                    tracking={current.tracking}
+                    stale={stale}
+                    expanded={expanded}
+                    onExpand={(value) =>
+                      fold((prev) => ({ ...prev, [current.id]: value }))
+                    }
+                  />
+                )}
               {data.restoreFailed && !offline && (
                 <div className={s.recovery}>
                   <p id="reconnect-info">
-                    이동한 원본 폴더만 연결할 수 있습니다. 이력은 이 기기의
-                    데이터베이스 폴더에 별도 복구 파일로 자동 백업되며 일시정지
-                    상태로 연결됩니다. 작업 기록 시작을 눌러 주세요.
+                    {tr(
+                      "이동한 원본 폴더만 연결할 수 있습니다. 이력은 이 기기의 데이터베이스 폴더에 별도 복구 파일로 자동 백업되며 일시정지 상태로 연결됩니다. 작업 기록 시작을 눌러 주세요.",
+                      "Only the original moved folder can reconnect. A recovery copy of the history is saved automatically in the local database folder. Recording stays paused until you start it.",
+                    )}
                   </p>
                   <button
                     className={s.secondary}
@@ -736,19 +932,26 @@ function App() {
                     disabled={busy}
                     onClick={() => act("reconnect_folder")}
                   >
-                    이동한 폴더 다시 연결
+                    {tr("이동한 폴더 다시 연결", "Reconnect moved folder")}
                   </button>
                 </div>
               )}
               {current && restored === current.id && !current.tracking && (
                 <p className={s.problem} role="status">
-                  이력을 백업하고 폴더를 다시 연결했습니다. 일시정지 상태입니다.
-                  작업 기록 시작을 눌러 주세요.
+                  {tr(
+                    "이력을 백업하고 폴더를 다시 연결했습니다. 일시정지 상태입니다. 작업 기록 시작을 눌러 주세요.",
+                    "History backed up and folder reconnected. Recording is paused. Start recording when ready.",
+                  )}
                 </p>
               )}
               {current ? (
                 journal ? (
                   <JournalView
+                    panel={flow}
+                    scenes={!!data.scenes}
+                    importButton={importButton}
+                    view={viewLog}
+                    openImport={() => openImport(current.id)}
                     key={current.id}
                     p={current}
                     j={journal}
@@ -771,10 +974,17 @@ function App() {
               ) : (
                 <section className="center">
                   <FolderArt />
-                  <h1>어떤 폴더에서 작업하세요?</h1>
+                  <h1>
+                    {tr(
+                      "어떤 폴더에서 작업하세요?",
+                      "Which folder do you work in?",
+                    )}
+                  </h1>
                   <p>
-                    폴더를 고르면 기록할 수 있는 파일을 알려드려요. 직접
-                    시작하기 전에는 기록하지 않아요.
+                    {tr(
+                      "폴더를 고르면 기록할 수 있는 파일을 알려드려요. 직접 시작하기 전에는 기록하지 않아요.",
+                      "Choose a folder to see which files you can record. Recording starts only when you choose to start it.",
+                    )}
                   </p>
                   <div className="actions">
                     <button
@@ -782,34 +992,43 @@ function App() {
                       aria-disabled={busy}
                       onClick={choose}
                     >
-                      폴더 선택
+                      {tr("폴더 선택", "Choose folder")}
                     </button>
                     {importButton}
                   </div>
                 </section>
               )}
-              {journal && current && recording && !live && (
-                <details className="archive">
-                  <summary>앱 기록 보관함</summary>
-                  <SessionApps
-                    running={data.apps}
-                    project={current.id}
-                    tracking={false}
-                    stale={stale}
-                    expanded={expanded}
-                    onExpand={(value) =>
-                      fold((prev) => ({ ...prev, [current.id]: value }))
-                    }
-                  />
-                </details>
-              )}
+              {journal &&
+                current &&
+                recording &&
+                !live &&
+                screen === "sessions" && (
+                  <details className="archive">
+                    <summary>
+                      {tr("앱 기록 보관함", "App record archive")}
+                    </summary>
+                    <SessionApps
+                      running={data.apps}
+                      project={current.id}
+                      tracking={false}
+                      stale={stale}
+                      expanded={expanded}
+                      onExpand={(value) =>
+                        fold((prev) => ({ ...prev, [current.id]: value }))
+                      }
+                    />
+                  </details>
+                )}
               {current && data.scenes && (
-                <SceneAlbum
-                  onLink={linkAlbum}
-                  key={`album:${current.id}`}
-                  id={current.id}
-                  rows={current.rows.length}
-                />
+                <div hidden={!!journal && screen !== "scenes"}>
+                  <SceneAlbum
+                    panel={journal ? flow : undefined}
+                    onLink={linkAlbum}
+                    key={`album:${current.id}`}
+                    id={current.id}
+                    rows={current.rows.length}
+                  />
+                </div>
               )}
               {current && current.id === importId && (
                 <Import

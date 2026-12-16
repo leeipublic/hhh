@@ -1,3 +1,4 @@
+import { tr, locale } from "./i18n.js";
 import { AppTile, Help } from "./RunningApps";
 import { Icon } from "./Icons";
 import type { Live, Snapshot } from "./log";
@@ -45,34 +46,34 @@ export type Preview = {
   icons?: Record<number, string | null>;
   payload: Payload;
 };
-const labels: Record<string, string> = {
-  ai_native: "AI 중심",
-  ai_infrastructure: "AI 실행 환경",
-  ai_integrated: "AI 기능 포함",
-  general: "범용",
-  unknown: "미분류",
-  locked: "잠금",
-  sleep: "절전",
-  session: "사용자 전환",
-  permission: "권한 변경",
-  lost: "신호 누락",
-  stopped: "기록 중단",
-  crash: "비정상 종료",
-};
+const labels: () => Record<string, string> = () => ({
+  ai_native: tr("AI 중심", "AI-focused"),
+  ai_infrastructure: tr("AI 실행 환경", "AI runtime"),
+  ai_integrated: tr("AI 기능 포함", "Includes AI"),
+  general: tr("범용", "General"),
+  unknown: tr("미분류", "Unclassified"),
+  locked: tr("잠금", "Locked"),
+  sleep: tr("절전", "Sleep"),
+  session: tr("사용자 전환", "User switch"),
+  permission: tr("권한 변경", "Permission changed"),
+  lost: tr("신호 누락", "Signal lost"),
+  stopped: tr("기록 중단", "Recording stopped"),
+  crash: tr("비정상 종료", "Unexpected exit"),
+});
 export function seconds(v: number | null) {
-  if (v === null) return "확인 불가";
-  if (v > 0 && v < 1000) return "1초 미만";
+  if (v === null) return tr("확인 불가", "Unknown");
+  if (v > 0 && v < 1000) return tr("1초 미만", "Under 1 s");
   const n = Math.floor(v / 1000);
   return [
-    n >= 3600 ? Math.floor(n / 3600) + "시간" : "",
-    n >= 60 ? (Math.floor(n / 60) % 60) + "분" : "",
-    (n % 60) + "초",
+    n >= 3600 ? Math.floor(n / 3600) + tr("시간", " hr") : "",
+    n >= 60 ? (Math.floor(n / 60) % 60) + tr("분", " min") : "",
+    (n % 60) + tr("초", " s"),
   ]
     .filter(Boolean)
     .join(" ");
 }
 const stamp = (v: number) =>
-  new Date(v).toLocaleTimeString("ko-KR", {
+  new Date(v).toLocaleTimeString(locale(), {
     hour12: false,
     hour: "2-digit",
     minute: "2-digit",
@@ -88,30 +89,39 @@ export function LiveTable({ live, stale }: { live: Live; stale: boolean }) {
       <div className="spread">
         <b>
           {live.stopped
-            ? "앱 기록 중단 · " + stamp(live.startedAt + live.end)
+            ? tr("앱 기록 중단 · ", "App recording stopped · ") +
+              stamp(live.startedAt + live.end)
             : uncertain
-              ? "확인 필요 · " + (labels[live.reason ?? ""] ?? "연결 지연")
-              : "지금 맨 앞에 있는 앱 · " + (front?.name ?? "확인 불가")}
+              ? tr("확인 필요 · ", "Check needed · ") +
+                (labels()[live.reason ?? ""] ??
+                  tr("연결 지연", "Connection delayed"))
+              : tr("지금 맨 앞에 있는 앱 · ", "Foreground app · ") +
+                (front?.name ?? tr("확인 불가", "Unknown"))}
         </b>
         <small>
-          최근 확인{" "}
+          {tr("최근 확인", "Last check")}{" "}
           {live.lastGood === null
-            ? "대기 중"
+            ? tr("대기 중", "Waiting")
             : stamp(live.startedAt + live.lastGood)}
         </small>
       </div>
       {uncertain && !live.stopped && (
-        <p className="warn">마지막 확인 이후의 앱 상태는 알 수 없어요.</p>
+        <p className="warn">
+          {tr(
+            "마지막 확인 이후의 앱 상태는 알 수 없어요.",
+            "App status unknown since the last check.",
+          )}
+        </p>
       )}
       {live.apps ? (
         <>
           <div className="grid muted">
-            <b>앱 이름</b>
-            <b>합계 실행 시간</b>
+            <b>{tr("앱 이름", "App name")}</b>
+            <b>{tr("합계 실행 시간", "Total runtime")}</b>
             <b>
               {live.apps.some((a) => a.active != null)
-                ? "활성 조작 시간 (추정)"
-                : "맨 앞에 있던 시간"}
+                ? tr("활성 조작 시간 (추정)", "Interaction (est.)")
+                : tr("맨 앞에 있던 시간", "Foreground time")}
             </b>
           </div>
           {live.apps.map((app) => (
@@ -119,7 +129,10 @@ export function LiveTable({ live, stale }: { live: Live; stale: boolean }) {
               <div className="appname">
                 <AppTile name={app.name} iconKey={app.iconKey} />
                 {app.name}
-                {!app.open && !live.stopped && !uncertain && " · 닫힘"}
+                {!app.open &&
+                  !live.stopped &&
+                  !uncertain &&
+                  tr(" · 닫힘", " · Closed")}
               </div>
               {[
                 app.running,
@@ -145,45 +158,57 @@ export function LiveTable({ live, stale }: { live: Live; stale: boolean }) {
             </div>
           ))}
           <div className="row">
-            <small>시간 계산 방법</small>
-            <Help label="시간 계산">
-              여러 앱의 실행 시간은 겹칠 수 있어요. 활성 조작 시간은 앱이 맨
-              앞에 있고 최근 5초 안에 입력이 감지된 구간의 추정치예요. 확인할 수
-              없는 경우 전면 시간만 표시해요.
+            <small>{tr("시간 계산 방법", "How time is calculated")}</small>
+            <Help label={tr("시간 계산", "Timing")}>
+              {tr(
+                "여러 앱의 실행 시간은 겹칠 수 있어요. 활성 조작 시간은 앱이 맨 앞에 있고 최근 5초 안에 입력이 감지된 구간의 추정치예요. 확인할 수 없는 경우 전면 시간만 표시해요.",
+                "App runtimes can overlap. Interaction time estimates when an app was in front and input was detected within the last five seconds. When unavailable, only foreground time is shown.",
+              )}
             </Help>
           </div>
         </>
       ) : (
-        <p>앱별 시간을 확인하고 있어요.</p>
+        <p>{tr("앱별 시간을 확인하고 있어요.", "Checking app times.")}</p>
       )}
       {live.stopped ? (
-        <p>앱 기록 중단 이후는 확인하지 않아요.</p>
+        <p>
+          {tr(
+            "앱 기록 중단 이후는 확인하지 않아요.",
+            "No checks after app recording stops.",
+          )}
+        </p>
       ) : (
         !uncertain &&
         event && (
           <p className="muted">
-            최근 변화 ·{" "}
+            {tr("최근 변화 ·", "Latest ·")}{" "}
             {event === "start"
-              ? "앱 기록을 시작했어요."
+              ? tr("앱 기록을 시작했어요.", "App recording started.")
               : event === "resume"
-                ? "앱 기록을 다시 확인했어요."
+                ? tr("앱 기록을 다시 확인했어요.", "App records rechecked.")
                 : event === "focus" && front
-                  ? front.name + "이 맨 앞으로 왔어요."
-                  : "열려 있는 앱이 바뀌었어요."}
+                  ? front.name +
+                    tr("이 맨 앞으로 왔어요.", " moved to the front.")
+                  : tr("열려 있는 앱이 바뀌었어요.", "Open apps changed.")}
           </p>
         )
       )}
       {!!live.gapCount && (
         <details>
           <summary>
-            확인하지 못한 구간 {live.gapCount}개 · 최근 10개 보기
+            {tr("확인하지 못한 구간", "Unknown intervals")} {live.gapCount}
+            {tr("개 · 최근 10개 보기", " · Show last 10")}
           </summary>
           {live.gaps?.map((g, i) => (
             <p key={i}>
-              {labels[g.reason]} ·{" "}
-              {g.channel === "foreground" ? "맨 앞 앱" : "전체"} ·{" "}
-              {stamp(live.startedAt + g.fromMs)} –{" "}
-              {g.toMs === null ? "종료 미상" : stamp(live.startedAt + g.toMs)}
+              {labels()[g.reason]} ·{" "}
+              {g.channel === "foreground"
+                ? tr("맨 앞 앱", "Foreground app")
+                : tr("전체", "All")}{" "}
+              · {stamp(live.startedAt + g.fromMs)} –{" "}
+              {g.toMs === null
+                ? tr("종료 미상", "End unknown")
+                : stamp(live.startedAt + g.toMs)}
             </p>
           ))}
         </details>
@@ -198,16 +223,16 @@ function spans(list: Span[]) {
 }
 const palette = ["#308368", "#667bc5", "#ce8842", "#ae6d9e", "#2d8ea6"];
 function dayOf(start?: number) {
-  if (start == null) return "날짜 미상";
+  if (start == null) return tr("날짜 미상", "Unknown date");
   const d = new Date(start),
     now = new Date();
-  if (d.toDateString() === now.toDateString()) return "오늘";
+  if (d.toDateString() === now.toDateString()) return tr("오늘", "Today");
   now.setDate(now.getDate() - 1);
-  if (d.toDateString() === now.toDateString()) return "어제";
-  return d.toLocaleDateString("ko-KR");
+  if (d.toDateString() === now.toDateString()) return tr("어제", "Yesterday");
+  return d.toLocaleDateString(locale());
 }
 function interval(x: Item, index: number) {
-  if (x.startedAt == null) return "기록 " + index;
+  if (x.startedAt == null) return tr("기록 ", "Record ") + index;
   const start = new Date(x.startedAt),
     end = new Date(x.startedAt + x.end);
   const hm = (d: Date) =>
@@ -221,9 +246,11 @@ function interval(x: Item, index: number) {
   const date =
     end.toDateString() === start.toDateString()
       ? ""
-      : end.toLocaleDateString("ko-KR") + " ";
+      : end.toLocaleDateString(locale()) + " ";
   return (
-    label(start) + " – " + (x.interrupted ? "종료 미상" : date + label(end))
+    label(start) +
+    " – " +
+    (x.interrupted ? tr("종료 미상", "End unknown") : date + label(end))
   );
 }
 const sumMs = (spans: Span[]) => spans.reduce((sum, [a, b]) => sum + b - a, 0);
@@ -285,9 +312,12 @@ export function Breakdown({
     .sort((a, b) => a.from - b.from);
   return (
     <>
-      <b>맨 앞에 있던 앱 순서</b>
+      <b>{tr("맨 앞에 있던 앱 순서", "Foreground app sequence")}</b>
       {item.end > 0 && (
-        <div className="track spanRail" aria-label="앱별 전면 구간">
+        <div
+          className="track spanRail"
+          aria-label={tr("앱별 전면 구간", "Foreground periods by app")}
+        >
           {parts.map(({ from, to, name, color }, i) => (
             <button
               key={i}
@@ -316,18 +346,27 @@ export function Breakdown({
         </div>
       )}
       {focus && <small role="status">{focus}</small>}
-      {!parts.length && <p>맨 앞에 있던 시간이 확인되지 않았어요.</p>}
+      {!parts.length && (
+        <p>
+          {tr(
+            "맨 앞에 있던 시간이 확인되지 않았어요.",
+            "No foreground time detected.",
+          )}
+        </p>
+      )}
       {gaps.length > 0 && (
         <small>
           <i className="gap gapKey" />
-          사선 ·{" "}
+          {tr("사선 ·", "Hatching ·")}{" "}
           {gaps.length === 1
-            ? (labels[gaps[0].reason] ?? "확인 불가") +
+            ? (labels()[gaps[0].reason] ?? tr("확인 불가", "Unknown")) +
               " " +
               (gaps[0].toMs === null
-                ? "종료 미상"
+                ? tr("종료 미상", "End unknown")
                 : seconds(gaps[0].toMs - gaps[0].fromMs))
-            : "확인하지 못한 구간 " + gaps.length + "개"}
+            : tr("확인하지 못한 구간 ", "Unknown periods ") +
+              gaps.length +
+              tr("개", "")}
         </small>
       )}
       {sorted.map((app, i) => {
@@ -353,10 +392,10 @@ export function Breakdown({
             <b title={app.name}>{app.name}</b>
             <strong>
               {view.active
-                ? "활성 조작 시간 (추정)"
+                ? tr("활성 조작 시간 (추정)", "Interaction (est.)")
                 : view.startedAt
-                  ? "전면 시간"
-                  : "앞에"}{" "}
+                  ? tr("전면 시간", "In front")
+                  : tr("앞에", "Foreground")}{" "}
               <span>
                 {seconds(view.active ? (view.active[app.id] ?? null) : front)}
               </span>
@@ -374,18 +413,22 @@ export function Breakdown({
               )}
             </span>
             <small>
-              합계 실행 시간{" "}
-              {app.durationUnknown ? "확인 불가" : total(app.running)}
+              {tr("합계 실행 시간", "Total runtime")}{" "}
+              {app.durationUnknown
+                ? tr("확인 불가", "Unknown")
+                : total(app.running)}
             </small>
           </div>
         );
       })}
-      {!apps.length && <p>확인한 앱이 없어요.</p>}
+      {!apps.length && <p>{tr("확인한 앱이 없어요.", "No apps detected.")}</p>}
       <details>
-        <summary>시간대별로 보기</summary>
+        <summary>{tr("시간대별로 보기", "View by time")}</summary>
         <p>
-          여러 앱이 함께 열릴 수 있어요. 맨 앞에 있었던 시간은 실제 작업 시간과
-          다를 수 있어요.
+          {tr(
+            "여러 앱이 함께 열릴 수 있어요. 맨 앞에 있었던 시간은 실제 작업 시간과 다를 수 있어요.",
+            "Apps can be open at the same time. Foreground time may differ from actual work time.",
+          )}
         </p>
         {parts.map(({ from, to, name, color }, i) => (
           <div key={i} className="segment">
@@ -398,38 +441,52 @@ export function Breakdown({
         ))}
         {gaps.map((g, i) => (
           <p key={i}>
-            {labels[g.reason] ?? "확인 불가"} ·{" "}
-            {g.channel === "foreground" ? "맨 앞 앱" : "전체"} ·{" "}
-            {time(g.fromMs)} – {g.toMs === null ? "종료 미상" : time(g.toMs)}
+            {labels()[g.reason] ?? tr("확인 불가", "Unknown")} ·{" "}
+            {g.channel === "foreground"
+              ? tr("맨 앞 앱", "Foreground app")
+              : tr("전체", "All")}{" "}
+            · {time(g.fromMs)} –{" "}
+            {g.toMs === null ? tr("종료 미상", "End unknown") : time(g.toMs)}
           </p>
         ))}
         {Object.entries(item.links).map(([id, at]) => (
           <p key={id}>
-            파일 기록 {id} · {time(at)}
+            {tr("파일 기록", "File records")} {id} · {time(at)}
           </p>
         ))}
       </details>
       <details>
-        <summary>앱 분류와 측정 범위</summary>
+        <summary>
+          {tr("앱 분류와 측정 범위", "App categories and scope")}
+        </summary>
         {legacy && (
           <p>
-            이전 버전의 기록이에요. 지금 같은 이름으로 실행 중인 앱이 하나일 때
-            그 아이콘을 표시해요. 당시 앱과 다를 수 있어요.
+            {tr(
+              "이전 버전의 기록이에요. 지금 같은 이름으로 실행 중인 앱이 하나일 때 그 아이콘을 표시해요. 당시 앱과 다를 수 있어요.",
+              "Earlier record. When just one running app has this name, its icon is shown. It may be a different app.",
+            )}
           </p>
         )}
         <p>
-          일반 앱 창을 확인해요. 브라우저 탭이나 숨겨진 앱은 빠질 수 있어요.
-          시간은 작업 시작 기준이에요.
+          {tr(
+            "일반 앱 창을 확인해요. 브라우저 탭이나 숨겨진 앱은 빠질 수 있어요. 시간은 작업 시작 기준이에요.",
+            "Checks ordinary app windows. Browser tabs or hidden apps may be missing. Times are relative to the start of work.",
+          )}
         </p>
         {apps.map((a) => (
           <p key={a.id}>
-            {a.name} · <strong>{labels[a.category] ?? "미분류"}</strong>
+            {a.name} ·{" "}
+            <strong>
+              {labels()[a.category] ?? tr("미분류", "Unclassified")}
+            </strong>
             <br />
-            열림 · {spans(a.running) || "확인 불가"}
+            {tr("열림 ·", "Open ·")}{" "}
+            {spans(a.running) || tr("확인 불가", "Unknown")}
           </p>
         ))}
         <small>
-          {scope} · 분류 목록 v{catalogRevision}
+          {scope} {tr("· 분류 목록 v", "· Category list v")}
+          {catalogRevision}
         </small>
       </details>
     </>
@@ -529,19 +586,21 @@ export function SessionApps({
         <>
           <span>
             <Icon name={open ? "down" : "arrow"} />
-            작업 중 열려 있던 앱
+            {tr("작업 중 열려 있던 앱", "Apps open during work")}
           </span>
           <span className="hint">
             {stale
-              ? "확인 필요"
+              ? tr("확인 필요", "Check needed")
               : live?.stopped
-                ? "앱 기록 중단"
+                ? tr("앱 기록 중단", "App recording stopped")
                 : live
-                  ? "이번 작업 " + live.count + "개"
+                  ? tr("이번 작업 ", "This session ") +
+                    live.count +
+                    tr("개", "")
                   : tracking
-                    ? "이번 작업 꺼짐"
-                    : "지난 기록"}{" "}
-            · {open ? "접기" : "펼치기"}
+                    ? tr("이번 작업 꺼짐", "Off this session")
+                    : tr("지난 기록", "Past records")}{" "}
+            · {open ? tr("접기", "Collapse") : tr("펼치기", "Expand")}
           </span>
         </>
       </button>
@@ -551,24 +610,49 @@ export function SessionApps({
         ) : (
           <p>
             {tracking
-              ? "이 작업에서는 앱을 기록하지 않아요."
-              : "작업을 시작하면 여기에 앱 기록이 표시돼요."}
+              ? tr(
+                  "이 작업에서는 앱을 기록하지 않아요.",
+                  "App recording is off for this session.",
+                )
+              : tr(
+                  "작업을 시작하면 여기에 앱 기록이 표시돼요.",
+                  "App records appear here when you start work.",
+                )}
           </p>
         )}
         {error && (
           <p role="alert">
-            지난 앱 기록을 열 수 없어요.{" "}
-            <button onClick={() => load()}>다시 불러오기</button>
+            {tr(
+              "지난 앱 기록을 열 수 없어요.",
+              "Could not open past app records.",
+            )}{" "}
+            <button onClick={() => load()}>
+              {tr("다시 불러오기", "Reload")}
+            </button>
           </p>
         )}
         <section className="recap">
           <h3>
-            지난 앱 기록
-            {items ? " · " + items.length + "건" + (more ? " 이상" : "") : ""}
+            {tr("지난 앱 기록", "Past app records")}
+            {items
+              ? " · " +
+                items.length +
+                tr("건", "") +
+                (more ? tr(" 이상", "+") : "")
+              : ""}
           </h3>
-          {busy && !selected && <p role="status">기록을 불러오고 있어요…</p>}
+          {busy && !selected && (
+            <p role="status">
+              {tr("기록을 불러오고 있어요…", "Loading records…")}
+            </p>
+          )}
           {items?.length === 0 && (
-            <p className="muted">아직 끝난 앱 기록이 없어요.</p>
+            <p className="muted">
+              {tr(
+                "아직 끝난 앱 기록이 없어요.",
+                "No completed app records yet.",
+              )}
+            </p>
           )}
           {sorted?.map((x, i) => {
             const openRow = selected === x;
@@ -610,12 +694,15 @@ export function SessionApps({
                     <span className="slot">
                       <b>{interval(x, sorted.length - i)}</b>
                       <small>
-                        {x.count != null ? "앱 " + x.count + "개" : "앱 보기"}
+                        {x.count != null
+                          ? tr("앱 ", "Apps ") + x.count + tr("개", "")
+                          : tr("앱 보기", "View apps")}
                         {x.legacy &&
                           !!x.top?.length &&
                           " · " + x.top.map((app) => app.name).join(", ")}
                         {x.reason
-                          ? " · " + (labels[x.reason] ?? "확인 불가")
+                          ? " · " +
+                            (labels()[x.reason] ?? tr("확인 불가", "Unknown"))
                           : ""}
                       </small>
                     </span>
@@ -633,17 +720,25 @@ export function SessionApps({
                         />
                         {confirmErase ? (
                           <div>
-                            <p>이 기기에서 해당 세션의 앱 기록을 삭제합니다.</p>
+                            <p>
+                              {tr(
+                                "이 기기에서 해당 세션의 앱 기록을 삭제합니다.",
+                                "Remove this session’s app records from this device.",
+                              )}
+                            </p>
                             {eraseError && (
                               <p role="alert">
-                                삭제하지 못했습니다. 다시 시도하세요.
+                                {tr(
+                                  "삭제하지 못했습니다. 다시 시도하세요.",
+                                  "Could not delete. Try again.",
+                                )}
                               </p>
                             )}
                             <button
                               disabled={busy}
                               onClick={() => askErase(false)}
                             >
-                              취소
+                              {tr("취소", "Cancel")}
                             </button>
                             <button
                               disabled={busy}
@@ -662,7 +757,10 @@ export function SessionApps({
                                 }
                               }}
                             >
-                              기기에서 삭제 확인
+                              {tr(
+                                "기기에서 삭제 확인",
+                                "Confirm local deletion",
+                              )}
                             </button>
                           </div>
                         ) : (
@@ -671,12 +769,17 @@ export function SessionApps({
                             disabled={busy}
                             onClick={() => askErase(true)}
                           >
-                            기기에서 세션 전체 삭제
+                            {tr(
+                              "기기에서 세션 전체 삭제",
+                              "Delete entire session locally",
+                            )}
                           </button>
                         )}
                       </div>
                     ) : busy ? (
-                      <p role="status">앱을 확인하고 있어요…</p>
+                      <p role="status">
+                        {tr("앱을 확인하고 있어요…", "Checking apps…")}
+                      </p>
                     ) : null)}
                 </div>
               </div>
@@ -688,7 +791,7 @@ export function SessionApps({
               disabled={busy}
               onClick={() => void load(undefined, items?.at(-1)?.id)}
             >
-              이전 기록 더 보기
+              {tr("이전 기록 더 보기", "Load earlier records")}
             </button>
           )}
         </section>

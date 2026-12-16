@@ -1,3 +1,4 @@
+import { tr } from "./i18n.js";
 import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import s from "./work.module.css";
@@ -81,7 +82,7 @@ export function Help({
       <button
         className="question"
         ref={trigger}
-        aria-label={label + " 도움말"}
+        aria-label={label + tr(" 도움말", " help")}
         aria-expanded={open}
         aria-describedby={open ? id : undefined}
         onMouseEnter={() => {
@@ -166,35 +167,60 @@ export function AppTile({
 
 // The list never requests consent or starts a sampler.
 export function RunningApps({
+  collapsible,
   apps,
   recording,
   offline,
 }: {
+  collapsible: boolean;
   apps: (string | { name: string; iconKey?: string | null })[];
   recording: boolean;
   offline: boolean;
 }) {
+  const Group = collapsible ? "details" : "section";
   return (
-    <section className="group">
+    <Group className="group" open={collapsible || undefined}>
+      {collapsible && <summary>{tr("실행 중인 앱", "Running apps")}</summary>}
       <div className="row">
-        <h2>실행 중인 앱</h2>
-        <Help label="실행 중인 앱">
+        {!collapsible && <h2>{tr("실행 중인 앱", "Running apps")}</h2>}
+        <Help label={tr("실행 중인 앱", "Running apps")}>
           {" "}
-          <b>지금 열려 있는 앱이에요.</b>
-          <p>목록에 보여도 사용 시간이 자동으로 기록되지는 않아요.</p>
+          <b>{tr("지금 열려 있는 앱이에요.", "Apps currently open.")}</b>
+          <p>
+            {tr(
+              "목록에 보여도 사용 시간이 자동으로 기록되지는 않아요.",
+              "Appearing here does not automatically record usage time.",
+            )}
+          </p>
           <p>
             {offline
-              ? "앱 기록 상태를 확인할 수 없어요."
+              ? tr(
+                  "앱 기록 상태를 확인할 수 없어요.",
+                  "App recording status unavailable.",
+                )
               : recording
-                ? "이번 작업에서 앱 이름과 열려 있던 시간을 함께 기록해요."
-                : "지금 이 프로젝트의 앱 기록은 꺼져 있어요."}
+                ? tr(
+                    "이번 작업에서 앱 이름과 열려 있던 시간을 함께 기록해요.",
+                    "App names and runtime are recorded for this session.",
+                  )
+                : tr(
+                    "지금 이 프로젝트의 앱 기록은 꺼져 있어요.",
+                    "App recording is off for this project.",
+                  )}
           </p>
-          <p>앱 기록을 허용하면 최근 입력을 기준으로 조작 시간을 추정해요.</p>
+          <p>
+            {tr(
+              "앱 기록을 허용하면 최근 입력을 기준으로 조작 시간을 추정해요.",
+              "With permission, recent input is used to estimate interaction time.",
+            )}
+          </p>
         </Help>
       </div>{" "}
       <div className="openApps">
         {offline ? (
-          <small>앱 목록을 확인할 수 없어요.</small>
+          <small>
+            {tr("앱 목록을 확인할 수 없어요.", "App list unavailable.")}
+          </small>
         ) : apps.length ? (
           apps.map((entry) => {
             const { name, iconKey } =
@@ -209,10 +235,10 @@ export function RunningApps({
             );
           })
         ) : (
-          <small>현재 확인한 앱이 없어요.</small>
+          <small>{tr("현재 확인한 앱이 없어요.", "No apps detected.")}</small>
         )}
       </div>
-    </section>
+    </Group>
   );
 }
 
@@ -230,15 +256,28 @@ type Action =
   | { kind: "activity_grant"; token: string; remember: boolean }
   | { kind: "activity_revoke"; token: string };
 type View = { apps: App[]; message: string; canManage?: boolean };
-const retry =
-  "활동 시간 상태를 확인하지 못했습니다. 지원 여부를 다시 확인하세요.";
-const expired = "활동 시간 정보를 다시 보려면 지원 여부를 확인하세요.";
+const retry = () =>
+  tr(
+    "활동 시간 상태를 확인하지 못했습니다. 지원 여부를 다시 확인하세요.",
+    "Could not check activity status. Check support again.",
+  );
+const expired = () =>
+  tr(
+    "활동 시간 정보를 다시 보려면 지원 여부를 확인하세요.",
+    "Check support to see activity time again.",
+  );
 const empty = (message: string): View => ({ apps: [], message });
 const unavailable = (reason: unknown) =>
   empty(
     reason === "session_unverified"
-      ? "잠금·절전 전환을 확인할 수 없어 활동 시간을 측정하지 않습니다."
-      : "현재 세션을 확인할 수 없어 활동 시간을 측정하지 않습니다.",
+      ? tr(
+          "잠금·절전 전환을 확인할 수 없어 활동 시간을 측정하지 않습니다.",
+          "No activity measurement because lock or sleep cannot be detected.",
+        )
+      : tr(
+          "현재 세션을 확인할 수 없어 활동 시간을 측정하지 않습니다.",
+          "No activity measurement because this session could not be verified.",
+        ),
   );
 
 // Only a fresh available response can expose app controls or today's estimate.
@@ -257,8 +296,14 @@ function snapshot(raw: unknown, action?: Action): View {
   if (reset && apps.some((app) => app?.mode !== "off")) throw Error();
   const done = reset
     ? action.erase
-      ? "모든 앱의 활동 기록을 삭제했습니다."
-      : "모든 앱의 허용을 철회했습니다. 기존 기록은 유지됩니다."
+      ? tr(
+          "모든 앱의 활동 기록을 삭제했습니다.",
+          "Activity records for all apps deleted.",
+        )
+      : tr(
+          "모든 앱의 허용을 철회했습니다. 기존 기록은 유지됩니다.",
+          "Permission revoked for all apps. Existing records kept.",
+        )
     : "";
   if (status === "disabled" || status === "interrupted") {
     if (action && !reset) throw Error();
@@ -271,7 +316,10 @@ function snapshot(raw: unknown, action?: Action): View {
     const message =
       status === "disabled"
         ? unavailable(reason).message
-        : "활동 시간 측정이 중단되었습니다. 지원 여부를 다시 확인하세요.";
+        : tr(
+            "활동 시간 측정이 중단되었습니다. 지원 여부를 다시 확인하세요.",
+            "Activity measurement stopped. Check support again.",
+          );
     return {
       apps: [],
       canManage: manage,
@@ -310,23 +358,39 @@ function snapshot(raw: unknown, action?: Action): View {
   }
   const message =
     action?.kind === "activity_delete"
-      ? "이 앱의 허용을 철회하고 모든 날짜의 기록을 삭제했습니다."
+      ? tr(
+          "이 앱의 허용을 철회하고 모든 날짜의 기록을 삭제했습니다.",
+          "Permission revoked and all activity records deleted for this app.",
+        )
       : action?.kind === "activity_revoke"
-        ? "허용을 철회했습니다. 기존 기록은 기기에 남습니다."
+        ? tr(
+            "허용을 철회했습니다. 기존 기록은 기기에 남습니다.",
+            "Permission revoked. Existing records remain on this device.",
+          )
         : action?.kind === "activity_grant"
-          ? "선택한 앱의 활동 시간 측정을 허용했습니다."
+          ? tr(
+              "선택한 앱의 활동 시간 측정을 허용했습니다.",
+              "Activity measurement allowed for the selected app.",
+            )
           : candidates.length
-            ? "앱별 허용 상태를 확인했습니다."
-            : "현재 측정을 허용할 수 있는 앱이 없습니다.";
+            ? tr("앱별 허용 상태를 확인했습니다.", "App permissions checked.")
+            : tr(
+                "현재 측정을 허용할 수 있는 앱이 없습니다.",
+                "No apps available for measurement.",
+              );
   return { apps: candidates, canManage: manage, message: done || message };
 }
 function estimate(seconds: number) {
-  if (seconds < 60) return "오늘 앱 활동 1분 미만";
+  if (seconds < 60)
+    return tr("오늘 앱 활동 1분 미만", "App activity today under 1 min");
   const minutes = Math.floor(seconds / 60);
   const hours = Math.floor(minutes / 60);
   return (
-    "오늘 앱 활동 약 " +
-    [hours && hours + "시간", minutes % 60 && (minutes % 60) + "분"]
+    tr("오늘 앱 활동 약 ", "App activity today about ") +
+    [
+      hours && hours + tr("시간", " hr"),
+      minutes % 60 && (minutes % 60) + tr("분", " min"),
+    ]
       .filter(Boolean)
       .join(" ")
   );
@@ -362,7 +426,7 @@ export function ActivitySupport({
   useLayoutEffect(() => {
     if (offline) invalidate("");
     const conceal = () => {
-      if (request.current) invalidate(expired);
+      if (request.current) invalidate(expired());
     };
     const visibility = () => {
       if (document.hidden) conceal();
@@ -387,11 +451,14 @@ export function ActivitySupport({
         : !view.apps.some((app) => app.token === action.token)) ||
         Date.now() >= validUntil.current)
     )
-      return invalidate(expired);
+      return invalidate(expired());
     invalidate(
       action
-        ? "허용 상태를 변경하고 있습니다."
-        : "활동 시간 지원 여부를 확인하고 있습니다.",
+        ? tr("허용 상태를 변경하고 있습니다.", "Updating permissions.")
+        : tr(
+            "활동 시간 지원 여부를 확인하고 있습니다.",
+            "Checking activity support.",
+          ),
     );
     const id = request.current;
     const started = Date.now();
@@ -400,7 +467,7 @@ export function ActivitySupport({
     pending.current = !!action;
     setChanging(!!action);
     timer.current = window.setTimeout(() => {
-      if (request.current === id) invalidate(retry);
+      if (request.current === id) invalidate(retry());
     }, 10000);
     try {
       const raw = action
@@ -417,19 +484,19 @@ export function ActivitySupport({
       // Never label yesterday’s estimate as today’s after a suspended timer.
       const now = Date.now();
       if (now < started || now >= midnight || now - started >= 10000)
-        return invalidate(expired);
+        return invalidate(expired());
       const next = snapshot(raw, action);
       window.clearTimeout(timer.current);
       show(next);
       if (next.apps.length || next.canManage) {
         validUntil.current = Math.min(midnight, now + ttl);
         timer.current = window.setTimeout(
-          () => invalidate(expired),
+          () => invalidate(expired()),
           validUntil.current - now,
         );
       }
     } catch {
-      if (id === request.current) invalidate(retry);
+      if (id === request.current) invalidate(retry());
     } finally {
       if (action && request.current === id) {
         pending.current = false;
@@ -442,22 +509,36 @@ export function ActivitySupport({
     button.current?.focus();
   };
   return (
-    <section className={s.exclusions} aria-label="앱 활동 시간" ref={panel}>
+    <section
+      className={s.exclusions}
+      aria-label={tr("앱 활동 시간", "App activity time")}
+      ref={panel}
+    >
       <button
         type="button"
         ref={button}
         aria-disabled={changing || offline}
         onClick={() => void check()}
       >
-        {compact ? "앱별 시간 측정 가능 여부 확인" : "활동 시간 지원 확인"}
+        {compact
+          ? tr(
+              "앱별 시간 측정 가능 여부 확인",
+              "Check time tracking support by app",
+            )
+          : tr("활동 시간 지원 확인", "Check activity support")}
       </button>
-      {offline && <p role="status">연결을 복구한 뒤 다시 확인하세요.</p>}
+      {offline && (
+        <p role="status">
+          {tr("연결을 복구한 뒤 다시 확인하세요.", "Reconnect and try again.")}
+        </p>
+      )}
       {view.message && <p role="status">{view.message}</p>}
       {view.apps.length > 0 && (
         <small>
-          선택한 앱을 사용한 시간을 오늘 기준으로 추정합니다. 폴더 기록과
-          별개이며 이 기기에만 저장됩니다. 계속 허용하면 다음 실행에도
-          적용됩니다. 지원 확인을 누르면 갱신됩니다.
+          {tr(
+            "선택한 앱을 사용한 시간을 오늘 기준으로 추정합니다. 폴더 기록과 별개이며 이 기기에만 저장됩니다. 계속 허용하면 다음 실행에도 적용됩니다. 지원 확인을 누르면 갱신됩니다.",
+            "Estimates today’s usage of selected apps. Stored locally and separately from folder records. Ongoing permission applies on the next launch. Check support to refresh.",
+          )}
         </small>
       )}
       {view.apps.map(({ token, name, mode, seconds }) => (
@@ -466,34 +547,39 @@ export function ActivitySupport({
             <strong>{name}</strong>
             <span>
               {mode === "off"
-                ? "꺼짐"
+                ? tr("꺼짐", "Off")
                 : mode === "once"
-                  ? "이번 실행만 허용 중"
-                  : "계속 허용 중"}
+                  ? tr("이번 실행만 허용 중", "Allowed this launch")
+                  : tr("계속 허용 중", "Always allowed")}
             </span>
           </div>
           {mode !== "off" && (
             <p>
               {seconds === null
-                ? "아직 확인된 활동 시간이 없습니다."
+                ? tr(
+                    "아직 확인된 활동 시간이 없습니다.",
+                    "No activity time yet.",
+                  )
                 : estimate(seconds)}
             </p>
           )}
           {confirm?.kind === "activity_delete" && confirm.token === token ? (
             <>
               <p>
-                허용을 철회하고 이 앱의 모든 날짜 기록을 삭제합니다. 되돌릴 수
-                없습니다.
+                {tr(
+                  "허용을 철회하고 이 앱의 모든 날짜 기록을 삭제합니다. 되돌릴 수 없습니다.",
+                  "Revoke permission and permanently delete all records for this app.",
+                )}
               </p>
               {/* Replace the action buttons so Enter cannot confirm a deletion by key repeat. */}
               <div key="confirm">
                 <button autoFocus onClick={cancel}>
-                  취소
+                  {tr("취소", "Cancel")}
                 </button>
                 <button
                   onClick={() => void check({ kind: "activity_delete", token })}
                 >
-                  삭제 확인
+                  {tr("삭제 확인", "Confirm deletion")}
                 </button>
               </div>
             </>
@@ -510,7 +596,7 @@ export function ActivitySupport({
                       })
                     }
                   >
-                    이번 실행만 허용
+                    {tr("이번 실행만 허용", "Allow this launch")}
                   </button>
                   <button
                     onClick={() =>
@@ -521,55 +607,69 @@ export function ActivitySupport({
                       })
                     }
                   >
-                    계속 허용
+                    {tr("계속 허용", "Always allow")}
                   </button>
                 </>
               ) : (
                 <button
                   onClick={() => void check({ kind: "activity_revoke", token })}
                 >
-                  허용 철회
+                  {tr("허용 철회", "Revoke permission")}
                 </button>
               )}
               <button onClick={() => ask({ kind: "activity_delete", token })}>
-                기록 삭제
+                {tr("기록 삭제", "Delete records")}
               </button>
             </div>
           )}
         </div>
       ))}
       {view.canManage && (
-        <div role="group" aria-label="전체 앱 관리" className={s.consent}>
+        <div
+          role="group"
+          aria-label={tr("전체 앱 관리", "Manage all apps")}
+          className={s.consent}
+        >
           {confirm?.kind === "activity_reset" ? (
             <>
               <p>
                 {confirm.erase
-                  ? "이 기기에서 모든 앱의 허용을 철회하고 모든 날짜의 활동 기록을 삭제합니다. 되돌릴 수 없습니다."
-                  : "종료된 앱을 포함해 모든 앱의 허용을 철회합니다. 기존 기록은 유지됩니다."}
+                  ? tr(
+                      "이 기기에서 모든 앱의 허용을 철회하고 모든 날짜의 활동 기록을 삭제합니다. 되돌릴 수 없습니다.",
+                      "Revoke all permissions and permanently delete all app activity records on this device.",
+                    )
+                  : tr(
+                      "종료된 앱을 포함해 모든 앱의 허용을 철회합니다. 기존 기록은 유지됩니다.",
+                      "Revoke permissions for all apps, including closed apps. Existing records are kept.",
+                    )}
               </p>
               {/* Replace the action buttons so Enter cannot confirm a deletion by key repeat. */}
               <div key="confirm">
                 <button autoFocus onClick={cancel}>
-                  취소
+                  {tr("취소", "Cancel")}
                 </button>
                 <button onClick={() => void check(confirm)}>
-                  {confirm.erase ? "전체 삭제 확인" : "전체 철회 확인"}
+                  {confirm.erase
+                    ? tr("전체 삭제 확인", "Confirm delete all")
+                    : tr("전체 철회 확인", "Confirm revoke all")}
                 </button>
               </div>
             </>
           ) : (
             <>
-              <strong>이 기기의 전체 앱 관리</strong>
+              <strong>
+                {tr("이 기기의 전체 앱 관리", "Manage all apps on this device")}
+              </strong>
               <div>
                 <button
                   onClick={() => ask({ kind: "activity_reset", erase: false })}
                 >
-                  모든 앱 허용 철회
+                  {tr("모든 앱 허용 철회", "Revoke all permissions")}
                 </button>
                 <button
                   onClick={() => ask({ kind: "activity_reset", erase: true })}
                 >
-                  모든 앱 기록 삭제
+                  {tr("모든 앱 기록 삭제", "Delete all app records")}
                 </button>
               </div>
             </>

@@ -1,13 +1,15 @@
+import { tr, locale } from "./i18n.js";
 import type { Row } from "./log.js";
 import { activity, type Day, type Group } from "./workSummary.js";
 
-export const periods = [
-  [0, "전체 기간"],
-  [1, "오늘"],
-  [7, "최근 7일"],
-  [30, "최근 30일"],
-] as const;
-export type Period = (typeof periods)[number][0];
+export const periods = () =>
+  [
+    [0, tr("전체 기간", "All time")],
+    [1, tr("오늘", "Today")],
+    [7, tr("최근 7일", "Last 7 days")],
+    [30, tr("최근 30일", "Last 30 days")],
+  ] as const;
+export type Period = ReturnType<typeof periods>[number][0];
 
 export function localToday(date = new Date()) {
   return new Date(Date.UTC(date.getFullYear(), date.getMonth(), date.getDate()))
@@ -57,7 +59,9 @@ export function storageActivity(days: readonly Day[]) {
       if (group.status === "modified") {
         modified += group.ids.length;
         part.modified += group.ids.length;
-        const reason = group.limit || (!group.total && "비교 기준 미확인");
+        const reason =
+          group.limit ||
+          (!group.total && tr("비교 기준 미확인", "Unknown baseline"));
         if (reason) {
           limited.add(group.file);
           if (!part.limits.includes(reason)) part.limits.push(reason);
@@ -114,13 +118,13 @@ export function activityRange(days: Day[], period: Period, today: string) {
   return { periodDays, bars, totals, stats, saves: stats.saves };
 }
 
-const units = {
-  characters: "본문 글자 수",
-  layers: "레이어 수",
-  slides: "슬라이드 수",
-  worksheets: "워크시트 수",
-  nodes: "노드 수",
-};
+const units = () => ({
+  characters: tr("본문 글자 수", "Characters"),
+  layers: tr("레이어 수", "Layers"),
+  slides: tr("슬라이드 수", "Slides"),
+  worksheets: tr("워크시트 수", "Worksheets"),
+  nodes: tr("노드 수", "Nodes"),
+});
 
 // A measured group has passed the summary reader's lineage, correction,
 // unit, analyzer and date checks. Never reconstruct an absolute from a delta.
@@ -155,11 +159,11 @@ export function comparedValues(group: Group, current: Row, previous?: Row) {
       ? (delta.characters_added ?? NaN) - (delta.characters_removed ?? NaN)
       : delta[`${unit}_net_change`];
   if (after - before !== net) return;
-  const suffix = unit === "characters" ? "자" : "개";
+  const suffix = unit === "characters" ? tr("자", " chars") : tr("개", "");
   return {
-    label: units[unit],
-    before: before.toLocaleString("ko-KR") + suffix,
-    after: after.toLocaleString("ko-KR") + suffix,
+    label: units()[unit],
+    before: before.toLocaleString(locale()) + suffix,
+    after: after.toLocaleString(locale()) + suffix,
   };
 }
 // Adapter for an album owned by the current device project. Only an explicit

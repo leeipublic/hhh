@@ -3,6 +3,7 @@ export default defineConfig({
   testDir: "e2e",
   workers: 1,
   use: {
+    locale: "ko-KR",
     baseURL: "http://127.0.0.1:1420",
     channel: process.env.HHH_EDGE ? "msedge" : undefined,
   },
