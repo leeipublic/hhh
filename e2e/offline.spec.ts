@@ -93,10 +93,23 @@ for (const journal of [false, true]) {
         await button("앱 정보").click();
         await expect(page.getByText("오프라인 · v0.1.0")).toBeVisible();
         await button("설정 닫기").click();
+        await button("탐색").click();
+        await button("장면").click();
+        await button("작품 이야기 만들기").click();
+        await button("선택한 장면 편집").click();
+        const note = page.getByPlaceholder("어떤 고민을 했나요? (선택)");
+        await note.fill("표정 수정");
+        await button("기록").click();
+        await button("탐색").click();
+        await button("장면").click();
+        await expect(note).toHaveValue("표정 수정");
       } else {
         await button("작품 이야기 만들기").click();
-        await button("초안에서 제외").nth(1).click();
+        await page.locator('[data-scene="2"]').click();
+        await button("선택한 장면 편집").click();
         await expect(page.getByText("작품 이야기 · 2장")).toBeVisible();
+        await button("장면 선택으로").click();
+        await button("장면 목록으로").click();
         await page.getByText("기록의 근거 보기").click();
         await button("기기 기록 검사").click();
         await expect(

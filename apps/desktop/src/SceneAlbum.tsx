@@ -1,3 +1,5 @@
+import { useCallback } from "react";
+import type { Panel } from "./ProjectPanel";
 import type { LocalAlbum } from "./activityRange";
 import { sceneError } from "./sceneError";
 import { Evidence } from "./Evidence";
@@ -15,7 +17,15 @@ const sources: Record<string, string> = {
 };
 const api = <T,>(id: string, op: string, extra: object = {}) =>
   invoke<T>("scene_action", { id, input: { op, ...extra } });
-export function ImageView({ id, scene }: { id: string; scene: number }) {
+export function ImageView({
+  id,
+  scene,
+  report,
+}: {
+  id: string;
+  scene: number;
+  report?: (id: number, bad: boolean) => void;
+}) {
   const [src, set] = useState("");
   useEffect(() => {
     let mounted = true;
@@ -24,16 +34,27 @@ export function ImageView({ id, scene }: { id: string; scene: number }) {
         if (mounted) set(picture(data));
       })
       .catch(() => {
-        if (mounted) set("error");
+        if (mounted) {
+          set("error");
+          report?.(scene, true);
+        }
       });
     return () => {
       mounted = false;
     };
-  }, [id, scene]);
+  }, [id, scene, report]);
   return src && src !== "error" ? (
-    <img src={src} alt={"장면 " + scene} />
+    <img
+      src={src}
+      onLoad={() => report?.(scene, false)}
+      onError={() => {
+        set("error");
+        report?.(scene, true);
+      }}
+      alt={"장면 " + scene}
+    />
   ) : (
-    <span>{src ? "읽을 수 없음" : "불러오는 중"}</span>
+    <span>{src ? "장면 " + scene + " 읽기 실패" : "불러오는 중"}</span>
   );
 }
 async function shrink(file: File) {
@@ -57,10 +78,12 @@ async function shrink(file: File) {
   }
 }
 export function SceneAlbum({
+  panel,
   id,
   rows,
   onLink,
 }: {
+  panel?: Panel;
   onLink: (album?: LocalAlbum) => void;
   id: string;
   rows: number;
@@ -68,7 +91,7 @@ export function SceneAlbum({
   const [album, set] = useState<Album>();
   const [loadError, setLoadError] = useState("");
   const [attempt, retry] = useState(0);
-  const [open, expand] = useState(false),
+  const [open, expand] = useState(!!panel),
     [editing, edit] = useState(false);
   const [draft, update] = useState<Draft[]>([]),
     [cover, choose] = useState(0),
@@ -77,6 +100,43 @@ export function SceneAlbum({
     [busy, wait] = useState(false),
     [message, say] = useState("");
   const sequence = useRef(0);
+  const [arrange, organize] = useState(false);
+  const [focus, select] = useState<number>();
+  const [failed, changeFailed] = useState<number[]>([]);
+  const [reload, retryImage] = useState(0);
+  const attachment = useRef<HTMLInputElement>(null);
+  const selected = draft.some((d) => d.id === focus) ? focus : draft[0]?.id;
+  const flag = useCallback((scene: number, bad: boolean) => {
+    changeFailed((prev) =>
+      bad
+        ? prev.includes(scene)
+          ? prev
+          : [...prev, scene]
+        : prev.includes(scene)
+          ? prev.filter((id) => id !== scene)
+          : prev,
+    );
+  }, []);
+  const draftRef = panel?.hasDraft;
+  useEffect(() => {
+    if (!draftRef) return;
+    draftRef.current = draft.length > 0;
+    const warn = (e: BeforeUnloadEvent) => {
+      if (draft.length) {
+        e.preventDefault();
+        e.returnValue = true;
+      }
+    };
+    window.addEventListener("beforeunload", warn);
+    return () => {
+      draftRef.current = false;
+      window.removeEventListener("beforeunload", warn);
+    };
+  }, [draft.length, draftRef]);
+  const movePanel = useRef(panel);
+  useEffect(() => {
+    movePanel.current = panel;
+  }, [panel]);
   const items = album?.items ?? [];
   useEffect(() => {
     let alive = true;
@@ -114,6 +174,8 @@ export function SceneAlbum({
         if (index < 0) return;
         more((n) => Math.max(n, album.items.length - index));
         expand(true);
+        movePanel.current?.move({ screen: "scenes" });
+        edit(false);
         reveal(scene);
       },
     });
@@ -155,6 +217,7 @@ export function SceneAlbum({
     }
   }
   function remove(scene: number) {
+    if (draft.length === 1 && draft[0].id === scene) organize(false);
     update(draft.filter((d) => d.id !== scene));
     if (cover === scene) choose(0);
     compare(pair.filter((v) => v !== scene));
@@ -167,8 +230,10 @@ export function SceneAlbum({
   function start() {
     edit(true);
     expand(true);
+    organize(false);
     if (!draft.length) update(suggest(items));
   }
+  if (panel && panel.view.screen !== "scenes") return null;
   if (loadError)
     return (
       <section className={styles.album} role="status">
@@ -176,7 +241,7 @@ export function SceneAlbum({
         <button onClick={() => retry((n) => n + 1)}>장면 다시 불러오기</button>
       </section>
     );
-  if (!album) return null;
+  if (!album) return <p role="status">장면 불러오는 중…</p>;
   const visible = items.slice(-limit).reverse();
   return (
     <section
@@ -184,43 +249,58 @@ export function SceneAlbum({
       aria-label="나의 창작 장면"
       data-open={open}
     >
-      <div className={styles.head}>
-        <button aria-expanded={open} onClick={() => expand(!open)}>
-          {open ? "접기" : "내 장면"} · {items.length}
-        </button>
-        {!open &&
-          items.slice(-3).map((s) => (
-            <button
-              className={styles.thumb}
-              key={s.id}
-              onClick={() => expand(true)}
-            >
-              <ImageView id={id} scene={s.id} />
-            </button>
-          ))}
-        <small>{album.enabled ? "기기에만 보관 중" : "자동 보관 꺼짐"}</small>
-        {!open && items.length > 0 && (
-          <button onClick={start}>작품 이야기 만들기</button>
-        )}
-      </div>
+      {!panel && (
+        <div className={styles.head}>
+          <button aria-expanded={open} onClick={() => expand(!open)}>
+            {open ? "접기" : "내 장면"} · {items.length}
+          </button>
+          {!open &&
+            items.slice(-3).map((s) => (
+              <button
+                className={styles.thumb}
+                key={s.id}
+                onClick={() => expand(true)}
+              >
+                <ImageView id={id} scene={s.id} />
+              </button>
+            ))}
+          <small>{album.enabled ? "기기에만 보관 중" : "자동 보관 꺼짐"}</small>
+          {!open && items.length > 0 && (
+            <button onClick={start}>작품 이야기 만들기</button>
+          )}
+        </div>
+      )}
       {open && (
         <fieldset disabled={busy}>
-          <label>
-            <input
-              type="checkbox"
-              checked={album.enabled}
-              onChange={() =>
-                run(() => local(album.enabled ? "stop" : "start"))
-              }
-            />{" "}
-            이 작품 폴더의 중간 이미지도 이 기기에 암호화해 보관
-          </label>
-          <p>
-            폴더 기록 중 확인한 저장본부터 적용됩니다. KRA 및 일부 무압축 PSD는
-            시험 지원합니다. 보관을 꺼도 이전 장면은 남습니다.
-          </p>
-          {items.length > 0 && (
-            <Evidence key={items.length} id={id} items={items} />
+          {!editing && (
+            <>
+              <details
+                className={styles.options}
+                open={panel?.previous?.screen === "record"}
+              >
+                <summary>
+                  중간 이미지 보관 · {album.enabled ? "켜짐" : "꺼짐"}
+                </summary>
+                <label>
+                  <input
+                    type="checkbox"
+                    checked={album.enabled}
+                    onChange={() =>
+                      run(() => local(album.enabled ? "stop" : "start"))
+                    }
+                  />{" "}
+                  이 작품 폴더의 중간 이미지도 이 기기에 암호화해 보관
+                </label>
+                <p>
+                  폴더 기록 중 확인한 저장본부터 적용됩니다. KRA 및 일부 무압축
+                  PSD는 시험 지원합니다. 켜기 전 장면은 복구되지 않으며 꺼도
+                  이전 장면은 남습니다.
+                </p>
+              </details>
+              {items.length > 0 && (
+                <Evidence key={items.length} id={id} items={items} />
+              )}
+            </>
           )}
           {album.warning && (
             <p role="alert">
@@ -228,9 +308,16 @@ export function SceneAlbum({
               있습니다.
             </p>
           )}
-          <label>
-            직접 첨부 · PNG 또는 JPEG{" "}
+          <div className={styles.head}>
+            {!editing && (
+              <button onClick={() => attachment.current?.click()}>
+                이미지 추가
+              </button>
+            )}
             <input
+              ref={attachment}
+              hidden
+              aria-label="직접 첨부 · PNG 또는 JPEG"
               type="file"
               accept="image/jpeg,image/png"
               onChange={(e) => {
@@ -239,148 +326,217 @@ export function SceneAlbum({
                 e.target.value = "";
               }}
             />
-          </label>
-          {items.length > 0 && (
+            {items.length > 0 && (
+              <>
+                <button
+                  className={!editing ? styles.primary : undefined}
+                  onClick={
+                    editing
+                      ? () => {
+                          if (arrange) organize(false);
+                          else edit(false);
+                        }
+                      : start
+                  }
+                >
+                  {editing
+                    ? arrange
+                      ? "장면 선택으로"
+                      : "장면 목록으로"
+                    : draft.length
+                      ? "초안 이어가기"
+                      : "작품 이야기 만들기"}
+                </button>
+                <small>
+                  {editing
+                    ? draft.length + "장 선택 · 최대 12장"
+                    : "두 장을 선택하면 나란히 볼 수 있어요."}
+                </small>
+              </>
+            )}
+          </div>
+          {editing && !arrange && (
             <div className={styles.head}>
               <button
                 className={styles.primary}
-                onClick={editing ? () => edit(false) : start}
+                disabled={!draft.length}
+                onClick={() => organize(true)}
               >
-                {editing ? "초안 접기" : "작품 이야기 만들기"}
+                선택한 장면 편집
               </button>
-              <small>두 장을 선택하면 나란히 볼 수 있습니다.</small>
             </div>
           )}
-          <div ref={strip} className={styles.strip}>
+          <div hidden={editing && arrange} ref={strip} className={styles.strip}>
             {visible.map((s) => (
               <article key={s.id}>
                 <button
                   className={styles.image}
+                  key={reload}
                   data-scene={s.id}
-                  aria-pressed={pair.includes(s.id)}
+                  aria-pressed={
+                    editing
+                      ? draft.some((d) => d.id === s.id)
+                      : pair.includes(s.id)
+                  }
+                  disabled={
+                    editing &&
+                    draft.length >= 12 &&
+                    !draft.some((d) => d.id === s.id)
+                  }
                   onClick={() =>
-                    compare(
-                      pair.includes(s.id)
-                        ? pair.filter((i) => i !== s.id)
-                        : [...pair.slice(-1), s.id],
-                    )
+                    editing
+                      ? draft.some((d) => d.id === s.id)
+                        ? remove(s.id)
+                        : (select(s.id),
+                          update([
+                            ...draft,
+                            { id: s.id, note: "", date: false },
+                          ]))
+                      : compare(
+                          pair.includes(s.id)
+                            ? pair.filter((i) => i !== s.id)
+                            : [...pair.slice(-1), s.id],
+                        )
                   }
                 >
-                  <ImageView id={id} scene={s.id} />
+                  <ImageView id={id} scene={s.id} report={flag} />
+                  {editing && draft.some((d) => d.id === s.id) && (
+                    <b>{draft.findIndex((d) => d.id === s.id) + 1}</b>
+                  )}
                 </button>
                 <p>
                   {s.date} · {sources[s.source]}
                 </p>
-                <button
-                  aria-pressed={s.favorite}
-                  onClick={() => run(() => local("favorite", s.id))}
-                >
-                  {s.favorite ? "★" : "☆"} 별표
-                </button>
-                <button
-                  onClick={() => {
-                    if (
-                      window.confirm(
-                        "기기에서 이 장면을 삭제할까요? 이 작업은 되돌릴 수 없습니다.",
-                      )
-                    )
-                      void run(() => local("delete", s.id));
-                  }}
-                >
-                  삭제
-                </button>
-                {editing && (
-                  <button
-                    disabled={
-                      draft.length >= 12 && !draft.some((d) => d.id === s.id)
-                    }
-                    onClick={() =>
-                      draft.some((d) => d.id === s.id)
-                        ? remove(s.id)
-                        : update([
-                            ...draft,
-                            { id: s.id, note: "", date: false },
-                          ])
-                    }
-                  >
-                    {draft.some((d) => d.id === s.id)
-                      ? "초안에서 제외"
-                      : "초안에 추가"}
-                  </button>
+                {!editing && (
+                  <details>
+                    <summary>관리</summary>
+                    <button
+                      aria-pressed={s.favorite}
+                      onClick={() => run(() => local("favorite", s.id))}
+                    >
+                      {s.favorite ? "★" : "☆"} 별표
+                    </button>
+                    <button
+                      onClick={() => {
+                        if (
+                          window.confirm(
+                            "기기에서 이 장면을 삭제할까요? 이 작업은 되돌릴 수 없습니다.",
+                          )
+                        )
+                          void run(() => local("delete", s.id));
+                      }}
+                    >
+                      삭제
+                    </button>
+                  </details>
                 )}
               </article>
             ))}
           </div>
-          {limit < items.length && (
+          {!(editing && arrange) && limit < items.length && (
             <button onClick={() => more(limit + 12)}>이전 장면 더 보기</button>
           )}
-          {pair.length === 2 && (
+          {!editing && pair.length === 2 && (
             <div className={styles.pair}>
               {pair.map((scene) => (
                 <ImageView key={scene} id={id} scene={scene} />
               ))}
             </div>
           )}
-          {editing && (
+          {editing && arrange && (
             <>
               <h2>작품 이야기 · {draft.length}장</h2>
-              <p>
-                살펴볼 장면을 순서대로 골라 보세요. 선택한 비교 장면이 모두
-                포함되면 함께 표시됩니다.
-              </p>
-              {draft.map((d, i) => (
-                <div className={styles.row} key={d.id}>
-                  <ImageView id={id} scene={d.id} />
-                  <div>
-                    <input
-                      aria-label={"장면 " + (i + 1) + " 설명"}
-                      maxLength={500}
-                      placeholder="어떤 고민을 했나요? (선택)"
-                      value={d.note}
-                      onChange={(e) =>
-                        update(
-                          draft.map((x) =>
-                            x === d ? { ...x, note: e.target.value } : x,
-                          ),
-                        )
-                      }
-                    />
-                    <label>
-                      <input
-                        type="checkbox"
-                        checked={d.date}
-                        onChange={() =>
-                          update(
-                            draft.map((x) =>
-                              x === d ? { ...x, date: !x.date } : x,
-                            ),
-                          )
-                        }
-                      />
-                      기록일 포함
-                    </label>
+              <div className={styles.head}>
+                {draft.map((d, i) => (
+                  <button
+                    key={d.id}
+                    aria-pressed={d.id === selected}
+                    onClick={() => select(d.id)}
+                  >
+                    {i + 1} · 장면 {d.id}
+                    {failed.includes(d.id) ? " !" : ""}
+                  </button>
+                ))}
+              </div>
+              {draft
+                .filter((d) => failed.includes(d.id))
+                .map((d) => (
+                  <div role="alert" key={d.id}>
+                    장면 {d.id}을 불러오지 못했어요.
                     <button
-                      aria-pressed={
-                        cover ? cover === d.id : i === draft.length - 1
-                      }
-                      onClick={() => choose(d.id)}
+                      onClick={() => {
+                        select(d.id);
+                        retryImage((n) => n + 1);
+                      }}
                     >
-                      표지
+                      다시 시도
                     </button>
-                    <button disabled={!i} onClick={() => move(i, -1)}>
-                      앞으로
-                    </button>
-                    <button
-                      disabled={i === draft.length - 1}
-                      onClick={() => move(i, 1)}
-                    >
-                      뒤로
-                    </button>
-                    <button onClick={() => remove(d.id)}>빼기</button>
+                    <button onClick={() => remove(d.id)}>초안에서 빼기</button>
                   </div>
-                </div>
-              ))}
-              <p>초안의 순서와 설명은 이 화면을 닫으면 사라집니다.</p>
+                ))}
+              {draft.map(
+                (d, i) =>
+                  d.id === selected && (
+                    <div className={styles.row} key={d.id}>
+                      <ImageView
+                        key={reload}
+                        id={id}
+                        scene={d.id}
+                        report={flag}
+                      />
+                      <div>
+                        <input
+                          aria-label={"장면 " + (i + 1) + " 설명"}
+                          maxLength={500}
+                          placeholder="어떤 고민을 했나요? (선택)"
+                          value={d.note}
+                          onChange={(e) =>
+                            update(
+                              draft.map((x) =>
+                                x === d ? { ...x, note: e.target.value } : x,
+                              ),
+                            )
+                          }
+                        />
+                        <label>
+                          <input
+                            type="checkbox"
+                            checked={d.date}
+                            onChange={() =>
+                              update(
+                                draft.map((x) =>
+                                  x === d ? { ...x, date: !x.date } : x,
+                                ),
+                              )
+                            }
+                          />
+                          기록일 포함
+                        </label>
+                        <button
+                          aria-pressed={
+                            cover ? cover === d.id : i === draft.length - 1
+                          }
+                          onClick={() => choose(d.id)}
+                        >
+                          표지
+                        </button>
+                        <button disabled={!i} onClick={() => move(i, -1)}>
+                          앞으로
+                        </button>
+                        <button
+                          disabled={i === draft.length - 1}
+                          onClick={() => move(i, 1)}
+                        >
+                          뒤로
+                        </button>
+                        <button onClick={() => remove(d.id)}>
+                          초안에서 빼기
+                        </button>
+                      </div>
+                    </div>
+                  ),
+              )}
+              <p>초안은 앱을 종료하거나 프로젝트를 변경하면 사라져요.</p>
             </>
           )}
         </fieldset>

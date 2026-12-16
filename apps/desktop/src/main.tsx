@@ -1,4 +1,5 @@
-import { SessionControl, JournalView } from "./Journal";
+import { ProjectNav, usePanel } from "./ProjectPanel";
+import { SessionControl, JournalView, elapsed } from "./Journal";
 import { Preferences } from "./Preferences";
 
 import { useEffect, useLayoutEffect, useRef, useState } from "react";
@@ -19,6 +20,7 @@ import { Control, FileLog, useSurvey } from "./Recording";
 import "./studio.css";
 import "./history.css";
 import "./journal.css";
+import "./project.css";
 import panel from "./storage.module.css";
 import { HistoryStorage } from "./HistoryStorage";
 import { Import } from "./Import";
@@ -102,6 +104,7 @@ function App() {
   >({});
   const [excluded, exclude] = useState<Record<string, string>>({});
   const [settings, show] = useState(false);
+  const [scopePage, openScope] = useState(false);
   const [importId, openImport] = useState("");
   const [drawer, toggle] = useState(false);
   const drawerButton = useRef<HTMLButtonElement>(null);
@@ -118,6 +121,10 @@ function App() {
   const [busy, block] = useState(false);
   const current =
     data.projects.find((p) => p.id === active) ?? data.projects[0];
+  const flow = usePanel(current?.id, work);
+  const screen = flow.view.screen;
+  const activeSession = current && data.journal?.active[current.id];
+  const recordingScreen = !data.journal || screen === "record";
   // The folder chooser can remove its own trigger. Return focus to the
   // selected project's action once the refreshed snapshot has mounted.
   useLayoutEffect(() => {
@@ -146,6 +153,7 @@ function App() {
     browsing,
   );
   function viewLog() {
+    if (data.journal) flow.move({ screen: "files" }, true);
     if (!current) return;
     filter((prev) => ({ ...prev, [current.id]: { path: "", past: false } }));
     openImport("");
@@ -266,6 +274,17 @@ function App() {
     fail("");
     try {
       const selected = await invoke<unknown>(name, args);
+      if (
+        name === "work_action" &&
+        args?.kind === "stop" &&
+        typeof args.session === "string" &&
+        typeof args.id === "string"
+      )
+        flow.move(
+          { screen: "result", session: args.session, finished: true },
+          true,
+          args.id,
+        );
       if (name === "start_tracking" && typeof args?.id === "string") {
         const id = args.id;
         if ((args.apps as Choice | undefined)?.enabled)
@@ -278,6 +297,7 @@ function App() {
       if (name === "choose_folder" || name === "reconnect_folder") {
         if (typeof selected === "string") {
           select(selected);
+          flow.move({ screen: "record" }, true, selected);
           if (name === "reconnect_folder") {
             reconnect(selected);
             filter((prev) => ({
@@ -311,7 +331,9 @@ function App() {
       block(false);
     }
   }
-  const choose = () => act("choose_folder");
+  const choose = async () => {
+    if (flow.leaveProject()) await act("choose_folder");
+  };
   const importButton = (
     <button
       className="border"
@@ -474,6 +496,7 @@ function App() {
               </div>
               {journal && settings && (
                 <Preferences
+                  scopePage={scopePage}
                   {...{
                     act,
                     data,
@@ -483,7 +506,10 @@ function App() {
                     offline,
                   }}
                   error={error}
-                  close={() => show(false)}
+                  close={() => {
+                    show(false);
+                    openScope(false);
+                  }}
                   value={current ? (excluded[current.id] ?? "") : ""}
                   onChange={(value) =>
                     current && exclude({ ...excluded, [current.id]: value })
@@ -501,7 +527,14 @@ function App() {
                     selected={path}
                     past={past}
                     onSelect={(v, old = false) => {
+                      if (p !== current && !flow.leaveProject()) return;
                       select(p.id);
+                      if (journal)
+                        flow.move(
+                          { screen: v ? "files" : "record" },
+                          true,
+                          p.id,
+                        );
                       if (v || p === current) {
                         const anchor = v
                           ? p.rows.find((r) => inLocation(r, v, old))?.id
@@ -550,9 +583,13 @@ function App() {
                 </button>
                 {current ? (
                   <>
-                    <h1 title={path || current.name}>
+                    <h1
+                      tabIndex={-1}
+                      title={(screen === "files" && path) || current.name}
+                    >
                       {current.name}
-                      {path &&
+                      {(!journal || screen === "files") &&
+                        path &&
                         " / " +
                           (past ? "이전 위치 · " : "") +
                           path.split("/").at(-1)}
@@ -572,6 +609,14 @@ function App() {
               {!journal && setup}
             </header>
             <article className="deskBody">
+              {" "}
+              {journal && current && (
+                <ProjectNav
+                  panel={flow}
+                  live={activeSession}
+                  time={activeSession && elapsed(activeSession)}
+                />
+              )}
               {settings && !journal && (
                 <section
                   className={panel.settings + " legacy"}
@@ -650,14 +695,33 @@ function App() {
                   확인하세요.
                 </div>
               )}
-              {journal && current && (
+              {journal && current && recordingScreen && (
                 <SessionControl
                   {...{ act, counts, busy, stale, apps }}
                   p={current}
                   j={journal}
-                  open={() => openImport(current.id)}
+                  settings={() => {
+                    openScope(true);
+                    show(true);
+                  }}
+                  scope={
+                    recording?.available
+                      ? recording.mode === "ask"
+                        ? "시작할 때 선택"
+                        : recording.mode === "always"
+                          ? "켜짐"
+                          : "꺼짐"
+                      : "사용 불가"
+                  }
+                  scenes={
+                    data.scenes
+                      ? album?.project === current.id
+                        ? album.enabled
+                        : null
+                      : undefined
+                  }
+                  panel={flow}
                   refresh={() => reload((v) => v + 1)}
-                  view={viewLog}
                 >
                   {action}
                 </SessionControl>
@@ -709,20 +773,23 @@ function App() {
                   앱 기록 저장소를 확인할 수 없습니다. 파일 기록은 계속됩니다.
                 </p>
               )}
-              {current && recording && (!journal || !!live) && (
-                <SessionApps
-                  key={`sessions:${current.id}`}
-                  running={data.apps}
-                  project={current.id}
-                  live={live}
-                  tracking={current.tracking}
-                  stale={stale}
-                  expanded={expanded}
-                  onExpand={(value) =>
-                    fold((prev) => ({ ...prev, [current.id]: value }))
-                  }
-                />
-              )}
+              {recordingScreen &&
+                current &&
+                recording &&
+                (!journal || !!live) && (
+                  <SessionApps
+                    key={`sessions:${current.id}`}
+                    running={data.apps}
+                    project={current.id}
+                    live={live}
+                    tracking={current.tracking}
+                    stale={stale}
+                    expanded={expanded}
+                    onExpand={(value) =>
+                      fold((prev) => ({ ...prev, [current.id]: value }))
+                    }
+                  />
+                )}
               {data.restoreFailed && !offline && (
                 <div className={s.recovery}>
                   <p id="reconnect-info">
@@ -749,6 +816,11 @@ function App() {
               {current ? (
                 journal ? (
                   <JournalView
+                    panel={flow}
+                    scenes={!!data.scenes}
+                    importButton={importButton}
+                    view={viewLog}
+                    openImport={() => openImport(current.id)}
                     key={current.id}
                     p={current}
                     j={journal}
@@ -788,28 +860,35 @@ function App() {
                   </div>
                 </section>
               )}
-              {journal && current && recording && !live && (
-                <details className="archive">
-                  <summary>앱 기록 보관함</summary>
-                  <SessionApps
-                    running={data.apps}
-                    project={current.id}
-                    tracking={false}
-                    stale={stale}
-                    expanded={expanded}
-                    onExpand={(value) =>
-                      fold((prev) => ({ ...prev, [current.id]: value }))
-                    }
-                  />
-                </details>
-              )}
+              {journal &&
+                current &&
+                recording &&
+                !live &&
+                screen === "sessions" && (
+                  <details className="archive">
+                    <summary>앱 기록 보관함</summary>
+                    <SessionApps
+                      running={data.apps}
+                      project={current.id}
+                      tracking={false}
+                      stale={stale}
+                      expanded={expanded}
+                      onExpand={(value) =>
+                        fold((prev) => ({ ...prev, [current.id]: value }))
+                      }
+                    />
+                  </details>
+                )}
               {current && data.scenes && (
-                <SceneAlbum
-                  onLink={linkAlbum}
-                  key={`album:${current.id}`}
-                  id={current.id}
-                  rows={current.rows.length}
-                />
+                <div hidden={!!journal && screen !== "scenes"}>
+                  <SceneAlbum
+                    panel={journal ? flow : undefined}
+                    onLink={linkAlbum}
+                    key={`album:${current.id}`}
+                    id={current.id}
+                    rows={current.rows.length}
+                  />
+                </div>
               )}
               {current && current.id === importId && (
                 <Import

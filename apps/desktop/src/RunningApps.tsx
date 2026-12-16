@@ -175,9 +175,9 @@ export function RunningApps({
   offline: boolean;
 }) {
   return (
-    <section className="group">
+    <details className="group" open>
+      <summary>실행 중인 앱</summary>
       <div className="row">
-        <h2>실행 중인 앱</h2>
         <Help label="실행 중인 앱">
           {" "}
           <b>지금 열려 있는 앱이에요.</b>
@@ -212,7 +212,7 @@ export function RunningApps({
           <small>현재 확인한 앱이 없어요.</small>
         )}
       </div>
-    </section>
+    </details>
   );
 }
 

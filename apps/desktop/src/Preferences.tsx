@@ -6,6 +6,7 @@ import { HistoryStorage } from "./HistoryStorage";
 import type { Snapshot, Project } from "./log";
 import type { Journal } from "./Journal";
 export function Preferences({
+  scopePage,
   journal: j,
   act,
   data,
@@ -17,6 +18,7 @@ export function Preferences({
   close,
   error,
 }: {
+  scopePage: boolean;
   journal: Journal;
   act: (name: string, args: Record<string, unknown>) => void;
   data: Snapshot;
@@ -39,7 +41,7 @@ export function Preferences({
         ?.focus({ preventScroll: true });
     };
   }, []);
-  const [page, set] = useState(0);
+  const [page, set] = useState(scopePage ? 1 : 0);
   const pref = j.settings;
   const save = (v: Partial<typeof pref>) =>
     act("work_action", {

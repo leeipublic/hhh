@@ -1,0 +1,235 @@
+.v3 .studio {
+  [hidden] {
+    display: none !important;
+  }
+  .deskHeader {
+    border-bottom: 0;
+    padding-bottom: 0;
+  }
+  .deskHeader h1:focus {
+    outline: none;
+  }
+  .deskBody {
+    padding-top: 10px;
+    gap: 22px;
+  }
+  .projectNav {
+    display: flex;
+    align-items: center;
+    gap: 16px;
+    border-bottom: 1px solid var(--line);
+    flex-wrap: wrap;
+    row-gap: 0;
+  }
+  .projectNav button {
+    padding: 10px 6px;
+    color: var(--sub);
+    border-radius: 0;
+    gap: 7px;
+    border-bottom: 3px solid transparent;
+  }
+  .projectNav button[aria-current] {
+    border-color: var(--green);
+    color: var(--green);
+  }
+  .projectNav .returnLive {
+    margin-left: auto;
+    font-size: 14px;
+    font-variant-numeric: tabular-nums;
+    color: var(--green);
+  }
+  .rail details.group summary {
+    list-style: disclosure-closed;
+    cursor: pointer;
+    font-size: 14px;
+    font-weight: 600;
+    color: var(--sub);
+  }
+  .rail details.group[open] summary {
+    list-style: disclosure-open;
+  }
+  .rail details.group:not([open]) {
+    min-height: 28px;
+    flex: 0 0 auto;
+  }
+  .rail details.group > .row {
+    position: absolute;
+    right: 0;
+    top: -8px;
+  }
+  .rail details.group {
+    position: relative;
+  }
+  .nowCard {
+    padding: clamp(18px, 3vw, 36px);
+    gap: 20px;
+    background: color-mix(in srgb, var(--mint) 45%, var(--paper));
+    border: 0;
+    grid-template-columns: minmax(0, 1fr);
+  }
+  .nowCard h2 {
+    font-size: 21px;
+  }
+  .nowCard .readout,
+  .summaryLine strong {
+    font: 600 clamp(32px, 4vw, 46px)/1.15 var(--mono);
+    font-variant-numeric: tabular-nums;
+    letter-spacing: -1.5px;
+    color: var(--pine);
+  }
+  .nowCard .actions:first-child {
+    flex-direction: column;
+    align-items: flex-start;
+  }
+  .nowCard .solid {
+    min-width: 120px;
+  }
+  .scopeLinks {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 4px;
+  }
+  .scopeLinks button {
+    font-size: 14px;
+    color: var(--sub);
+  }
+  .scopeLinks button + button {
+    font-weight: 400;
+  }
+  .recent h3 {
+    font-size: 15px;
+  }
+  .journal .sessionRow {
+    border: 0;
+    border-bottom: 1px solid var(--line);
+    border-radius: 0;
+    padding-inline: 6px;
+  }
+  .resultPage.sheetDetail {
+    padding: 0;
+    width: 100%;
+    display: grid;
+    gap: 14px;
+    grid-template-columns: minmax(0, 1fr);
+    overflow: visible;
+    max-height: none;
+  }
+  .resultPage.sheetDetail > .spread:first-child {
+    position: static;
+    padding: 0;
+  }
+  .resultPage h2 {
+    overflow-wrap: anywhere;
+    min-width: 0;
+    max-width: 100%;
+  }
+  .resultPage .renameWork {
+    flex-wrap: wrap;
+  }
+  .summaryLine {
+    display: flex;
+    gap: 16px;
+    align-items: baseline;
+    flex-wrap: wrap;
+  }
+  .summaryLine span {
+    font-size: 15px;
+    color: var(--sub);
+  }
+  @media (prefers-reduced-motion: no-preference) {
+    .nowCard,
+    .resultPage,
+    .projectNav + .journal {
+      animation: panelEnter 150ms ease-out;
+    }
+    .projectNav button,
+    .nowCard button {
+      transition:
+        background-color 130ms,
+        color 130ms,
+        border-color 130ms;
+    }
+  }
+  @media (max-width: 600px) {
+    .projectNav {
+      gap: 5px;
+    }
+    .projectNav button {
+      padding-inline: 8px;
+    }
+    .projectNav .returnLive {
+      width: 100%;
+      justify-content: flex-start;
+    }
+    .deskBody {
+      gap: 14px;
+    }
+    .nowCard {
+      padding: 16px;
+      gap: 10px;
+    }
+    .nowCard .actions:first-child {
+      align-items: flex-start;
+    }
+    .nowCard .actions {
+      gap: 6px;
+    }
+    .nowCard .actions button {
+      min-width: 0;
+      padding-inline: 8px;
+    }
+    .summaryLine {
+      gap: 9px;
+    }
+    .summaryLine strong {
+      width: 100%;
+    }
+  }
+}
+@keyframes panelEnter {
+  from {
+    opacity: 0.6;
+  }
+  to {
+    opacity: 1;
+  }
+}
+
+.v3 .studio .projectNav button[aria-current] {
+  border-color: transparent;
+  border-bottom-color: var(--green);
+}
+.v3 .studio .rail details.group summary {
+  list-style-position: inside;
+}
+.v3 .studio .resultPage .switches {
+  justify-self: start;
+}
+.v3 .studio .resultPage .shareLine button {
+  padding-block: 4px;
+  min-height: 36px;
+}
+.v3 .studio .resultPage .shareLine {
+  margin-block: -8px;
+}
+.v3 .studio .resultPage .summaryLine strong {
+  font-size: clamp(30px, 3.4vw, 40px);
+}
+.v3 .studio .resultPage .summaryLine {
+  font-variant-numeric: tabular-nums;
+}
+.v3 .studio .nowCard .actions:last-child {
+  margin-left: auto;
+}
+.v3 .studio .nowCard .finish {
+  min-width: 110px;
+}
+.v3 .studio .nowCard .readout {
+  font-size: clamp(32px, 3.6vw, 44px);
+}
+.v3 .studio .nowCard .solid:disabled {
+  color: var(--paper);
+}
+.v3 .studio .resultPage .shareLine:empty {
+  display: none;
+}

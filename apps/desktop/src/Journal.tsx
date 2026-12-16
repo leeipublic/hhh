@@ -1,3 +1,5 @@
+import { useLayoutEffect } from "react";
+import type { Panel } from "./ProjectPanel";
 import { useEffect, useState, useMemo, useRef, type ReactNode } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { Icon } from "./Icons";
@@ -62,6 +64,7 @@ function timer(ms: number) {
     .map((n) => String(n).padStart(2, "0"))
     .join(":");
 }
+export const elapsed = (s: Session) => timer(duration(s));
 const labels = {
   running: "기록 중",
   manual: "일시정지",
@@ -93,8 +96,10 @@ export function SessionControl({
   stale,
   children,
   refresh,
-  open,
-  view,
+  settings,
+  scope,
+  scenes,
+  panel,
   apps,
 }: {
   p: Project;
@@ -105,12 +110,17 @@ export function SessionControl({
   stale: boolean;
   children: ReactNode;
   refresh: () => void;
-  open: () => void;
-  view: () => void;
+  settings: () => void;
+  scope: string;
+  scenes?: boolean | null;
+  panel: Panel;
   apps: boolean;
 }) {
-  const s = j.active[p.id],
-    imp = p.importState;
+  const s = j.active[p.id];
+  const recent = s?.rows
+    .slice(-2)
+    .reverse()
+    .map((id) => p.rows.find((r) => r.id === id));
   return (
     <>
       <section className="nowCard" data-phase={s?.state}>
@@ -125,7 +135,7 @@ export function SessionControl({
                   {labels[s.state]}
                 </>
               ) : (
-                "기록 시작 전"
+                "기록 준비"
               )}
             </h2>
             <Help label="기록 범위와 지원 형식">
@@ -171,7 +181,12 @@ export function SessionControl({
                 </small>
               </>
             ) : (
-              children
+              <small>
+                폴더 전체 · 앱 활동 {scope}
+                {scenes !== undefined &&
+                  " · 중간 이미지 " +
+                    (scenes === null ? "확인 중" : scenes ? "보관 중" : "꺼짐")}
+              </small>
             )}
           </div>
           <div className="actions">
@@ -207,10 +222,7 @@ export function SessionControl({
                 </button>
               </>
             ) : (
-              <button className="border" onClick={open}>
-                <Icon name="history" />
-                과거 작업 가져오기
-              </button>
+              children
             )}
           </div>
         </div>
@@ -235,11 +247,34 @@ export function SessionControl({
           <small>지원하는 파일을 저장하면 여기에 표시돼요.</small>
         )}
       </section>
-      {imp && (
-        <div className="notice">
-          {importResult(imp)} <button onClick={open}>처리 내역 보기</button>
-          {!!imp.report.new_versions && (
-            <button onClick={view}>가져온 파일 보기</button>
+      {!s ? (
+        <div className="scopeLinks">
+          <button onClick={settings}>
+            <Icon name="settings" />
+            기록 범위 설정
+          </button>
+          {scenes !== undefined && (
+            <button onClick={() => panel.move({ screen: "scenes" })}>
+              중간 이미지 보관 설정
+            </button>
+          )}
+        </div>
+      ) : (
+        <div className="journal recent">
+          <h3>최근 저장</h3>
+          {!!p.pending && <small>파일 분석 중…</small>}
+          {recent?.map(
+            (r) =>
+              r && (
+                <FileLine
+                  key={r.id}
+                  r={r}
+                  onClick={() => panel.move({ screen: "file", file: r.id })}
+                />
+              ),
+          )}
+          {!recent?.length && !p.pending && (
+            <small>파일을 저장하면 여기에 표시돼요.</small>
           )}
         </div>
       )}
@@ -297,7 +332,11 @@ function FileLine({
     r.record.observation.date ??
     "날짜 미상";
   return (
-    <button className="entry" onClick={onClick}>
+    <button
+      data-return-key={"file-" + r.id}
+      className="entry"
+      onClick={onClick}
+    >
       <span
         className="format"
         data-kind={
@@ -406,6 +445,8 @@ function AppDetail({ id, project }: { id: string; project: string }) {
 }
 type Target = { session: string } | { file: number };
 function Detail({
+  panel,
+  pending,
   s,
   row,
   rows,
@@ -416,6 +457,8 @@ function Detail({
   live,
   stale,
 }: {
+  panel: Panel;
+  pending: number;
   s?: Session;
   row?: Row;
   rows: Row[];
@@ -426,15 +469,14 @@ function Detail({
   live?: Live;
   stale: boolean;
 }) {
-  const modal = useRef<HTMLDialogElement>(null);
-  const [tab, pick] = useState(0),
-    [limit, more] = useState(30);
+  const [tab, pick] = useState(s ? 1 : 0),
+    [limit, more] = useState(30),
+    [editing, edit] = useState(false);
   const [title, rename] = useState(s?.title ?? "");
+  const finished = panel.view.screen === "result" && panel.view.finished;
   useEffect(() => {
-    const el = modal.current!;
-    el.showModal();
-    return () => el.close();
-  }, []);
+    if (s?.title === title) edit(false);
+  }, [s?.title]);
   const versions = useMemo(() => {
     const ids = row ? connected(rows, row.id) : new Set(s?.rows);
     return rows.filter((r) => ids.has(r.id));
@@ -456,20 +498,22 @@ function Detail({
     return list.sort((a, b) => b.at - a.at);
   }, [versions, s, tab]);
   return (
-    <dialog
-      className="deskDialog sheetDetail"
-      ref={modal}
-      onCancel={(e) => {
-        e.preventDefault();
-        back();
-      }}
+    <section
+      className="sheetDetail resultPage"
       aria-label={s ? "세션 상세" : "파일 상세"}
     >
       <div className="spread">
-        <h2>{row ? filename(row) : s?.title || "세션 상세"}</h2>
-        <button onClick={back}>
-          <Icon name="close" />
-          돌아가기
+        <h2>
+          {row
+            ? filename(row)
+            : s?.title || (finished ? "이번 세션 결과" : "세션 결과")}
+        </h2>
+        <button className={finished ? "solid" : "border"} onClick={back}>
+          {finished
+            ? "완료"
+            : panel.previous?.screen === "sessions"
+              ? "탐색으로"
+              : "돌아가기"}
         </button>
       </div>
       {row && (
@@ -487,37 +531,61 @@ function Detail({
             {labels[s.state]}
           </small>
           <div className="actions shareLine">
-            <form
-              className="renameWork"
-              onSubmit={(e) => {
-                e.preventDefault();
-                act("work_action", {
-                  id: s.project,
-                  session: s.id,
-                  kind: "rename",
-                  title,
-                });
-              }}
-            >
-              <input
-                aria-label="세션 이름"
-                maxLength={64}
-                placeholder="세션 이름"
-                value={title}
-                onChange={(e) => rename(e.target.value)}
-              />
-              <button disabled={title === s.title} className="border">
-                이름 저장
+            {!editing ? (
+              <button onClick={() => edit(true)}>
+                <Icon name="pencil" />
+                이름 변경
               </button>
-            </form>
+            ) : (
+              <form
+                className="renameWork"
+                onSubmit={(e) => {
+                  e.preventDefault();
+                  act("work_action", {
+                    id: s.project,
+                    session: s.id,
+                    kind: "rename",
+                    title,
+                  });
+                }}
+              >
+                <input
+                  autoFocus
+                  aria-label="세션 이름"
+                  maxLength={64}
+                  placeholder="세션 이름"
+                  value={title}
+                  onChange={(e) => rename(e.target.value)}
+                />
+                <button disabled={title === s.title} className="border">
+                  이름 저장
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    edit(false);
+                    rename(s.title);
+                  }}
+                >
+                  취소
+                </button>
+              </form>
+            )}
+          </div>
+          <div className="summaryLine">
+            <strong>{timer(duration(s))}</strong>
+            <span>휴식 {seconds(duration(s, false))}</span>
+            <span>
+              {pending ? "분석 중…" : "파일 저장 " + s.rows.length + "건"}
+            </span>
           </div>
           <Strip s={s} />
-          <div className="spread">
-            <b>작업 {seconds(duration(s))}</b>
-            <small>
-              휴식 {seconds(duration(s, false))} · 저장 {versions.length}건
-            </small>
-          </div>
+          {finished && <small role="status">이 기기에 저장됨</small>}
+          {!pending && !s.rows.length && (
+            <p>
+              이번 세션에서 확인한 파일 저장은 없어요. 작업 시간은 기록됐어요.
+            </p>
+          )}{" "}
           <div className="switches">
             {["타임라인", "파일", "앱"].map((v, i) => (
               <button key={i} aria-pressed={tab === i} onClick={() => pick(i)}>
@@ -542,7 +610,7 @@ function Detail({
         </>
       ) : (
         <>
-          {!timeline.length && <p>저장한 파일이 없어요.</p>}
+          {!timeline.length && !!pending && <p>파일 분석 중…</p>}
           <div className="trace">
             {timeline.slice(0, limit).map(({ r, part }, i) =>
               part ? (
@@ -584,7 +652,7 @@ function Detail({
           )}
         </>
       )}
-    </dialog>
+    </section>
   );
 }
 
@@ -795,6 +863,11 @@ function Stats({
   );
 }
 export function JournalView({
+  panel,
+  scenes,
+  importButton,
+  openImport,
+  view,
   j,
   p,
   path,
@@ -807,6 +880,11 @@ export function JournalView({
 }: {
   j: Journal;
   p: Project;
+  panel: Panel;
+  scenes: boolean;
+  importButton: ReactNode;
+  openImport: () => void;
+  view: () => void;
   path: string;
   past: boolean;
   showRows: boolean;
@@ -825,16 +903,40 @@ export function JournalView({
     [stop, to] = useState(""),
     [format, filter] = useState(""),
     [limit, more] = useState(8),
-    [stack, nav] = useState<Target[]>([]),
     [reverse, sort] = useState(false),
     [source, choose] = useState("");
   const active = j.active[p.id];
+  const route = panel.view,
+    screen = route.screen;
+  const [loaded, mark] = useState<number>();
+  const [tools, open] = useState(false);
+  useLayoutEffect(() => {
+    if (screen === "sessions" || screen === "files" || screen === "stats") {
+      tab(screen === "files" ? 1 : screen === "stats" ? 2 : 0);
+      open(false);
+    }
+  }, [route]);
+  useEffect(() => {
+    if (screen !== "result" && screen !== "file") return;
+    const escape = (e: KeyboardEvent) => {
+      if (
+        e.key === "Escape" &&
+        !e.defaultPrevented &&
+        !document.querySelector("dialog[open]") &&
+        !(e.target instanceof HTMLInputElement)
+      )
+        panel.back();
+    };
+    document.addEventListener("keydown", escape);
+    return () => document.removeEventListener("keydown", escape);
+  }, [panel, screen]);
   useEffect(() => {
     let ok = true;
     invoke<Session[]>("work_history", { id: p.id }).then(
       (v) => {
         if (ok) {
           set(v);
+          mark(j.revision);
           fail(false);
         }
       },
@@ -897,51 +999,133 @@ export function JournalView({
     groups.reverse();
     sessions.reverse();
   }
-  const target = stack.at(-1);
-  const go = (v: Target) => nav((old) => [...old, v]);
+  const go = (v: Target) =>
+    "session" in v
+      ? panel.move(
+          v.session === active?.id
+            ? { screen: "record" }
+            : { screen: "result", session: v.session },
+        )
+      : panel.move({ screen: "file", file: v.file });
   const extra = p.rows.filter((r) => !byRow.has(r.id)).length;
-  const [tools, open] = useState(false);
-  useEffect(() => {
-    if (showRows) open(false);
-  }, [showRows]);
+  const browsing = ["sessions", "files", "stats", "scenes"].includes(screen);
+  const imp = p.importState;
+  const selected =
+    route.screen === "result"
+      ? data.find((s) => s.id === route.session)
+      : undefined;
+  const row =
+    route.screen === "file"
+      ? p.rows.find((r) => r.id === route.file)
+      : undefined;
+  if (screen === "result" || screen === "file") {
+    const waiting =
+      screen === "result" &&
+      ((!selected && loaded !== j.revision) ||
+        (route.screen === "result" && active?.id === route.session));
+    if ((!selected && !row) || error || j.error || stale || waiting) {
+      return (
+        <div className="journal">
+          <p role="status">
+            {!error && !j.error && !stale && waiting
+              ? "세션 확인 중…"
+              : "기록을 확인할 수 없어요."}
+          </p>
+          <div className="actions">
+            <button onClick={() => again(retry + 1)}>다시 확인</button>
+            <button onClick={panel.back}>돌아가기</button>
+          </div>
+        </div>
+      );
+    }
+    return (
+      <Detail
+        key={selected?.id ?? row?.id}
+        panel={panel}
+        pending={p.pending}
+        s={selected}
+        row={row}
+        rows={p.rows}
+        byRow={byRow}
+        go={go}
+        back={panel.back}
+        stale={stale}
+        act={act}
+      />
+    );
+  }
+  if (!browsing) return null;
+  if (loaded === undefined && !error)
+    return <p role="status">기록 불러오는 중…</p>;
   return (
     <section className="journal">
       <div className="spread">
         <div className="switches" role="group" aria-label="작업 기록 보기">
-          {["세션별", "파일별", "통계"].map((label, i) => (
-            <button
-              key={label}
-              aria-pressed={i === page}
-              onClick={() => {
-                tab(i);
-                filter("");
-                choose("");
-                search("");
-                open(false);
-              }}
-            >
-              <Icon name={i === 0 ? "history" : i === 1 ? "doc" : "chart"} />
-              {label}
-            </button>
-          ))}
+          {["세션별", "파일별", "통계", ...(scenes ? ["장면"] : [])].map(
+            (label, i) => (
+              <button
+                key={label}
+                aria-pressed={screen === "scenes" ? i === 3 : i === page}
+                onClick={() => {
+                  panel.move(
+                    {
+                      screen: (
+                        ["sessions", "files", "stats", "scenes"] as const
+                      )[i],
+                    },
+                    true,
+                  );
+                  filter("");
+                  choose("");
+                  search("");
+                  open(false);
+                }}
+              >
+                <Icon
+                  name={
+                    i === 0
+                      ? "history"
+                      : i === 1
+                        ? "doc"
+                        : i === 3
+                          ? "tile"
+                          : "chart"
+                  }
+                />
+                {label}
+              </button>
+            ),
+          )}
         </div>
-        <button
-          className="border"
-          onClick={() => open(!tools)}
-          aria-expanded={tools}
-        >
-          <Icon name="settings" />
-          저장본 분석
-        </button>
+        {screen === "sessions" && !active && importButton}
+        {screen === "files" && (
+          <button
+            className="border"
+            onClick={() => open(!tools)}
+            aria-expanded={tools}
+          >
+            <Icon name="settings" />
+            저장본 분석
+          </button>
+        )}
       </div>
-      {tools && (
+      {imp && screen === "sessions" && (
+        <div className="notice">
+          {importResult(imp)}
+          <button onClick={openImport}>처리 내역 보기</button>
+          {!!imp.report.new_versions && (
+            <button onClick={view}>가져온 파일 보기</button>
+          )}
+        </div>
+      )}
+      {screen === "files" && tools && (
         <div className="legacy">
           <div className="fullLog">
             {children(page === 2 ? "stats" : "all")}
           </div>
         </div>
       )}
-      {!tools && (
+      {screen !== "scenes" && !tools && (
         <>
           <div className="filters">
             {page !== 2 && (
@@ -1026,6 +1210,7 @@ export function JournalView({
                   <h3 className="dateTag">{day(began(s))}</h3>
                 )}
                 <button
+                  data-return-key={"session-" + s.id}
                   className="sessionRow"
                   onClick={() => go({ session: s.id })}
                 >
@@ -1091,7 +1276,7 @@ export function JournalView({
                 range("custom");
                 from(v);
                 to(v);
-                tab(0);
+                panel.move({ screen: "sessions" }, true);
               }}
             />
           )}
@@ -1116,7 +1301,7 @@ export function JournalView({
             <button
               className="loose"
               onClick={() => {
-                tab(1);
+                panel.move({ screen: "files" }, true);
                 choose("old");
                 range("");
                 search("");
@@ -1127,32 +1312,6 @@ export function JournalView({
             </button>
           )}
         </>
-      )}
-      {target && (
-        <Detail
-          key={stack.length}
-          s={
-            "session" in target
-              ? list.find((s) => s.id === target.session)
-              : undefined
-          }
-          row={
-            "file" in target
-              ? p.rows.find((r) => r.id === target.file)
-              : undefined
-          }
-          rows={p.rows}
-          byRow={byRow}
-          go={go}
-          back={() => nav((old) => old.slice(0, -1))}
-          live={
-            "session" in target && active?.id === target.session
-              ? live
-              : undefined
-          }
-          stale={stale}
-          act={act}
-        />
       )}
     </section>
   );
