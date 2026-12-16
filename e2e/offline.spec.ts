@@ -6,6 +6,7 @@ for (const journal of [false, true]) {
       ? "settings remain available without an account"
       : "local scenes require no service",
     async ({ page }) => {
+      let unreadable = journal;
       const network: string[] = [];
       const unexpected: string[] = [];
       const errors: string[] = [];
@@ -18,7 +19,7 @@ for (const journal of [false, true]) {
       });
       await page.exposeFunction(
         "desktopCommand",
-        (cmd: string, args?: { input?: { op?: string } }) => {
+        (cmd: string, args?: { input?: { op?: string; scene?: number } }) => {
           if (cmd === "state")
             return {
               projects: [
@@ -52,13 +53,18 @@ for (const journal of [false, true]) {
             return { files: [], total: 0, next: null };
           if (cmd === "scene_action") {
             const op = args?.input?.op;
+            if (op === "image" && unreadable && args?.input?.scene === 16)
+              throw Error("unavailable");
             if (op === "image")
               return "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMB/awKkO8AAAAASUVORK5CYII=";
             if (op === "verify") return {};
             if (op === "list")
               return {
                 enabled: true,
-                items: [1, 2, 3].map((id) => ({
+                items: Array.from(
+                  { length: journal ? 16 : 3 },
+                  (_, i) => i + 1,
+                ).map((id) => ({
                   id,
                   version: id,
                   date: "2026-12-15",
@@ -99,6 +105,14 @@ for (const journal of [false, true]) {
         await button("선택한 장면 편집").click();
         const note = page.getByPlaceholder("어떤 고민을 했나요? (선택)");
         await note.fill("표정 수정");
+        await expect(page.getByText("작품 이야기 · 6장")).toBeVisible();
+        const error = page.getByRole("alert").filter({ hasText: "장면 16" });
+        await expect(error).toBeVisible();
+        unreadable = false;
+        await error.getByRole("button", { name: "다시 시도" }).click();
+        await expect(error).toHaveCount(0);
+        await button("1 · 장면 1").click();
+        await expect(note).toHaveValue("표정 수정");
         await button("기록").click();
         await button("탐색").click();
         await button("장면").click();

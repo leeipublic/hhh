@@ -166,18 +166,22 @@ export function AppTile({
 
 // The list never requests consent or starts a sampler.
 export function RunningApps({
+  collapsible,
   apps,
   recording,
   offline,
 }: {
+  collapsible: boolean;
   apps: (string | { name: string; iconKey?: string | null })[];
   recording: boolean;
   offline: boolean;
 }) {
+  const Group = collapsible ? "details" : "section";
   return (
-    <details className="group" open>
-      <summary>실행 중인 앱</summary>
+    <Group className="group" open={collapsible || undefined}>
+      {collapsible && <summary>실행 중인 앱</summary>}
       <div className="row">
+        {!collapsible && <h2>실행 중인 앱</h2>}
         <Help label="실행 중인 앱">
           {" "}
           <b>지금 열려 있는 앱이에요.</b>
@@ -212,7 +216,7 @@ export function RunningApps({
           <small>현재 확인한 앱이 없어요.</small>
         )}
       </div>
-    </details>
+    </Group>
   );
 }
 

@@ -39,14 +39,14 @@
     color: var(--green);
   }
   .rail details.group summary {
-    list-style: disclosure-closed;
+    list-style: inside disclosure-closed;
     cursor: pointer;
     font-size: 14px;
     font-weight: 600;
     color: var(--sub);
   }
   .rail details.group[open] summary {
-    list-style: disclosure-open;
+    list-style: inside disclosure-open;
   }
   .rail details.group:not([open]) {
     min-height: 28px;
@@ -198,9 +198,6 @@
 .v3 .studio .projectNav button[aria-current] {
   border-color: transparent;
   border-bottom-color: var(--green);
-}
-.v3 .studio .rail details.group summary {
-  list-style-position: inside;
 }
 .v3 .studio .resultPage .switches {
   justify-self: start;

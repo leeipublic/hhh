@@ -553,7 +553,12 @@ function App() {
                 )}
               </nav>
               {current && !journal && importButton}
-              <RunningApps apps={data.apps} recording={apps} offline={stale} />
+              <RunningApps
+                collapsible={!!journal}
+                apps={data.apps}
+                recording={apps}
+                offline={stale}
+              />
               {journal && (
                 <button
                   className="identity"
