@@ -5,14 +5,14 @@ for (const journal of [false, true]) {
     journal
       ? "settings remain available without an account"
       : "local scenes require no service",
-    async ({ page }) => {
+    async ({ page, baseURL }) => {
       const network: string[] = [];
       const unexpected: string[] = [];
       const errors: string[] = [];
       page.on("pageerror", (e) => errors.push(e.message));
       await page.route("**/*", async (route) => {
         const url = new URL(route.request().url());
-        if (url.origin === "http://127.0.0.1:1420") return route.continue();
+        if (url.origin === new URL(baseURL!).origin) return route.continue();
         network.push(url.origin);
         await route.abort();
       });
