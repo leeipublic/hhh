@@ -274,7 +274,7 @@ export function Preferences({
             ))}
           {page === 5 && (
             <>
-              <b className="logo">hhh</b>
+              <span className="logo" role="img" aria-label="hhh." />
               <small>{tr("오프라인 · v0.1.0", "Offline · v0.1.0")}</small>
             </>
           )}
