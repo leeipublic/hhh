@@ -1,3 +1,4 @@
+import { tr, locale } from "./i18n.js";
 import {
   analysisLimit,
   analysisWarning,
@@ -441,16 +442,22 @@ export function summarize(
 
 // Details belong only to the local, validated pair. They are neither public
 // payload fields nor absolute counts that can be carried across versions.
-const detailLabels = {
-  worksheets_changed: "변경된 시트",
-  cell_values_changed: "셀 값 변경",
-  formulas_changed: "수식 변경",
-  cells_added: "셀 추가",
-  cells_removed: "셀 삭제",
-  slides_with_changed_text_runs: "문구가 달라진 슬라이드",
-  slide_moves: "슬라이드 이동",
-  slides_with_changed_object_counts: "도형·개체 수가 달라진 슬라이드",
-};
+const detailLabels = () => ({
+  worksheets_changed: tr("변경된 시트", "Changed sheets"),
+  cell_values_changed: tr("셀 값 변경", "Cell values changed"),
+  formulas_changed: tr("수식 변경", "Formulas changed"),
+  cells_added: tr("셀 추가", "Cells added"),
+  cells_removed: tr("셀 삭제", "Cells deleted"),
+  slides_with_changed_text_runs: tr(
+    "문구가 달라진 슬라이드",
+    "Slides with text changes",
+  ),
+  slide_moves: tr("슬라이드 이동", "Slides moved"),
+  slides_with_changed_object_counts: tr(
+    "도형·개체 수가 달라진 슬라이드",
+    "Slides with shape or object count changes",
+  ),
+});
 function localDetail(row: Row) {
   const { format } = row.record.observation;
   const detail = row.local_changes;
@@ -489,12 +496,19 @@ export function localDetailText(row: Row) {
   const detail = localDetail(row);
   if (!detail) return "";
   if (detail.composite_changed !== undefined)
-    return detail.composite_changed ? "합성 이미지 변경" : "합성 이미지 동일";
-  return (Object.keys(detailLabels) as (keyof typeof detailLabels)[])
+    return detail.composite_changed
+      ? tr("합성 이미지 변경", "Composite changed")
+      : tr("합성 이미지 동일", "Composite unchanged");
+  return (
+    Object.keys(detailLabels()) as (keyof ReturnType<typeof detailLabels>)[]
+  )
     .filter((key) => detail[key])
     .map(
       (key) =>
-        detailLabels[key] + " " + detail[key]!.toLocaleString("ko-KR") + "개",
+        detailLabels()[key] +
+        " " +
+        detail[key]!.toLocaleString(locale()) +
+        tr("개", ""),
     )
     .join(" · ");
 }
@@ -700,31 +714,33 @@ export function formatChange(change: Change | null) {
   if (!change) return "";
   if ("added" in change)
     return (
-      "본문 " +
-      change.added.toLocaleString("ko-KR") +
-      "자 추가 · " +
-      change.removed.toLocaleString("ko-KR") +
-      "자 삭제 · 순증감 " +
+      tr("본문 ", "Text ") +
+      change.added.toLocaleString(locale()) +
+      tr("자 추가 · ", " chars added · ") +
+      change.removed.toLocaleString(locale()) +
+      tr("자 삭제 · 순증감 ", " chars deleted · Net ") +
       (change.net > 0 ? "+" : "") +
-      change.net.toLocaleString("ko-KR") +
-      "자"
+      change.net.toLocaleString(locale()) +
+      tr("자", " chars")
     );
   if (change.unit === "composite")
-    return change.changed ? "합성 이미지 변경" : "합성 이미지 동일";
+    return change.changed
+      ? tr("합성 이미지 변경", "Composite changed")
+      : tr("합성 이미지 동일", "Composite unchanged");
   const label = {
-    layers: "레이어",
-    slides: "슬라이드",
-    worksheets: "워크시트",
-    nodes: "노드",
+    layers: tr("레이어", "Layers"),
+    slides: tr("슬라이드", "Slides"),
+    worksheets: tr("워크시트", "Worksheets"),
+    nodes: tr("노드", "Nodes"),
   }[change.unit];
   return (
     label +
     (change.net === 0 && !change.varied
-      ? " 수 동일"
-      : (change.net === 0 ? " 순증감 " : " ") +
+      ? tr(" 수 동일", " unchanged")
+      : (change.net === 0 ? tr(" 순증감 ", " net ") : " ") +
         (change.net > 0 ? "+" : "") +
-        change.net.toLocaleString("ko-KR") +
-        "개") +
-    (change.changed ? " · 마스크 변경" : "")
+        change.net.toLocaleString(locale()) +
+        tr("개", "")) +
+    (change.changed ? tr(" · 마스크 변경", " · Mask changed") : "")
   );
 }

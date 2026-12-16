@@ -354,7 +354,7 @@
     height: auto;
     min-height: 0;
   }
-  .files .legacy .fullLog > [aria-label="작업 이력"] {
+  .files .legacy .fullLog > [data-work-history] {
     height: clamp(280px, 56vh, 680px);
     flex: auto;
   }

@@ -682,7 +682,7 @@
   .legacy .fullLog > div {
     min-height: 0;
   }
-  .legacy .fullLog > [aria-label="작업 이력"] {
+  .legacy .fullLog > [data-work-history] {
     min-height: 112px;
   }
   .legacy .fullLog:has(dialog[open]) {
@@ -803,7 +803,7 @@
 .offlineApp {
   display: flex;
   flex-direction: column;
-  height: 100dvh;
+  height: calc(100dvh - var(--caption, 0px));
 }
 .offlineApp > div {
   flex: 1;

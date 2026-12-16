@@ -1,0 +1,83 @@
+#window-bar {
+  height: 32px;
+  display: flex;
+  background: var(--paper);
+  color: var(--ink);
+  user-select: none;
+}
+.integrated {
+  --caption: 32px;
+}
+#window-bar .drag-space {
+  flex: 1;
+}
+@media (min-width: 851px) {
+  body:has(.studio .rail) #window-bar .drag-space::before {
+    display: block;
+    content: "";
+    height: 100%;
+    width: clamp(246px, 24vw, 296px);
+    box-sizing: border-box;
+    background: var(--soft);
+    border-right: 1px solid var(--edge);
+  }
+}
+#window-bar button {
+  border: 0;
+  border-radius: 0;
+  min-height: 0;
+  width: 46px;
+  height: 32px;
+  padding: 0;
+  cursor: default;
+}
+#window-bar button:last-child:hover {
+  color: white;
+  background: #c42b1c;
+}
+#window-bar button:active {
+  opacity: 0.7;
+}
+html:not(:focus-within) #window-bar {
+  color: var(--muted);
+}
+@property --scroll-color {
+  syntax: "<color>";
+  inherits: true;
+  initial-value: transparent;
+}
+@media (forced-colors: none) {
+  html:not(.system-scrollbars) {
+    :where(*)::-webkit-scrollbar {
+      width: 12px;
+      height: 12px;
+    }
+    :where(*)::-webkit-scrollbar-button {
+      display: none;
+    }
+    :where(*)::-webkit-scrollbar-corner,
+    :where(*)::-webkit-scrollbar-track {
+      background: transparent;
+    }
+    :where(*)::-webkit-scrollbar-thumb {
+      border: 3px solid transparent;
+      border-radius: 12px;
+      background: var(--scroll-color) padding-box;
+    }
+    :where(*)::-webkit-scrollbar-thumb:hover,
+    :where(*)::-webkit-scrollbar-thumb:active {
+      background: var(--muted) padding-box;
+    }
+    :where(*) {
+      --scroll-color: transparent;
+    }
+    [data-scrolling] {
+      --scroll-color: color-mix(in srgb, var(--ink) 45%, transparent);
+    }
+    @media (prefers-reduced-motion: no-preference) {
+      :where([data-scroll-surface]:not([data-scrolling])) {
+        transition: --scroll-color 200ms ease-out;
+      }
+    }
+  }
+}

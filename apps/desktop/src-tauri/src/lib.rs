@@ -10,6 +10,7 @@ mod journal;
 mod macos;
 mod native_icons;
 mod running;
+mod shell;
 mod story;
 #[cfg(windows)]
 mod windows;
@@ -363,7 +364,7 @@ async fn import_history(
             if let Some(file) = app
                 .dialog()
                 .file()
-                .add_filter("작업 파일", &extensions)
+                .add_filter(shell::file_label(), &extensions)
                 .blocking_pick_file()
             {
                 input.picked = Some(file.into_path().map_err(|_| "scope")?);
@@ -393,6 +394,7 @@ pub fn run() {
             let open = MenuItem::with_id(app, "open", "hhh Offline 열기", true, None::<&str>)?;
             let quit = MenuItem::with_id(app, "quit", "종료", true, None::<&str>)?;
             let menu = Menu::with_items(app, &[&open, &quit])?;
+            app.manage(shell::TrayText(open, quit));
             let icon = app
                 .default_window_icon()
                 .ok_or("missing tray icon")?
@@ -434,6 +436,8 @@ pub fn run() {
             }
         })
         .invoke_handler(tauri::generate_handler![
+            shell::set_language,
+            shell::window_control,
             state,
             history_storage,
             story::scene_action,

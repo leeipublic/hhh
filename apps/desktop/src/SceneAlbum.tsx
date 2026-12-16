@@ -1,3 +1,4 @@
+import { tr } from "./i18n.js";
 import type { LocalAlbum } from "./activityRange";
 import { sceneError } from "./sceneError";
 import { Evidence } from "./Evidence";
@@ -8,11 +9,11 @@ import styles from "./album.module.css";
 
 type Album = { items: Frame[]; enabled: boolean; warning: string | null };
 const picture = (data: string) => "data:image/png;base64," + data;
-const sources: Record<string, string> = {
-  observed: "저장 관측",
-  rescan: "다시 확인",
-  attached: "직접 첨부",
-};
+const sources: () => Record<string, string> = () => ({
+  observed: tr("저장 관측", "Save detected"),
+  rescan: tr("다시 확인", "Recheck"),
+  attached: tr("직접 첨부", "Attached manually"),
+});
 const api = <T,>(id: string, op: string, extra: object = {}) =>
   invoke<T>("scene_action", { id, input: { op, ...extra } });
 export function ImageView({ id, scene }: { id: string; scene: number }) {
@@ -31,9 +32,11 @@ export function ImageView({ id, scene }: { id: string; scene: number }) {
     };
   }, [id, scene]);
   return src && src !== "error" ? (
-    <img src={src} alt={"장면 " + scene} />
+    <img src={src} alt={tr("장면 ", "Scene ") + scene} />
   ) : (
-    <span>{src ? "읽을 수 없음" : "불러오는 중"}</span>
+    <span>
+      {src ? tr("읽을 수 없음", "Unreadable") : tr("불러오는 중", "Loading")}
+    </span>
   );
 }
 async function shrink(file: File) {
@@ -92,7 +95,10 @@ export function SceneAlbum({
         if (alive && seq === sequence.current) {
           setLoadError(
             sceneError(e) ??
-              "장면 저장소 초기화에 실패했습니다. 잠시 후 다시 시도하세요.",
+              tr(
+                "장면 저장소 초기화에 실패했습니다. 잠시 후 다시 시도하세요.",
+                "Could not initialize scene storage. Try again shortly.",
+              ),
           );
         }
       });
@@ -137,7 +143,10 @@ export function SceneAlbum({
     } catch (e) {
       say(
         sceneError(e) ??
-          "처리하지 못했습니다. 파일 형식과 저장 공간을 확인하세요.",
+          tr(
+            "처리하지 못했습니다. 파일 형식과 저장 공간을 확인하세요.",
+            "Could not process. Check file type and storage.",
+          ),
       );
     } finally {
       wait(false);
@@ -173,7 +182,9 @@ export function SceneAlbum({
     return (
       <section className={styles.album} role="status">
         <small>{loadError}</small>{" "}
-        <button onClick={() => retry((n) => n + 1)}>장면 다시 불러오기</button>
+        <button onClick={() => retry((n) => n + 1)}>
+          {tr("장면 다시 불러오기", "Reload scenes")}
+        </button>
       </section>
     );
   if (!album) return null;
@@ -181,12 +192,13 @@ export function SceneAlbum({
   return (
     <section
       className={styles.album}
-      aria-label="나의 창작 장면"
+      aria-label={tr("나의 창작 장면", "My creative process")}
       data-open={open}
     >
       <div className={styles.head}>
         <button aria-expanded={open} onClick={() => expand(!open)}>
-          {open ? "접기" : "내 장면"} · {items.length}
+          {open ? tr("접기", "Collapse") : tr("내 장면", "My scenes")} ·{" "}
+          {items.length}
         </button>
         {!open &&
           items.slice(-3).map((s) => (
@@ -198,9 +210,15 @@ export function SceneAlbum({
               <ImageView id={id} scene={s.id} />
             </button>
           ))}
-        <small>{album.enabled ? "기기에만 보관 중" : "자동 보관 꺼짐"}</small>
+        <small>
+          {album.enabled
+            ? tr("기기에만 보관 중", "Stored locally")
+            : tr("자동 보관 꺼짐", "Auto-save off")}
+        </small>
         {!open && items.length > 0 && (
-          <button onClick={start}>작품 이야기 만들기</button>
+          <button onClick={start}>
+            {tr("작품 이야기 만들기", "Create a story")}
+          </button>
         )}
       </div>
       {open && (
@@ -213,23 +231,30 @@ export function SceneAlbum({
                 run(() => local(album.enabled ? "stop" : "start"))
               }
             />{" "}
-            이 작품 폴더의 중간 이미지도 이 기기에 암호화해 보관
+            {tr(
+              "이 작품 폴더의 중간 이미지도 이 기기에 암호화해 보관",
+              "Encrypt and keep intermediate images from this folder on this device",
+            )}
           </label>
           <p>
-            폴더 기록 중 확인한 저장본부터 적용됩니다. KRA 및 일부 무압축 PSD는
-            시험 지원합니다. 보관을 꺼도 이전 장면은 남습니다.
+            {tr(
+              "폴더 기록 중 확인한 저장본부터 적용됩니다. KRA 및 일부 무압축 PSD는 시험 지원합니다. 보관을 꺼도 이전 장면은 남습니다.",
+              "Applies to saves detected while recording this folder. KRA and some uncompressed PSD files have experimental support. Turning this off keeps existing scenes.",
+            )}
           </p>
           {items.length > 0 && (
             <Evidence key={items.length} id={id} items={items} />
           )}
           {album.warning && (
             <p role="alert">
-              그림을 읽지 못한 버전이 있습니다. 내보낸 이미지를 직접 추가할 수
-              있습니다.
+              {tr(
+                "그림을 읽지 못한 버전이 있습니다. 내보낸 이미지를 직접 추가할 수 있습니다.",
+                "Some versions could not be read. You can attach exported images manually.",
+              )}
             </p>
           )}
           <label>
-            직접 첨부 · PNG 또는 JPEG{" "}
+            {tr("직접 첨부 · PNG 또는 JPEG", "Attach PNG or JPEG")}{" "}
             <input
               type="file"
               accept="image/jpeg,image/png"
@@ -246,9 +271,16 @@ export function SceneAlbum({
                 className={styles.primary}
                 onClick={editing ? () => edit(false) : start}
               >
-                {editing ? "초안 접기" : "작품 이야기 만들기"}
+                {editing
+                  ? tr("초안 접기", "Collapse draft")
+                  : tr("작품 이야기 만들기", "Create a story")}
               </button>
-              <small>두 장을 선택하면 나란히 볼 수 있습니다.</small>
+              <small>
+                {tr(
+                  "두 장을 선택하면 나란히 볼 수 있습니다.",
+                  "Select two images to compare them side by side.",
+                )}
+              </small>
             </div>
           )}
           <div ref={strip} className={styles.strip}>
@@ -269,25 +301,28 @@ export function SceneAlbum({
                   <ImageView id={id} scene={s.id} />
                 </button>
                 <p>
-                  {s.date} · {sources[s.source]}
+                  {s.date} · {sources()[s.source]}
                 </p>
                 <button
                   aria-pressed={s.favorite}
                   onClick={() => run(() => local("favorite", s.id))}
                 >
-                  {s.favorite ? "★" : "☆"} 별표
+                  {s.favorite ? "★" : "☆"} {tr("별표", "Favorite")}
                 </button>
                 <button
                   onClick={() => {
                     if (
                       window.confirm(
-                        "기기에서 이 장면을 삭제할까요? 이 작업은 되돌릴 수 없습니다.",
+                        tr(
+                          "기기에서 이 장면을 삭제할까요? 이 작업은 되돌릴 수 없습니다.",
+                          "Permanently delete this scene from this device?",
+                        ),
                       )
                     )
                       void run(() => local("delete", s.id));
                   }}
                 >
-                  삭제
+                  {tr("삭제", "Delete")}
                 </button>
                 {editing && (
                   <button
@@ -304,15 +339,17 @@ export function SceneAlbum({
                     }
                   >
                     {draft.some((d) => d.id === s.id)
-                      ? "초안에서 제외"
-                      : "초안에 추가"}
+                      ? tr("초안에서 제외", "Remove from draft")
+                      : tr("초안에 추가", "Add to draft")}
                   </button>
                 )}
               </article>
             ))}
           </div>
           {limit < items.length && (
-            <button onClick={() => more(limit + 12)}>이전 장면 더 보기</button>
+            <button onClick={() => more(limit + 12)}>
+              {tr("이전 장면 더 보기", "Show earlier scenes")}
+            </button>
           )}
           {pair.length === 2 && (
             <div className={styles.pair}>
@@ -323,19 +360,31 @@ export function SceneAlbum({
           )}
           {editing && (
             <>
-              <h2>작품 이야기 · {draft.length}장</h2>
+              <h2>
+                {tr("작품 이야기 ·", "Story ·")} {draft.length}
+                {tr("장", "")}
+              </h2>
               <p>
-                살펴볼 장면을 순서대로 골라 보세요. 선택한 비교 장면이 모두
-                포함되면 함께 표시됩니다.
+                {tr(
+                  "살펴볼 장면을 순서대로 골라 보세요. 선택한 비교 장면이 모두 포함되면 함께 표시됩니다.",
+                  "Choose scenes in order. Including both compared scenes shows them together.",
+                )}
               </p>
               {draft.map((d, i) => (
                 <div className={styles.row} key={d.id}>
                   <ImageView id={id} scene={d.id} />
                   <div>
                     <input
-                      aria-label={"장면 " + (i + 1) + " 설명"}
+                      aria-label={
+                        tr("장면 ", "Scene ") +
+                        (i + 1) +
+                        tr(" 설명", " description")
+                      }
                       maxLength={500}
-                      placeholder="어떤 고민을 했나요? (선택)"
+                      placeholder={tr(
+                        "어떤 고민을 했나요? (선택)",
+                        "What were you considering? (optional)",
+                      )}
                       value={d.note}
                       onChange={(e) =>
                         update(
@@ -357,7 +406,7 @@ export function SceneAlbum({
                           )
                         }
                       />
-                      기록일 포함
+                      {tr("기록일 포함", "Include record date")}
                     </label>
                     <button
                       aria-pressed={
@@ -365,22 +414,29 @@ export function SceneAlbum({
                       }
                       onClick={() => choose(d.id)}
                     >
-                      표지
+                      {tr("표지", "Cover")}
                     </button>
                     <button disabled={!i} onClick={() => move(i, -1)}>
-                      앞으로
+                      {tr("앞으로", "Move earlier")}
                     </button>
                     <button
                       disabled={i === draft.length - 1}
                       onClick={() => move(i, 1)}
                     >
-                      뒤로
+                      {tr("뒤로", "Move later")}
                     </button>
-                    <button onClick={() => remove(d.id)}>빼기</button>
+                    <button onClick={() => remove(d.id)}>
+                      {tr("빼기", "Remove")}
+                    </button>
                   </div>
                 </div>
               ))}
-              <p>초안의 순서와 설명은 이 화면을 닫으면 사라집니다.</p>
+              <p>
+                {tr(
+                  "초안의 순서와 설명은 이 화면을 닫으면 사라집니다.",
+                  "Draft order and descriptions are lost when you close this view.",
+                )}
+              </p>
             </>
           )}
         </fieldset>

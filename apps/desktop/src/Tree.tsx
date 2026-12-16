@@ -1,3 +1,4 @@
+import { tr } from "./i18n.js";
 import { useEffect, useState, useMemo, useLayoutEffect, useRef } from "react";
 import { currentPath, pastPaths, validLocation, type Project } from "./log";
 import { invoke } from "@tauri-apps/api/core";
@@ -130,8 +131,8 @@ function Locations({
         <input
           className={s.search}
           type="search"
-          placeholder="파일 또는 폴더 검색"
-          aria-label={title + " 검색"}
+          placeholder={tr("파일 또는 폴더 검색", "Search files or folders")}
+          aria-label={title + tr(" 검색", " search")}
           value={query}
           onChange={(e) => {
             type(e.target.value);
@@ -149,27 +150,28 @@ function Locations({
       )}
       {match && (
         <span role="status" className={s.resultCount}>
-          검색 결과 {visible.length}개
+          {tr("검색 결과", "Search results")} {visible.length}
+          {tr("개", "")}
         </span>
       )}
       {pages > 1 && (
         <div className={s.pager}>
           <button
-            aria-label="이전 위치 페이지"
+            aria-label={tr("이전 위치 페이지", "Previous locations page")}
             aria-disabled={!active}
             onClick={() => active > 0 && seek(active - 1)}
           >
-            이전
+            {tr("이전", "Previous")}
           </button>
           <span aria-live="polite" aria-atomic="true">
             {active + 1} / {pages}
           </span>
           <button
-            aria-label="다음 위치"
+            aria-label={tr("다음 위치", "Next location")}
             aria-disabled={active + 1 >= pages}
             onClick={() => active + 1 < pages && seek(active + 1)}
           >
-            다음
+            {tr("다음", "Next")}
           </button>
         </div>
       )}
@@ -190,7 +192,12 @@ function Locations({
                     <button
                       className={s.twist}
                       aria-expanded={open}
-                      aria-label={label + (open ? " 접기" : " 펼치기")}
+                      aria-label={
+                        label +
+                        (open
+                          ? tr(" 접기", " collapse")
+                          : tr(" 펼치기", " expand"))
+                      }
                       onClick={() => {
                         const next = new Set(closed);
                         if (!next.delete(path)) next.add(path);
@@ -246,7 +253,10 @@ function Branch({
     <>
       <div className="branchLine">
         <button
-          aria-label={entry.name + (open ? " 접기" : " 펼치기")}
+          aria-label={
+            entry.name +
+            (open ? tr(" 접기", " collapse") : tr(" 펼치기", " expand"))
+          }
           aria-expanded={open}
           onClick={() => toggle(!open)}
         >
@@ -332,11 +342,13 @@ function Directory(props: BrowserProps) {
     <div className={folder ? "nested" : "indent"}>
       {error && (
         <button onClick={() => again(retry + 1)}>
-          폴더를 열 수 없어요. 다시 확인
+          {tr("폴더를 열 수 없어요. 다시 확인", "Cannot open folder. Retry")}
         </button>
       )}
-      {busy && <small>폴더 확인 중…</small>}
-      {page?.entries.length === 0 && <small>표시할 파일이 없어요.</small>}
+      {busy && <small>{tr("폴더 확인 중…", "Checking folder…")}</small>}
+      {page?.entries.length === 0 && (
+        <small>{tr("표시할 파일이 없어요.", "No files to show.")}</small>
+      )}
       {page?.entries.map((entry) => {
         const path = folder ? folder + "/" + entry.name : entry.name;
         return entry.folder ? (
@@ -353,17 +365,17 @@ function Directory(props: BrowserProps) {
             <span>{entry.name}</span>
             <small>
               {recorded.has(path)
-                ? "기록 있음"
+                ? tr("기록 있음", "Recorded")
                 : entry.supported
-                  ? "지원"
-                  : "미지원"}
+                  ? tr("지원", "Supported")
+                  : tr("미지원", "Unsupported")}
             </small>
           </button>
         );
       })}
       {page?.more && (
         <button disabled={busy} onClick={() => more(limit + 1)}>
-          항목 더 보기
+          {tr("항목 더 보기", "Show more")}
         </button>
       )}
     </div>
@@ -401,7 +413,10 @@ export function Tree({
       <div className="folder row" data-selected={active}>
         <button
           aria-expanded={open}
-          aria-label={project.name + (open ? " 접기" : " 펼치기")}
+          aria-label={
+            project.name +
+            (open ? tr(" 접기", " collapse") : tr(" 펼치기", " expand"))
+          }
           onClick={() => expand(!open)}
         >
           <Icon name={open ? "down" : "arrow"} />
@@ -409,7 +424,9 @@ export function Tree({
         <button
           className="name"
           aria-label={project.name}
-          aria-description={project.tracking ? "기록 중" : undefined}
+          aria-description={
+            project.tracking ? tr("기록 중", "Recording") : undefined
+          }
           title={project.name}
           aria-current={active && !selected ? "true" : undefined}
           onClick={() => {
@@ -419,7 +436,9 @@ export function Tree({
         >
           <Icon name="folder" />
           <span>{project.name}</span>
-          {project.tracking && !active && <span className="pill">기록 중</span>}
+          {project.tracking && !active && (
+            <span className="pill">{tr("기록 중", "Recording")}</span>
+          )}
         </button>
       </div>
       {open && (
@@ -436,19 +455,23 @@ export function Tree({
             open={disk ? undefined : true}
             hidden={disk && !current.length && !prior.length}
           >
-            <summary>{disk ? "기록 있는 항목만 보기" : "기록된 위치"}</summary>
-            {!!prior.length && <h2>현재 위치</h2>}
+            <summary>
+              {disk
+                ? tr("기록 있는 항목만 보기", "Show recorded items only")
+                : tr("기록된 위치", "Recorded locations")}
+            </summary>
+            {!!prior.length && <h2>{tr("현재 위치", "Current location")}</h2>}
             <Locations
-              title="현재 위치"
+              title={tr("현재 위치", "Current location")}
               nodes={current}
               selected={active && !past ? selected : ""}
               onSelect={(p) => onSelect(p, false)}
             />
             {!!prior.length && (
               <>
-                <h2>이전 위치</h2>
+                <h2>{tr("이전 위치", "Previous location")}</h2>
                 <Locations
-                  title="이전 위치"
+                  title={tr("이전 위치", "Previous location")}
                   nodes={prior}
                   selected={active && past ? selected : ""}
                   onSelect={(p) => onSelect(p, true)}

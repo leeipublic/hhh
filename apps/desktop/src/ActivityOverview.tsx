@@ -1,3 +1,4 @@
+import { tr, displayDate, locale } from "./i18n.js";
 import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import { Icon } from "./Icons";
 import { type Project, type Row, summary } from "./log";
@@ -43,13 +44,20 @@ export function ActivityOverview({
     () => window.matchMedia("(max-width: 679px), (max-height: 560px)").matches,
   );
   return (
-    <section className={a.overview} aria-label="기기 작업 현황">
+    <section
+      className={a.overview}
+      aria-label={tr("기기 작업 현황", "Device activity")}
+    >
       <div className={a.controls}>
         <div className={a.title}>
           <strong>{project.name}</strong> / {scope}
         </div>
-        <div className={a.switches} role="group" aria-label="조회 기간">
-          {periods.map(([id, label]) => (
+        <div
+          className={a.switches}
+          role="group"
+          aria-label={tr("조회 기간", "Date range")}
+        >
+          {periods().map(([id, label]) => (
             <button
               key={id}
               aria-pressed={period === id}
@@ -62,21 +70,33 @@ export function ActivityOverview({
       </div>
       <dl className={a.metrics}>
         {[
-          ["활동", stats.days, "일"],
+          [tr("활동", "Active"), stats.days, tr("일", " d")],
           [
-            "작업 파일",
-            stats.unknown && !stats.files ? "미상" : stats.files,
-            stats.unknown ? (stats.files ? "개 이상" : "") : "개",
+            tr("작업 파일", "Files"),
+            stats.unknown && !stats.files ? tr("미상", "Unknown") : stats.files,
+            stats.unknown
+              ? stats.files
+                ? tr("개 이상", "+")
+                : ""
+              : tr("개", ""),
           ],
-          ["기기 저장 기록", stats.saves, "건"],
-          ["최초 등록", stats.initial, "건"],
-          ["파일 내용 변경", stats.modified, "건"],
-          ["분석으로 확인된 변화", stats.changes, "회"],
+          [tr("기기 저장 기록", "Local saves"), stats.saves, tr("건", "")],
+          [tr("최초 등록", "First seen"), stats.initial, tr("건", "")],
+          [
+            tr("파일 내용 변경", "Content changes"),
+            stats.modified,
+            tr("건", ""),
+          ],
+          [
+            tr("분석으로 확인된 변화", "Verified changes"),
+            stats.changes,
+            tr("회", ""),
+          ],
         ].map(([label, count, unit]) => (
           <div key={label}>
             <dt>{label} </dt>
             <dd>
-              {count.toLocaleString("ko-KR")}
+              {count.toLocaleString(locale())}
               {unit}
             </dd>
           </div>
@@ -84,35 +104,52 @@ export function ActivityOverview({
       </dl>
       <div className={a.numbers}>
         <span>
-          {project.tracking ? "추적 중" : "추적 중지"} · {web}
+          {project.tracking
+            ? tr("추적 중", "Tracking")
+            : tr("추적 중지", "Stopped")}{" "}
+          · {web}
         </span>
         <details className={a.formats}>
           <summary>
-            형식별 저장 {stats.formats.length}종
+            {tr("형식별 저장", "Saves by format")} {stats.formats.length}
+            {tr("종", "")}
             {stats.limitedFiles > 0 &&
-              " · 분석 제한 " + stats.limitedFiles + "개 파일"}
-            {stats.unknown > 0 && " · 분류 미상 " + stats.unknown + "건"}
+              tr(" · 분석 제한 ", " · Limited analysis ") +
+                stats.limitedFiles +
+                tr("개 파일", " files")}
+            {stats.unknown > 0 &&
+              tr(" · 분류 미상 ", " · Unclassified ") +
+                stats.unknown +
+                tr("건", "")}
           </summary>
           <div className={a.breakdown}>
             {stats.formats.map(
               ({ format, saves, modified, changes, limits }) => (
                 <div key={format}>
-                  <strong>{format.toUpperCase() || "미상"}</strong>
+                  <strong>
+                    {format.toUpperCase() || tr("미상", "Unknown")}
+                  </strong>
                   <span>
-                    저장 {saves}건 · 파일 변경 {modified}건 · 분석으로 확인{" "}
-                    {changes}회{limits.length > 0 && " · " + limits.join(" · ")}
+                    {tr("저장", "Saves")} {saves}
+                    {tr("건 · 파일 변경", " · File changes")} {modified}
+                    {tr("건 · 분석으로 확인", " · Verified")} {changes}
+                    {tr("회", "")}
+                    {limits.length > 0 && " · " + limits.join(" · ")}
                   </span>
                 </div>
               ),
             )}
             <p>
-              저장 기록에는 처음 관측한 파일과 내용이 달라진 저장본이
-              포함됩니다. 연결이 불확실한 저장본은 분류 미상으로 남깁니다. 추적
-              공백 중 바뀐 파일과 과거 기록, 날짜 미상은 제외합니다.
+              {tr(
+                "저장 기록에는 처음 관측한 파일과 내용이 달라진 저장본이 포함됩니다. 연결이 불확실한 저장본은 분류 미상으로 남깁니다. 추적 공백 중 바뀐 파일과 과거 기록, 날짜 미상은 제외합니다.",
+                "Saves include newly seen files and files whose contents changed. Uncertain links stay unclassified. Excludes changes during gaps in tracking, imported records and unknown dates.",
+              )}
             </p>
             <p>
-              한 저장본에서 여러 항목이 바뀌어도 분석으로 확인된 변화는 한
-              번입니다. 저장 횟수로 창작 기여도를 판단할 수 없습니다.
+              {tr(
+                "한 저장본에서 여러 항목이 바뀌어도 분석으로 확인된 변화는 한 번입니다. 저장 횟수로 창작 기여도를 판단할 수 없습니다.",
+                "Each save counts as one verified change even when several items changed. Save counts cannot measure creative contribution.",
+              )}
             </p>
           </div>
         </details>
@@ -121,42 +158,53 @@ export function ActivityOverview({
           aria-expanded={!collapsed}
           onClick={() => collapse(!collapsed)}
         >
-          날짜 {collapsed ? "펼치기" : "접기"}
+          {tr("날짜", "Date")}{" "}
+          {collapsed ? tr("펼치기", "Expand") : tr("접기", "Collapse")}
         </button>
       </div>
       {!collapsed && (
         <>
           <div className={a.chartLabel}>
             <span>
-              {period ? "일별 저장" : "최근 7일 저장"} · 최대 {peak}건
+              {period
+                ? tr("일별 저장", "Daily saves")
+                : tr("최근 7일 저장", "Saves over the last 7 days")}{" "}
+              {tr("· 최대", "· Peak")} {peak}
+              {tr("건", "")}
             </span>
             <span>
               {cursor.date} ·{" "}
               {cursor.days.length
-                ? "저장 " +
+                ? tr("저장 ", "Saves ") +
                   cursor.saves +
-                  "건 · 분석으로 확인 " +
+                  tr("건 · 분석으로 확인 ", " · Verified ") +
                   cursor.changes +
-                  "회"
-                : "기록 없음"}
+                  tr("회", "")
+                : tr("기록 없음", "No records")}
             </span>
           </div>
           <div
             className={a.chart}
             data-month={bars.length === 30}
             role="group"
-            aria-label="날짜별 저장 기록과 확인된 변화"
-            aria-description="좌우 방향키로 날짜를 이동하고 Enter 키로 그날의 기록을 엽니다."
+            aria-label={tr(
+              "날짜별 저장 기록과 확인된 변화",
+              "Daily saves and verified changes",
+            )}
+            aria-description={tr(
+              "좌우 방향키로 날짜를 이동하고 Enter 키로 그날의 기록을 엽니다.",
+              "Use the left and right arrows to select a date. Press Enter to open its records.",
+            )}
           >
             {bars.map(({ date, saves, changes, days }, i) => {
               const label =
                 date +
-                " · 저장 " +
+                tr(" · 저장 ", " · Saves ") +
                 saves +
-                "건 · 분석으로 확인 " +
+                tr("건 · 분석으로 확인 ", " · Verified ") +
                 changes +
-                "회" +
-                (!days.length ? " · 기록 없음" : "");
+                tr("회", "") +
+                (!days.length ? tr(" · 기록 없음", " · No records") : "");
               return (
                 <button
                   type="button"
@@ -201,7 +249,9 @@ export function ActivityOverview({
       )}
       {selected && (
         <div className={a.selection}>
-          <strong>{selected} 활동 내역</strong>
+          <strong>
+            {selected} {tr("활동 내역", "Activity")}
+          </strong>
           <button
             onClick={(e) => {
               const section = e.currentTarget.closest("section");
@@ -213,7 +263,7 @@ export function ActivityOverview({
                 ?.focus();
             }}
           >
-            기간 전체
+            {tr("기간 전체", "Entire period")}
           </button>
         </div>
       )}
@@ -280,12 +330,15 @@ export function Values({ current, previous, group }: Comparison) {
   const pair = comparedValues(group, current, previous);
   if (!pair) return null;
   return (
-    <table className={a.values} aria-label="기기 저장본 전후 비교">
+    <table
+      className={a.values}
+      aria-label={tr("기기 저장본 전후 비교", "Compare local versions")}
+    >
       <thead>
         <tr>
-          <th scope="col">변경 항목</th>
-          <th scope="col">변경 전</th>
-          <th scope="col">변경 후</th>
+          <th scope="col">{tr("변경 항목", "Metric")}</th>
+          <th scope="col">{tr("변경 전", "Before")}</th>
+          <th scope="col">{tr("변경 후", "After")}</th>
         </tr>
       </thead>
       <tbody>
@@ -329,8 +382,13 @@ export function CompareDialog({
       onClose={close}
     >
       <header>
-        <h2 id="local-comparison">기기 저장본 비교</h2>
-        <button aria-label="닫기" onClick={() => ref.current?.close()}>
+        <h2 id="local-comparison">
+          {tr("기기 저장본 비교", "Compare local saves")}
+        </h2>
+        <button
+          aria-label={tr("닫기", "Close")}
+          onClick={() => ref.current?.close()}
+        >
           <Icon name="close" />
         </button>
       </header>
@@ -339,11 +397,16 @@ export function CompareDialog({
         {[previous, current].map((row, index) => (
           <div className={s.sample} key={row.id}>
             <strong>
-              {index ? "선택" : "비교 기준"} · 기록 {row.id}
+              {index ? tr("선택", "Select") : tr("비교 기준", "Baseline")}{" "}
+              {tr("· 기록", "· Record")} {row.id}
             </strong>
             <span>
-              {row.record.observation.source === "rescan" ? "재검사" : "관측"} ·{" "}
-              {rowTime(row.record)?.replace("T", " ") ?? "시각 미상"}
+              {row.record.observation.source === "rescan"
+                ? tr("재검사", "Rescan")
+                : tr("관측", "Observed")}{" "}
+              ·{" "}
+              {displayDate(rowTime(row.record)?.replace("T", " ")) ??
+                tr("시각 미상", "Unknown time")}
             </span>
             {row.relative !== current.relative && <span>{row.relative}</span>}
             {scenes.get(row.id)?.map((frame) => (
@@ -355,13 +418,19 @@ export function CompareDialog({
       <Values current={current} previous={previous} group={group} />
       <strong>{comparisonText(current)}</strong>
       {localDetailText(current) && (
-        <span>기기 전용 · {localDetailText(current)}</span>
+        <span>
+          {tr("기기 전용 ·", "Local only ·")} {localDetailText(current)}
+        </span>
       )}
       <p className={s.notice}>
-        이 기기에서 비교한 두 저장본입니다. {group.rule}
+        {tr(
+          "이 기기에서 비교한 두 저장본입니다.",
+          "These versions were compared on this device.",
+        )}{" "}
+        {group.rule}
       </p>
       <button className={s.secondary} onClick={() => ref.current?.close()}>
-        활동 내역으로
+        {tr("활동 내역으로", "Back to activity")}
       </button>
     </dialog>
   );

@@ -1,3 +1,4 @@
+import { tr, quantity } from "./i18n.js";
 export type Mode = "ask" | "always" | "never";
 export type Choice = { enabled: boolean; remember: boolean };
 export type Counts = {
@@ -261,9 +262,11 @@ export function visible(rows: Row[], path: string, past = false) {
 }
 export function analysisWarning(limits: readonly string[] = []) {
   return [
-    limits.includes("format_unconfirmed") && "형식 미확인",
-    limits.includes("damaged") && "파일 손상",
-    limits.includes("limited") && "분석 한도 초과",
+    limits.includes("format_unconfirmed") &&
+      tr("형식 미확인", "Format unknown"),
+    limits.includes("damaged") && tr("파일 손상", "Damaged file"),
+    limits.includes("limited") &&
+      tr("분석 한도 초과", "Analysis limit exceeded"),
   ]
     .filter(Boolean)
     .join(" · ");
@@ -272,13 +275,13 @@ export function analysisLimit(limits: readonly string[] = []) {
   return (
     analysisWarning(limits) ||
     (limits.includes("encrypted")
-      ? "암호화된 파일"
+      ? tr("암호화된 파일", "Encrypted file")
       : limits.includes("unsupported")
-        ? "내부 분석 미지원"
+        ? tr("내부 분석 미지원", "Internal analysis unavailable")
         : limits.includes("missing_basis")
-          ? "이전 분석 자료 없음"
+          ? tr("이전 분석 자료 없음", "Previous analysis unavailable")
           : limits.includes("gap")
-            ? "추적 공백"
+            ? tr("추적 공백", "Tracking gap")
             : "")
   );
 }
@@ -286,56 +289,77 @@ export function summary({ correction, record: { observation: o } }: Row) {
   const warning = analysisLimit(o.limits);
   if (correction)
     return [
-      correction === "linked" ? "연결 정정" : "연결 해제",
-      "비교 미상",
+      correction === "linked"
+        ? tr("연결 정정", "Link corrected")
+        : tr("연결 해제", "Unlink"),
+      tr("비교 미상", "Unknown comparison"),
       warning,
     ]
       .filter(Boolean)
       .join(" · ");
-  if (warning) return (o.state === "changed" ? "파일 변경 · " : "") + warning;
+  if (warning)
+    return (
+      (o.state === "changed" ? tr("파일 변경 · ", "File changed · ") : "") +
+      warning
+    );
   if (o.format === "xlsx") {
     const delta = o.changes?.worksheets_net_change;
     const count = o.metrics?.worksheets;
     if (delta != null)
       return delta === 0
-        ? "워크시트 수 동일"
-        : "워크시트 " + (delta > 0 ? "+" : "") + delta + "개";
-    if (count != null) return "워크시트 " + count + "개";
+        ? tr("워크시트 수 동일", "Worksheet count unchanged")
+        : tr("워크시트 ", "Worksheets ") +
+            (delta > 0 ? "+" : "") +
+            delta +
+            tr("개", "");
+    if (count != null)
+      return tr("워크시트 ", "Worksheets ") + count + tr("개", "");
   }
   if (o.format === "pptx") {
     const delta = o.changes?.slides_net_change;
     const count = o.metrics?.slides;
     if (delta != null)
       return delta === 0
-        ? "슬라이드 수 동일"
-        : "슬라이드 " + (delta > 0 ? "+" : "") + delta + "개";
-    if (count != null) return "슬라이드 " + count + "개";
+        ? tr("슬라이드 수 동일", "Slide count unchanged")
+        : tr("슬라이드 ", "Slides ") +
+            (delta > 0 ? "+" : "") +
+            delta +
+            tr("개", "");
+    if (count != null) return tr("슬라이드 ", "Slides ") + count + tr("개", "");
   }
   if (o.format === "tscn") {
     const delta = o.changes?.nodes_net_change;
     const count = o.metrics?.nodes;
     if (delta != null)
       return delta === 0
-        ? "노드 수 동일"
-        : "노드 " + (delta > 0 ? "+" : "") + delta + "개";
-    if (count != null) return "노드 " + count + "개";
+        ? tr("노드 수 동일", "Node count unchanged")
+        : tr("노드 ", "Nodes ") + (delta > 0 ? "+" : "") + delta + tr("개", "");
+    if (count != null) return tr("노드 ", "Nodes ") + count + tr("개", "");
   }
   if (o.format === "kra") {
     const changed = o.changes?.composite_changed;
     const seconds = o.metrics?.editor_seconds;
     const parts: string[] = [];
     if (changed != null)
-      parts.push(changed ? "합성 이미지 변경" : "합성 이미지 동일");
+      parts.push(
+        changed
+          ? tr("합성 이미지 변경", "Composite changed")
+          : tr("합성 이미지 동일", "Composite unchanged"),
+      );
     if (seconds != null) {
       const time = [
         Math.floor(seconds / 3600),
         Math.floor((seconds % 3600) / 60),
         seconds % 60,
       ]
-        .map((n, i) => (n ? n + ["시간", "분", "초"][i] : ""))
+        .map((n, i) =>
+          n ? n + [tr("시간", " hr"), tr("분", " min"), tr("초", "s")][i] : "",
+        )
         .filter(Boolean)
         .join(" ");
-      parts.push("편집기 누계 " + (time || "0초"));
+      parts.push(
+        tr("편집기 누계 ", "Editor total ") + (time || tr("0초", "0 s")),
+      );
     }
     if (parts.length) return parts.join(" · ");
   }
@@ -345,35 +369,46 @@ export function summary({ correction, record: { observation: o } }: Row) {
     if (n != null)
       return (
         (n === 0
-          ? "레이어 수 동일"
-          : "레이어 " + (n > 0 ? "+" : "") + n + "개") +
-        (mask == null ? "" : mask ? " · 마스크 변경" : " · 마스크 동일")
+          ? tr("레이어 수 동일", "Layer count unchanged")
+          : tr("레이어 ", "Layers ") + (n > 0 ? "+" : "") + n + tr("개", "")) +
+        (mask == null
+          ? ""
+          : mask
+            ? tr(" · 마스크 변경", " · Mask changed")
+            : tr(" · 마스크 동일", " · Mask unchanged"))
       );
-    if (o.metrics?.layers != null) return "레이어 " + o.metrics.layers + "개";
+    if (o.metrics?.layers != null)
+      return tr("레이어 ", "Layers ") + o.metrics.layers + tr("개", "");
   }
   if (o.format && o.format !== "docx" && o.format !== "hwpx") {
     return o.state === "baseline"
-      ? "첫 저장본"
+      ? tr("첫 저장본", "First save")
       : o.state === "changed"
-        ? "파일 변경"
-        : "저장본";
+        ? tr("파일 변경", "File changed")
+        : tr("저장본", "Saved version");
   }
   const plus = o.changes?.characters_added,
     minus = o.changes?.characters_removed;
-  if (plus === 0 && minus === 0) return "본문 변화 없음";
+  if (plus === 0 && minus === 0) return tr("본문 변화 없음", "Text unchanged");
   const parts = [
-    plus && plus > 0 ? plus + "자 추가" : "",
-    minus && minus > 0 ? minus + "자 삭제" : "",
+    plus && plus > 0
+      ? quantity(plus, "자 추가", "character added", "characters added")
+      : "",
+    minus && minus > 0
+      ? quantity(minus, "자 삭제", "character deleted", "characters deleted")
+      : "",
   ].filter(Boolean);
-  if (parts.length) return "본문 " + parts.join(" · ");
+  if (parts.length) return tr("본문 ", "") + parts.join(" · ");
   if (o.state === "standalone" || o.state === "baseline")
     return (
-      (o.state === "standalone" ? "저장본" : "첫 저장본") +
+      (o.state === "standalone"
+        ? tr("저장본", "Saved version")
+        : tr("첫 저장본", "First save")) +
       (o.metrics?.characters != null
-        ? " · 본문 " + o.metrics.characters + "자"
+        ? tr(" · 본문 ", " · Text ") + o.metrics.characters + tr("자", " chars")
         : "")
     );
-  return "저장본 변경";
+  return tr("저장본 변경", "Version changed");
 }
 // The native state is a complete JSON snapshot. Reuse the previous array when
 // only the queue changed, but never keep a stale measurement for the same ID.
