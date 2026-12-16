@@ -119,10 +119,17 @@
     gap: 14px;
   }
   .logo {
-    font: bold 32px Arial;
-    letter-spacing: -3px;
-    color: var(--green);
-    padding: 0 8px;
+    display: inline-block;
+    width: 74px;
+    aspect-ratio: 444 / 180;
+    margin-inline: 8px;
+    vertical-align: middle;
+    /* The gap before the green period spans x=392–408 in the original. */
+    background: linear-gradient(to right, #121212 90%, #00b85c 90%);
+    mask: url("../mark.svg") center / contain no-repeat;
+    @media (prefers-color-scheme: dark) {
+      background: linear-gradient(to right, #fff 90%, #00b85c 90%);
+    }
   }
   h1 {
     font-size: 23px;

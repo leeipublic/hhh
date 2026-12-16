@@ -531,7 +531,7 @@ function App() {
   if (!ready && !offline)
     return (
       <div className="studio" role="status">
-        <b className="logo">hhh</b>{" "}
+        <span className="logo" role="img" aria-label="hhh." />{" "}
         {tr("기록 불러오는 중…", "Loading records…")}
       </div>
     );
@@ -567,7 +567,7 @@ function App() {
               }}
             >
               <div className="spread">
-                <b className="logo">hhh</b>
+                <span className="logo" role="img" aria-label="hhh." />
                 <button
                   aria-label={
                     current
