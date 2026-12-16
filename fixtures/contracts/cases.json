@@ -1,0 +1,210 @@
+[
+  {
+    "name": "docx mock", "expected": "accepted",
+    "body": {"record":{"schema_version":"1.0","analyzer":{"id":"hhh.docx","version":"1.0.0"},"observation":{"source":"local_snapshot","format":"docx","state":"changed","changes":{"characters_added":1,"characters_removed":0},"revision_marks":{"insertions":0,"deletions":1},"limits":["local_comparison"]}},"presentation":{"work_label":"첫 장"}}
+  },
+  {
+    "name": "docx rejected measurement", "expected": "invalid",
+    "body": {"record":{"schema_version":"1.0","analyzer":{"id":"hhh.docx","version":"1.0.0"},"observation":{"source":"local_snapshot","format":"docx","state":"changed","changes":{"characters_added":1,"characters_removed":0},"revision_marks":{"insertions":0,"deletions":1},"limits":["local_comparison"],"metrics":{"characters":2}}},"presentation":{"work_label":"첫 장"}}
+  },
+  {
+    "name": "psd mock", "expected": "accepted",
+    "body": {"record":{"schema_version":"1.0","analyzer":{"id":"hhh.psd","version":"1.0.0"},"observation":{"source":"local_snapshot","format":"psd","state":"changed","changes":{"layers_net_change":-2147483647,"mask_changed":false},"limits":["local_comparison"]}},"presentation":{"work_label":"첫 장"}}
+  },
+  {
+    "name": "psd rejected measurement", "expected": "invalid",
+    "body": {"record":{"schema_version":"1.0","analyzer":{"id":"hhh.psd","version":"1.0.0"},"observation":{"source":"local_snapshot","format":"psd","state":"changed","changes":{"layers_net_change":-2147483647,"mask_changed":false},"limits":["local_comparison"],"metrics":{"layers":31}}},"presentation":{"work_label":"첫 장"}}
+  },
+  {
+    "name": "kra mock", "expected": "accepted",
+    "body": {"record":{"schema_version":"1.0","analyzer":{"id":"hhh.kra","version":"1.0.0"},"observation":{"source":"local_snapshot","format":"kra","state":"changed","changes":{"composite_changed":true},"limits":["local_comparison"]}},"presentation":{"work_label":"첫 장"}}
+  },
+  {
+    "name": "kra rejected measurement", "expected": "invalid",
+    "body": {"record":{"schema_version":"1.0","analyzer":{"id":"hhh.kra","version":"1.0.0"},"observation":{"source":"local_snapshot","format":"kra","state":"changed","changes":{"composite_changed":1},"limits":["local_comparison"]}},"presentation":{"work_label":"첫 장"}}
+  },
+  {
+    "name": "hwpx mock", "expected": "accepted",
+    "body": {"record":{"schema_version":"1.0","analyzer":{"id":"hhh.hwpx","version":"1.0.0"},"observation":{"source":"local_snapshot","format":"hwpx","state":"changed","changes":{"characters_added":0,"characters_removed":2147483647},"limits":["local_comparison"]}},"presentation":{"work_label":"첫 장"}}
+  },
+  {
+    "name": "hwpx rejected measurement", "expected": "invalid",
+    "body": {"record":{"schema_version":"1.0","analyzer":{"id":"hhh.hwpx","version":"1.0.0"},"observation":{"source":"local_snapshot","format":"hwpx","state":"changed","changes":{"characters_added":0,"characters_removed":2147483647},"limits":["local_comparison"],"revision_marks":{"insertions":1,"deletions":0}}},"presentation":{"work_label":"첫 장"}}
+  },
+  {
+    "name": "xlsx mock", "expected": "accepted",
+    "body": {"record":{"schema_version":"1.0","analyzer":{"id":"hhh.xlsx","version":"1.0.0"},"observation":{"source":"local_snapshot","format":"xlsx","state":"changed","changes":{"worksheets_net_change":-3},"limits":["local_comparison"]}},"presentation":{"work_label":"첫 장"}}
+  },
+  {
+    "name": "xlsx rejected measurement", "expected": "invalid",
+    "body": {"record":{"schema_version":"1.0","analyzer":{"id":"hhh.xlsx","version":"1.0.0"},"observation":{"source":"local_snapshot","format":"xlsx","state":"changed","changes":{"worksheets_net_change":-2147483648},"limits":["local_comparison"]}},"presentation":{"work_label":"첫 장"}}
+  },
+  {
+    "name": "pptx mock", "expected": "accepted",
+    "body": {"record":{"schema_version":"1.0","analyzer":{"id":"hhh.pptx","version":"1.0.0"},"observation":{"source":"local_snapshot","format":"pptx","state":"changed","changes":{"slides_net_change":0},"limits":["local_comparison"]}},"presentation":{"work_label":"첫 장"}}
+  },
+  {
+    "name": "pptx rejected measurement", "expected": "invalid",
+    "body": {"record":{"schema_version":"1.0","analyzer":{"id":"hhh.pptx","version":"1.0.0"},"observation":{"source":"local_snapshot","format":"pptx","state":"changed","changes":{"slides_net_change":2147483648},"limits":["local_comparison"]}},"presentation":{"work_label":"첫 장"}}
+  },
+  {
+    "name": "tscn mock", "expected": "accepted",
+    "body": {"record":{"schema_version":"1.0","analyzer":{"id":"hhh.tscn","version":"1.0.0"},"observation":{"source":"local_snapshot","format":"tscn","state":"changed","changes":{"nodes_net_change":2147483647},"limits":["local_comparison"]}},"presentation":{"work_label":"첫 장"}}
+  },
+  {
+    "name": "tscn rejected measurement", "expected": "invalid",
+    "body": {"record":{"schema_version":"1.0","analyzer":{"id":"hhh.tscn","version":"1.0.0"},"observation":{"source":"local_snapshot","format":"tscn","state":"changed","changes":{"nodes_net_change":2147483647},"limits":["local_comparison"],"metrics":{"nodes":5}}},"presentation":{"work_label":"첫 장"}}
+  },
+  {
+    "name": "ai mock", "expected": "accepted",
+    "body": {"record":{"schema_version":"1.0","analyzer":{"id":"hhh.ai","version":"1.0.0"},"observation":{"source":"local_snapshot","format":"ai","state":"changed","limits":[]}},"presentation":{"work_label":"첫 장"}}
+  },
+  {
+    "name": "ai rejected measurement", "expected": "invalid",
+    "body": {"record":{"schema_version":"1.0","analyzer":{"id":"hhh.ai","version":"1.0.0"},"observation":{"source":"local_snapshot","format":"ai","state":"changed","limits":[],"metrics":{"characters":1}}},"presentation":{"work_label":"첫 장"}}
+  },
+  {
+    "name": "clip mock", "expected": "accepted",
+    "body": {"record":{"schema_version":"1.0","analyzer":{"id":"hhh.clip","version":"1.0.0"},"observation":{"source":"local_snapshot","format":"clip","state":"changed","limits":[]}},"presentation":{"work_label":"첫 장"}}
+  },
+  {
+    "name": "clip rejected measurement", "expected": "invalid",
+    "body": {"record":{"schema_version":"1.0","analyzer":{"id":"hhh.clip","version":"1.0.0"},"observation":{"source":"local_snapshot","format":"clip","state":"changed","limits":[],"metrics":{"characters":1}}},"presentation":{"work_label":"첫 장"}}
+  },
+  {
+    "name": "dwg mock", "expected": "accepted",
+    "body": {"record":{"schema_version":"1.0","analyzer":{"id":"hhh.dwg","version":"1.0.0"},"observation":{"source":"local_snapshot","format":"dwg","state":"changed","limits":[]}},"presentation":{"work_label":"첫 장"}}
+  },
+  {
+    "name": "dwg rejected measurement", "expected": "invalid",
+    "body": {"record":{"schema_version":"1.0","analyzer":{"id":"hhh.dwg","version":"1.0.0"},"observation":{"source":"local_snapshot","format":"dwg","state":"changed","limits":[],"metrics":{"characters":1}}},"presentation":{"work_label":"첫 장"}}
+  },
+  {
+    "name": "blend mock", "expected": "accepted",
+    "body": {"record":{"schema_version":"1.0","analyzer":{"id":"hhh.blend","version":"1.0.0"},"observation":{"source":"local_snapshot","format":"blend","state":"changed","limits":[]}},"presentation":{"work_label":"첫 장"}}
+  },
+  {
+    "name": "blend rejected measurement", "expected": "invalid",
+    "body": {"record":{"schema_version":"1.0","analyzer":{"id":"hhh.blend","version":"1.0.0"},"observation":{"source":"local_snapshot","format":"blend","state":"changed","limits":[],"metrics":{"characters":1}}},"presentation":{"work_label":"첫 장"}}
+  },
+  {
+    "name": "prproj mock", "expected": "accepted",
+    "body": {"record":{"schema_version":"1.0","analyzer":{"id":"hhh.prproj","version":"1.0.0"},"observation":{"source":"local_snapshot","format":"prproj","state":"changed","limits":[]}},"presentation":{"work_label":"첫 장"}}
+  },
+  {
+    "name": "prproj rejected measurement", "expected": "invalid",
+    "body": {"record":{"schema_version":"1.0","analyzer":{"id":"hhh.prproj","version":"1.0.0"},"observation":{"source":"local_snapshot","format":"prproj","state":"changed","limits":[],"metrics":{"characters":1}}},"presentation":{"work_label":"첫 장"}}
+  },
+  {
+    "name": "rpp mock", "expected": "accepted",
+    "body": {"record":{"schema_version":"1.0","analyzer":{"id":"hhh.rpp","version":"1.0.0"},"observation":{"source":"local_snapshot","format":"rpp","state":"changed","limits":[]}},"presentation":{"work_label":"첫 장"}}
+  },
+  {
+    "name": "rpp rejected measurement", "expected": "invalid",
+    "body": {"record":{"schema_version":"1.0","analyzer":{"id":"hhh.rpp","version":"1.0.0"},"observation":{"source":"local_snapshot","format":"rpp","state":"changed","limits":[],"metrics":{"characters":1}}},"presentation":{"work_label":"첫 장"}}
+  },
+  {
+    "name": "S77 nested filename", "expected": "invalid",
+    "body": {"record":{"schema_version":"1.0","analyzer":{"id":"hhh.docx","version":"1.0.0"},"observation":{"source":"local_snapshot","format":"docx","state":"changed","date":"2026-12-14","date_source":"observed","changes":{"characters_added":1,"characters_removed":0,"filename":"PRIVATE_SENTINEL.docx"},"limits":["local_comparison"]}},"presentation":{"work_label":"첫 장"}}
+  },
+  {
+    "name": "S77 manuscript in count", "expected": "invalid",
+    "body": {"record":{"schema_version":"1.0","analyzer":{"id":"hhh.docx","version":"1.0.0"},"observation":{"source":"local_snapshot","format":"docx","state":"changed","date":"2026-12-14","date_source":"observed","changes":{"characters_added":"PRIVATE_SENTINEL","characters_removed":0},"limits":["local_comparison"]}},"presentation":{"work_label":"첫 장"}}
+  },
+  {
+    "name": "S77 numeric string", "expected": "invalid",
+    "body": {"record":{"schema_version":"1.0","analyzer":{"id":"hhh.docx","version":"1.0.0"},"observation":{"source":"local_snapshot","format":"docx","state":"changed","date":"2026-12-14","date_source":"observed","changes":{"characters_added":"1","characters_removed":0},"limits":["local_comparison"]}},"presentation":{"work_label":"첫 장"}}
+  },
+  {
+    "name": "negative count", "expected": "invalid",
+    "body": {"record":{"schema_version":"1.0","analyzer":{"id":"hhh.docx","version":"1.0.0"},"observation":{"source":"local_snapshot","format":"docx","state":"changed","date":"2026-12-14","date_source":"observed","changes":{"characters_added":1,"characters_removed":-1},"limits":["local_comparison"]}},"presentation":{"work_label":"첫 장"}}
+  },
+  {
+    "name": "fractional count", "expected": "invalid",
+    "body": {"record":{"schema_version":"1.0","analyzer":{"id":"hhh.docx","version":"1.0.0"},"observation":{"source":"local_snapshot","format":"docx","state":"changed","date":"2026-12-14","date_source":"observed","changes":{"characters_added":0.1,"characters_removed":0},"limits":["local_comparison"]}},"presentation":{"work_label":"첫 장"}}
+  },
+  {
+    "name": "unknown reason", "expected": "invalid",
+    "body": {"record":{"schema_version":"1.0","analyzer":{"id":"hhh.docx","version":"1.0.0"},"observation":{"source":"local_snapshot","format":"docx","state":"changed","date":"2026-12-14","date_source":"observed","changes":{"characters_added":1,"characters_removed":0},"limits":["local_comparison","PRIVATE_SENTINEL"]}},"presentation":{"work_label":"첫 장"}}
+  },
+  {
+    "name": "duplicate reason", "expected": "invalid",
+    "body": {"record":{"schema_version":"1.0","analyzer":{"id":"hhh.docx","version":"1.0.0"},"observation":{"source":"local_snapshot","format":"docx","state":"changed","date":"2026-12-14","date_source":"observed","changes":{"characters_added":1,"characters_removed":0},"limits":["local_comparison","local_comparison"]}},"presentation":{"work_label":"첫 장"}}
+  },
+  {
+    "name": "missing comparison notice", "expected": "invalid",
+    "body": {"record":{"schema_version":"1.0","analyzer":{"id":"hhh.docx","version":"1.0.0"},"observation":{"source":"local_snapshot","format":"docx","state":"changed","date":"2026-12-14","date_source":"observed","changes":{"characters_added":1,"characters_removed":0},"limits":[]}},"presentation":{"work_label":"첫 장"}}
+  },
+  {
+    "name": "baseline with directed change", "expected": "invalid",
+    "body": {"record":{"schema_version":"1.0","analyzer":{"id":"hhh.docx","version":"1.0.0"},"observation":{"source":"local_snapshot","format":"docx","state":"baseline","date":"2026-12-14","date_source":"observed","changes":{"characters_added":1,"characters_removed":0},"limits":["local_comparison"]}},"presentation":{"work_label":"첫 장"}}
+  },
+  {
+    "name": "observation origin forged", "expected": "invalid",
+    "body": {"record":{"schema_version":"1.0","analyzer":{"id":"hhh.docx","version":"1.0.0"},"observation":{"source":"rescan","format":"docx","state":"changed","date":"2026-12-14","date_source":"observed","changes":{"characters_added":1,"characters_removed":0},"limits":["local_comparison"]}},"presentation":{"work_label":"첫 장"}}
+  },
+  {
+    "name": "invalid calendar day", "expected": "invalid",
+    "body": {"record":{"schema_version":"1.0","analyzer":{"id":"hhh.docx","version":"1.0.0"},"observation":{"source":"local_snapshot","format":"docx","state":"changed","date":"2026-02-29","date_source":"observed","changes":{"characters_added":1,"characters_removed":0},"limits":["local_comparison"]}},"presentation":{"work_label":"첫 장"}}
+  },
+  {
+    "name": "missing date source", "expected": "invalid",
+    "body": {"record":{"schema_version":"1.0","analyzer":{"id":"hhh.docx","version":"1.0.0"},"observation":{"source":"local_snapshot","format":"docx","state":"changed","date":"2026-12-14","changes":{"characters_added":1,"characters_removed":0},"limits":["local_comparison"]}},"presentation":{"work_label":"첫 장"}}
+  },
+  {
+    "name": "unknown observation key", "expected": "invalid",
+    "body": {"record":{"schema_version":"1.0","analyzer":{"id":"hhh.docx","version":"1.0.0"},"observation":{"source":"local_snapshot","format":"docx","state":"changed","date":"2026-12-14","date_source":"observed","changes":{"characters_added":1,"characters_removed":0},"limits":["local_comparison"],"x_future":true}},"presentation":{"work_label":"첫 장"}}
+  },
+  {
+    "name": "extra analyzer field", "expected": "invalid",
+    "body": {"record":{"schema_version":"1.0","analyzer":{"id":"hhh.docx","version":"1.0.0","path":"/PRIVATE_SENTINEL/"},"observation":{"source":"local_snapshot","format":"docx","state":"changed","date":"2026-12-14","date_source":"observed","changes":{"characters_added":1,"characters_removed":0},"limits":["local_comparison"]}},"presentation":{"work_label":"첫 장"}}
+  },
+  {
+    "name": "unapproved fingerprint", "expected": "invalid",
+    "body": {"record":{"schema_version":"1.0","analyzer":{"id":"hhh.docx","version":"1.0.0"},"observation":{"source":"local_snapshot","format":"docx","state":"changed","date":"2026-12-14","date_source":"observed","changes":{"characters_added":1,"characters_removed":0},"limits":["local_comparison"]},"content_hash":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"},"presentation":{"work_label":"첫 장"}}
+  },
+  {
+    "name": "tampered delivery hash", "expected": "invalid",
+    "body": {"record":{"schema_version":"1.0","analyzer":{"id":"hhh.docx","version":"1.0.0"},"observation":{"source":"local_snapshot","format":"docx","state":"changed","date":"2026-12-14","date_source":"observed","changes":{"characters_added":1,"characters_removed":0},"limits":["local_comparison"]},"delivered_file_sha256":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaG"},"presentation":{"work_label":"첫 장"}}
+  },
+  {
+    "name": "unknown presentation key", "expected": "invalid",
+    "body": {"record":{"schema_version":"1.0","analyzer":{"id":"hhh.docx","version":"1.0.0"},"observation":{"source":"local_snapshot","format":"docx","state":"changed","date":"2026-12-14","date_source":"observed","changes":{"characters_added":1,"characters_removed":0},"limits":["local_comparison"]}},"presentation":{"work_label":"첫 장","filename":"PRIVATE_SENTINEL.docx"}}
+  },
+  {
+    "name": "conflicting date precision", "expected": "invalid",
+    "body": {"record":{"schema_version":"1.0","analyzer":{"id":"hhh.docx","version":"1.0.0"},"observation":{"source":"local_snapshot","format":"docx","state":"changed","date":"2026-12-14","date_source":"observed","changes":{"characters_added":1,"characters_removed":0},"limits":["local_comparison"]},"observed_at":"2026-12-14T11:00:00Z"},"presentation":{"work_label":"첫 장"}}
+  },
+  {
+    "name": "historic year", "expected": "accepted",
+    "body": {"record":{"schema_version":"1.0","analyzer":{"id":"hhh.docx","version":"1.0.0"},"observation":{"source":"historical_import","format":"docx","state":"changed","date":"2022","date_source":"document_modified","changes":{"characters_added":1,"characters_removed":0},"limits":["local_comparison"]},"analyzed_at":"2026-12-14T11:00:00+07:00"},"presentation":{"work_label":"첫 장"}}
+  },
+  {
+    "name": "analysis predates work", "expected": "invalid",
+    "body": {"record":{"schema_version":"1.0","analyzer":{"id":"hhh.docx","version":"1.0.0"},"observation":{"source":"historical_import","format":"docx","state":"changed","date":"2028-02-29","date_source":"document_modified","changes":{"characters_added":1,"characters_removed":0},"limits":["local_comparison"]},"analyzed_at":"2026-12-14T11:00:00+07:00"},"presentation":{"work_label":"첫 장"}}
+  },
+  {
+    "name": "timestamp missing offset", "expected": "invalid",
+    "body": {"record":{"schema_version":"1.0","analyzer":{"id":"hhh.docx","version":"1.0.0"},"observation":{"source":"historical_import","format":"docx","state":"changed","date":"2022","date_source":"document_modified","changes":{"characters_added":1,"characters_removed":0},"limits":["local_comparison"]},"analyzed_at":"2026-12-14T11:00:00"},"presentation":{"work_label":"첫 장"}}
+  },
+  {
+    "name": "duplicate nested key", "expected": "invalid",
+    "raw": "{\"record\":{\"schema_version\":\"1.0\",\"analyzer\":{\"id\":\"hhh.docx\",\"version\":\"1.0.0\"},\"observation\":{\"source\":\"local_snapshot\",\"format\":\"docx\",\"state\":\"changed\",\"date\":\"2026-12-14\",\"date_source\":\"observed\",\"changes\":{\"characters_added\":\"PRIVATE_SENTINEL\",\"characters_added\":1,\"characters_removed\":0},\"limits\":[\"local_comparison\"]}},\"presentation\":{\"work_label\":\"첫 장\"}}"
+  },
+  {
+    "name": "duplicate escaped key", "expected": "invalid",
+    "raw": "{\"record\":{\"schema_version\":\"1.0\",\"analyzer\":{\"id\":\"hhh.docx\",\"version\":\"1.0.0\"},\"observation\":{\"source\":\"local_snapshot\",\"format\":\"docx\",\"state\":\"changed\",\"date\":\"2026-12-14\",\"date_source\":\"observed\",\"changes\":{\"characters_\\u0061dded\":\"PRIVATE_SENTINEL\",\"characters_added\":1,\"characters_removed\":0},\"limits\":[\"local_comparison\"]}},\"presentation\":{\"work_label\":\"첫 장\"}}"
+  },
+  {
+    "name": "duplicate root key", "expected": "invalid",
+    "raw": "{\"record\":\"PRIVATE_SENTINEL\",\"record\":{\"schema_version\":\"1.0\",\"analyzer\":{\"id\":\"hhh.docx\",\"version\":\"1.0.0\"},\"observation\":{\"source\":\"local_snapshot\",\"format\":\"docx\",\"state\":\"changed\",\"date\":\"2026-12-14\",\"date_source\":\"observed\",\"changes\":{\"characters_added\":1,\"characters_removed\":0},\"limits\":[\"local_comparison\"]}},\"presentation\":{\"work_label\":\"첫 장\"}}"
+  },
+  {
+    "name": "response field in input", "expected": "invalid",
+    "body": {"record":{"schema_version":"1.0","analyzer":{"id":"hhh.docx","version":"1.0.0"},"observation":{"source":"local_snapshot","format":"docx","state":"changed","date":"2026-12-14","date_source":"observed","changes":{"characters_added":1,"characters_removed":0},"limits":["local_comparison"]}},"presentation":{"work_label":"첫 장"},"published_at":"2026-12-14T11:00:00Z"}
+  },
+  {
+    "name": "schema version unavailable", "expected": "unsupported",
+    "body": {"record":{"schema_version":"2.0","analyzer":{"id":"hhh.docx","version":"1.0.0"},"observation":{"source":"local_snapshot","format":"docx","state":"changed","date":"2026-12-14","date_source":"observed","changes":{"characters_added":1,"characters_removed":0},"limits":["local_comparison"]}},"presentation":{"work_label":"첫 장"}}
+  }
+]

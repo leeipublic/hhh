@@ -1,0 +1,22 @@
+[
+  "filename",
+  "file_name",
+  "path",
+  "username",
+  "device_id",
+  "window_title",
+  "process_list",
+  "body",
+  "text",
+  "author",
+  "edit_date",
+  "parent_hash",
+  "content_hash",
+  "sha256",
+  "sequence",
+  "stream_id",
+  "tokens",
+  "thumbnail",
+  "editor_log",
+  "activity_seconds"
+]

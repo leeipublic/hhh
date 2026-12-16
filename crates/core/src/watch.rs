@@ -1,0 +1,1797 @@
+//! A single owner drains OS hints, reopens stable candidates and commits one version at a time.
+use crate::{
+    contract::validate_record,
+    export::digest,
+    scope::{Scope, eligible},
+    store::{Commit, Store},
+    text::{compare_text, tokens},
+    version::Candidate,
+};
+use notify::{
+    Config, Event, EventKind, RecommendedWatcher, RecursiveMode, Watcher,
+    event::{ModifyKind, RenameMode},
+};
+use serde_json::{Value, json};
+use std::{
+    collections::BTreeMap,
+    path::{Path, PathBuf},
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+        mpsc::{self, Receiver},
+    },
+    time::{Duration, Instant},
+};
+use time::{OffsetDateTime, format_description::well_known::Rfc3339};
+#[cfg(target_os = "macos")]
+#[path = "watch_folder.rs"]
+mod folder_recovery;
+#[cfg(all(test, target_os = "macos"))]
+#[path = "watch_folder_recovery_tests.rs"]
+mod folder_resume_tests;
+#[cfg(target_os = "macos")]
+#[path = "native_pairs.rs"]
+mod native_pairs;
+type Result<T> = std::result::Result<T, &'static str>;
+const QUIET: Duration = Duration::from_millis(750);
+// Only a live, small package with a verified index can use the early sample.
+// Even then, always reopen after VERIFY and keep both digest checks.
+#[cfg(target_os = "macos")]
+const PACKAGE_QUIET: Duration = Duration::from_millis(50);
+const VERIFY: Duration = Duration::from_millis(250);
+const INTERVAL: Duration = Duration::from_secs(900);
+#[path = "watch_hash.rs"]
+pub(crate) mod hashing;
+#[path = "watch_schedule.rs"]
+mod schedule;
+use hashing::{Phase, Worker};
+
+#[cfg(debug_assertions)]
+#[path = "watch_timing.rs"]
+mod timing;
+#[cfg(debug_assertions)]
+pub use timing::{SaveStage, SaveTiming};
+
+struct Write {
+    local_changes: Option<Value>,
+    scene: Option<(Vec<u8>, Option<crate::store::scenes::Picture>, bool)>,
+    #[cfg(debug_assertions)]
+    analyzed: Instant,
+    #[cfg(target_os = "macos")]
+    displaced: Option<String>,
+    expected: Option<crate::store::Revision>,
+    epoch: u64,
+    previous: Option<i64>,
+    moved: Option<(String, String)>,
+    hash: String,
+    record: Value,
+    tokens: Option<Vec<[u8; 32]>>,
+}
+
+#[cfg(target_os = "macos")]
+struct FolderMove {
+    from: PathBuf,
+    to: PathBuf,
+    identity: String,
+    before: String,
+    after: String,
+}
+#[cfg(target_os = "macos")]
+impl FolderMove {
+    fn original(&self, new: &Path) -> Option<PathBuf> {
+        Some(self.from.join(new.strip_prefix(&self.to).ok()?))
+    }
+    fn valid(&self, scope: &Scope) -> bool {
+        scope.parent_identity(&self.to).as_ref() == Ok(&self.after)
+            && scope.folder_id(&self.to).as_ref() == Ok(&self.identity)
+            && scope
+                .confirmed_absent(&self.from, &self.before)
+                .unwrap_or(false)
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Source {
+    Live,
+    Periodic,
+    Recovery,
+}
+impl Source {
+    fn rescan(self) -> bool {
+        self != Self::Live
+    }
+}
+
+struct Job {
+    #[cfg(windows)]
+    move_from: Option<(PathBuf, crate::scope::Stamp)>,
+    #[cfg(debug_assertions)]
+    progress: timing::Progress,
+    #[cfg(target_os = "macos")]
+    queued: Instant,
+    #[cfg(target_os = "macos")]
+    early: bool,
+    first: Option<(crate::scope::Stamp, bool)>,
+    worker: Option<Worker>,
+    due: Instant,
+    claimed: bool,
+    retry: u8,
+    source: Source,
+    intent: Option<i64>,
+}
+
+#[cfg(target_os = "macos")]
+impl Job {
+    fn defer(&mut self) {
+        // Keep the admitted ticket, but discard BOTH samples and the worker.
+        self.early = false;
+        self.first = None;
+        self.worker = None;
+        self.due = self.queued + QUIET;
+    }
+}
+
+#[derive(Default, serde::Serialize)]
+pub struct PendingPage {
+    pub total: usize,
+    pub files: Vec<PathBuf>,
+    pub next: Option<PathBuf>,
+}
+
+struct InspectionLease(Arc<AtomicBool>);
+impl Drop for InspectionLease {
+    fn drop(&mut self) {
+        self.0.store(true, Ordering::Release)
+    }
+}
+/// A request for one current row. No untrusted path is accepted by the host.
+pub struct Inspection {
+    scene_index: Option<crate::reader::asset_refs::Index>,
+    opened: crate::scope::Opened,
+    hash: String,
+    stop: Arc<AtomicBool>,
+}
+impl Inspection {
+    pub fn analyze(&self) -> Result<Value> {
+        static SLOT: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        let _slot = SLOT.try_lock().map_err(|_| "busy")?;
+        let file = &self.opened.file;
+        if self.stop.load(Ordering::Acquire) {
+            return Err("cancelled");
+        }
+        if file.metadata().map_err(|_| "unavailable")?.len() > 128 * 1024 * 1024 {
+            return Err("limited");
+        }
+        if digest(file)? != self.hash {
+            return Err("stale");
+        }
+        let format =
+            crate::registry::format(Path::new(&self.opened.relative)).ok_or("unsupported")?;
+        let result = crate::reader::inspect_handle(
+            format,
+            file.try_clone().map_err(|_| "unavailable")?,
+            &self.stop,
+            self.scene_index.as_ref(),
+        )?;
+        if self.stop.load(Ordering::Acquire) || digest(file)? != self.hash {
+            return Err("stale");
+        }
+        Ok(result)
+    }
+}
+
+// notify runs on a backend thread. Never inspect a path or wait for room
+// here. A malformed or oversized batch requires the same recovery as a drop.
+fn enqueue(
+    tx: &mpsc::SyncSender<(Instant, Event)>,
+    lost: &AtomicBool,
+    received: Instant,
+    event: notify::Result<Event>,
+) {
+    if let Ok(event) = event
+        && !crate::hints::incomplete(&event)
+        && (event.kind.is_access() || tx.try_send((received, event)).is_ok())
+    {
+        return;
+    }
+    lost.store(true, Ordering::Release);
+}
+
+#[cfg(debug_assertions)]
+#[derive(Default)]
+struct CallbackStats {
+    calls: std::sync::atomic::AtomicU64,
+    peak_ns: std::sync::atomic::AtomicU64,
+}
+
+pub struct Tracker {
+    #[cfg(debug_assertions)]
+    stats: Arc<CallbackStats>,
+    inspection: InspectionLease,
+    #[cfg(target_os = "macos")]
+    pairs: Option<native_pairs::Pairs>,
+    location_changed: bool,
+    automatic_replacement: bool,
+    #[cfg(target_os = "macos")]
+    folders: BTreeMap<PathBuf, String>,
+    backlog: bool,
+    checkpoint_open: bool,
+    live_turns: u8,
+    scope: Scope,
+    store: Store,
+    key: [u8; 32],
+    epoch: u64,
+    _watcher: RecommendedWatcher,
+    rx: Receiver<(Instant, Event)>,
+    shadow: Option<(crate::hints::Hints, u64, u64)>,
+    lost: Arc<AtomicBool>,
+    pending: schedule::Pending,
+    // None marks a removal. Only a verified current snapshot can seed a periodic skip.
+    #[cfg(windows)]
+    rename_from: Option<(Instant, PathBuf, crate::scope::Stamp, bool)>,
+    #[cfg(windows)]
+    parents: BTreeMap<PathBuf, String>,
+    present: BTreeMap<PathBuf, Option<crate::scope::Stamp>>,
+    next_scan: Instant,
+    periodic: Option<crate::scope::InventoryPage>,
+    incomplete: bool,
+    // A late hint with unchanged metadata must not date an offline edit.
+    recovery: BTreeMap<PathBuf, (Instant, crate::scope::Stamp)>,
+    ignore_before: Option<Instant>,
+    pub last_insert: Option<i64>,
+    #[cfg(debug_assertions)]
+    last_timing: Option<SaveTiming>,
+    _lock: Option<std::fs::File>,
+    failed: BTreeMap<PathBuf, &'static str>,
+}
+
+pub(crate) fn observer_lock(db: &Path, exclusive: bool) -> Result<std::fs::File> {
+    let lock = std::fs::File::options()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(db.with_extension("lock"))
+        .map_err(|_| "storage")?;
+    if exclusive {
+        lock.try_lock()
+    } else {
+        lock.try_lock_shared()
+    }
+    .map_err(|error| match error {
+        std::fs::TryLockError::WouldBlock => "already_tracking",
+        std::fs::TryLockError::Error(_) => "storage",
+    })?;
+    Ok(lock)
+}
+
+type Metrics = (Value, Option<Vec<[u8; 32]>>);
+fn measure(
+    opened: &crate::scope::Opened,
+    version: &mut crate::version::Version,
+    previous: Option<&crate::store::Head>,
+    source: Source,
+    key: &[u8; 32],
+) -> Result<Metrics> {
+    let snapshot = version.document(&opened.file).map_err(|_| "unreadable")?;
+    let (record, current) = if snapshot.is_none() {
+        version.analyze(
+            &opened.file,
+            key,
+            if source.rescan() {
+                "rescan"
+            } else {
+                "local_snapshot"
+            },
+            if previous.is_some() {
+                "changed"
+            } else {
+                "baseline"
+            },
+            previous.and_then(|h| h.tokens.as_deref()),
+        )?
+    } else {
+        let snapshot = snapshot.ok_or("unreadable")?;
+        let deadline = Instant::now() + Duration::from_secs(30);
+        let current = tokens(&snapshot.body, key, deadline);
+        let now = OffsetDateTime::now_local()
+            .unwrap_or_else(|_| OffsetDateTime::now_utc())
+            .format(&Rfc3339)
+            .map_err(|_| "clock")?;
+        let mut record = json!({"schema_version":"1.0","analyzer":{"id":"hhh.docx","version":"1.0.0"},
+ "observation":{"format":"docx","source":if source.rescan(){"rescan"}else{"local_snapshot"},
+ "state":if previous.is_some(){"changed"}else{"baseline"},
+ "revision_marks":{"insertions":snapshot.insertions,"deletions":snapshot.deletions}}});
+        record[if source.rescan() {
+            "analyzed_at"
+        } else {
+            "observed_at"
+        }] = json!(now);
+        let obs = &mut record["observation"];
+        let mut limits = vec![];
+        if source.rescan() && previous.is_some() {
+            limits.push("gap")
+        }
+        match (previous, current.as_ref()) {
+            (_, None) => limits.push("limited"),
+            (None, Some(values)) => {
+                limits.push("baseline");
+                obs["metrics"] = json!({"characters":values.len()});
+            }
+            (Some(h), Some(values)) => match &h.tokens {
+                None => limits.push("missing_basis"),
+                Some(old) => {
+                    if let Some((added, removed)) = compare_text(old, values, deadline) {
+                        limits.push("local_comparison");
+                        obs["changes"] =
+                            json!({"characters_added":added,"characters_removed":removed});
+                    } else {
+                        limits.push("limited")
+                    }
+                }
+            },
+        }
+        obs["limits"] = json!(limits);
+        (record, current)
+    };
+    let record = validate_record(&serde_json::to_vec(&record).map_err(|_| "invalid")?)?;
+    Ok((record, current))
+}
+
+impl Tracker {
+    pub fn start(root: &Path, db: &Path, exclusions: &[PathBuf]) -> Result<Self> {
+        let id = Scope::new(root, exclusions)?.root_identity()?;
+        Self::start_selected(root, db, exclusions, &id)
+    }
+    pub fn start_selected(
+        root: &Path,
+        db: &Path,
+        exclusions: &[PathBuf],
+        selected: &str,
+    ) -> Result<Self> {
+        Self::start_selected_using(root, db, exclusions, selected, crate::vault::project_key)
+    }
+    /// Reuse the credential already verified during desktop restoration.
+    /// Both paths require the selected root and the exclusive observer lock.
+    pub fn start_selected_using(
+        root: &Path,
+        db: &Path,
+        exclusions: &[PathBuf],
+        selected: &str,
+        key_for: impl FnOnce(&Path) -> Result<[u8; 32]>,
+    ) -> Result<Self> {
+        let scope = Scope::new(root, exclusions)?;
+        if scope.root_identity()? != selected {
+            return Err("root_changed");
+        }
+        let lock = observer_lock(db, true)?;
+        let key = key_for(db)?;
+        let mut tracker = Self::open(scope, db, exclusions, key)?;
+        tracker._lock = Some(lock);
+        Ok(tracker)
+    }
+    /// The host supplies a per-project credential. Tests inject ephemeral keys.
+    pub fn with_key(root: &Path, db: &Path, exclusions: &[PathBuf], key: [u8; 32]) -> Result<Self> {
+        let scope = Scope::new(root, exclusions)?;
+        // The credential-injected host manages its own writers. A shared
+        // lease tells importers to yield while allowing read-only inspection.
+        let lock = observer_lock(db, false)?;
+        let mut tracker = Self::open(scope, db, exclusions, key)?;
+        tracker._lock = Some(lock);
+        Ok(tracker)
+    }
+    fn open(initial: Scope, db: &Path, exclusions: &[PathBuf], key: [u8; 32]) -> Result<Self> {
+        let root = initial.root();
+        let identity = initial.root_identity()?;
+        let mut store = Store::open(db, initial.root(), key)?;
+        let effective = store.bind_scope(identity.clone(), exclusions)?;
+        let scope = Scope::new(root, &effective)?;
+        if scope.root_identity()? != identity {
+            return Err("root_changed");
+        }
+        let (tx, rx) = mpsc::sync_channel(4096);
+        let lost = Arc::new(AtomicBool::new(false));
+        let flag = lost.clone();
+        #[cfg(debug_assertions)]
+        let stats = Arc::new(CallbackStats::default());
+        #[cfg(debug_assertions)]
+        let counts = stats.clone();
+        let mut watcher = RecommendedWatcher::new(
+            move |event: notify::Result<Event>| {
+                let received = Instant::now();
+                enqueue(&tx, &flag, received, event);
+                #[cfg(debug_assertions)]
+                {
+                    counts
+                        .peak_ns
+                        .fetch_max(received.elapsed().as_nanos() as u64, Ordering::Relaxed);
+                    counts.calls.fetch_add(1, Ordering::Release);
+                }
+            },
+            Config::default().with_follow_symlinks(false),
+        )
+        .map_err(|_| "watch")?;
+        watcher
+            .watch(scope.root(), RecursiveMode::Recursive)
+            .map_err(|_| "watch")?;
+        let epoch = store.begin_epoch()?;
+        let mut t = Self {
+            inspection: InspectionLease(Arc::new(AtomicBool::new(false))),
+            #[cfg(target_os = "macos")]
+            pairs: native_pairs::Pairs::start(Scope::new(root, &effective)?, lost.clone()),
+            location_changed: false,
+            automatic_replacement: true,
+            #[cfg(target_os = "macos")]
+            folders: Default::default(),
+            backlog: false,
+            checkpoint_open: false,
+            live_turns: 0,
+            scope,
+            store,
+            key,
+            epoch,
+            _watcher: watcher,
+            rx,
+            #[cfg(debug_assertions)]
+            stats,
+            shadow: None,
+            lost,
+            pending: schedule::Pending::default(),
+            #[cfg(windows)]
+            rename_from: None,
+            #[cfg(windows)]
+            parents: BTreeMap::new(),
+            present: BTreeMap::new(),
+            next_scan: Instant::now() + INTERVAL,
+            periodic: None,
+            incomplete: false,
+            recovery: Default::default(),
+            ignore_before: None,
+            last_insert: None,
+            #[cfg(debug_assertions)]
+            last_timing: None,
+            _lock: None,
+            failed: BTreeMap::new(),
+        };
+        t.recover()?;
+        Ok(t)
+    }
+    /// Compatibility with earlier benchmark callers. Overlap is now the default.
+    pub fn overlap_checks(&mut self) {}
+    pub fn inspection(&self, relative: &str, id: i64) -> Result<Inspection> {
+        let path = self.scope.root().join(relative);
+        let opened = self.scope.open(&path)?;
+        let head = self.store.head(&opened.relative)?.ok_or("unknown_record")?;
+        if opened.relative != relative
+            || head.id != id
+            || head.identity != opened.identity
+            || self.pending.jobs.contains_key(&path)
+        {
+            return Err("stale");
+        }
+        Ok(Inspection {
+            scene_index: self.scope.scene_index(relative),
+            opened,
+            hash: head.hash,
+            stop: self.inspection.0.clone(),
+        })
+    }
+    pub fn verify_inspection(&self, task: &Inspection, id: i64) -> Result<()> {
+        let check = self.inspection(&task.opened.relative, id)?;
+        if !Arc::ptr_eq(&check.stop, &task.stop)
+            || !check.opened.unchanged(&task.opened)
+            || check.hash != task.hash
+            || check.scene_index != task.scene_index
+        {
+            return Err("stale");
+        }
+        Ok(())
+    }
+    /// Consume the refresh flag even when a pure move inserted no snapshot.
+    pub fn location_changed(&mut self) -> bool {
+        std::mem::take(&mut self.location_changed)
+    }
+
+    pub fn rows(&self) -> Result<Vec<Value>> {
+        self.store.rows()
+    }
+    pub fn exclusions(&self) -> Vec<PathBuf> {
+        self.scope.exclusions()
+    }
+    pub fn pending(&self) -> usize {
+        self.pending.jobs.len()
+    }
+    /// A local-only page. Both lookup keys are relative and only select
+    /// entries already in memory. Neither key is opened on the filesystem.
+    pub fn pending_summary(&self, filter: &Path, after: Option<&Path>) -> PendingPage {
+        self.pending_page(filter, after, false)
+    }
+
+    /// Collapsed panels need only a count. Avoid even constructing filenames.
+    pub fn pending_page(
+        &self,
+        filter: &Path,
+        after: Option<&Path>,
+        count_only: bool,
+    ) -> PendingPage {
+        use std::{ops::Bound, path::Component};
+        if filter
+            .components()
+            .chain(after.into_iter().flat_map(Path::components))
+            .any(|c| !matches!(c, Component::Normal(_)))
+        {
+            return PendingPage::default();
+        }
+        let root = self.scope.root();
+        let prefix = root.join(filter);
+        // Keys were approved on admission. Matching subtrees are contiguous
+        // in Path order, so sibling names such as art and artwork never mix.
+        let total = if filter.as_os_str().is_empty() {
+            self.pending.jobs.len()
+        } else {
+            self.pending
+                .jobs
+                .range(prefix.clone()..)
+                .take_while(|(p, _)| p.starts_with(&prefix))
+                .count()
+        };
+        if count_only {
+            return PendingPage {
+                total,
+                ..Default::default()
+            };
+        }
+        let start = match after {
+            Some(key) if key.starts_with(filter) => Bound::Excluded(root.join(key)),
+            _ => Bound::Included(prefix.clone()),
+        };
+        let mut paths = self
+            .pending
+            .jobs
+            .range((start, Bound::Unbounded))
+            .take_while(|(p, _)| p.starts_with(&prefix))
+            .filter_map(|(p, _)| self.scope.approved(p).ok());
+        let files: Vec<_> = paths.by_ref().take(3).map(Path::to_owned).collect();
+        let next = paths.next().and_then(|_| files.last().cloned());
+        PendingPage { total, files, next }
+    }
+    pub fn issues(&self) -> Vec<&'static str> {
+        self.failed
+            .values()
+            .copied()
+            .chain(self.incomplete.then_some("unavailable"))
+            .collect()
+    }
+    fn queue(&mut self, path: PathBuf, source: Source, intent: Option<i64>) {
+        self.schedule(path, source, intent, None);
+    }
+    fn schedule(
+        &mut self,
+        path: PathBuf,
+        mut source: Source,
+        mut intent: Option<i64>,
+        _hint: Option<(Instant, EventKind)>,
+    ) {
+        self.failed.remove(&path);
+        #[cfg(target_os = "macos")]
+        let mut early = source == Source::Live
+            && matches!(
+                crate::registry::format(&path),
+                Some("docx" | "hwpx" | "xlsx" | "pptx" | "kra")
+            )
+            && matches!(
+                _hint,
+                Some((
+                    _,
+                    EventKind::Create(_)
+                        | EventKind::Modify(ModifyKind::Data(_) | ModifyKind::Metadata(_))
+                ))
+            );
+        #[cfg(windows)]
+        let mut move_from = None;
+        if let Some(old) = self.pending.remove(&path) {
+            #[cfg(windows)]
+            if matches!(
+                _hint,
+                Some((
+                    _,
+                    EventKind::Modify(
+                        ModifyKind::Data(_) | ModifyKind::Metadata(_) | ModifyKind::Any
+                    )
+                ))
+            ) {
+                move_from = old.move_from;
+            }
+            // A second data hint must not erase a rename, a rescan or a fallback.
+            #[cfg(target_os = "macos")]
+            {
+                early &= old.early;
+            }
+            // A delayed startup hint cannot date an unobserved save. A live
+            // save arriving during an ordinary periodic scan does supersede it.
+            if old.source == Source::Recovery && self.recovery.contains_key(&path) {
+                source = Source::Recovery;
+            }
+            intent = intent.or(old.intent);
+        }
+        let queued = Instant::now();
+        #[cfg(target_os = "macos")]
+        let quiet = if early { PACKAGE_QUIET } else { QUIET };
+        #[cfg(not(target_os = "macos"))]
+        let quiet = QUIET;
+        self.pending.insert_if_absent(
+            path,
+            Job {
+                #[cfg(windows)]
+                move_from,
+                #[cfg(debug_assertions)]
+                progress: timing::Progress {
+                    received: _hint.filter(|_| source == Source::Live).map(|h| h.0),
+                    ..Default::default()
+                },
+                #[cfg(target_os = "macos")]
+                queued,
+                #[cfg(target_os = "macos")]
+                early,
+                first: None,
+                worker: None,
+                due: queued + quiet,
+                claimed: false,
+                retry: 0,
+                source,
+                intent,
+            },
+        );
+    }
+    fn recover(&mut self) -> Result<()> {
+        // Resolve a sealed, all-or-nothing move before per-file recovery can
+        // create new baselines or advance either endpoint's intent.
+        #[cfg(target_os = "macos")]
+        if let Some(pending) = self.store.pending_folder()? {
+            self.location_changed |= self.apply_pending_folder(&pending)?;
+        }
+        for (relative, seq) in self.store.recover_intents(self.epoch)? {
+            self.queue(
+                self.scope.root().join(relative),
+                Source::Recovery,
+                Some(seq),
+            );
+        }
+        self.scan(Source::Recovery, None)?;
+        self.close_checkpoint()
+    }
+    fn cancel(&mut self, intent: Option<i64>) -> Result<()> {
+        if let Some(seq) = intent {
+            self.store.abandon_intent(self.epoch, seq)?;
+        }
+        Ok(())
+    }
+    fn scan(&mut self, source: Source, active: Option<&Path>) -> Result<()> {
+        // A root marker covers the entire inventory until its last job finishes.
+        // Never use a clean (or missing) checkpoint to skip the startup scan.
+        self.store.set_scan_dirty(self.epoch, true)?;
+        self.checkpoint_open = true;
+        self.next_scan = Instant::now() + INTERVAL;
+        self.periodic = None;
+        if source == Source::Periodic {
+            self.periodic = Some(crate::scope::InventoryPage::start(&self.scope));
+            return self.advance_inventory(active);
+        }
+        let mut inventory = crate::scope::InventoryPage::start(&self.scope);
+        let mut paths = Vec::new();
+        while inventory.more() {
+            inventory.step(&self.scope, |path, file| {
+                if self
+                    .pending
+                    .jobs
+                    .get(&path)
+                    .is_none_or(|j| j.source != Source::Live)
+                    && let Some(file) = file
+                {
+                    self.recovery
+                        .entry(path.clone())
+                        .or_insert_with(|| (Instant::now(), file.into_stamp()));
+                }
+                paths.push(path);
+            })?;
+        }
+        self.incomplete = inventory.incomplete;
+        if !self.incomplete {
+            // All present failures are being retried. Confirmed missing
+            // paths cannot leave the root dirty forever.
+            self.failed.clear();
+        }
+        paths.sort();
+        for path in paths {
+            if active != Some(path.as_path()) && !self.pending.jobs.contains_key(&path) {
+                self.queue(path, source, None)
+            }
+        }
+        Ok(())
+    }
+    fn advance_inventory(&mut self, active: Option<&Path>) -> Result<()> {
+        let Some(mut page) = self.periodic.take() else {
+            return Ok(());
+        };
+        let mut changed = Vec::new();
+        page.step(&self.scope, |path, file| {
+            if active == Some(path.as_path()) || self.pending.jobs.contains_key(&path) {
+                return;
+            }
+            let verified = self.present.get(&path).and_then(Option::as_ref);
+            if self.failed.contains_key(&path)
+                || !verified
+                    .zip(file.as_ref())
+                    .is_some_and(|(stamp, file)| stamp.matches(file))
+            {
+                changed.push(path);
+            }
+        })?;
+        if page.more() {
+            self.periodic = Some(page);
+        } else {
+            self.incomplete = page.incomplete;
+            if !self.incomplete {
+                self.failed.retain(|path, _| {
+                    let absent = self
+                        .scope
+                        .parent_identity(path)
+                        .and_then(|id| self.scope.confirmed_absent(path, &id));
+                    absent != Ok(true)
+                });
+            }
+        }
+        for path in changed {
+            self.queue(path, Source::Periodic, None);
+        }
+        Ok(())
+    }
+    fn close_checkpoint(&mut self) -> Result<()> {
+        if self.checkpoint_open
+            && !self.incomplete
+            && self.periodic.is_none()
+            && self.failed.is_empty()
+            && !self.backlog
+            && self.pending.jobs.is_empty()
+            && !self.lost.load(Ordering::Acquire)
+        {
+            self.scope.verified_selection()?;
+            self.store.set_scan_dirty(self.epoch, false)?;
+            self.checkpoint_open = false;
+        }
+        Ok(())
+    }
+
+    // Scans can discover many more paths than fit in the persistent queue.
+    // Materialize a ticket only at dispatch, under the root checkpoint.
+    fn claim(&mut self, path: &Path, job: &mut Job) -> Result<()> {
+        if job.claimed {
+            return Ok(());
+        }
+        let name = self.scope.approved(path)?.to_str().ok_or("path")?;
+        let seq = match job.intent {
+            Some(seq) => seq,
+            None => self.store.admit_intent(self.epoch, name)?,
+        };
+        job.intent = Some(seq);
+        job.retry = self.store.claim_intent(self.epoch, seq, name)?;
+        job.claimed = true;
+        Ok(())
+    }
+    /// Conservative fallback for hosts without dependable replacement signals.
+    /// Existing rows, ordinary edits and explicit moves are unaffected.
+    pub fn disable_replacement_links(&mut self) {
+        self.automatic_replacement = false;
+    }
+    /// Compare OS evidence without feeding it to the version writer.
+    pub fn compare_hints(&mut self) {
+        self.shadow.get_or_insert_with(Default::default);
+    }
+    /// Aggregate counters only. Never include event payloads or paths.
+    #[cfg(debug_assertions)]
+    pub fn callback_stats(&self) -> (u64, u64) {
+        (
+            self.stats.calls.load(Ordering::Acquire),
+            self.stats.peak_ns.load(Ordering::Relaxed),
+        )
+    }
+    pub fn hint_counts(&self) -> Option<(u64, u64)> {
+        self.shadow.as_ref().map(|(_, pairs, gaps)| (*pairs, *gaps))
+    }
+    fn event(&mut self, (received, event): (Instant, Event)) -> Result<()> {
+        if self.ignore_before.is_some_and(|cut| received < cut) {
+            return Ok(());
+        }
+        if !self.lost.load(Ordering::Acquire)
+            && let Some((hints, pairs, gaps)) = &mut self.shadow
+        {
+            for hint in hints.normalize(&self.scope, &event, received) {
+                *pairs += u64::from(hint.from_seq.is_some());
+                *gaps += u64::from(hint.gap);
+            }
+        }
+        // Windows emits From/To within a directory, Remove/Create across
+        // directories. Consume a source
+        // exactly once, even if the next notification is outside our scope.
+        #[cfg(windows)]
+        let mut pair = self.rename_from.take().filter(|(then, old, _, removed)| {
+            event.paths.len() == 1
+                && if *removed {
+                    matches!(event.kind, EventKind::Create(_))
+                        && old.parent() != event.paths[0].parent()
+                } else {
+                    matches!(
+                        event.kind,
+                        EventKind::Modify(ModifyKind::Name(RenameMode::To))
+                    )
+                }
+                && received.saturating_duration_since(*then) <= QUIET
+        });
+        for path in event.paths {
+            if !eligible(&path) || self.scope.approved(&path).is_err() {
+                continue;
+            }
+            if matches!(
+                event.kind,
+                EventKind::Remove(_) | EventKind::Modify(ModifyKind::Name(RenameMode::From))
+            ) {
+                self.recovery.remove(&path);
+                // A Windows replace-save can queue a removal after the new
+                // file already occupies the same slot. Preserve only this
+                // candidate for the byte-identical comparison in observe().
+                #[cfg(windows)]
+                let replaced = self.automatic_replacement
+                    && matches!(event.kind, EventKind::Remove(_))
+                    && self
+                        .present
+                        .get(&path)
+                        .and_then(Option::as_ref)
+                        .is_some_and(|old| {
+                            self.scope.open(&path).is_ok_and(|new| !old.same_file(&new))
+                        });
+                #[cfg(not(windows))]
+                let replaced = false;
+                #[cfg(windows)]
+                if !replaced && let Some(stamp) = self.present.get_mut(&path).and_then(Option::take)
+                {
+                    self.rename_from = Some((
+                        received,
+                        path.clone(),
+                        stamp,
+                        matches!(event.kind, EventKind::Remove(_)),
+                    ));
+                }
+                if !replaced {
+                    self.present.insert(path.clone(), None);
+                }
+                if let Some(job) = self.pending.remove(&path) {
+                    self.cancel(job.intent)?;
+                }
+                self.failed.remove(&path);
+                continue;
+            }
+            // Require a distinct post-inventory state, not just a delayed
+            // notification. A new live generation then supersedes the scan.
+            if let Some((cut, stamp)) = self.recovery.get(&path)
+                && received > *cut
+                && self.scope.open(&path).is_ok_and(|now| !stamp.matches(&now))
+            {
+                self.recovery.remove(&path);
+            }
+            let name = self.scope.approved(&path)?.to_str().ok_or("path")?;
+            match self.store.admit_intent(self.epoch, name) {
+                Ok(seq) => {
+                    self.schedule(
+                        path.clone(),
+                        Source::Live,
+                        Some(seq),
+                        Some((received, event.kind)),
+                    );
+                    #[cfg(windows)]
+                    if let Some((_, old, stamp, _)) = pair.take()
+                        && crate::registry::format(&old) == crate::registry::format(&path)
+                        && let Some(job) = self.pending.jobs.get_mut(&path)
+                    {
+                        job.move_from = Some((old, stamp));
+                    }
+                }
+                Err("rescan") => self.lost.store(true, Ordering::Release),
+                Err(e) => return Err(e),
+            }
+        }
+        Ok(())
+    }
+    #[cfg(target_os = "macos")]
+    fn folder_event(&mut self, event: native_pairs::Directory) -> Result<()> {
+        let native_pairs::Directory {
+            from, to, inode, ..
+        } = event;
+        let Some(identity) = self.folders.get(&from) else {
+            return Ok(());
+        };
+        let Some(before) = from.parent().and_then(|p| self.folders.get(p)) else {
+            return Ok(());
+        };
+        let Ok(after) = self.scope.parent_identity(&to) else {
+            return Ok(());
+        };
+        if identity
+            .rsplit_once(':')
+            .and_then(|(_, n)| n.parse::<u64>().ok())
+            != Some(inode)
+        {
+            return Ok(());
+        }
+        let folder = FolderMove {
+            from,
+            to,
+            identity: identity.clone(),
+            before: before.clone(),
+            after,
+        };
+        if !folder.valid(&self.scope) {
+            return Ok(());
+        }
+        let children = match self.scope.moved_children(&folder.from, &folder.to) {
+            Ok(list) => list,
+            Err(_) => {
+                // An incomplete subtree proves no move. Recover visible files
+                // through ordinary admission, never as a partial relocation.
+                self.next_scan = Instant::now();
+                return Ok(());
+            }
+        };
+        let mut moves = Vec::new();
+        for path in &children {
+            let old = folder.original(path).ok_or("outside_scope")?;
+            let Some(Some(previous)) = self.present.get(&old) else {
+                // A missing stamp may be a child removal received ahead
+                // of the directory pair. Never commit just its siblings.
+                let name = self.scope.approved(&old)?.to_str().ok_or("path")?;
+                if self.store.head(name)?.is_some() {
+                    self.next_scan = Instant::now();
+                    return Ok(());
+                }
+                continue;
+            };
+            let Ok(opened) = self.scope.open(path) else {
+                self.next_scan = Instant::now();
+                return Ok(());
+            };
+            if !previous.same_file(&opened)
+                || !self
+                    .scope
+                    .parent_identity(path)
+                    .is_ok_and(|id| self.known_parent(&old, &id))
+            {
+                self.next_scan = Instant::now();
+                return Ok(());
+            }
+            moves.push((
+                self.scope
+                    .approved(&old)?
+                    .to_str()
+                    .ok_or("path")?
+                    .to_owned(),
+                opened.relative,
+                opened.identity,
+            ));
+        }
+        if moves.is_empty() {
+            self.next_scan = Instant::now();
+            return Ok(());
+        }
+        let scope = &self.scope;
+        let from = scope.approved(&folder.from)?.to_str().ok_or("path")?;
+        let to = scope.approved(&folder.to)?.to_str().ok_or("path")?;
+        let tree = folder_recovery::signature(scope, &folder.from, &folder.to, &children);
+        let Ok(tree) = tree else {
+            self.next_scan = Instant::now();
+            return Ok(());
+        };
+        if !folder.valid(scope)
+            || self.lost.load(Ordering::Acquire)
+            || moves.iter().any(|(old, new, _)| {
+                !scope
+                    .parent_identity(&scope.root().join(new))
+                    .is_ok_and(|id| self.known_parent(&scope.root().join(old), &id))
+            })
+        {
+            self.next_scan = Instant::now();
+            return Ok(());
+        }
+        let pending = match self
+            .store
+            .prepare_folder(self.epoch, from, to, &moves, tree)
+        {
+            Ok(pending) => pending,
+            Err("stale" | "limited") if self.store.owns_epoch(self.epoch)? => {
+                self.next_scan = Instant::now();
+                return Ok(());
+            }
+            Err(e) => return Err(e),
+        };
+        self.checkpoint_open = true;
+        let mut live = std::collections::BTreeSet::new();
+        for (old, new, _) in &moves {
+            for name in [old, new] {
+                let path = self.scope.root().join(name);
+                if let Some(job) = self.pending.remove(&path)
+                    && name == new
+                    && job.source == Source::Live
+                {
+                    live.insert(path.clone());
+                }
+                self.failed.remove(&path);
+                self.recovery.remove(&path);
+            }
+        }
+        if self.apply_pending_folder(&pending)? {
+            let scope = &self.scope;
+            for (old, new, _) in &moves {
+                let old = scope.root().join(old);
+                let new = scope.root().join(new);
+                // Carry the old verified stamp, never the new bytes. A
+                // concurrent edit must still pass both digest checks.
+                if let Some(stamp) = self.present.remove(&old) {
+                    self.present.insert(new.clone(), stamp);
+                }
+                let _ = scope.remember_parents(&new, &mut self.folders);
+            }
+            self.folders.retain(|p, _| !p.starts_with(&folder.from));
+            self.location_changed = true;
+        } else {
+            self.next_scan = Instant::now();
+        }
+        for path in children {
+            if !self.pending.jobs.contains_key(&path) {
+                let source = if live.contains(&path) {
+                    Source::Live
+                } else {
+                    Source::Periodic
+                };
+                self.queue(path, source, None);
+            }
+        }
+        Ok(())
+    }
+
+    fn known_parent(&self, _file: &Path, _id: &str) -> bool {
+        #[cfg(target_os = "macos")]
+        {
+            _file
+                .parent()
+                .and_then(|p| self.folders.get(p))
+                .is_some_and(|s| s == _id)
+        }
+        #[cfg(windows)]
+        {
+            self.parents.get(_file).is_some_and(|s| s == _id)
+        }
+        #[cfg(not(any(windows, target_os = "macos")))]
+        {
+            false
+        }
+    }
+    fn remember(&mut self, path: &Path, opened: crate::scope::Opened) {
+        #[cfg(target_os = "macos")]
+        {
+            let _ = self.scope.remember_parents(path, &mut self.folders);
+        }
+        #[cfg(windows)]
+        {
+            self.parents.remove(path);
+            if let Ok(id) = self.scope.parent_identity(path) {
+                self.parents.insert(path.to_owned(), id);
+            }
+        }
+        self.present
+            .insert(path.to_owned(), Some(opened.into_stamp()));
+    }
+
+    fn drain(&mut self, active: Option<&Path>) -> Result<()> {
+        let started = Instant::now();
+        self.backlog = false;
+        for count in 1..=64 {
+            let Ok(event) = self.rx.try_recv() else {
+                break;
+            };
+            self.event(event)?;
+            if count == 64 || started.elapsed() >= Duration::from_millis(5) {
+                // Give other projects a turn. A result cannot commit while
+                // older hints may still be waiting in this observer's inbox.
+                self.backlog = true;
+                break;
+            }
+        }
+        #[cfg(target_os = "macos")]
+        if active.is_none()
+            && !self.backlog
+            && !self.lost.load(Ordering::Acquire)
+            && let Some(pairs) = &self.pairs
+        {
+            for event in pairs.directories() {
+                self.folder_event(event)?;
+            }
+        }
+        if self.lost.swap(false, Ordering::AcqRel) {
+            if let Some((hints, _, gaps)) = &mut self.shadow {
+                hints.gap(Instant::now());
+                *gaps += 1;
+            }
+            #[cfg(target_os = "macos")]
+            if let Some(pairs) = &self.pairs {
+                self.folders.clear();
+                pairs.clear()
+            }
+            self.inspection = InspectionLease(Arc::new(AtomicBool::new(false)));
+            self.ignore_before = Some(Instant::now());
+            self.recovery.clear();
+            self.failed.clear();
+            self.epoch = self.store.renew_epoch(self.epoch)?;
+            self.pending = schedule::Pending::default();
+            self.live_turns = 0;
+            #[cfg(windows)]
+            {
+                self.parents.clear();
+                self.rename_from = None;
+            }
+            self.present.clear();
+            self.recover()?;
+        } else if Instant::now() >= self.next_scan {
+            self.scan(Source::Periodic, active)?
+        } else if self.periodic.is_some() && !self.backlog && active.is_none() {
+            self.advance_inventory(None)?;
+        }
+        Ok(())
+    }
+    /// Re-enumerate after a gap. The watcher is already active during enumeration.
+    pub fn reconcile(&mut self) -> Result<()> {
+        self.drain(None)?;
+        self.scan(Source::Recovery, None)?;
+        while self.backlog || !self.pending.jobs.is_empty() {
+            self.tick(Duration::from_millis(100))?
+        }
+        self.close_checkpoint()
+    }
+    /// Delay until the next local deadline. Hosts cap this to poll OS hints.
+    pub fn next_wake(&self) -> Duration {
+        if self.backlog || self.periodic.is_some() {
+            return Duration::ZERO;
+        }
+        let now = Instant::now();
+        self.pending
+            .next(now, self.live_turns >= 8, self.next_scan)
+            .0
+            .saturating_duration_since(now)
+    }
+    /// Runs on the background owner, never on a UI thread. Dropping it stops observation.
+    pub fn tick(&mut self, wait: Duration) -> Result<()> {
+        self.drain(None)?;
+        if self.backlog {
+            return Ok(());
+        }
+        let (due, _) = self
+            .pending
+            .next(Instant::now(), self.live_turns >= 8, self.next_scan);
+        let timeout = if self.periodic.is_some() {
+            Duration::ZERO
+        } else {
+            wait.min(due.saturating_duration_since(Instant::now()))
+        };
+        if let Ok(event) = self.rx.recv_timeout(timeout) {
+            self.event(event)?;
+            self.drain(None)?
+        }
+        if self.backlog {
+            return Ok(());
+        }
+        let (_, ready) = self
+            .pending
+            .next(Instant::now(), self.live_turns >= 8, self.next_scan);
+        let Some(path) = ready.map(Path::to_owned) else {
+            return self.close_checkpoint();
+        };
+        let mut job = self.pending.remove(&path).unwrap();
+        self.live_turns = if job.source.rescan() {
+            0
+        } else {
+            self.live_turns.saturating_add(1)
+        };
+        let epoch = self.epoch;
+        let claim = if job.intent.is_some() || job.first.is_some() {
+            self.claim(&path, &mut job)
+        } else {
+            Ok(())
+        };
+        let outcome = claim.and_then(|()| self.observe(&path, &mut job));
+        // A notification delivered during the final drain may have replaced
+        // this generation or invalidated all work. Never retry its old ticket.
+        if self.epoch == epoch
+            && job.source == Source::Recovery
+            && self.recovery.contains_key(&path)
+            && let Some(mut newer) = self.pending.remove(&path)
+        {
+            // A late startup hint may have arrived while the active job was
+            // temporarily absent from the queue. It cannot prove a live date.
+            newer.source = Source::Recovery;
+            #[cfg(target_os = "macos")]
+            if newer.early {
+                newer.defer();
+            }
+            #[cfg(debug_assertions)]
+            {
+                newer.progress = Default::default();
+            }
+            self.pending.insert_if_absent(path.clone(), newer);
+        }
+        if self.epoch != epoch || self.pending.jobs.contains_key(&path) {
+            if let Err(e @ ("storage" | "full" | "decrypt" | "key_unavailable" | "integrity")) =
+                outcome
+            {
+                return Err(e);
+            }
+            return self.close_checkpoint();
+        }
+        match outcome {
+            #[cfg(target_os = "macos")]
+            Err(
+                "defer" | "damaged" | "limited" | "unreadable" | "mismatch" | "unstable" | "read"
+                | "locked" | "unavailable",
+            ) if job.early => {
+                // A partial ZIP at the speculative deadline is not a failed save.
+                job.defer();
+                self.pending.insert_if_absent(path, job);
+            }
+            Err("checking") => {
+                job.due = Instant::now() + VERIFY;
+                self.pending.insert_if_absent(path, job);
+            }
+            Err("reader_busy") => {
+                job.due = Instant::now()
+                    + if job.worker.is_some() {
+                        Duration::ZERO
+                    } else {
+                        Duration::from_millis(5)
+                    };
+                self.pending.insert_if_absent(path, job);
+            }
+            Err("unstable" | "read" | "locked" | "unavailable") if job.retry < 5 => {
+                // A lock can prevent even the very first scan sample.
+                if !job.claimed {
+                    match self.claim(&path, &mut job) {
+                        Ok(()) => (),
+                        Err("rescan") => {
+                            self.lost.store(true, Ordering::Release);
+                            return self.drain(None);
+                        }
+                        Err(e) => return Err(e),
+                    }
+                }
+                self.store.retry_intent(epoch, job.intent.ok_or("stale")?)?;
+                job.claimed = false;
+                job.first = None;
+                job.due = Instant::now() + Duration::from_secs(1 << job.retry);
+                job.retry += 1;
+                job.worker = None;
+                self.pending.insert_if_absent(path, job);
+            }
+            Err("rescan" | "stale") if self.store.owns_epoch(epoch)? => {
+                self.lost.store(true, Ordering::Release);
+                self.drain(None)?;
+            }
+            Err(
+                e @ ("full" | "storage" | "stale" | "key_unavailable" | "decrypt" | "integrity"),
+            ) => {
+                return Err(e);
+            }
+            Err(e) => {
+                self.cancel(job.intent)?;
+                self.recovery.remove(&path);
+                self.failed.insert(path, e);
+            }
+            Ok(()) => {
+                self.recovery.remove(&path);
+                self.cancel(job.intent)?
+            }
+        }
+        self.close_checkpoint()
+    }
+    fn prepare(&self, path: &Path, job: &mut Job) -> Result<()> {
+        let Some((stamp, large)) = job.first.take() else {
+            let file = self.scope.open(path)?;
+            let size = file.file.metadata().map_err(|_| "read")?.len();
+            let large = size >= hashing::THRESHOLD;
+            #[cfg(target_os = "macos")]
+            if job.early
+                && (large
+                    || size == 0
+                    || job.retry > 0
+                    || self
+                        .present
+                        .get(path)
+                        .is_some_and(|old| old.as_ref().is_none_or(|s| !s.same_file(&file))))
+            {
+                return Err("defer");
+            }
+            #[cfg(debug_assertions)]
+            {
+                job.progress.observed = Some(Instant::now());
+            }
+            job.first = Some((file.into_stamp(), large));
+            return Err("checking");
+        };
+        let opened = self.scope.open(path)?;
+        if !stamp.matches(&opened) {
+            return Err("unstable");
+        }
+        #[cfg(debug_assertions)]
+        let stable = Instant::now();
+        match Worker::start(path.to_owned(), opened, large) {
+            Ok(worker) => {
+                #[cfg(debug_assertions)]
+                {
+                    job.progress.stable = Some(stable);
+                }
+                job.worker = Some(worker);
+            }
+            Err("reader_busy") => job.first = Some((stamp, large)),
+            Err(e) => return Err(e),
+        }
+        Err("reader_busy")
+    }
+
+    fn observe(&mut self, path: &Path, job: &mut Job) -> Result<()> {
+        let epoch = self.epoch;
+        let Some(worker) = job.worker.as_mut() else {
+            return self.prepare(path, job);
+        };
+        let Candidate {
+            opened,
+            hash,
+            mut version,
+        } = match worker.take()? {
+            Phase::Initial(candidate) => candidate,
+            Phase::Verified(opened, write) => return self.finish(path, job, opened, write),
+        };
+        if !opened.unchanged(&self.scope.open(path)?) {
+            return Err("unstable");
+        }
+        let destination = self.store.head(&opened.relative)?;
+        #[cfg(target_os = "macos")]
+        if job.early
+            && destination
+                .as_ref()
+                .is_some_and(|h| h.identity != opened.identity)
+        {
+            return Err("defer");
+        }
+        #[cfg(target_os = "macos")]
+        let source = self.pairs.as_ref().and_then(|p| {
+            p.source(
+                job.queued,
+                path,
+                &opened,
+                destination.as_ref().map(|h| h.identity.as_str()),
+            )
+        });
+        // Neither a path nor identical bytes prove a move. Require the
+        // previous volume/file ID, a free destination, and the same parent
+        // directory at the source. Absence is rechecked before committing.
+        #[cfg(windows)]
+        let source = job
+            .move_from
+            .as_ref()
+            .filter(|(old, stamp)| {
+                job.source == Source::Live
+                    && destination.is_none()
+                    && self.present.get(old).is_some_and(Option::is_none)
+                    && !self.pending.jobs.contains_key(old)
+                    && stamp.matches(&opened)
+            })
+            .map(|(old, _)| old.clone());
+        #[cfg(not(any(windows, target_os = "macos")))]
+        let source: Option<PathBuf> = None;
+        #[cfg(target_os = "macos")]
+        if job.early && source.is_some() {
+            return Err("defer");
+        }
+        let replacement = self.automatic_replacement
+            && source.as_deref() == Some(path)
+            && self.present.contains_key(path);
+        #[cfg(target_os = "macos")]
+        let displaced = destination
+            .as_ref()
+            .filter(|_| replacement)
+            .map(|head| head.identity.clone());
+        #[cfg(target_os = "macos")]
+        if source.is_none()
+            && self.automatic_replacement
+            && self.present.get(path).is_some_and(Option::is_some)
+            && let Some(old) = destination.as_ref()
+            && old.hash == hash
+            && old.identity != opened.identity
+            && self
+                .pairs
+                .as_ref()
+                .is_some_and(|p| p.displaced_only(job.queued, path, &opened, &old.identity))
+        {
+            self.drain(Some(path))?;
+            if self.epoch == epoch && !self.pending.jobs.contains_key(path) {
+                if self.backlog || !opened.unchanged(&self.scope.open(path)?) {
+                    return Err("unstable");
+                }
+                // No new bytes. Keep the immutable old head and do not rebind.
+                // A later edit of this unproved identity starts a new baseline.
+                self.remember(path, opened);
+            }
+            return Ok(());
+        }
+        let mut relocation = None;
+        if let Some(old) = source.as_deref().filter(|old| *old != path)
+            && self.present.contains_key(old)
+            && let Ok(parent) = self.scope.parent_identity(old)
+            && self.known_parent(old, &parent)
+            && self.scope.confirmed_absent(old, &parent).unwrap_or(false)
+            && let Some(name) = self.scope.approved(old)?.to_str()
+            && let Some(h) = self.store.head(name)?
+            && h.identity == opened.identity
+            && (!cfg!(windows) || h.hash == hash)
+        {
+            relocation = Some((name.to_owned(), parent, h));
+        }
+        let moved_from = relocation.as_ref().map(|(name, _, _)| name.as_str());
+        let head = relocation
+            .as_ref()
+            .map(|(_, _, h)| h)
+            .or(destination.as_ref());
+        let expected = head.and_then(|h| h.revision);
+        if head.is_none() && job.source.rescan() && self.store.find_copy(&opened.relative, &hash)? {
+            return Ok(());
+        }
+        let deleted = self.present.get(path).is_some_and(Option::is_none);
+        // On Windows a replacement can be reported without a paired rename.
+        // Rebind only the live, same-path, byte-identical head, never a missing
+        // slot, an offline import, or a different file's earlier history.
+        #[cfg(windows)]
+        let replacement = replacement
+            || (self.automatic_replacement
+                && self.present.get(path).is_some_and(Option::is_some)
+                && head.as_ref().is_some_and(|h| h.hash == hash));
+        let previous = head.filter(|h| {
+            replacement || moved_from.is_some() || (!deleted && h.identity == opened.identity)
+        });
+        if let Some(h) = previous
+            && h.hash == hash
+        {
+            if h.identity != opened.identity || moved_from.is_some() {
+                let write = Write {
+                    local_changes: None,
+                    scene: None,
+                    #[cfg(debug_assertions)]
+                    analyzed: Instant::now(),
+                    #[cfg(target_os = "macos")]
+                    displaced,
+                    expected,
+                    epoch,
+                    previous: Some(h.id),
+                    moved: relocation.map(|(from, parent, _)| (from, parent)),
+                    hash,
+                    record: Value::Null,
+                    tokens: None,
+                };
+                return worker.verify(opened, move |_, _, _| Ok(write));
+            }
+            self.drain(Some(path))?;
+            if self.epoch == epoch && !self.pending.jobs.contains_key(path) {
+                if self.backlog || !opened.unchanged(&self.scope.open(path)?) {
+                    return Err("unstable");
+                }
+                self.remember(path, opened);
+            }
+            return Ok(());
+        }
+        let linked = previous.is_some();
+        let (moved, basis) = match relocation {
+            Some((from, proof, head)) => (Some((from, proof)), Some(head)),
+            None => (None, if linked { destination } else { None }),
+        };
+        let key = self.key;
+        let source = job.source;
+        let capture = match crate::registry::format(path) {
+            Some(ext @ ("kra" | "psd")) => self.store.capture()?.map(|token| (ext, token)),
+            _ => None,
+        };
+        worker.verify(opened, move |opened, stop, slot| {
+            version.read_reserved(&opened.file, stop, slot);
+            let (record, tokens) = measure(opened, &mut version, basis.as_ref(), source, &key)?;
+            Ok(Write {
+                local_changes: version.local_changes,
+                scene: capture.map(|(ext, token)| {
+                    (
+                        token,
+                        crate::store::scenes::extract(&opened.file, ext),
+                        source.rescan(),
+                    )
+                }),
+                #[cfg(debug_assertions)]
+                analyzed: Instant::now(),
+                #[cfg(target_os = "macos")]
+                displaced,
+                expected,
+                epoch,
+                previous: basis.map(|p| p.id),
+                moved,
+                hash,
+                record,
+                tokens,
+            })
+        })
+    }
+
+    fn finish(
+        &mut self,
+        path: &Path,
+        job: &mut Job,
+        opened: crate::scope::Opened,
+        write: Write,
+    ) -> Result<()> {
+        // A readable ZIP directory alone cannot establish a completed save.
+        // All five package readers return a comparison basis on success.
+        #[cfg(target_os = "macos")]
+        if job.early && write.tokens.is_none() {
+            return Err("defer");
+        }
+        self.drain(Some(path))?;
+        if self.epoch != write.epoch || self.pending.jobs.contains_key(path) {
+            return Ok(());
+        }
+        if self.backlog || !opened.unchanged(&self.scope.open(path)?) {
+            return Err("unstable");
+        }
+        #[cfg(target_os = "macos")]
+        if let Some(old) = write.displaced.as_deref()
+            && (!self.automatic_replacement
+                || self
+                    .pairs
+                    .as_ref()
+                    .and_then(|p| p.source(job.queued, path, &opened, Some(old)))
+                    .as_deref()
+                    != Some(path))
+        {
+            return Err("unstable");
+        }
+        if let Some((name, proof)) = &write.moved
+            && !self
+                .scope
+                .confirmed_absent(&self.scope.root().join(name), proof)
+                .unwrap_or(false)
+        {
+            return Err("unstable");
+        }
+        #[cfg(target_os = "macos")]
+        if let Some((name, _)) = &write.moved
+            && self
+                .pairs
+                .as_ref()
+                .and_then(|pairs| pairs.source(job.queued, path, &opened, None))
+                != Some(self.scope.root().join(name))
+        {
+            return Err("unstable");
+        }
+        let inserted = self.store.commit_observed(
+            Commit {
+                epoch: write.epoch,
+                relative: &opened.relative,
+                identity: &opened.identity,
+                hash: &write.hash,
+                previous: write.previous,
+                record: &write.record,
+                tokens: write.tokens.as_deref(),
+            },
+            write.moved.as_ref().map(|(from, _)| from.as_str()),
+            job.intent,
+            write.expected,
+            write.local_changes.as_ref(),
+        )?;
+        if !write.record.is_null() {
+            self.last_insert = inserted;
+            if let (Some(id), Some((token, picture, rescan))) = (inserted, write.scene) {
+                self.store
+                    .captured(id, &write.hash, &token, picture, rescan)?;
+            }
+            #[cfg(debug_assertions)]
+            {
+                self.last_timing =
+                    inserted.and_then(|id| job.progress.complete(id, write.analyzed));
+            }
+        }
+        job.intent = None;
+        #[cfg(target_os = "macos")]
+        if let Some((name, _)) = &write.moved
+            && let Some(pairs) = &self.pairs
+        {
+            pairs.retire_move(&self.scope.root().join(name), path, &opened);
+        }
+        if let Some((name, _)) = write.moved {
+            self.location_changed = true;
+            #[cfg(windows)]
+            self.parents.remove(&self.scope.root().join(&name));
+            self.present.remove(&self.scope.root().join(name));
+        }
+        self.remember(path, opened);
+        Ok(())
+    }
+}
+pub fn database_path(root: &Path) -> Result<PathBuf> {
+    use sha2::{Digest, Sha256};
+    use std::fmt::Write;
+    let home = if cfg!(windows) {
+        std::env::var_os("LOCALAPPDATA").map(PathBuf::from)
+    } else {
+        std::env::var_os("HOME").map(|h| PathBuf::from(h).join("Library/Application Support"))
+    }
+    .ok_or("storage")?;
+    let folder = home.join("hhh-offline").join("records");
+    let scope = Scope::new(root, &[])?;
+    let root = scope.root().canonicalize().map_err(|_| "scope")?;
+    let mut name = String::new();
+    for b in Sha256::digest(root.as_os_str().as_encoded_bytes()) {
+        write!(&mut name, "{b:02x}").unwrap();
+    }
+    std::fs::create_dir_all(&folder).map_err(|_| "storage")?;
+    if folder
+        .canonicalize()
+        .map_err(|_| "storage")?
+        .starts_with(&root)
+    {
+        return Err("database_inside_root");
+    }
+    Ok(folder.join(name).with_extension("sqlite"))
+}
+pub fn history(root: &Path) -> Result<Vec<Value>> {
+    let db = database_path(root)?;
+    if !db.exists() {
+        return Ok(vec![]);
+    }
+    let key = crate::vault::project_key(&db)?;
+    let scope = Scope::new(root, &[])?;
+    Store::open(&db, scope.root(), key)?.rows()
+}
+
+#[cfg(test)]
+mod callback_tests {
+    use super::*;
+    use notify::event::Flag;
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn early_sampling_stays_with_small_live_packages_only() {
+        use notify::event::{DataChange, MetadataKind};
+        use std::fs;
+        let tmp = tempfile::tempdir().unwrap();
+        let base = tmp.path().canonicalize().unwrap();
+        let root = base.join("root");
+        fs::create_dir(&root).unwrap();
+        let mut t = Tracker::with_key(&root, &base.join("db"), &[], [30; 32]).unwrap();
+        let data = EventKind::Modify(ModifyKind::Data(DataChange::Content));
+        let meta = EventKind::Modify(ModifyKind::Metadata(MetadataKind::Extended));
+        let rename = EventKind::Modify(ModifyKind::Name(RenameMode::Any));
+        let send = |t: &mut Tracker, path: &Path, kind| {
+            t.schedule(
+                path.to_owned(),
+                Source::Live,
+                None,
+                Some((Instant::now(), kind)),
+            );
+        };
+        let file = root.join("draft.DOCX");
+        for kind in [meta, data] {
+            send(&mut t, &file, kind);
+            let job = &t.pending.jobs[&file];
+            assert!(job.early);
+            assert_eq!(job.due, job.queued + PACKAGE_QUIET);
+        }
+        for kind in [rename, meta, data] {
+            send(&mut t, &file, kind);
+            let job = &t.pending.jobs[&file];
+            assert!(!job.early);
+            assert_eq!(job.due, job.queued + QUIET);
+        }
+        for (name, source) in [("a.pptx", Source::Recovery), ("b.kra", Source::Periodic)] {
+            let path = root.join(name);
+            t.queue(path.clone(), source, None);
+            assert!(!t.pending.jobs[&path].early);
+        }
+        let scene = root.join("scene.tscn");
+        send(&mut t, &scene, data);
+        assert!(!t.pending.jobs[&scene].early);
+        for size in [0, hashing::THRESHOLD - 1, hashing::THRESHOLD] {
+            let path = root.join(format!("draft{size}.xlsx"));
+            fs::File::create(&path).unwrap().set_len(size).unwrap();
+            send(&mut t, &path, data);
+            let mut job = t.pending.remove(&path).unwrap();
+            assert!(job.early);
+            let result = t.prepare(&path, &mut job);
+            if size == hashing::THRESHOLD - 1 {
+                assert_eq!(result, Err("checking"));
+            } else {
+                assert_eq!(result, Err("defer"));
+            }
+            job.defer();
+            assert!(job.first.is_none() && job.worker.is_none() && !job.early);
+            assert_eq!(job.due, job.queued + QUIET);
+        }
+    }
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn an_early_child_removal_blocks_partial_directory_confirmation() {
+        use std::fs;
+        let temp = tempfile::tempdir().unwrap();
+        let base = temp.path().canonicalize().unwrap();
+        let root = base.join("root");
+        let from = root.join("before");
+        let to = root.join("after");
+        fs::create_dir_all(&from).unwrap();
+        for name in ["a.tscn", "b.tscn"] {
+            fs::write(
+                from.join(name),
+                "[gd_scene format=3]\n[node name=\"A\" type=\"Node\"]\n",
+            )
+            .unwrap();
+        }
+        let mut t = Tracker::with_key(&root, &base.join("log"), &[], [1; 32]).unwrap();
+        t.reconcile().unwrap();
+        let inode = t.folders[&from]
+            .rsplit_once(':')
+            .unwrap()
+            .1
+            .parse()
+            .unwrap();
+        t.present.insert(from.join("b.tscn"), None);
+        fs::rename(&from, &to).unwrap();
+        t.folder_event(native_pairs::Directory {
+            from,
+            to,
+            inode,
+            at: Instant::now(),
+        })
+        .unwrap();
+        assert!(!t.location_changed());
+        assert!(
+            t.rows()
+                .unwrap()
+                .iter()
+                .all(|r| r.get("currentRelative").is_none())
+        );
+    }
+    #[test]
+    fn failed_rescan_oversized_and_full_callbacks_all_force_recovery() {
+        let (tx, rx) = mpsc::sync_channel(1);
+        let lost = AtomicBool::new(false);
+        let now = Instant::now();
+        let normal = Event::default().add_path("test.docx".into());
+        let huge = Event {
+            paths: vec!["test.docx".into(); 65],
+            ..Default::default()
+        };
+        let short = Event::new(EventKind::Modify(ModifyKind::Name(RenameMode::Both)))
+            .add_path("a.tmp".into());
+        for event in [
+            Err(notify::Error::generic("test")),
+            Ok(normal.clone().set_flag(Flag::Rescan)),
+            Ok(huge),
+            Ok(short.clone()),
+            Ok(short.add_path("b".into()).add_path("c".into())),
+            Ok(Event::default()),
+        ] {
+            enqueue(&tx, &lost, now, event);
+            assert!(lost.swap(false, Ordering::AcqRel));
+            assert!(rx.try_recv().is_err());
+        }
+        enqueue(&tx, &lost, now, Ok(normal.clone()));
+        assert!(!lost.load(Ordering::Acquire));
+        enqueue(&tx, &lost, now, Ok(normal));
+        assert!(lost.load(Ordering::Acquire));
+        assert_eq!(rx.try_recv().unwrap().0, now);
+    }
+}

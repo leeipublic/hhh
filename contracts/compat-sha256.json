@@ -1,0 +1,17 @@
+{
+  "contracts/app-catalog.json": "effc2f3269656a3c7c4f33fc63c76588c52bc8e53556ca9345b3234c2db66476",
+  "contracts/app-session.schema.json": "dba7f861373ac3b4c12859edb720351e92aa6023191ccd1af2a09e5a5a4357c7",
+  "contracts/formats.json": "7c6b13dfb6a5aa43e42378c21778704462620dc0890b670dfd7b60e26e8f7220",
+  "contracts/publication.schema.json": "3e61bb3ae1e98ad26d666cc94b106c39eca1ea9ace848cf9a04ae9bcd97f1b5a",
+  "contracts/record.schema.json": "5858c2985c5e63f92f51c29f6672488bb9778122ed8ef5da94f24edd98039fa1",
+  "contracts/story.schema.json": "c42d85219d033d90a4e6f0aac8608371aa4298b25fc10076e8cf9e2c7e5af39d",
+  "contracts/work-session.schema.json": "320b76a369173cc733845d2f3daa7d86e6caeee479a1e3c7a68aa7189b885d72",
+  "fixtures/compat/records.json": "764bfcf2de2473dac366335dd7eaf548bb2c778a2cddb065f50b1844427b1999",
+  "fixtures/contracts/approved-docx.json": "c81f4f23f95498f07b0259838332caa91c3a96819c2ff2d968b5a793c9afe1a5",
+  "fixtures/work-session/public.json": "f0886720d99c3c62c9c61aafde9ed8d08eb0b6ecc63ff616858ac64e4cbf2b2c",
+  "packages/sdk/src/appSession.ts": "91a5b978a1c90570ebd95e5b502c548b2a54b3734ce8c1f17251923ed9ba4605",
+  "contracts/archive/contracts-v1.0.0-index.ts.txt": "32ff69bc17a328c39342417d6406b1c924d578c713e171a13d79349ce5595adb",
+  "packages/sdk/src/raw.ts": "bb6c343940d1092a928e21e6d149e827c9a0f30c821f7dfd56bf48484623334a",
+  "packages/sdk/src/story.ts": "f3fa93317d786feb9ae597b3f64899b4c133a11e3d3b65083bd9cdffc1a50765",
+  "packages/sdk/src/workSession.ts": "139447bf13def646692b51e64f2b5e58f0e260c260cc8211dbbd5cebe69cdea7"
+}

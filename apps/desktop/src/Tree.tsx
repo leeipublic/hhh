@@ -1,0 +1,463 @@
+import { useEffect, useState, useMemo, useLayoutEffect, useRef } from "react";
+import { currentPath, pastPaths, validLocation, type Project } from "./log";
+import { invoke } from "@tauri-apps/api/core";
+import { Icon } from "./Icons";
+import s from "./work.module.css";
+
+const pageSize = 64;
+// Folding is for discovery and disambiguation only. Selection uses the
+// original host-provided path, including its spelling and normalization.
+const searchable = (s: string) => s.normalize("NFC").toLowerCase();
+type Branch = Map<string, Branch>;
+type Node = {
+  path: string;
+  name: string;
+  depth: number;
+  folder: boolean;
+  label: string;
+};
+function index(rows: Project["rows"], past: boolean) {
+  const root: Branch = new Map();
+  const names = new Map<string, number>();
+  for (const row of rows) {
+    for (const path of past ? pastPaths(row) : [currentPath(row)]) {
+      if (!validLocation(path)) continue;
+      let node = root;
+      for (const name of path.split("/")) {
+        if (!node.has(name)) {
+          node.set(name, new Map());
+          names.set(searchable(name), (names.get(searchable(name)) ?? 0) + 1);
+        }
+        node = node.get(name)!;
+      }
+    }
+  }
+  const items: Node[] = [];
+  const visit = (children: Branch, prefix: string, depth: number) => {
+    for (const [name, branch] of [...children].sort(
+      ([a], [b]) => a.localeCompare(b) || (a < b ? -1 : a > b ? 1 : 0),
+    )) {
+      const path = prefix ? prefix + "/" + name : name;
+      items.push({
+        path,
+        name,
+        folder: !!branch.size,
+        depth,
+        label: names.get(searchable(name))! > 1 ? path : name,
+      });
+      if (branch.size) visit(branch, path, depth + 1);
+    }
+  };
+  visit(root, "", 0);
+  return items;
+}
+
+function Locations({
+  nodes,
+  selected,
+  title,
+  onSelect,
+}: {
+  nodes: Node[];
+  selected: string;
+  title: string;
+  onSelect: (path: string) => void;
+}) {
+  const [closed, collapse] = useState<Set<string>>(new Set());
+  const [query, type] = useState("");
+  const match = searchable(query.trim());
+  const visible = useMemo(() => {
+    if (match)
+      return nodes.filter((node) => searchable(node.path).includes(match));
+    let hiddenBelow = Infinity;
+    return nodes.filter((item) => {
+      if (item.depth > hiddenBelow) return false;
+      hiddenBelow = closed.has(item.path) ? item.depth : Infinity;
+      return true;
+    });
+  }, [nodes, closed, match]);
+  const [page, seek] = useState<number>();
+  useEffect(() => {
+    seek(undefined);
+    if (!selected) return;
+    type((q) => (searchable(selected).includes(searchable(q.trim())) ? q : ""));
+    collapse(
+      (previous) =>
+        new Set([...previous].filter((p) => !selected.startsWith(p + "/"))),
+    );
+  }, [selected]);
+  const pages = Math.ceil(visible.length / pageSize);
+  const selectedPage = selected
+    ? Math.floor(visible.findIndex((n) => n.path === selected) / pageSize)
+    : 0;
+  const active = Math.max(0, Math.min(page ?? selectedPage, pages - 1));
+  const start = active * pageSize;
+  const group = useRef<HTMLDivElement>(null);
+  const focused = useRef<HTMLElement | null>(null);
+  // A background move may remove the pager, search box or focused file.
+  // Keep focus within the same list without overriding external navigation.
+  useLayoutEffect(() => {
+    const button = focused.current;
+    if (
+      !button ||
+      button.isConnected ||
+      document.activeElement !== document.body
+    )
+      return;
+    const root = group.current!;
+    const target =
+      root.querySelector<HTMLElement>('[aria-current="true"]') ??
+      root.querySelector<HTMLElement>("li button[title]") ??
+      root.querySelector<HTMLElement>("input") ??
+      root;
+    target.focus();
+  }, [nodes, active]);
+
+  return (
+    <div
+      role="group"
+      aria-label={title}
+      tabIndex={-1}
+      ref={group}
+      onFocusCapture={(e) => {
+        focused.current = e.target;
+      }}
+      onBlurCapture={(e) => {
+        if (e.relatedTarget) focused.current = null;
+      }}
+    >
+      {(nodes.length > pageSize || query) && (
+        <input
+          className={s.search}
+          type="search"
+          placeholder="파일 또는 폴더 검색"
+          aria-label={title + " 검색"}
+          value={query}
+          onChange={(e) => {
+            type(e.target.value);
+            seek(undefined);
+          }}
+          onKeyDown={(e) => {
+            if (e.key === "Escape" && query) {
+              e.preventDefault();
+              e.stopPropagation();
+              type("");
+              seek(undefined);
+            }
+          }}
+        />
+      )}
+      {match && (
+        <span role="status" className={s.resultCount}>
+          검색 결과 {visible.length}개
+        </span>
+      )}
+      {pages > 1 && (
+        <div className={s.pager}>
+          <button
+            aria-label="이전 위치 페이지"
+            aria-disabled={!active}
+            onClick={() => active > 0 && seek(active - 1)}
+          >
+            이전
+          </button>
+          <span aria-live="polite" aria-atomic="true">
+            {active + 1} / {pages}
+          </span>
+          <button
+            aria-label="다음 위치"
+            aria-disabled={active + 1 >= pages}
+            onClick={() => active + 1 < pages && seek(active + 1)}
+          >
+            다음
+          </button>
+        </div>
+      )}
+      <ul>
+        {visible
+          .slice(start, start + pageSize)
+          .map(({ name, path, depth, folder, label }, i) => {
+            const open = !closed.has(path);
+            return (
+              <li
+                key={path}
+                aria-posinset={start + i + 1}
+                aria-setsize={visible.length}
+                data-depth={match ? 0 : Math.min(depth, 3)}
+              >
+                <div className={s.node} data-current={selected === path}>
+                  {folder && !match && (
+                    <button
+                      className={s.twist}
+                      aria-expanded={open}
+                      aria-label={label + (open ? " 접기" : " 펼치기")}
+                      onClick={() => {
+                        const next = new Set(closed);
+                        if (!next.delete(path)) next.add(path);
+                        collapse(next);
+                      }}
+                    >
+                      <Icon name="arrow" />
+                    </button>
+                  )}
+                  <button
+                    title={path}
+                    aria-label={match ? path : label}
+                    aria-current={selected === path ? "true" : undefined}
+                    onClick={() => {
+                      seek(undefined);
+                      onSelect(path);
+                    }}
+                  >
+                    <Icon name={folder ? "folder" : "doc"} />
+                    <span>
+                      {(match || label !== name) && depth > 0 && (
+                        <small>{path.slice(0, -name.length)}</small>
+                      )}
+                      <span>{name}</span>
+                    </span>
+                  </button>
+                </div>
+              </li>
+            );
+          })}
+      </ul>
+    </div>
+  );
+}
+
+type Entry = { name: string; folder: boolean; supported: boolean };
+type Page = { entries: Entry[]; more: boolean };
+type BrowserProps = {
+  refresh: number;
+  project: Project;
+  selected: string;
+  folder: string;
+  onSelect: (path: string) => void;
+  recorded: Set<string>;
+};
+function Branch({
+  entry,
+  path,
+  ...props
+}: BrowserProps & { entry: Entry; path: string }) {
+  const [open, toggle] = useState(props.selected.startsWith(path + "/"));
+  return (
+    <>
+      <div className="branchLine">
+        <button
+          aria-label={entry.name + (open ? " 접기" : " 펼치기")}
+          aria-expanded={open}
+          onClick={() => toggle(!open)}
+        >
+          <Icon name={open ? "down" : "arrow"} />
+        </button>
+        <button
+          className="branch"
+          aria-current={props.selected === path || undefined}
+          onClick={() => {
+            toggle(true);
+            props.onSelect(path);
+          }}
+        >
+          <Icon name="folder" />
+          {entry.name}
+        </button>
+      </div>
+      {open && <Directory {...props} folder={path} />}
+    </>
+  );
+}
+function Directory(props: BrowserProps) {
+  const { project, folder, selected, onSelect, recorded } = props;
+  const [limit, more] = useState(1),
+    [retry, again] = useState(0);
+  const [page, set] = useState<Page>(),
+    [error, fail] = useState(false),
+    [busy, wait] = useState(false);
+  const id = project.id,
+    revision = project.scopeRevision;
+  useEffect(() => {
+    let cancelled = false;
+    wait(true);
+    fail(false);
+    async function load() {
+      const entries: Entry[] = [];
+      const order = new Map(
+        project.rows.map((row, i) => [currentPath(row), i + 1]),
+      );
+      const rank = (e: Entry) =>
+        order.get(folder ? folder + "/" + e.name : e.name) ?? 0;
+      for (let i = 0; i < limit && !cancelled; i++) {
+        const next = await invoke<Page>("project_files", {
+          id,
+          revision,
+          folder,
+          offset: i * 100,
+        });
+        entries.push(...next.entries);
+        if (!next.more || i + 1 === limit) {
+          if (!cancelled)
+            set({
+              entries: [
+                ...new Map(entries.map((e) => [e.name, e])).values(),
+              ].sort(
+                (a, b) =>
+                  Number(b.folder) - Number(a.folder) ||
+                  rank(b) - rank(a) ||
+                  Number(b.supported) - Number(a.supported) ||
+                  a.name.localeCompare(b.name),
+              ),
+              more: next.more,
+            });
+          break;
+        }
+      }
+    }
+    load()
+      .catch(() => {
+        if (!cancelled) {
+          set(undefined);
+          fail(true);
+        }
+      })
+      .finally(() => {
+        if (!cancelled) wait(false);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [id, revision, folder, limit, retry, project.rows.length, props.refresh]);
+  return (
+    <div className={folder ? "nested" : "indent"}>
+      {error && (
+        <button onClick={() => again(retry + 1)}>
+          폴더를 열 수 없어요. 다시 확인
+        </button>
+      )}
+      {busy && <small>폴더 확인 중…</small>}
+      {page?.entries.length === 0 && <small>표시할 파일이 없어요.</small>}
+      {page?.entries.map((entry) => {
+        const path = folder ? folder + "/" + entry.name : entry.name;
+        return entry.folder ? (
+          <Branch key={path} {...props} entry={entry} path={path} />
+        ) : (
+          <button
+            key={path}
+            className="file"
+            aria-label={entry.name}
+            aria-current={path === selected || undefined}
+            onClick={() => onSelect(path)}
+          >
+            <Icon name="doc" />
+            <span>{entry.name}</span>
+            <small>
+              {recorded.has(path)
+                ? "기록 있음"
+                : entry.supported
+                  ? "지원"
+                  : "미지원"}
+            </small>
+          </button>
+        );
+      })}
+      {page?.more && (
+        <button disabled={busy} onClick={() => more(limit + 1)}>
+          항목 더 보기
+        </button>
+      )}
+    </div>
+  );
+}
+export function Tree({
+  refresh,
+  project,
+  active,
+  past,
+  selected,
+  onSelect,
+}: {
+  project: Project;
+  refresh: number;
+  active: boolean;
+  past: boolean;
+  selected: string;
+  onSelect: (path: string, past?: boolean) => void;
+}) {
+  const [open, expand] = useState(active);
+  useEffect(() => expand(active), [active]);
+  const [current, prior] = useMemo(
+    () =>
+      open ? [index(project.rows, false), index(project.rows, true)] : [[], []],
+    [project.rows, open],
+  );
+  const recorded = useMemo(
+    () => new Set(project.rows.map(currentPath)),
+    [project.rows],
+  );
+  const disk = project.scopeRevision !== undefined;
+  return (
+    <div>
+      <div className="folder row" data-selected={active}>
+        <button
+          aria-expanded={open}
+          aria-label={project.name + (open ? " 접기" : " 펼치기")}
+          onClick={() => expand(!open)}
+        >
+          <Icon name={open ? "down" : "arrow"} />
+        </button>
+        <button
+          className="name"
+          aria-label={project.name}
+          aria-description={project.tracking ? "기록 중" : undefined}
+          title={project.name}
+          aria-current={active && !selected ? "true" : undefined}
+          onClick={() => {
+            expand(true);
+            onSelect("");
+          }}
+        >
+          <Icon name="folder" />
+          <span>{project.name}</span>
+          {project.tracking && !active && <span className="pill">기록 중</span>}
+        </button>
+      </div>
+      {open && (
+        <>
+          {disk && (
+            <Directory
+              key={project.scopeRevision}
+              folder=""
+              {...{ project, selected, onSelect, recorded, refresh }}
+            />
+          )}
+          <details
+            className="folderHistory"
+            open={disk ? undefined : true}
+            hidden={disk && !current.length && !prior.length}
+          >
+            <summary>{disk ? "기록 있는 항목만 보기" : "기록된 위치"}</summary>
+            {!!prior.length && <h2>현재 위치</h2>}
+            <Locations
+              title="현재 위치"
+              nodes={current}
+              selected={active && !past ? selected : ""}
+              onSelect={(p) => onSelect(p, false)}
+            />
+            {!!prior.length && (
+              <>
+                <h2>이전 위치</h2>
+                <Locations
+                  title="이전 위치"
+                  nodes={prior}
+                  selected={active && past ? selected : ""}
+                  onSelect={(p) => onSelect(p, true)}
+                />
+              </>
+            )}
+          </details>
+        </>
+      )}
+    </div>
+  );
+}

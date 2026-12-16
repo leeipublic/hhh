@@ -1,0 +1,18 @@
+[package]
+name = "hhh-cli"
+edition.workspace = true
+version.workspace = true
+publish.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "hhh"
+path = "src/main.rs"
+
+[dependencies]
+hhh-core = { path = "../core" }
+serde_json.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
+zip = { version = "=9.9.0", default-features = false, features = ["deflate"] }

@@ -1,0 +1,10 @@
+{
+  "key": "slides_modified",
+  "unit": "slides",
+  "format": "pptx",
+  "state": "changed",
+  "minimum": 0,
+  "maximum": 2147483647,
+  "privateByDefault": true,
+  "acceptedRevision": 2
+}

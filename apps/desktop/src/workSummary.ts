@@ -1,0 +1,730 @@
+import {
+  analysisLimit,
+  analysisWarning,
+  clean,
+  atPath,
+  under,
+  type Row,
+} from "./log.js";
+
+// Local read model. The only references back to the immutable snapshots are row IDs.
+type ObservationStatus = "initial" | "modified" | "unknown";
+type Structural = {
+  detail?: Row["local_changes"];
+  varied?: boolean;
+  unit: "nodes" | "slides" | "worksheets" | "layers" | "composite";
+  net: number;
+  changed?: boolean;
+};
+type Change = Totals | Structural;
+export type Observation = {
+  project: string;
+  file: string;
+  branch: string;
+  rule: string;
+  relative: string;
+  currentRelative?: string;
+  priorRelatives?: string[];
+  id: number;
+  seq: number;
+  revision: number;
+  epoch: number;
+  at: string | null; // wall clock including the observed offset
+  kind: "baseline" | "save" | "move" | "rescan" | "historical";
+  comparison?: { basis: number } & (
+    | { added: number; removed: number }
+    | Structural
+  );
+  format?: string;
+  assignedDate?: string;
+  status?: ObservationStatus;
+  limit?: string;
+};
+type Totals = { added: number; removed: number; net: number };
+export type Group = {
+  file: string;
+  status: ObservationStatus;
+  limit?: string;
+  changes: number;
+  format?: string;
+  ids: number[];
+  revisions: number[];
+  relative: string;
+  kind: Observation["kind"];
+  rule: string;
+  total: Change | null;
+};
+type Section = "observed" | "historical" | "rescan" | "location";
+export type Day = {
+  day: string | null;
+  source: Section;
+  groups: Group[];
+  // Opaque logical IDs never leave this project-local read model.
+  files: string[];
+  changedFiles: number;
+  changes: number;
+  formats: { format: string; change: Change | null }[];
+  structures: Structural[];
+  total: Totals | null;
+};
+
+export function activity(days: readonly Day[]) {
+  const files = new Set<string>();
+  const dates = new Set<string>();
+  let changes = 0;
+  for (const day of days) {
+    if (!day.day || day.source !== "observed" || !day.changes) continue;
+    dates.add(day.day);
+    changes += day.changes;
+    for (const id of day.files) files.add(id);
+  }
+  return { days: dates.size, files: files.size, changes };
+}
+
+function calendarDate(value?: string) {
+  if (!value || !/^\d{4}-\d{2}-\d{2}$/.test(value) || value.startsWith("0000"))
+    return null;
+  const parsed = new Date(value);
+  return Number.isFinite(parsed.getTime()) &&
+    parsed.toISOString().startsWith(value)
+    ? value
+    : null;
+}
+// Parse the recorded offset, never the computer's current calendar. Normalize
+// nanoseconds before passing the timestamp to WebKit.
+function millis(at: string) {
+  return Date.parse(at.replace(/\.(\d{3})\d+/, ".$1"));
+}
+function localDate(at: string | null) {
+  if (
+    !at ||
+    !/^\d{4}-\d{2}-\d{2}T(?:[01]\d|2[0-3]):[0-5]\d:[0-5]\d(?:\.\d{1,9})?(?:Z|[+-](?:[01]\d|2[0-3]):[0-5]\d)$/.test(
+      at,
+    ) ||
+    !Number.isFinite(millis(at))
+  )
+    return null;
+  return calendarDate(at.slice(0, 10));
+}
+
+export function rowTime(record: Row["record"]) {
+  const source = record.observation.source;
+  const stamp =
+    source === "rescan"
+      ? record.analyzed_at
+      : source === "local_snapshot"
+        ? record.observed_at
+        : undefined;
+  return stamp && localDate(stamp) ? stamp : undefined;
+}
+
+// The same local calendar day is checked by the caller. A fall-back in
+// displayed wall time splits a group even if the UTC gap is short.
+function closeInTime(a: string, b: string) {
+  const secondsA = a.slice(11, 19),
+    secondsB = b.slice(11, 19);
+  if (secondsB < secondsA) return false;
+  const gap = millis(b) - millis(a);
+  if (gap < 0 || gap > 300000) return false;
+  const fraction = (stamp: string) =>
+    (stamp.match(/\.(\d+)/)?.[1] ?? "").padEnd(9, "0");
+  if (secondsB === secondsA && fraction(b) < fraction(a)) return false;
+  if (gap !== 0 && gap !== 300000) return true;
+  const before = fraction(a).slice(3),
+    after = fraction(b).slice(3);
+  return gap === 0 ? after >= before : after < before;
+}
+function sameLocation(a: Observation, b: Observation) {
+  const prior = a.priorRelatives ?? [],
+    later = b.priorRelatives ?? [];
+  return (
+    a.relative === b.relative &&
+    a.currentRelative === b.currentRelative &&
+    prior.length === later.length &&
+    prior.every((path, i) => path === later[i])
+  );
+}
+function positive(value: number) {
+  return Number.isSafeInteger(value) && value > 0;
+}
+function measure(row: Observation, previous?: Observation): Change | null {
+  const c = row.comparison;
+  if (
+    row.kind !== "save" ||
+    !c ||
+    previous?.id !== c.basis ||
+    previous.rule !== row.rule ||
+    previous.format !== row.format ||
+    !positive(previous.epoch) ||
+    !positive(row.epoch) ||
+    !positive(row.id) ||
+    !positive(previous.id) ||
+    !positive(row.seq) ||
+    !positive(previous.seq) ||
+    previous.seq >= row.seq ||
+    !row.rule ||
+    !row.file ||
+    !row.branch
+  )
+    return null;
+  if ("unit" in c) {
+    if (
+      !Number.isSafeInteger(c.net) ||
+      (c.changed !== undefined && typeof c.changed !== "boolean") ||
+      (c.unit === "composite" && (c.net !== 0 || c.changed === undefined))
+    )
+      return null;
+    return { unit: c.unit, net: c.net, changed: c.changed, detail: c.detail };
+  }
+  if (![c.added, c.removed].every((n) => Number.isSafeInteger(n) && n >= 0))
+    return null;
+  return { added: c.added, removed: c.removed, net: c.added - c.removed };
+}
+function plus(a: Change, b: Change): Change | null {
+  if ("unit" in a || "unit" in b) {
+    if (
+      !("unit" in a && "unit" in b) ||
+      a.unit !== b.unit ||
+      !Number.isSafeInteger(a.net + b.net)
+    )
+      return null;
+    return {
+      unit: a.unit,
+      net: a.net + b.net,
+      ...(a.varied || b.varied || a.net || b.net ? { varied: true } : {}),
+      changed:
+        a.changed || b.changed
+          ? true
+          : a.changed === false && b.changed === false
+            ? false
+            : undefined,
+    };
+  }
+  const added = a.added + b.added,
+    removed = a.removed + b.removed;
+  return Number.isSafeInteger(added) && Number.isSafeInteger(removed)
+    ? { added, removed, net: added - removed }
+    : null;
+}
+
+// A run is a consecutive segment of one logical branch in one date
+// section. The predecessor can be outside the selected range.
+type Run = {
+  source: Section;
+  day: string | null;
+  previous?: Observation;
+  rows: Observation[];
+};
+type Measured = { groups: Group[]; changes: number };
+type Cache = Map<number, { run: Run; measured: Measured }>;
+function sameObservation(a?: Observation, b?: Observation) {
+  if (!a || !b) return a === b;
+  return (
+    a.id === b.id &&
+    a.seq === b.seq &&
+    a.revision === b.revision &&
+    a.project === b.project &&
+    a.file === b.file &&
+    a.branch === b.branch &&
+    a.rule === b.rule &&
+    a.epoch === b.epoch &&
+    a.at === b.at &&
+    a.format === b.format &&
+    a.kind === b.kind &&
+    a.status === b.status &&
+    a.limit === b.limit &&
+    a.assignedDate === b.assignedDate &&
+    sameLocation(a, b) &&
+    JSON.stringify(a.comparison) === JSON.stringify(b.comparison)
+  );
+}
+function measureRun(run: Run, cache?: Cache): Measured {
+  const { day, source, rows } = run;
+  const key = rows[0].id;
+  const prior = cache?.get(key);
+  if (
+    prior &&
+    prior.run.source === source &&
+    prior.run.day === day &&
+    prior.run.rows.length === rows.length &&
+    sameObservation(prior.run.previous, run.previous) &&
+    rows.every((row, i) => sameObservation(row, prior.run.rows[i]))
+  )
+    return prior.measured;
+  const groups: Group[] = [];
+  let changes = 0;
+  for (let i = 0; i < rows.length; i++) {
+    const row = rows[i];
+    const previous = i ? rows[i - 1] : run.previous;
+    const total = day && source === "observed" ? measure(row, previous) : null;
+    const changed = !!(
+      total &&
+      ("unit" in total
+        ? total.net ||
+          total.changed ||
+          Object.values(total.detail ?? {}).some(Boolean)
+        : total.added || total.removed)
+    );
+    if (changed) changes++;
+    const tail = groups.at(-1);
+    if (total && tail?.total) {
+      const sum = plus(tail.total, total);
+      if (sum) {
+        if (changed) tail.changes++;
+        tail.ids.push(row.id);
+        tail.revisions.push(row.revision);
+        tail.total = sum;
+        continue;
+      }
+    }
+    groups.push({
+      file: row.file,
+      status:
+        row.status ??
+        (row.kind === "baseline" ? "initial" : total ? "modified" : "unknown"),
+      limit: row.limit,
+      changes: changed ? 1 : 0,
+      ids: [row.id],
+      format: row.format,
+      revisions: [row.revision],
+      relative: row.relative,
+      kind: source === "location" ? "move" : row.kind,
+      rule: row.rule,
+      total,
+    });
+  }
+  const measured = { groups, changes };
+  cache?.set(key, { run, measured });
+  return measured;
+}
+
+export function summarize(
+  input: readonly Observation[],
+  project: string,
+  path = "",
+  past = false,
+  selected?: ReadonlySet<number>,
+  cache?: Cache,
+): Day[] {
+  const latest = new Map<number, Observation>();
+  for (const row of input) {
+    if (row.project !== project) continue;
+    const known = latest.get(row.id);
+    if (!known || known.revision < row.revision) latest.set(row.id, row);
+  }
+  type Bucket = {
+    day: string | null;
+    source: Section;
+    runs: Run[];
+  };
+  const days = new Map<string, Bucket>();
+  const heads = new Map<string, Observation>();
+  const tails = new Map<string, Run>();
+  const retained = new Set<number>();
+  for (const row of [...latest.values()].sort(
+    (a, b) => a.seq - b.seq || a.id - b.id,
+  )) {
+    const key = JSON.stringify([row.file, row.branch]);
+    const previous = heads.get(key);
+    const tail = tails.get(key);
+    tails.delete(key);
+    // A move separates groups but is not a new content version.
+    if (row.kind !== "move" && row.kind !== "historical") heads.set(key, row);
+    if (selected && !selected.has(row.id)) continue;
+    const position = atPath(row, path, past);
+    if (position === undefined || !under(position, path)) continue;
+    const reference = past && position !== row.relative;
+    const source: Section = reference
+      ? "location"
+      : row.kind === "historical" || row.kind === "rescan"
+        ? row.kind
+        : "observed";
+    const day =
+      source === "historical"
+        ? calendarDate(row.assignedDate)
+        : reference
+          ? null
+          : localDate(row.at);
+    const section = source + "|" + day;
+    const bucket: Bucket = days.get(section) ?? {
+      day,
+      source,
+      runs: [],
+    };
+    days.set(section, bucket);
+    const continuous =
+      source === "observed" && day && row.kind === "save" && row.comparison;
+    if (
+      continuous &&
+      tail &&
+      tail.day === day &&
+      previous &&
+      sameLocation(previous, row) &&
+      previous.epoch === row.epoch &&
+      previous.rule === row.rule &&
+      closeInTime(previous.at!, row.at!)
+    ) {
+      tail.rows.push(row);
+      tails.set(key, tail);
+    } else {
+      const run = { day, source, previous, rows: [row] };
+      bucket.runs.push(run);
+      if (cache) retained.add(row.id);
+      if (continuous) tails.set(key, run);
+    }
+  }
+  if (cache)
+    for (const id of cache.keys()) if (!retained.has(id)) cache.delete(id);
+  return [...days.values()]
+    .sort((a, b) =>
+      a.day === b.day
+        ? 0
+        : a.day === null
+          ? 1
+          : b.day === null
+            ? -1
+            : a.day < b.day
+              ? -1
+              : 1,
+    )
+    .map(({ day, source, runs }) => {
+      const changed = new Set<string>();
+      let changes = 0;
+      const groups = runs.flatMap((run) => {
+        const result = measureRun(run, cache);
+        if (result.changes) changed.add(run.rows[0].file);
+        changes += result.changes;
+        return result.groups;
+      });
+
+      // When two files alternate, order their groups by last observation.
+      groups.sort(
+        (a, b) =>
+          latest.get(a.ids.at(-1)!)!.seq - latest.get(b.ids.at(-1)!)!.seq,
+      );
+      const totals = new Map<string, { rule: string; change: Change | null }>();
+      if (day && source === "observed")
+        for (const group of groups) {
+          if (group.kind !== "save") continue;
+          const format = group.format ?? "";
+          const old = totals.get(format);
+          const change = !old
+            ? group.total
+            : old.change && group.total && group.rule === old.rule
+              ? plus(old.change, group.total)
+              : null;
+          totals.set(format, { rule: group.rule, change });
+        }
+      const formats = Array.from(totals, ([format, { change }]) => ({
+        format,
+        change,
+      }));
+      const text = formats.filter(
+        (f) => !f.format || f.format === "docx" || f.format === "hwpx",
+      );
+      const single = text.length === 1 ? text[0].change : null;
+      return {
+        day,
+        source,
+        groups,
+        changes,
+        files: [...changed],
+        changedFiles: changed.size,
+        formats,
+        total: single && "added" in single ? single : null,
+        structures: formats.flatMap(({ change }) =>
+          change && "unit" in change ? [change] : [],
+        ),
+      };
+    });
+}
+
+// Details belong only to the local, validated pair. They are neither public
+// payload fields nor absolute counts that can be carried across versions.
+const detailLabels = {
+  worksheets_changed: "변경된 시트",
+  cell_values_changed: "셀 값 변경",
+  formulas_changed: "수식 변경",
+  cells_added: "셀 추가",
+  cells_removed: "셀 삭제",
+  slides_with_changed_text_runs: "문구가 달라진 슬라이드",
+  slide_moves: "슬라이드 이동",
+  slides_with_changed_object_counts: "도형·개체 수가 달라진 슬라이드",
+};
+function localDetail(row: Row) {
+  const { format } = row.record.observation;
+  const detail = row.local_changes;
+  if (!detail) return;
+  if (format === "psd") {
+    if (typeof detail.composite_changed === "boolean")
+      return { composite_changed: detail.composite_changed };
+    return;
+  }
+  const fields =
+    format === "xlsx"
+      ? ([
+          "worksheets_changed",
+          "cell_values_changed",
+          "formulas_changed",
+          "cells_added",
+          "cells_removed",
+        ] as const)
+      : format === "pptx"
+        ? ([
+            "slides_with_changed_text_runs",
+            "slide_moves",
+            "slides_with_changed_object_counts",
+          ] as const)
+        : [];
+  const result: NonNullable<Row["local_changes"]> = {};
+  for (const field of fields) {
+    const value = detail[field];
+    if (value == null) continue;
+    if (!Number.isSafeInteger(value) || value < 0) return;
+    result[field] = value;
+  }
+  if (Object.keys(result).length) return result;
+}
+export function localDetailText(row: Row) {
+  const detail = localDetail(row);
+  if (!detail) return "";
+  if (detail.composite_changed !== undefined)
+    return detail.composite_changed ? "합성 이미지 변경" : "합성 이미지 동일";
+  return (Object.keys(detailLabels) as (keyof typeof detailLabels)[])
+    .filter((key) => detail[key])
+    .map(
+      (key) =>
+        detailLabels[key] + " " + detail[key]!.toLocaleString("ko-KR") + "개",
+    )
+    .join(" · ");
+}
+
+function comparison(row: Row): Observation["comparison"] {
+  const { observation: o } = row.record,
+    basis = row.previous;
+  if (
+    row.correction ||
+    !basis ||
+    o.source !== "local_snapshot" ||
+    o.state !== "changed" ||
+    !o.limits?.includes("local_comparison") ||
+    o.limits.some((x) => x !== "local_comparison" && x !== "unavailable")
+  )
+    return;
+  const c = o.changes;
+  if (!c) return;
+  switch (o.format) {
+    case "docx":
+    case "hwpx":
+      if (c.characters_added != null && c.characters_removed != null)
+        return {
+          basis,
+          added: c.characters_added,
+          removed: c.characters_removed,
+        };
+      break;
+    case "tscn":
+      if (c.nodes_net_change != null)
+        return { basis, unit: "nodes", net: c.nodes_net_change };
+      break;
+    case "xlsx":
+      if (c.worksheets_net_change != null)
+        return {
+          basis,
+          unit: "worksheets",
+          net: c.worksheets_net_change,
+          detail: localDetail(row),
+        };
+      break;
+    case "pptx":
+      if (c.slides_net_change != null)
+        return {
+          basis,
+          unit: "slides",
+          net: c.slides_net_change,
+          detail: localDetail(row),
+        };
+      break;
+    case "psd":
+      if (c.layers_net_change != null)
+        return {
+          basis,
+          unit: "layers",
+          net: c.layers_net_change,
+          changed: c.mask_changed,
+          detail: localDetail(row),
+        };
+      break;
+    case "kra":
+      if (typeof c.composite_changed === "boolean")
+        return {
+          basis,
+          unit: "composite",
+          net: 0,
+          changed: c.composite_changed,
+        };
+  }
+}
+
+// Scope the memo to one mounted work log. Complete IPC snapshots still
+// require checking all predecessor edges, including removed branches.
+export function createSummaryReader() {
+  const cache: Cache = new Map();
+  return (
+    rows: readonly Row[],
+    project: string,
+    path = "",
+    past = false,
+    selected?: ReadonlySet<number>,
+  ) => linkedDays(rows, project, path, past, selected, cache);
+}
+
+function revision(row: Row & { history_revision?: number }) {
+  return row.history_revision ?? 0;
+}
+export function linkedDays(
+  rows: readonly Row[],
+  project: string,
+  path = "",
+  past = false,
+  selected?: ReadonlySet<number>,
+  cache?: Cache,
+) {
+  // Only a unique authenticated predecessor chain can represent a local file.
+  // No inference from a name, path, matching bytes or historical suggestion.
+  const latest = new Map<number, Row>();
+  for (const row of rows) {
+    const existing = latest.get(row.id);
+    if (!existing || revision(existing) <= revision(row))
+      latest.set(row.id, row);
+  }
+  const children = new Map<number, number | null>();
+  for (const row of latest.values()) {
+    if (
+      row.previous != null &&
+      row.record.observation.source !== "historical_import"
+    )
+      children.set(row.previous, children.has(row.previous) ? null : row.id);
+  }
+  const observed = new Map<number, Observation>();
+  for (const row of [...latest.values()].sort((a, b) => a.id - b.id)) {
+    const { id, relative, epoch, previous, record } = row;
+    const { source, state, format, date } = record.observation;
+    const analyzer = record.analyzer;
+    const kind =
+      source === "historical_import"
+        ? "historical"
+        : source === "rescan"
+          ? "rescan"
+          : state === "changed" || row.correction
+            ? "save"
+            : "baseline";
+    const rule =
+      !analysisWarning(record.observation.limits) &&
+      !record.observation.limits?.some(
+        (limit) => limit === "unsupported" || limit === "encrypted",
+      ) &&
+      (source === "local_snapshot" || source === "rescan") &&
+      analyzer?.id === "hhh." + format &&
+      analyzer.version
+        ? analyzer.id + "@" + analyzer.version
+        : "";
+    const parent =
+      previous != null && children.get(previous) === id
+        ? observed.get(previous)
+        : undefined;
+    const confirmed =
+      parent &&
+      parent.kind !== "historical" &&
+      (parent.currentRelative ?? parent.relative) ===
+        clean(row.currentRelative ?? relative) &&
+      parent.format === format &&
+      Number.isSafeInteger(epoch) &&
+      epoch !== undefined &&
+      epoch > 0 &&
+      Number.isSafeInteger(id) &&
+      id > 0;
+    // The host emits a changed local snapshot only after a hash mismatch.
+    // An edited/forked link cannot establish which version changed.
+    const status: ObservationStatus =
+      row.correction || source !== "local_snapshot"
+        ? "unknown"
+        : state === "baseline" && previous == null
+          ? "initial"
+          : state === "changed" && confirmed
+            ? "modified"
+            : "unknown";
+    observed.set(id, {
+      status,
+      limit: analysisLimit(record.observation.limits),
+      project,
+      file: confirmed ? parent.file : String(id),
+      branch: "live",
+      rule,
+      relative: clean(relative),
+      currentRelative: row.currentRelative && clean(row.currentRelative),
+      priorRelatives: row.priorRelatives,
+      id,
+      seq: id,
+      revision: revision(row),
+      epoch: epoch ?? 0,
+      at:
+        source === "rescan"
+          ? (record.analyzed_at ?? null)
+          : source === "local_snapshot"
+            ? (record.observed_at ?? null)
+            : null,
+      kind,
+      format,
+      assignedDate: [
+        "creator_assigned",
+        "document_modified",
+        "filesystem",
+      ].includes(record.observation.date_source ?? "")
+        ? date
+        : undefined,
+      comparison: confirmed ? comparison(row) : undefined,
+    });
+  }
+  return summarize(
+    [...observed.values()],
+    project,
+    path,
+    past,
+    selected,
+    cache,
+  );
+}
+
+export function formatChange(change: Change | null) {
+  if (!change) return "";
+  if ("added" in change)
+    return (
+      "본문 " +
+      change.added.toLocaleString("ko-KR") +
+      "자 추가 · " +
+      change.removed.toLocaleString("ko-KR") +
+      "자 삭제 · 순증감 " +
+      (change.net > 0 ? "+" : "") +
+      change.net.toLocaleString("ko-KR") +
+      "자"
+    );
+  if (change.unit === "composite")
+    return change.changed ? "합성 이미지 변경" : "합성 이미지 동일";
+  const label = {
+    layers: "레이어",
+    slides: "슬라이드",
+    worksheets: "워크시트",
+    nodes: "노드",
+  }[change.unit];
+  return (
+    label +
+    (change.net === 0 && !change.varied
+      ? " 수 동일"
+      : (change.net === 0 ? " 순증감 " : " ") +
+        (change.net > 0 ? "+" : "") +
+        change.net.toLocaleString("ko-KR") +
+        "개") +
+    (change.changed ? " · 마스크 변경" : "")
+  );
+}

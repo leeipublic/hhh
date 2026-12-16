@@ -1,0 +1,71 @@
+{
+  "docx": {
+    "metrics": {
+      "characters": "count"
+    },
+    "changes": {
+      "characters_added": "count",
+      "characters_removed": "count"
+    },
+    "revision_marks": {
+      "insertions": "count",
+      "deletions": "count"
+    }
+  },
+  "hwpx": {
+    "metrics": {
+      "characters": "count"
+    },
+    "changes": {
+      "characters_added": "count",
+      "characters_removed": "count"
+    }
+  },
+  "psd": {
+    "metrics": {
+      "layers": "count"
+    },
+    "changes": {
+      "layers_net_change": "net",
+      "mask_changed": "flag"
+    }
+  },
+  "kra": {
+    "metrics": {
+      "editor_seconds": "count"
+    },
+    "changes": {
+      "composite_changed": "flag"
+    }
+  },
+  "xlsx": {
+    "metrics": {
+      "worksheets": "count"
+    },
+    "changes": {
+      "worksheets_net_change": "net"
+    }
+  },
+  "pptx": {
+    "metrics": {
+      "slides": "count"
+    },
+    "changes": {
+      "slides_net_change": "net"
+    }
+  },
+  "tscn": {
+    "metrics": {
+      "nodes": "count"
+    },
+    "changes": {
+      "nodes_net_change": "net"
+    }
+  },
+  "ai": {},
+  "clip": {},
+  "dwg": {},
+  "blend": {},
+  "prproj": {},
+  "rpp": {}
+}

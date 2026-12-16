@@ -1,0 +1,42 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://hhh.zone/contracts/1.0/publication.schema.json",
+  "type": "object",
+  "additionalProperties": false,
+  "properties": {
+    "record": {
+      "$ref": "record.schema.json"
+    },
+    "presentation": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "work_label": {
+          "type": "string",
+          "description": "At most 80 extended graphemes"
+        },
+        "series_id": {
+          "type": "string",
+          "format": "uuid",
+          "pattern": "^[0-9a-fA-F-]{36}$"
+        },
+        "note": {
+          "type": "string",
+          "description": "At most 4000 extended graphemes"
+        },
+        "scope": {
+          "type": "string",
+          "description": "At most 4000 extended graphemes"
+        },
+        "reuse_terms": {
+          "type": "string",
+          "description": "At most 4000 extended graphemes"
+        }
+      },
+      "required": []
+    }
+  },
+  "required": [
+    "record"
+  ]
+}

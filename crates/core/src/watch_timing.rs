@@ -1,0 +1,62 @@
+//! Debug-only, monotonic live-save measurements. No per-path history, IPC or disk writes.
+use super::{Instant, Path, Tracker};
+
+#[derive(Default)]
+pub(super) struct Progress {
+    pub(super) received: Option<Instant>,
+    pub(super) observed: Option<Instant>,
+    pub(super) stable: Option<Instant>,
+}
+
+pub struct SaveTiming {
+    pub id: i64,
+    pub received: Instant,
+    pub observed: Instant,
+    pub stable: Instant,
+    pub analyzed: Instant,
+    pub committed: Instant,
+}
+
+impl Progress {
+    pub(super) fn complete(&self, id: i64, analyzed: Instant) -> Option<SaveTiming> {
+        Some(SaveTiming {
+            id,
+            received: self.received?,
+            observed: self.observed?,
+            stable: self.stable?,
+            analyzed,
+            committed: Instant::now(),
+        })
+    }
+}
+
+/// Snapshot at a synthetic overwrite boundary, not proof of an OS event loss.
+#[derive(Debug, PartialEq, Eq)]
+pub enum SaveStage {
+    NoCurrentHint,
+    Waiting,
+    Checking,
+    Reading,
+}
+
+impl Tracker {
+    pub fn save_stage(&self, path: &Path, since: Instant) -> SaveStage {
+        let Some(job) = self.pending.jobs.get(path) else {
+            return SaveStage::NoCurrentHint;
+        };
+        if job.progress.received.is_none_or(|at| at < since) {
+            SaveStage::NoCurrentHint
+        } else if job.worker.is_some() {
+            SaveStage::Reading
+        } else if job.first.is_some() {
+            SaveStage::Checking
+        } else {
+            SaveStage::Waiting
+        }
+    }
+
+    /// Only the most recent inserted live version. Check its id against last_insert.
+    pub fn take_save_timing(&mut self) -> Option<SaveTiming> {
+        self.last_timing.take()
+    }
+}

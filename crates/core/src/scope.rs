@@ -1,0 +1,1277 @@
+//! Automatic observation only. Never turn a discovered path into a read using File::open.
+//! Each child is opened relative to an already checked directory handle.
+use std::{
+    ffi::OsStr,
+    fs::File,
+    path::{Component, Path, PathBuf},
+    time::SystemTime,
+};
+use unicode_normalization::UnicodeNormalization;
+
+type Checked<T> = Result<T, &'static str>;
+const DENIED: &str = "outside_scope";
+const UNAVAILABLE: &str = "unavailable";
+
+/// The discovery policy covers all v1 formats. Content probes remain mandatory.
+pub fn eligible(path: &Path) -> bool {
+    allowed_name(path, false)
+}
+
+fn allowed_name(path: &Path, backup: bool) -> bool {
+    let Some(name) = path.file_name().and_then(OsStr::to_str) else {
+        return false;
+    };
+    let name = name.to_ascii_lowercase();
+    crate::registry::format(path).is_some()
+        && !name.starts_with(['~', '#'])
+        && !name.starts_with(".~")
+        && !name.starts_with("._")
+        && !name.contains(".tmp.")
+        && (backup
+            || (!name.contains("-autosave.")
+                && !name.contains(".autosave.")
+                && !name.contains(".bak.")
+                && !path.components().any(|part| {
+                    part.as_os_str()
+                        .eq_ignore_ascii_case("Adobe Premiere Pro Auto-Save")
+                })))
+}
+
+pub struct Opened {
+    pub file: File,
+    pub relative: String,
+    pub identity: String,
+    size: u64,
+    modified: SystemTime,
+}
+
+pub(crate) struct Stamp {
+    identity: String,
+    size: u64,
+    modified: SystemTime,
+}
+pub(crate) const MAX_FOLDER_FILES: usize = 4096;
+
+impl Stamp {
+    pub(crate) fn same_file(&self, opened: &Opened) -> bool {
+        self.identity == opened.identity
+    }
+    pub(crate) fn matches(&self, opened: &Opened) -> bool {
+        self.identity == opened.identity
+            && self.size == opened.size
+            && self.modified == opened.modified
+    }
+}
+impl Opened {
+    pub(crate) fn into_stamp(self) -> Stamp {
+        Stamp {
+            identity: self.identity,
+            size: self.size,
+            modified: self.modified,
+        }
+    }
+    pub fn unchanged(&self, other: &Self) -> bool {
+        self.identity == other.identity
+            && self.size == other.size
+            && self.modified == other.modified
+    }
+}
+
+pub struct Scope {
+    pub(crate) grant_token: std::sync::Arc<()>,
+    root: PathBuf,
+    grant: File,
+    exclusions: Vec<PathBuf>,
+}
+
+// Fail closed on non-text names rather than conflating paths via lossy conversion.
+pub(crate) fn relative_key(path: &Path) -> Checked<PathBuf> {
+    let mut key = PathBuf::new();
+    for c in path.components() {
+        let Component::Normal(name) = c else {
+            return Err(DENIED);
+        };
+        let name = name.to_str().ok_or(DENIED)?;
+        #[cfg(windows)]
+        if name.contains(':') || name.ends_with(['.', ' ']) {
+            return Err(DENIED);
+        }
+        key.push(name.to_lowercase().nfc().collect::<String>());
+    }
+    if key.as_os_str().is_empty() {
+        return Err(DENIED);
+    }
+    Ok(key)
+}
+
+fn walk(root: &Path) -> Checked<File> {
+    let mut parts = root.components();
+    let (mut current, mut dir) = platform::volume(&mut parts)?;
+    for part in parts {
+        let Component::Normal(name) = part else {
+            return Err(DENIED);
+        };
+        current.push(name);
+        dir = platform::child(&dir, name, true)?;
+    }
+    platform::verify(&dir, &current, true)?;
+    Ok(dir)
+}
+
+/// An interrupted periodic pass retains one directory stream. Revalidate
+/// its location against the grant on each turn. Never persist raw names.
+#[derive(Default, Clone, serde::Serialize, serde::Deserialize, Debug)]
+#[serde(rename_all = "camelCase")]
+pub struct FileCounts {
+    pub checked: usize,
+    pub excluded: usize,
+    pub excluded_folders: usize,
+    pub unsupported: usize,
+    pub candidates: usize,
+    pub formats: std::collections::BTreeSet<String>,
+}
+
+pub(crate) struct InventoryPage {
+    pub(crate) counts: FileCounts,
+    names_only: bool,
+    todo: Vec<PathBuf>,
+    current: Option<(PathBuf, File, Listing)>,
+    pub(crate) incomplete: bool,
+}
+#[cfg(target_os = "macos")]
+use platform::Listing;
+#[cfg(not(target_os = "macos"))]
+struct Listing(std::vec::IntoIter<(String, bool)>);
+#[cfg(not(target_os = "macos"))]
+impl Listing {
+    fn new(dir: &File) -> Checked<Self> {
+        Ok(Self(platform::entries(dir, false)?.into_iter()))
+    }
+    fn next(&mut self, _strict: bool) -> Checked<Option<(String, bool)>> {
+        Ok(self.0.next())
+    }
+}
+
+impl InventoryPage {
+    pub(crate) fn start(scope: &Scope) -> Self {
+        Self {
+            todo: vec![scope.root.clone()],
+            counts: Default::default(),
+            names_only: false,
+            current: None,
+            incomplete: false,
+        }
+    }
+    pub(crate) fn more(&self) -> bool {
+        self.current.is_some() || !self.todo.is_empty()
+    }
+    pub(crate) fn step(
+        &mut self,
+        scope: &Scope,
+        mut check: impl FnMut(PathBuf, Option<Opened>),
+    ) -> Checked<()> {
+        let start = std::time::Instant::now();
+        if let Some((path, dir, _)) = &self.current {
+            scope.verified_selection()?;
+            if platform::verify(dir, path, true).is_err() {
+                self.incomplete = true;
+                self.current = None
+            }
+        }
+        for _ in 0..64 {
+            if self.current.is_none() {
+                let Some(path) = self.todo.pop() else { break };
+                let relative = path.strip_prefix(&scope.root).map_err(|_| DENIED)?;
+                let parent = scope.directory()?;
+                let Ok((dir, list)) = descend(parent, relative).and_then(|dir| {
+                    platform::verify(&dir, &path, true)?;
+                    let list = Listing::new(&dir)?;
+                    Ok((dir, list))
+                }) else {
+                    self.incomplete = true;
+                    continue;
+                };
+                self.current = Some((path, dir, list));
+            }
+            let (path, _, list) = self.current.as_mut().unwrap();
+            match list.next(false) {
+                Ok(Some((name, is_dir))) => {
+                    let child = path.join(name);
+                    let allowed = scope.approved(&child).is_ok();
+                    if is_dir {
+                        if allowed {
+                            self.todo.push(child);
+                        } else {
+                            self.counts.excluded_folders += 1;
+                        }
+                    } else {
+                        self.counts.checked += 1;
+                        if !allowed {
+                            self.counts.excluded += 1;
+                        } else if let Some(rule) = crate::registry::format(&child) {
+                            if !eligible(&child) {
+                                self.counts.excluded += 1;
+                                continue;
+                            }
+                            self.counts.candidates += 1;
+                            self.counts.formats.insert(rule.to_ascii_uppercase());
+                            if self.names_only {
+                                continue;
+                            }
+                            match scope.open(&child) {
+                                Ok(file) => check(child, Some(file)),
+                                Err("locked") => check(child, None),
+                                Err(_) => self.incomplete = true,
+                            }
+                        } else {
+                            self.counts.unsupported += 1;
+                        }
+                    }
+                }
+                Ok(None) => self.current = None,
+                Err(_) => {
+                    self.incomplete = true;
+                    self.current = None;
+                }
+            }
+            if start.elapsed() >= std::time::Duration::from_millis(5) {
+                break;
+            }
+        }
+        Ok(())
+    }
+}
+
+impl Scope {
+    /// Local browser. Resolve only below the original handle and never follow links.
+    pub fn children(&self, relative: &Path, offset: usize) -> Checked<serde_json::Value> {
+        let mut path = self.root.clone();
+        if !relative.as_os_str().is_empty() {
+            path.push(relative);
+            relative_key(relative)?;
+            self.approved(&path)?;
+        }
+        let dir = descend(self.directory()?, relative)?;
+        platform::verify(&dir, &path, true)?;
+        let mut list = Listing::new(&dir)?;
+        let mut entries = Vec::new();
+        let mut skipped = 0;
+        let mut more = false;
+        while let Some((name, folder)) = list.next(false)? {
+            let child = path.join(&name);
+            if self.approved(&child).is_err() {
+                continue;
+            }
+            if skipped < offset {
+                skipped += 1;
+                continue;
+            }
+            if entries.len() == 100 {
+                more = true;
+                break;
+            }
+            entries.push(serde_json::json!({"name":name,"folder":folder,"supported":!folder && eligible(&child)}));
+        }
+        platform::verify(&dir, &path, true)?;
+        self.directory()?;
+        Ok(serde_json::json!({"entries":entries,"more":more}))
+    }
+    /// Only inspect names. A partial scan is never a successful empty result.
+    pub fn survey(&self, mut cancelled: impl FnMut(usize) -> bool) -> Checked<FileCounts> {
+        let mut scan = InventoryPage::start(self);
+        scan.names_only = true;
+        while scan.more() {
+            if cancelled(scan.counts.checked) {
+                return Err("cancelled");
+            }
+            scan.step(self, |_, _| {})?;
+            if scan.incomplete {
+                return Err("incomplete");
+            }
+        }
+        self.directory()?;
+        Ok(scan.counts)
+    }
+    pub fn exclusions(&self) -> Vec<PathBuf> {
+        self.exclusions.clone()
+    }
+    pub fn new(root: &Path, exclusions: &[PathBuf]) -> Checked<Self> {
+        if !root.is_absolute() {
+            return Err(DENIED);
+        }
+        let exclusions = exclusions
+            .iter()
+            .map(|p| relative_key(p))
+            .collect::<Checked<_>>()?;
+        let grant = walk(root)?;
+        Ok(Self {
+            grant_token: Default::default(),
+            root: root.to_owned(),
+            grant,
+            exclusions,
+        })
+    }
+
+    // The QA dialog only supports a scene in the selected Godot root.
+    // Inspect directory entries, never open a target or project.godot.
+    #[cfg(target_os = "macos")]
+    pub(crate) fn scene_index(&self, source: &str) -> Option<crate::reader::asset_refs::Index> {
+        if crate::registry::format(Path::new(source)) != Some("tscn") || source.contains('/') {
+            return None;
+        }
+        let dir = self.directory().ok()?;
+        platform::verify(&dir, self.root(), true).ok()?;
+        let names: Vec<_> = platform::bounded_entries(&dir, true, 4096)
+            .ok()?
+            .into_iter()
+            .filter(|(name, is_dir)| !is_dir && self.approved(&self.root.join(name)).is_ok())
+            .map(|(name, _)| name)
+            .collect();
+        if !names.iter().any(|n| n == "project.godot") {
+            return None;
+        }
+        let marker = platform::local_entry(&dir, "project.godot")?;
+        let scenes = names.into_iter().filter_map(|n| {
+            let path = Path::new(&n);
+            if !eligible(path) || crate::registry::format(path) != Some("tscn") {
+                return None;
+            }
+            let id = platform::local_entry(&dir, &n)?;
+            Some((n, id))
+        });
+        crate::reader::asset_refs::Index::new(scenes, source, marker)
+    }
+    #[cfg(not(target_os = "macos"))]
+    pub(crate) fn scene_index(&self, _: &str) -> Option<crate::reader::asset_refs::Index> {
+        None
+    }
+
+    pub fn root(&self) -> &Path {
+        &self.root
+    }
+
+    /// The volume and file ID of the directory handle granted at selection time.
+    pub fn root_identity(&self) -> Checked<String> {
+        platform::identity(&self.grant)
+    }
+
+    fn directory(&self) -> Checked<File> {
+        let now = walk(&self.root)?;
+        if platform::identity(&now)? != platform::identity(&self.grant)? {
+            return Err(DENIED);
+        }
+        Ok(now)
+    }
+
+    pub(crate) fn approved<'a>(&self, path: &'a Path) -> Checked<&'a Path> {
+        let relative = path.strip_prefix(&self.root).map_err(|_| DENIED)?;
+        let key = relative_key(relative)?;
+        if self.exclusions.iter().any(|p| key.starts_with(p)) {
+            return Err(DENIED);
+        }
+        Ok(relative)
+    }
+
+    /// Compare an existing approved handle to a separately approved destination.
+    /// OS-resolved paths never leave platform::verify or become lookup inputs.
+    pub(crate) fn handle_at(&self, old: &Opened, destination: &Path) -> Checked<bool> {
+        let now = self.open(destination)?;
+        Ok(old.identity == now.identity && platform::verify(&old.file, destination, false).is_ok())
+    }
+
+    pub(crate) fn parent_identity(&self, path: &Path) -> Checked<String> {
+        let relative = self.approved(path)?;
+        let parent = descend(self.directory()?, relative.parent().ok_or(DENIED)?)?;
+        platform::verify(&parent, path.parent().ok_or(DENIED)?, true)?;
+        platform::identity(&parent)
+    }
+
+    #[cfg(target_os = "macos")]
+    pub(crate) fn folder_id(&self, path: &Path) -> Checked<String> {
+        let relative = self.approved(path)?;
+        let dir = descend(self.directory()?, relative)?;
+        platform::verify(&dir, path, true)?;
+        platform::identity(&dir)
+    }
+    #[cfg(target_os = "macos")]
+    pub(crate) fn remember_parents(
+        &self,
+        file: &Path,
+        known: &mut std::collections::BTreeMap<PathBuf, String>,
+    ) -> Checked<()> {
+        let relative = self.approved(file)?;
+        let mut handle = self.directory()?;
+        let mut path = self.root.clone();
+        known.insert(path.clone(), platform::identity(&handle)?);
+        for name in relative.parent().ok_or(DENIED)?.iter().take(64) {
+            path.push(name);
+            handle = platform::child(&handle, name, true)?;
+            platform::verify(&handle, &path, true)?;
+            known.insert(path.clone(), platform::identity(&handle)?);
+        }
+        Ok(())
+    }
+
+    /// Re-enumerate an approved destination without traversing descendants
+    /// excluded at either endpoint. Never apply a truncated list as a move.
+    #[cfg(target_os = "macos")]
+    pub(crate) fn moved_children(&self, from: &Path, to: &Path) -> Checked<Vec<PathBuf>> {
+        self.inventory_under(from, to, MAX_FOLDER_FILES)
+    }
+    #[cfg(target_os = "macos")]
+    fn inventory_under(&self, from: &Path, to: &Path, limit: usize) -> Checked<Vec<PathBuf>> {
+        self.approved(from)?;
+        self.approved(to)?;
+        let mut pending = vec![to.to_owned()];
+        let mut budget = 4 * limit;
+        let mut files = vec![];
+        while let Some(parent) = pending.pop() {
+            let dir = descend(self.directory()?, self.approved(&parent)?)?;
+            platform::verify(&dir, &parent, true)?;
+            let entries = platform::bounded_entries(&dir, true, budget)?;
+            budget -= entries.len();
+            for (name, is_dir) in entries {
+                let child = parent.join(name);
+                let old = from.join(child.strip_prefix(to).map_err(|_| DENIED)?);
+                if self.approved(&child).is_err() || self.approved(&old).is_err() {
+                    continue;
+                }
+                if is_dir {
+                    pending.push(child);
+                } else if eligible(&child) {
+                    if files.len() == limit {
+                        return Err("limited");
+                    }
+                    self.open(&child)?;
+                    files.push(child);
+                }
+            }
+        }
+        files.sort();
+        Ok(files)
+    }
+
+    /// Return only candidates for the registered formats.
+    pub fn files(&self) -> Checked<Vec<PathBuf>> {
+        self.files_where(|_, _| true)
+    }
+
+    pub(crate) fn complete_files(&self, limit: usize) -> Checked<Vec<PathBuf>> {
+        self.enumerate(Some(limit), |_, _| true)
+    }
+
+    pub(crate) fn files_where(
+        &self,
+        include: impl Fn(&Path, &Opened) -> bool,
+    ) -> Checked<Vec<PathBuf>> {
+        self.enumerate(None, include)
+    }
+
+    fn enumerate(
+        &self,
+        limit: Option<usize>,
+        include: impl Fn(&Path, &Opened) -> bool,
+    ) -> Checked<Vec<PathBuf>> {
+        let mut files = vec![];
+        let mut pending = vec![self.root.clone()];
+        while let Some(path) = pending.pop() {
+            let directory = self.directory()?;
+            let Ok(directory) = descend(
+                directory,
+                path.strip_prefix(&self.root).map_err(|_| DENIED)?,
+            ) else {
+                if limit.is_some() {
+                    return Err("incomplete");
+                }
+                continue;
+            };
+            platform::verify(&directory, &path, true)?;
+            for (name, is_dir) in platform::entries(&directory, limit.is_some())? {
+                let child = path.join(name);
+                if self.approved(&child).is_err() {
+                    continue;
+                }
+                if is_dir {
+                    pending.push(child);
+                } else if eligible(&child) {
+                    match self.open(&child) {
+                        Ok(file) if include(&child, &file) => files.push(child),
+                        Ok(_) => {}
+                        Err(_) if limit.is_some() => return Err("incomplete"),
+                        Err("locked") => files.push(child),
+                        Err(_) => {}
+                    }
+                }
+                if limit.is_some_and(|n| files.len() + pending.len() > n) {
+                    return Err("limited");
+                }
+            }
+        }
+        files.sort();
+        Ok(files)
+    }
+
+    pub fn open(&self, path: &Path) -> Checked<Opened> {
+        self.open_candidate(path, false)
+    }
+    pub(crate) fn open_candidate(&self, path: &Path, direct: bool) -> Checked<Opened> {
+        let relative = self.approved(path)?;
+        if !allowed_name(path, direct) {
+            return Err(DENIED);
+        }
+        let parent = descend(self.directory()?, relative.parent().ok_or(DENIED)?)?;
+        let file = platform::child(&parent, relative.file_name().ok_or(DENIED)?, false)?;
+        platform::verify(&file, path, false)?;
+        let metadata = file.metadata().map_err(|_| UNAVAILABLE)?;
+        Ok(Opened {
+            identity: platform::identity(&file)?,
+            relative: relative
+                .components()
+                .collect::<PathBuf>()
+                .into_os_string()
+                .into_string()
+                .map_err(|_| DENIED)?,
+            size: metadata.len(),
+            modified: metadata.modified().map_err(|_| UNAVAILABLE)?,
+            file,
+        })
+    }
+}
+
+impl Scope {
+    /// Recheck the selected handle against the path just before committing
+    /// a new encrypted grant. Caller must retain all previous exclusions.
+    pub(crate) fn verified_selection(&self) -> Checked<(String, &[PathBuf])> {
+        Ok((platform::identity(&self.directory()?)?, &self.exclusions))
+    }
+
+    /// Absence is stronger evidence than a failed open. An incomplete
+    /// enumeration or an ambiguous name must never authorize relocation.
+    pub(crate) fn confirmed_absent(&self, path: &Path, parent_id: &str) -> Checked<bool> {
+        let relative = self.approved(path)?;
+        let parent = path.parent().ok_or(DENIED)?;
+        let dir = descend(self.directory()?, relative.parent().ok_or(DENIED)?)?;
+        platform::verify(&dir, parent, true)?;
+        if platform::identity(&dir)? != parent_id {
+            return Ok(false);
+        }
+        let name = path.file_name().ok_or(DENIED)?;
+        let key = relative_key(Path::new(name))?;
+        #[cfg(windows)]
+        if name.to_str().is_none_or(|name| name.contains('~')) {
+            return Ok(false);
+        }
+        for (child, _) in platform::entries(&dir, true)? {
+            if relative_key(Path::new(&child))? == key {
+                return Ok(false);
+            }
+        }
+        Ok(self.parent_identity(path)? == parent_id)
+    }
+}
+
+fn descend(mut dir: File, relative: &Path) -> Checked<File> {
+    for part in relative.components() {
+        let Component::Normal(name) = part else {
+            return Err(DENIED);
+        };
+        dir = platform::child(&dir, name, true)?;
+    }
+    Ok(dir)
+}
+
+#[cfg(windows)]
+mod platform {
+    use super::*;
+    use std::{
+        fs::OpenOptions,
+        mem::offset_of,
+        os::windows::{
+            ffi::OsStrExt,
+            fs::OpenOptionsExt,
+            io::{AsRawHandle, FromRawHandle},
+        },
+        path::{Components, Prefix},
+    };
+    use windows_sys::{
+        Wdk::{
+            Foundation::OBJECT_ATTRIBUTES,
+            Storage::FileSystem::{
+                FILE_DIRECTORY_FILE, FILE_NON_DIRECTORY_FILE, FILE_OPEN_NO_RECALL,
+                FILE_OPEN_REPARSE_POINT, FILE_SYNCHRONOUS_IO_NONALERT, NtOpenFile,
+            },
+        },
+        Win32::{
+            Foundation::{
+                ERROR_NO_MORE_FILES, GetLastError, OBJ_CASE_INSENSITIVE, OBJ_DONT_REPARSE,
+                STATUS_SHARING_VIOLATION, UNICODE_STRING,
+            },
+            Storage::FileSystem::*,
+            System::IO::IO_STATUS_BLOCK,
+        },
+    };
+
+    const FORBIDDEN: u32 = FILE_ATTRIBUTE_REPARSE_POINT
+        | FILE_ATTRIBUTE_OFFLINE
+        | FILE_ATTRIBUTE_RECALL_ON_OPEN
+        | FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS;
+
+    pub(super) fn volume(parts: &mut Components<'_>) -> Checked<(PathBuf, File)> {
+        let Some(Component::Prefix(p)) = parts.next() else {
+            return Err(DENIED);
+        };
+        let (Prefix::Disk(letter) | Prefix::VerbatimDisk(letter)) = p.kind() else {
+            return Err(DENIED);
+        };
+        if parts.next() != Some(Component::RootDir) {
+            return Err(DENIED);
+        }
+        let root = format!("{}:\\", letter as char);
+        let wide: Vec<_> = root.encode_utf16().chain([0]).collect();
+        // SAFETY: NUL-terminated drive root. Accept removable, fixed and RAM disks only.
+        if !matches!(unsafe { GetDriveTypeW(wide.as_ptr()) }, 2 | 3 | 6) {
+            return Err(DENIED);
+        }
+        let dir = OpenOptions::new()
+            .read(true)
+            .custom_flags(
+                FILE_FLAG_BACKUP_SEMANTICS
+                    | FILE_FLAG_OPEN_REPARSE_POINT
+                    | FILE_FLAG_OPEN_NO_RECALL,
+            )
+            .open(&root)
+            .map_err(|_| UNAVAILABLE)?;
+        Ok((root.into(), dir))
+    }
+
+    pub(super) fn child(dir: &File, name: &OsStr, directory: bool) -> Checked<File> {
+        if name
+            .to_str()
+            .is_none_or(|s| s.contains([':', '/', '\\', '\0']) || s.ends_with(['.', ' ']))
+        {
+            return Err(DENIED);
+        }
+        let mut wide: Vec<_> = name.encode_wide().collect();
+        let len = u16::try_from(wide.len() * 2).map_err(|_| DENIED)?;
+        let text = UNICODE_STRING {
+            Length: len,
+            MaximumLength: len,
+            Buffer: wide.as_mut_ptr(),
+        };
+        let attributes = OBJECT_ATTRIBUTES {
+            Length: size_of::<OBJECT_ATTRIBUTES>() as u32,
+            RootDirectory: dir.as_raw_handle(),
+            ObjectName: &text,
+            Attributes: OBJ_CASE_INSENSITIVE | OBJ_DONT_REPARSE,
+            ..Default::default()
+        };
+        let mut handle = std::ptr::null_mut();
+        let mut status = IO_STATUS_BLOCK::default();
+        let kind = if directory {
+            FILE_DIRECTORY_FILE
+        } else {
+            FILE_NON_DIRECTORY_FILE
+        };
+        // SAFETY: name is a single component and all pointer targets live through this synchronous call.
+        let result = unsafe {
+            NtOpenFile(
+                &mut handle,
+                FILE_GENERIC_READ,
+                &attributes,
+                &mut status,
+                FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                kind | FILE_SYNCHRONOUS_IO_NONALERT
+                    | FILE_OPEN_REPARSE_POINT
+                    | if directory { 0 } else { FILE_OPEN_NO_RECALL },
+            )
+        };
+        if result == STATUS_SHARING_VIOLATION {
+            return Err("locked");
+        }
+        if result < 0 {
+            return Err(UNAVAILABLE);
+        }
+        // SAFETY: NtOpenFile transferred ownership of a new handle.
+        let file = unsafe { File::from_raw_handle(handle) };
+        inspect(&file, directory)?;
+        Ok(file)
+    }
+
+    fn inspect(file: &File, dir: bool) -> Checked<()> {
+        let mut info = BY_HANDLE_FILE_INFORMATION::default();
+        let handle = file.as_raw_handle();
+        // SAFETY: Valid file handle and correctly sized writable output.
+        if unsafe {
+            GetFileType(handle) != FILE_TYPE_DISK
+                || GetFileInformationByHandle(handle, &mut info) == 0
+        } || info.dwFileAttributes & FORBIDDEN != 0
+            || (info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY != 0) != dir
+            || (!dir && info.nNumberOfLinks != 1)
+        {
+            return Err(DENIED);
+        }
+        Ok(())
+    }
+
+    pub(super) fn identity(file: &File) -> Checked<String> {
+        let mut info = FILE_ID_INFO::default();
+        // SAFETY: FileIdInfo writes exactly FILE_ID_INFO into the supplied buffer.
+        if unsafe {
+            GetFileInformationByHandleEx(
+                file.as_raw_handle(),
+                FileIdInfo,
+                (&raw mut info).cast(),
+                size_of::<FILE_ID_INFO>() as u32,
+            )
+        } == 0
+        {
+            return Err(UNAVAILABLE);
+        }
+        Ok(format!(
+            "{:016x}:{:032x}",
+            info.VolumeSerialNumber,
+            u128::from_le_bytes(info.FileId.Identifier)
+        ))
+    }
+
+    pub(super) fn verify(file: &File, path: &Path, dir: bool) -> Checked<()> {
+        inspect(file, dir)?;
+        let mut buf = vec![0u16; 32768];
+        // SAFETY: count is the number of available UTF-16 units.
+        let n = unsafe {
+            GetFinalPathNameByHandleW(file.as_raw_handle(), buf.as_mut_ptr(), buf.len() as u32, 0)
+        } as usize;
+        if n == 0 || n >= buf.len() {
+            return Err(DENIED);
+        }
+        let actual = String::from_utf16(&buf[..n]).map_err(|_| DENIED)?;
+        let expected = path.to_str().ok_or(DENIED)?;
+        // Reject 8.3 aliases as well as unexpected moves after opening.
+        if Path::new(actual.strip_prefix(r"\\?\").ok_or(DENIED)?)
+            != Path::new(expected.strip_prefix(r"\\?\").unwrap_or(expected))
+        {
+            return Err(DENIED);
+        }
+        Ok(())
+    }
+
+    // Enumerate the checked handle, never a second path lookup through a replaceable junction.
+    pub(super) fn entries(dir: &File, require_complete: bool) -> Checked<Vec<(String, bool)>> {
+        let mut entries = Vec::new();
+        let mut buf = vec![0u8; 65536];
+        loop {
+            // SAFETY: the output buffer lives for the call. Record offsets and lengths are checked below.
+            if unsafe {
+                GetFileInformationByHandleEx(
+                    dir.as_raw_handle(),
+                    FileFullDirectoryInfo,
+                    buf.as_mut_ptr().cast(),
+                    buf.len() as u32,
+                )
+            } == 0
+            {
+                // SAFETY: read the calling thread's last error immediately on failure.
+                if unsafe { GetLastError() } == ERROR_NO_MORE_FILES {
+                    return Ok(entries);
+                }
+                return Err(UNAVAILABLE);
+            }
+            let mut data = buf.as_slice();
+            loop {
+                if data.len() < size_of::<FILE_FULL_DIR_INFO>() {
+                    return Err(UNAVAILABLE);
+                }
+                // SAFETY: a full fixed header fits and contains only integers; names are variable length.
+                let info = unsafe { data.as_ptr().cast::<FILE_FULL_DIR_INFO>().read_unaligned() };
+                let start = offset_of!(FILE_FULL_DIR_INFO, FileName);
+                let bytes = data
+                    .get(start..start + info.FileNameLength as usize)
+                    .ok_or(UNAVAILABLE)?;
+                let wide: Vec<_> = bytes
+                    .as_chunks::<2>()
+                    .0
+                    .iter()
+                    .copied()
+                    .map(u16::from_le_bytes)
+                    .collect();
+                let decoded = String::from_utf16(&wide);
+                if require_complete && (info.FileAttributes & FORBIDDEN != 0 || decoded.is_err()) {
+                    return Err(UNAVAILABLE);
+                }
+                if info.FileAttributes & FORBIDDEN == 0
+                    && let Ok(name) = decoded
+                    && name != "."
+                    && name != ".."
+                {
+                    entries.push((name, info.FileAttributes & FILE_ATTRIBUTE_DIRECTORY != 0));
+                }
+                if info.NextEntryOffset == 0 {
+                    break;
+                }
+                data = data
+                    .get(info.NextEntryOffset as usize..)
+                    .ok_or(UNAVAILABLE)?;
+            }
+        }
+    }
+}
+
+#[cfg(target_os = "macos")]
+mod platform {
+    use super::*;
+    use std::os::macos::fs::MetadataExt as DarwinMetadata;
+    use std::{
+        ffi::{CStr, CString},
+        os::{
+            fd::{AsRawFd, FromRawFd, IntoRawFd},
+            unix::{ffi::OsStrExt, fs::MetadataExt},
+        },
+        path::Components,
+    };
+
+    pub(super) fn local_entry(dir: &File, name: &str) -> Option<u64> {
+        let name = CString::new(name).ok()?;
+        // SAFETY: descriptor and component outlive the call, stat is writable.
+        let mut entry: libc::stat = unsafe { std::mem::zeroed() };
+        if unsafe {
+            libc::fstatat(
+                dir.as_raw_fd(),
+                name.as_ptr(),
+                &mut entry,
+                libc::AT_SYMLINK_NOFOLLOW,
+            )
+        } != 0
+            || entry.st_mode & libc::S_IFMT != libc::S_IFREG
+            || entry.st_nlink != 1
+            || entry.st_flags & SF_DATALESS != 0
+            || entry.st_dev as u64 != dir.metadata().ok()?.dev()
+        {
+            return None;
+        }
+        Some(entry.st_ino)
+    }
+
+    // Darwin sys/stat.h, synthetic bit used by File Provider placeholders.
+    const SF_DATALESS: u32 = 0x4000_0000;
+
+    pub(super) fn volume(parts: &mut Components<'_>) -> Checked<(PathBuf, File)> {
+        if parts.next() != Some(Component::RootDir) {
+            return Err(DENIED);
+        }
+        Ok(("/".into(), File::open("/").map_err(|_| UNAVAILABLE)?))
+    }
+
+    pub(super) fn child(dir: &File, name: &OsStr, directory: bool) -> Checked<File> {
+        let name = CString::new(name.as_bytes()).map_err(|_| DENIED)?;
+        let fd = dir.as_raw_fd();
+        // SAFETY: fstatat writes a stat to the supplied buffer. Reject special files and
+        // offline placeholders before asking for data access, then check the opened fd too.
+        let mut before: libc::stat = unsafe { std::mem::zeroed() };
+        let kind = if directory {
+            libc::S_IFDIR
+        } else {
+            libc::S_IFREG
+        };
+        if unsafe { libc::fstatat(fd, name.as_ptr(), &mut before, libc::AT_SYMLINK_NOFOLLOW) } != 0
+            || before.st_flags & SF_DATALESS != 0
+            || before.st_mode & libc::S_IFMT != kind
+        {
+            return Err(DENIED);
+        }
+        let flags = libc::O_RDONLY
+            | libc::O_CLOEXEC
+            | libc::O_NOFOLLOW
+            | libc::O_NONBLOCK
+            | if directory { libc::O_DIRECTORY } else { 0 };
+        // SAFETY: name is one component relative to the live directory descriptor.
+        let opened = unsafe { libc::openat(fd, name.as_ptr(), flags) };
+        if opened < 0 {
+            return Err(UNAVAILABLE);
+        }
+        // SAFETY: openat returned a fresh, owned descriptor.
+        let file = unsafe { File::from_raw_fd(opened) };
+        let md = file.metadata().map_err(|_| UNAVAILABLE)?;
+        // SAFETY: fstatfs fills a statfs for the live file descriptor.
+        let mut mount: libc::statfs = unsafe { std::mem::zeroed() };
+        if unsafe { libc::fstatfs(opened, &mut mount) } != 0
+            || mount.f_flags & libc::MNT_LOCAL as u32 == 0
+            || md.dev() != before.st_dev as u64
+            || md.ino() != before.st_ino
+            || md.st_flags() & SF_DATALESS != 0
+            || (directory && !md.is_dir())
+            || (!directory && (!md.is_file() || md.nlink() != 1))
+        {
+            return Err(DENIED);
+        }
+        Ok(file)
+    }
+
+    pub(super) fn identity(file: &File) -> Checked<String> {
+        let md = file.metadata().map_err(|_| UNAVAILABLE)?;
+        Ok(format!("{}:{}", md.dev(), md.ino()))
+    }
+
+    pub(super) fn verify(file: &File, path: &Path, _dir: bool) -> Checked<()> {
+        let mut buf = [0u8; libc::PATH_MAX as usize];
+        // SAFETY: F_GETPATH expects a writable PATH_MAX-byte output buffer.
+        if unsafe { libc::fcntl(file.as_raw_fd(), libc::F_GETPATH, buf.as_mut_ptr()) } < 0 {
+            return Err(DENIED);
+        }
+        let actual = CStr::from_bytes_until_nul(&buf)
+            .map_err(|_| DENIED)?
+            .to_str()
+            .map_err(|_| DENIED)?;
+        if !actual.nfc().eq(path.to_str().ok_or(DENIED)?.nfc()) {
+            return Err(DENIED);
+        }
+        Ok(())
+    }
+
+    pub(super) fn entries(dir: &File, require_complete: bool) -> Checked<Vec<(String, bool)>> {
+        bounded_entries(dir, require_complete, usize::MAX)
+    }
+
+    // The cursor owns the duplicated descriptor even if its scan is cancelled.
+    pub(super) struct Listing(*mut libc::DIR);
+    // SAFETY: the stream has exactly one owner, reads require &mut self and
+    // no pointer to a directory entry is retained across calls.
+    unsafe impl Send for Listing {}
+    impl Drop for Listing {
+        fn drop(&mut self) {
+            // SAFETY: fdopendir succeeded and this is the sole owner.
+            unsafe {
+                libc::closedir(self.0);
+            }
+        }
+    }
+
+    impl Listing {
+        pub(super) fn new(dir: &File) -> Checked<Self> {
+            let fd = dir.try_clone().map_err(|_| UNAVAILABLE)?.into_raw_fd();
+            // SAFETY: fdopendir takes ownership only on success.
+            let stream = unsafe { libc::fdopendir(fd) };
+            if stream.is_null() {
+                unsafe { libc::close(fd) };
+                return Err(UNAVAILABLE);
+            }
+            Ok(Self(stream))
+        }
+        pub(super) fn next(&mut self, strict: bool) -> Checked<Option<(String, bool)>> {
+            // SAFETY: exclusive access to the stream. Copy d_name before
+            // the next readdir, including on the interrupted-scan path.
+            unsafe {
+                loop {
+                    *libc::__error() = 0;
+                    let entry = libc::readdir(self.0);
+                    if entry.is_null() {
+                        return if *libc::__error() == 0 {
+                            Ok(None)
+                        } else {
+                            Err(UNAVAILABLE)
+                        };
+                    }
+                    let kind = (*entry).d_type;
+                    let decoded = CStr::from_ptr((*entry).d_name.as_ptr()).to_str();
+                    if strict && (!matches!(kind, libc::DT_DIR | libc::DT_REG) || decoded.is_err())
+                    {
+                        return Err(UNAVAILABLE);
+                    }
+                    if matches!(kind, libc::DT_DIR | libc::DT_REG)
+                        && let Ok(name) = decoded
+                        && name != "."
+                        && name != ".."
+                    {
+                        return Ok(Some((name.to_owned(), kind == libc::DT_DIR)));
+                    }
+                }
+            }
+        }
+    }
+
+    pub(super) fn bounded_entries(
+        dir: &File,
+        require_complete: bool,
+        limit: usize,
+    ) -> Checked<Vec<(String, bool)>> {
+        let mut list = Listing::new(dir)?;
+        let mut entries = Vec::new();
+        while let Some(entry) = list.next(require_complete)? {
+            if entries.len() >= limit {
+                return Err("limited");
+            }
+            entries.push(entry)
+        }
+        Ok(entries)
+    }
+}
+
+#[cfg(not(any(windows, target_os = "macos")))]
+mod platform {
+    use super::*;
+    pub(super) fn volume(_: &mut std::path::Components<'_>) -> Checked<(PathBuf, File)> {
+        Err("unsupported_platform")
+    }
+    pub(super) fn child(_: &File, _: &OsStr, _: bool) -> Checked<File> {
+        Err(DENIED)
+    }
+    pub(super) fn identity(_: &File) -> Checked<String> {
+        Err(DENIED)
+    }
+    pub(super) fn verify(_: &File, _: &Path, _: bool) -> Checked<()> {
+        Err(DENIED)
+    }
+    pub(super) fn entries(_: &File, _: bool) -> Checked<Vec<(String, bool)>> {
+        Err(DENIED)
+    }
+}
+
+#[cfg(all(test, any(windows, target_os = "macos")))]
+mod tests {
+    use super::*;
+    use std::fs;
+
+    fn workspace() -> tempfile::TempDir {
+        // Temporary paths may contain aliases or different casing on hosted runners.
+        let base = std::env::temp_dir().canonicalize().unwrap();
+        #[cfg(windows)]
+        let base = PathBuf::from(base.to_str().unwrap().strip_prefix(r"\\?\").unwrap());
+        tempfile::tempdir_in(base).unwrap()
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn locked_files_are_queued_without_reading() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let tmp = workspace();
+        let path = tmp.path().join("locked.docx");
+        fs::write(&path, b"file").unwrap();
+        let lock = File::options()
+            .read(true)
+            .share_mode(0)
+            .open(&path)
+            .unwrap();
+        let scope = Scope::new(tmp.path(), &[]).unwrap();
+        assert!(matches!(scope.open(&path), Err("locked")));
+        assert_eq!(scope.files().unwrap(), std::slice::from_ref(&path));
+        drop(lock);
+        assert!(scope.open(&path).is_ok());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn offline_files_and_network_roots_are_rejected() {
+        use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
+        use windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_OFFLINE;
+        assert!(Scope::new(Path::new(r"\\example.invalid\share"), &[]).is_err());
+        assert!(Scope::new(Path::new(r"\\?\UNC\example.invalid\share"), &[]).is_err());
+
+        let tmp = workspace();
+        let path = tmp.path().join("placeholder.docx");
+        File::options()
+            .write(true)
+            .create_new(true)
+            .attributes(FILE_ATTRIBUTE_OFFLINE)
+            .open(&path)
+            .unwrap();
+        assert_ne!(
+            path.metadata().unwrap().file_attributes() & FILE_ATTRIBUTE_OFFLINE,
+            0
+        );
+        let scope = Scope::new(tmp.path(), &[]).unwrap();
+        assert!(scope.open(&path).is_err());
+        assert!(scope.files().unwrap().is_empty());
+    }
+
+    #[test]
+    fn automatic_candidates_use_final_extension_and_exclude_backups() {
+        for extension in [
+            "PSD", "kra", "hwpx", "docx", "xlsx", "pptx", "tscn", "ai", "clip", "dwg", "blend",
+            "prproj", "rpp",
+        ] {
+            assert!(eligible(Path::new(&format!("작품.1.{extension}"))));
+        }
+        for name in [
+            "a.jpg",
+            "b.blend1",
+            "cover.psd.bak",
+            "audio.rpp-bak",
+            "~$draft.docx",
+            "x.tmp.docx",
+            ".~lock.file.docx",
+            "._sample.docx",
+            ".work.kra-autosave.kra",
+            ".krita-125-document_0-autosave.kra",
+            "Adobe Premiere Pro Auto-Save/sub/project.prproj",
+            "ADOBE PREMIERE PRO AUTO-SAVE/project.prproj",
+        ] {
+            assert!(!eligible(Path::new(name)), "{name}");
+        }
+    }
+
+    #[test]
+    fn enumeration_and_reopen_share_the_same_boundary() {
+        let tmp = workspace();
+        let root = tmp.path();
+        for folder in ["inner", "private", "private2"] {
+            fs::create_dir(root.join(folder)).unwrap();
+        }
+        let allowed = root.join("private2/문서.DOCX");
+        fs::write(&allowed, b"ok").unwrap();
+        let excluded = [
+            "private/a.docx",
+            "inner/skip.docx",
+            "~$temp.docx",
+            "other.psd.bak",
+        ];
+        for name in excluded {
+            fs::write(root.join(name), b"skip").unwrap();
+        }
+        let scope = Scope::new(root, &["PRIVATE".into(), "inner/skip.docx".into()]).unwrap();
+        assert_eq!(scope.files().unwrap(), std::slice::from_ref(&allowed));
+        for name in excluded {
+            assert!(scope.open(&root.join(name)).is_err());
+        }
+        assert!(
+            scope
+                .open(&root.join("inner/../private2/문서.DOCX"))
+                .is_err()
+        );
+        assert!(scope.open(&root.join("inner")).is_err());
+        assert!(Scope::new(root, &["../outside".into()]).is_err());
+        assert!(Scope::new(root, std::slice::from_ref(&allowed)).is_err());
+        let first = scope.open(&allowed).unwrap();
+        assert_eq!(
+            first.relative,
+            scope
+                .open(&root.join("private2").join("문서.DOCX"))
+                .unwrap()
+                .relative
+        );
+        assert!(first.unchanged(&scope.open(&allowed).unwrap()));
+        fs::write(&allowed, b"new contents").unwrap();
+        assert!(!first.unchanged(&scope.open(&allowed).unwrap()));
+        fs::rename(&allowed, root.join("moved.docx")).unwrap();
+        assert_eq!(
+            first.identity,
+            scope.open(&root.join("moved.docx")).unwrap().identity
+        );
+        fs::write(&allowed, b"ok").unwrap();
+        assert_ne!(first.identity, scope.open(&allowed).unwrap().identity);
+    }
+
+    #[test]
+    fn directory_replacement_invalidates_the_grant() {
+        let tmp = workspace();
+        let root = tmp.path().join("chosen");
+        fs::create_dir(&root).unwrap();
+        let scope = Scope::new(&root, &[]).unwrap();
+        fs::rename(&root, tmp.path().join("old")).unwrap();
+        fs::create_dir(&root).unwrap();
+        fs::write(root.join("x.docx"), b"outside").unwrap();
+        let replacement = Scope::new(&root, &[]).unwrap();
+        assert_ne!(
+            scope.root_identity().unwrap(),
+            replacement.root_identity().unwrap()
+        );
+        assert!(scope.files().is_err());
+        assert!(scope.open(&root.join("x.docx")).is_err());
+    }
+
+    #[test]
+    fn links_cannot_import_external_content() {
+        let tmp = workspace();
+        let root = tmp.path().join("chosen");
+        let outside = tmp.path().join("outside");
+        fs::create_dir_all(root.join("nested")).unwrap();
+        fs::create_dir(&outside).unwrap();
+        fs::write(outside.join("x.docx"), b"outside").unwrap();
+        let scope = Scope::new(&root, &[]).unwrap();
+        fs::hard_link(outside.join("x.docx"), root.join("alias.docx")).unwrap();
+        assert!(scope.open(&root.join("alias.docx")).is_err());
+        fs::remove_dir(root.join("nested")).unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&outside, root.join("nested")).unwrap();
+        #[cfg(windows)]
+        assert!(
+            std::process::Command::new("cmd")
+                .args(["/d", "/c", "mklink", "/J", "nested", r"..\outside"])
+                .current_dir(&root)
+                .output()
+                .unwrap()
+                .status
+                .success()
+        );
+        assert!(Scope::new(&root.join("nested"), &[]).is_err());
+        assert!(scope.open(&root.join("nested/x.docx")).is_err());
+        assert!(scope.files().unwrap().is_empty());
+    }
+}
+
+#[cfg(all(test, target_os = "macos"))]
+mod directory_tests {
+    use super::Scope;
+    use std::fs;
+
+    #[test]
+    fn folder_inventory_is_never_partially_accepted() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().canonicalize().unwrap();
+        let from = root.join("before");
+        let to = root.join("after");
+        fs::create_dir(&to).unwrap();
+        let scope = Scope::new(&root, &[]).unwrap();
+        for i in 0..256 {
+            fs::write(to.join(format!("{i}.tscn")), []).unwrap();
+        }
+        assert_eq!(scope.moved_children(&from, &to).unwrap().len(), 256);
+        fs::write(to.join("extra.tscn"), []).unwrap();
+        assert_eq!(scope.inventory_under(&from, &to, 256), Err("limited"));
+        assert_eq!(scope.moved_children(&from, &to).unwrap().len(), 257);
+        for i in 0..800 {
+            fs::write(to.join(format!("{i}.other")), []).unwrap();
+        }
+        fs::remove_file(to.join("extra.tscn")).unwrap();
+        assert_eq!(scope.inventory_under(&from, &to, 256), Err("limited"));
+    }
+}
+
+#[cfg(test)]
+mod folder_tests {
+    use super::*;
+    #[test]
+    fn browsing_and_survey_obey_scope_without_reading_contents() {
+        let t = tempfile::tempdir().unwrap();
+        let root = t.path().canonicalize().unwrap();
+        std::fs::create_dir(root.join("hidden")).unwrap();
+        std::fs::create_dir(root.join("draft")).unwrap();
+        for file in [
+            "hidden/private.docx",
+            "draft/bad.DOCX",
+            "notes.swift",
+            "~$lock.docx",
+            "excluded.psd",
+        ] {
+            std::fs::write(root.join(file), b"not a document").unwrap();
+        }
+        #[cfg(target_os = "macos")]
+        std::os::unix::fs::symlink(root.join("hidden"), root.join("link")).unwrap();
+        let scope = Scope::new(&root, &["hidden".into(), "excluded.psd".into()]).unwrap();
+        let names = scope.children(Path::new(""), 0).unwrap().to_string();
+        assert!(!names.contains("hidden") && !names.contains("excluded"));
+        for bad in ["..", "hidden", "link", "draft/.."] {
+            assert!(scope.children(Path::new(bad), 0).is_err());
+        }
+        let n = scope.survey(|_| false).unwrap();
+        assert_eq!(
+            (
+                n.checked,
+                n.excluded,
+                n.unsupported,
+                n.candidates,
+                n.excluded_folders
+            ),
+            (4, 2, 1, 1, 1)
+        );
+        assert!(scope.survey(|_| true).is_err());
+    }
+}

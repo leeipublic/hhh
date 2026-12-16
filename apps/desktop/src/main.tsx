@@ -1,0 +1,841 @@
+import { SessionControl, JournalView } from "./Journal";
+import { Preferences } from "./Preferences";
+
+import { useEffect, useLayoutEffect, useRef, useState } from "react";
+import { createRoot } from "react-dom/client";
+import { invoke } from "@tauri-apps/api/core";
+import {
+  currentPath,
+  pastPaths,
+  inLocation,
+  under,
+  merge,
+  type Snapshot,
+} from "./log";
+import { AskApps, RecordingSettings, type Choice } from "./RecordingSettings";
+import { SessionApps } from "./SessionApps";
+import { Icon, FolderArt } from "./Icons";
+import { Control, FileLog, useSurvey } from "./Recording";
+import "./studio.css";
+import "./history.css";
+import "./journal.css";
+import panel from "./storage.module.css";
+import { HistoryStorage } from "./HistoryStorage";
+import { Import } from "./Import";
+import { ActivitySupport, RunningApps } from "./RunningApps";
+import type { LocalAlbum } from "./activityRange";
+import { SceneAlbum } from "./SceneAlbum";
+import { Tree } from "./Tree";
+import { WorkLog, type ScrollPositions } from "./WorkLog";
+import s from "./work.module.css";
+
+const fileIssues: Record<string, [string, string]> = {
+  mismatch: [
+    "일부 파일의 형식이 확장자와 일치하지 않습니다.",
+    "제작 프로그램에서 파일 형식과 확장자를 확인하세요. 다시 저장하면 자동으로 확인합니다.",
+  ],
+  damaged: [
+    "일부 파일이 불완전합니다.",
+    "저장이 끝난 뒤 제작 프로그램에서 파일이 열리는지 확인하세요. 다시 저장하면 자동으로 확인합니다.",
+  ],
+  limited: [
+    "일부 파일이 분석 한도를 넘었습니다.",
+    "파일 크기나 압축을 푼 용량을 확인하세요. 더 작은 작업본을 저장하면 다시 분석합니다.",
+  ],
+  unreadable: [
+    "일부 파일을 읽지 못했습니다.",
+    "파일 형식과 접근 권한을 확인하세요. 다시 저장하면 자동으로 확인합니다.",
+  ],
+};
+const messages: Record<string, string> = {
+  stale: "기록 상태가 바뀌었어요. 현재 상태를 확인해 주세요.",
+  journal: "세션을 저장하지 못했어요. 저장 권한과 여유 공간을 확인해 주세요.",
+  watch:
+    "폴더의 변경을 확인할 수 없어요. 연결과 접근 권한을 확인하고 다시 시도하세요.",
+  busy: "가져오기가 끝난 다음 기록을 시작하세요.",
+  incomplete: "일부 파일에 접근할 수 없어요. 폴더 권한을 확인하세요.",
+  ambiguous:
+    "연결 가능한 이력이 여러 개여서 중단했습니다. 원래 프로젝트의 이력을 확인하세요.",
+  overlap:
+    "선택한 위치에 다른 이력이 있습니다. 이력이 겹치지 않는 위치로 원본 폴더를 옮긴 뒤 다시 선택하세요.",
+  decrypt:
+    "이력의 잠금을 해제할 수 없습니다. 이 기기의 원래 사용자 계정을 확인하세요.",
+  root_changed:
+    "폴더가 다른 폴더로 바뀌어 기록을 중지했습니다. 원래 폴더를 복원하세요.",
+  pause_storage:
+    "기록을 중지했지만 설정을 저장하지 못했습니다. 앱을 다시 열면 기록이 시작될 수 있습니다. 저장 권한을 확인하세요.",
+  restore_failed:
+    "일부 프로젝트를 불러오지 못했습니다. 폴더와 자격 증명 접근 권한을 확인하세요.",
+  autostart:
+    "로그인할 때 실행 설정을 저장하지 못했습니다. 시스템 권한을 확인하세요.",
+  nested_root: "이미 선택한 폴더와 겹칩니다. 다른 폴더를 선택하세요.",
+  scope: "폴더에 접근할 수 없습니다. 권한을 확인하세요.",
+  outside_scope: "로컬 폴더를 다시 선택하세요.",
+  already_tracking: "다른 창에서 기록 중입니다. 먼저 중지하세요.",
+  key_missing: "저장 키가 없습니다. 이 기기의 원래 사용자로 로그인하세요.",
+  key_unavailable: "자격 증명 저장소를 잠금 해제하세요.",
+  storage: "저장 위치의 권한과 여유 공간을 확인하세요.",
+  full: "저장 공간을 확보한 뒤 다시 시작하세요.",
+  export_extension: "파일 확장자를 .json으로 지정하세요.",
+  export_exists: "새 파일 이름을 선택하세요.",
+  unreadable:
+    "일부 파일을 읽지 못했습니다. 파일 형식과 접근 권한을 확인하세요.",
+};
+const message = (key: unknown) =>
+  messages[String(key)] ??
+  "작업을 완료하지 못했습니다. 폴더 권한을 확인하고 다시 시도하세요.";
+function App() {
+  const [ready, markReady] = useState(false);
+  const [data, set] = useState<Snapshot>({
+    projects: [],
+    apps: [],
+    autostart: false,
+  });
+  const [positions] = useState<ScrollPositions>(() => new Map());
+  const [active, select] = useState("");
+  const [album, linkAlbum] = useState<LocalAlbum>();
+  const [paths, filter] = useState<
+    Record<
+      string,
+      { path: string; past: boolean; anchor?: number; jumpTo?: number }
+    >
+  >({});
+  const [excluded, exclude] = useState<Record<string, string>>({});
+  const [settings, show] = useState(false);
+  const [importId, openImport] = useState("");
+  const [drawer, toggle] = useState(false);
+  const drawerButton = useRef<HTMLButtonElement>(null);
+  const drawerClose = useRef<HTMLButtonElement>(null);
+  const work = useRef<HTMLElement>(null);
+  const trackingButton = useRef<HTMLButtonElement>(null);
+  const focusAfterChoice = useRef<string | undefined>(undefined);
+  function closeDrawer() {
+    toggle(false);
+    if (drawer) requestAnimationFrame(() => drawerButton.current?.focus());
+  }
+  const [restored, reconnect] = useState("");
+  const [error, fail] = useState("");
+  const [busy, block] = useState(false);
+  const current =
+    data.projects.find((p) => p.id === active) ?? data.projects[0];
+  // The folder chooser can remove its own trigger. Return focus to the
+  // selected project's action once the refreshed snapshot has mounted.
+  useLayoutEffect(() => {
+    if (busy || !focusAfterChoice.current) return;
+    if (focusAfterChoice.current === current?.id)
+      trackingButton.current?.focus({ preventScroll: true });
+    focusAfterChoice.current = undefined;
+  }, [busy, current?.id]);
+  const [command, setCommand] = useState<{ id?: string; name: string }>();
+  const [browsing, reload] = useState(0);
+  const [logTarget, jump] = useState("");
+  const [folds, fold] = useState<Record<string, boolean>>({});
+  const [fresh, heartbeat] = useState(true);
+  const lastUpdate = useRef(Date.now());
+  const detail = useRef<string | undefined>(undefined);
+  const recording = data.appRecording;
+  const live = current && recording?.live?.[current.id];
+  const apps = !!current && !!recording?.active.includes(current.id);
+  const expanded = current && (folds[current.id] ?? !!live);
+  detail.current = expanded || (data.journal && apps) ? current?.id : undefined;
+  const [offline, disconnect] = useState(false);
+  const stale = offline || !fresh;
+  const { counts, checked } = useSurvey(
+    current,
+    current ? (excluded[current.id] ?? "") : "",
+    browsing,
+  );
+  function viewLog() {
+    if (!current) return;
+    filter((prev) => ({ ...prev, [current.id]: { path: "", past: false } }));
+    openImport("");
+    jump(current.id);
+    requestAnimationFrame(() => jump(""));
+  }
+  const selection = current && paths[current.id];
+  const path = selection?.path ?? "";
+  // Keep a selected observation in sight when its path is reused by a copy.
+  const anchor =
+    selection?.anchor == null
+      ? undefined
+      : current?.rows.find((r) => r.id === selection.anchor);
+  // A folder selection stays put when just one child moves. A selected
+  // file follows its own past location, never a replacement with its name.
+  const past = !!selection?.past
+    ? !anchor ||
+      inLocation(anchor, path, true) ||
+      !under(currentPath(anchor), path)
+    : !!(
+        anchor &&
+        !under(currentPath(anchor), path) &&
+        inLocation(anchor, path, true) &&
+        (pastPaths(anchor).includes(path) ||
+          !current?.rows.some((row) => under(currentPath(row), path)))
+      );
+  const focusAfterNavigation = useRef(false);
+  useLayoutEffect(() => {
+    if (!focusAfterNavigation.current) return;
+    focusAfterNavigation.current = false;
+    if (current && selection?.jumpTo != null) {
+      // Consume the explicit row jump once. A later project switch should
+      // restore where the reader subsequently stopped.
+      const id = current.id;
+      filter((prev) =>
+        prev[id] === selection
+          ? { ...prev, [id]: { ...selection, jumpTo: undefined } }
+          : prev,
+      );
+    }
+    work.current
+      ?.querySelector<HTMLElement>('[aria-label="작업 이력"]')
+      ?.focus({ preventScroll: true });
+  }, [selection]);
+  const request = useRef(0);
+  const commanding = useRef(false);
+  const [launchIntent, setLaunchIntent] = useState<boolean>();
+
+  async function refresh() {
+    const token = ++request.current;
+    const state = await invoke<Snapshot>("state", {
+      detail: document.hidden ? undefined : detail.current,
+    });
+    if (token !== request.current) return;
+    markReady(true);
+    lastUpdate.current = Date.now();
+    heartbeat(true);
+    disconnect(false);
+    set((prev) => ({
+      ...state,
+      projects: state.projects.map((p) => {
+        const old = prev.projects.find((o) => o.id === p.id);
+        return { ...p, ...merge(old ?? { rows: [], pending: 0 }, p) };
+      }),
+    }));
+  }
+  useEffect(() => {
+    // A misplaced file must not replace the webview. The editor reads drops
+    // only within its own target and never forwards a local path.
+    const preventNavigation = (event: DragEvent) => event.preventDefault();
+    window.addEventListener("dragover", preventNavigation);
+    window.addEventListener("drop", preventNavigation);
+    const wide = window.matchMedia("(min-width: 851px)");
+    function onResize() {
+      if (wide.matches) toggle(false);
+    }
+    wide.addEventListener("change", onResize);
+    let stopped = false;
+    let timer: number | undefined;
+    async function poll() {
+      if (!commanding.current) {
+        const task = refresh();
+        const token = request.current;
+        try {
+          await task;
+        } catch {
+          if (token === request.current) disconnect(true);
+        }
+      }
+      if (!stopped) timer = window.setTimeout(poll, 650);
+    }
+    const monitor = window.setInterval(() => {
+      if (Date.now() - lastUpdate.current > 3000) heartbeat(false);
+    }, 500);
+    void poll();
+    return () => {
+      clearInterval(monitor);
+      stopped = true;
+      request.current++;
+      window.clearTimeout(timer);
+      wide.removeEventListener("change", onResize);
+      window.removeEventListener("dragover", preventNavigation);
+      window.removeEventListener("drop", preventNavigation);
+    };
+  }, []);
+  async function act(
+    name: string,
+    args?: Record<string, unknown>,
+    importing = false,
+  ) {
+    if (commanding.current) return;
+    commanding.current = true;
+    request.current++;
+    if (name === "set_autostart" && typeof args?.enabled === "boolean")
+      setLaunchIntent(args.enabled);
+    block(true);
+    setCommand({ name, id: String(args?.id ?? args?.projectId ?? "") });
+    fail("");
+    try {
+      const selected = await invoke<unknown>(name, args);
+      if (name === "start_tracking" && typeof args?.id === "string") {
+        const id = args.id;
+        if ((args.apps as Choice | undefined)?.enabled)
+          fold((prev) => ({ ...prev, [id]: prev[id] ?? true }));
+        reload((v) => v + 1);
+        reconnect("");
+        exclude((prev) => ({ ...prev, [id]: "" }));
+        show(false);
+      }
+      if (name === "choose_folder" || name === "reconnect_folder") {
+        if (typeof selected === "string") {
+          select(selected);
+          if (name === "reconnect_folder") {
+            reconnect(selected);
+            filter((prev) => ({
+              ...prev,
+              [selected]: { path: "", past: false },
+            }));
+            show(false);
+          }
+          if (importing) openImport(selected);
+          else if (name === "choose_folder")
+            focusAfterChoice.current = selected;
+        }
+        toggle(false);
+      }
+    } catch (e) {
+      fail(
+        name === "reconnect_folder" && e === "root_changed"
+          ? "원래 폴더가 아닙니다. 이동한 원본 폴더를 선택하세요."
+          : message(e),
+      );
+    } finally {
+      // A command can fail after changing host state (for example a pause preference).
+      try {
+        await refresh();
+      } catch {
+        disconnect(true);
+      }
+      setLaunchIntent(undefined);
+      setCommand(undefined);
+      commanding.current = false;
+      block(false);
+    }
+  }
+  const choose = () => act("choose_folder");
+  const importButton = (
+    <button
+      className="border"
+      disabled={busy}
+      onClick={() => {
+        if (!current) {
+          void act("choose_folder", undefined, true);
+          return;
+        }
+        toggle(false);
+        show(false);
+        openImport(current.id);
+      }}
+    >
+      <Icon name="history" />
+      과거 작업 가져오기
+    </button>
+  );
+  const [asking, ask] = useState("");
+
+  const start = (apps?: Choice) =>
+    current &&
+    act("start_tracking", {
+      id: current.id,
+      exclusions: (excluded[current.id] ?? "").split("\n").filter(Boolean),
+      ...(apps && { apps }),
+    });
+  const action = current && (
+    <button
+      ref={trackingButton}
+      className="solid"
+      aria-describedby="project-recording-scope"
+      aria-disabled={busy}
+      onClick={() => {
+        if (busy) return;
+        if (current.tracking) void act("pause_tracking", { id: current.id });
+        else if (!recording?.available) void start();
+        else if (recording.mode === "ask") ask(current.id);
+        else
+          void start({ enabled: recording.mode === "always", remember: false });
+      }}
+    >
+      <Icon name={current.tracking ? "pause" : "play"} />
+      {current.tracking
+        ? "작업 기록 일시 정지"
+        : !data.journal && current.startedAt != null
+          ? "작업 기록 다시 시작"
+          : data.journal
+            ? "기록 시작"
+            : "작업 기록 시작"}
+    </button>
+  );
+  const fileIssue =
+    !error && !offline && current?.error
+      ? fileIssues[current.error]
+      : undefined;
+  const problem =
+    error ||
+    (offline && "앱에 연결할 수 없습니다. hhh를 다시 열어 주세요.") ||
+    (current?.error && message(current.error)) ||
+    (data.restoreFailed && messages.restore_failed);
+  const setup = (
+    <button
+      className="gear"
+      aria-label="설정"
+      aria-expanded={settings}
+      onClick={() => show(!settings)}
+    >
+      <Icon name="settings" />
+    </button>
+  );
+  const renderLog = current
+    ? (page?: "all" | "stats") => (
+        <WorkLog
+          page={page}
+          album={data.scenes ? album : undefined}
+          experimentalSuggestions={
+            !offline && !current.error && data.experimentalSuggestions === true
+          }
+          inspection={!offline && data.inspection === true && current.tracking}
+          key={JSON.stringify([current.id, path, past])}
+          past={past}
+          positions={positions}
+          jumpTo={selection?.jumpTo}
+          navigate={(path, past, anchor) => {
+            focusAfterNavigation.current = true;
+            filter((prev) => ({
+              ...prev,
+              [current.id]: {
+                path,
+                past,
+                anchor,
+                jumpTo: anchor,
+              },
+            }));
+          }}
+          project={current}
+          path={path}
+          save={(rowId) => act("export_record", { id: current.id, rowId })}
+        />
+      )
+    : () => null;
+  const journal = data.journal;
+
+  if (!ready && !offline)
+    return (
+      <div className="studio" role="status">
+        <b className="logo">hhh</b> 기록 불러오는 중…
+      </div>
+    );
+  return (
+    <div className={"offlineApp" + (journal ? " v3" : "")}>
+      {recording?.active
+        .filter((id) => id !== current?.id)
+        .map((id) => (
+          <section
+            key={id}
+            className={s.appStatus}
+            aria-label="실행 앱 기록 상태"
+          >
+            {data.projects.find((p) => p.id === id)?.name} · 실행 앱 함께 기록
+            중
+            <button
+              disabled={busy}
+              className={s.secondary}
+              onClick={() => act("stop_session_apps", { projectId: id })}
+            >
+              앱 기록만 중단
+            </button>
+          </section>
+        ))}
+      <div className="studio">
+        <div className="layout">
+          {
+            <aside
+              className={drawer ? "rail show" : "rail"}
+              data-open={drawer}
+              onKeyDown={(e) => {
+                if (drawer && e.key === "Escape") closeDrawer();
+              }}
+            >
+              <div className="spread">
+                <b className="logo">hhh</b>
+                <button
+                  aria-label={current ? "폴더 선택" : "프로젝트 폴더 추가"}
+                  title="폴더 선택"
+                  onClick={choose}
+                >
+                  <Icon name="plus" />
+                  {current ? "폴더 선택" : "폴더 추가"}
+                </button>
+                <button
+                  ref={drawerClose}
+                  aria-label="파일 목록 닫기"
+                  className="mobile"
+                  onClick={closeDrawer}
+                >
+                  <Icon name="close" />
+                </button>
+              </div>
+              {journal && settings && (
+                <Preferences
+                  {...{
+                    act,
+                    data,
+                    journal,
+                    busy,
+                    current,
+                    offline,
+                  }}
+                  error={error}
+                  close={() => show(false)}
+                  value={current ? (excluded[current.id] ?? "") : ""}
+                  onChange={(value) =>
+                    current && exclude({ ...excluded, [current.id]: value })
+                  }
+                />
+              )}
+              <nav className="tree" aria-label="프로젝트">
+                <h2>프로젝트</h2>
+                {data.projects.map((p) => (
+                  <Tree
+                    key={p.id}
+                    refresh={browsing}
+                    project={p}
+                    active={p === current}
+                    selected={path}
+                    past={past}
+                    onSelect={(v, old = false) => {
+                      select(p.id);
+                      if (v || p === current) {
+                        const anchor = v
+                          ? p.rows.find((r) => inLocation(r, v, old))?.id
+                          : undefined;
+                        filter((prev) => ({
+                          ...prev,
+                          [p.id]: { path: v, past: old, anchor },
+                        }));
+                      }
+                      closeDrawer();
+                    }}
+                  />
+                ))}
+                {!current && (
+                  <p className="appname">아직 선택한 폴더가 없어요.</p>
+                )}
+              </nav>
+              {current && !journal && importButton}
+              <RunningApps apps={data.apps} recording={apps} offline={stale} />
+              {journal && (
+                <button
+                  className="identity"
+                  type="button"
+                  onClick={() => show(true)}
+                >
+                  <Icon name="settings" />
+                  설정
+                </button>
+              )}
+            </aside>
+          }
+          <main ref={work} inert={drawer}>
+            <header className="deskHeader">
+              <div className="row">
+                <button
+                  className="mobile"
+                  aria-label="파일 목록"
+                  ref={drawerButton}
+                  onClick={() => {
+                    toggle(true);
+                    requestAnimationFrame(() => drawerClose.current?.focus());
+                  }}
+                >
+                  <Icon name="folder" />
+                  파일 목록
+                </button>
+                {current ? (
+                  <>
+                    <h1 title={path || current.name}>
+                      {current.name}
+                      {path &&
+                        " / " +
+                          (past ? "이전 위치 · " : "") +
+                          path.split("/").at(-1)}
+                    </h1>
+                    <span id="project-recording-scope" hidden>
+                      선택한 파일과 관계없이 프로젝트 전체의 저장을 기록합니다.
+                      제외한 경로는 기록하지 않습니다.
+                    </span>
+                  </>
+                ) : (
+                  <h1>작업 기록</h1>
+                )}
+              </div>
+              <small className="row">
+                <Icon name="lock" />이 기기에만 저장
+              </small>
+              {!journal && setup}
+            </header>
+            <article className="deskBody">
+              {settings && !journal && (
+                <section
+                  className={panel.settings + " legacy"}
+                  tabIndex={-1}
+                  aria-label="기록 설정"
+                >
+                  <label className={s.setting}>
+                    <input
+                      type="checkbox"
+                      disabled={busy}
+                      checked={launchIntent ?? data.autostart}
+                      onChange={(e) =>
+                        act("set_autostart", { enabled: e.target.checked })
+                      }
+                    />
+                    로그인할 때 실행
+                  </label>
+                  <h2 tabIndex={-1} className="privacy">
+                    개인정보 및 기록
+                  </h2>
+                  {recording && (
+                    <RecordingSettings
+                      status={recording}
+                      set={(mode) =>
+                        act("set_app_recording_preference", { mode })
+                      }
+                    />
+                  )}
+                  <ActivitySupport
+                    key={offline ? "offline" : "local"}
+                    offline={offline}
+                  />
+                  {current && !offline && (
+                    <HistoryStorage key={current.id} id={current.id} />
+                  )}
+                  {current && !current.tracking && (
+                    <div className={s.exclusions}>
+                      <label htmlFor="exclude">제외 경로 추가</label>
+                      <textarea
+                        id="exclude"
+                        rows={2}
+                        value={excluded[current.id] ?? ""}
+                        disabled={busy}
+                        onChange={(e) =>
+                          exclude({
+                            ...excluded,
+                            [current.id]: e.target.value,
+                          })
+                        }
+                        placeholder="예시 폴더/개인 문서.docx"
+                        aria-describedby="scope-help"
+                      />
+                      <small id="scope-help">
+                        프로젝트 안의 경로를 한 줄에 하나씩 입력하세요. 기록을
+                        시작하면 기존 제외 목록에 추가되며 해제할 수 없습니다.
+                      </small>
+                    </div>
+                  )}
+                </section>
+              )}
+              {problem && (
+                <div className={s.problem} role="alert">
+                  {fileIssue ? (
+                    <details key={fileIssue[0]}>
+                      <summary>{fileIssue[0]}</summary>
+                      <p>{fileIssue[1]}</p>
+                    </details>
+                  ) : (
+                    problem
+                  )}
+                </div>
+              )}
+              {journal?.error && (
+                <div className="warn" role="alert">
+                  세션 저장에 문제가 있어요. 저장 공간과 잠금 해제 상태를
+                  확인하세요.
+                </div>
+              )}
+              {journal && current && (
+                <SessionControl
+                  {...{ act, counts, busy, stale, apps }}
+                  p={current}
+                  j={journal}
+                  open={() => openImport(current.id)}
+                  refresh={() => reload((v) => v + 1)}
+                  view={viewLog}
+                >
+                  {action}
+                </SessionControl>
+              )}
+              {!journal && current && (
+                <Control
+                  project={current}
+                  live={live}
+                  apps={apps}
+                  command={
+                    command?.id === current.id ? command.name : undefined
+                  }
+                  stale={stale && command?.name !== "start_tracking"}
+                  available={recording?.available}
+                  checked={checked}
+                  counts={counts}
+                  onRefresh={() => reload((v) => v + 1)}
+                  onImport={() => {
+                    show(false);
+                    openImport(current.id);
+                  }}
+                  onView={viewLog}
+                  onStop={() =>
+                    act("stop_session_apps", { projectId: current.id })
+                  }
+                  problem={current.error ?? undefined}
+                >
+                  {action}
+                </Control>
+              )}
+              {!journal && current && path && (
+                <small className={panel.scopeHint}>
+                  {current.tracking
+                    ? "프로젝트 전체 기록 중 · 선택한 위치만 표시"
+                    : "기록을 시작하면 프로젝트 전체를 감시합니다."}
+                </small>
+              )}
+              {asking && (
+                <AskApps
+                  choose={(choice) => {
+                    ask("");
+                    trackingButton.current?.focus();
+                    if (choice && asking === current?.id) void start(choice);
+                  }}
+                />
+              )}
+              {recording?.error && (
+                <p role="alert">
+                  앱 기록 저장소를 확인할 수 없습니다. 파일 기록은 계속됩니다.
+                </p>
+              )}
+              {current && recording && (!journal || !!live) && (
+                <SessionApps
+                  key={`sessions:${current.id}`}
+                  running={data.apps}
+                  project={current.id}
+                  live={live}
+                  tracking={current.tracking}
+                  stale={stale}
+                  expanded={expanded}
+                  onExpand={(value) =>
+                    fold((prev) => ({ ...prev, [current.id]: value }))
+                  }
+                />
+              )}
+              {data.restoreFailed && !offline && (
+                <div className={s.recovery}>
+                  <p id="reconnect-info">
+                    이동한 원본 폴더만 연결할 수 있습니다. 이력은 이 기기의
+                    데이터베이스 폴더에 별도 복구 파일로 자동 백업되며 일시정지
+                    상태로 연결됩니다. 작업 기록 시작을 눌러 주세요.
+                  </p>
+                  <button
+                    className={s.secondary}
+                    aria-describedby="reconnect-info"
+                    disabled={busy}
+                    onClick={() => act("reconnect_folder")}
+                  >
+                    이동한 폴더 다시 연결
+                  </button>
+                </div>
+              )}
+              {current && restored === current.id && !current.tracking && (
+                <p className={s.problem} role="status">
+                  이력을 백업하고 폴더를 다시 연결했습니다. 일시정지 상태입니다.
+                  작업 기록 시작을 눌러 주세요.
+                </p>
+              )}
+              {current ? (
+                journal ? (
+                  <JournalView
+                    key={current.id}
+                    p={current}
+                    j={journal}
+                    {...{ path, past, act, live, stale }}
+                    showRows={logTarget === current.id}
+                  >
+                    {renderLog}
+                  </JournalView>
+                ) : (
+                  <FileLog
+                    key={current.id}
+                    project={current}
+                    path={path}
+                    past={past}
+                    showRows={logTarget === current.id}
+                  >
+                    {renderLog}
+                  </FileLog>
+                )
+              ) : (
+                <section className="center">
+                  <FolderArt />
+                  <h1>어떤 폴더에서 작업하세요?</h1>
+                  <p>
+                    폴더를 고르면 기록할 수 있는 파일을 알려드려요. 직접
+                    시작하기 전에는 기록하지 않아요.
+                  </p>
+                  <div className="actions">
+                    <button
+                      className="solid"
+                      aria-disabled={busy}
+                      onClick={choose}
+                    >
+                      폴더 선택
+                    </button>
+                    {importButton}
+                  </div>
+                </section>
+              )}
+              {journal && current && recording && !live && (
+                <details className="archive">
+                  <summary>앱 기록 보관함</summary>
+                  <SessionApps
+                    running={data.apps}
+                    project={current.id}
+                    tracking={false}
+                    stale={stale}
+                    expanded={expanded}
+                    onExpand={(value) =>
+                      fold((prev) => ({ ...prev, [current.id]: value }))
+                    }
+                  />
+                </details>
+              )}
+              {current && data.scenes && (
+                <SceneAlbum
+                  onLink={linkAlbum}
+                  key={`album:${current.id}`}
+                  id={current.id}
+                  rows={current.rows.length}
+                />
+              )}
+              {current && current.id === importId && (
+                <Import
+                  key={"import-" + importId}
+                  project={current}
+                  excluded={excluded[current.id] ?? ""}
+                  change={(v) =>
+                    exclude((prev) => ({ ...prev, [current.id]: v }))
+                  }
+                  close={() => openImport("")}
+                  checked={checked}
+                  counts={counts}
+                  pause={() => {
+                    openImport("");
+                    void act("pause_tracking", { id: current.id });
+                  }}
+                  onRefresh={() => reload((v) => v + 1)}
+                  choose={choose}
+                  view={viewLog}
+                />
+              )}
+            </article>
+          </main>
+        </div>
+      </div>
+    </div>
+  );
+}
+createRoot(document.getElementById("root")!).render(<App />);

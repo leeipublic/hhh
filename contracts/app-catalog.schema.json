@@ -1,0 +1,59 @@
+{
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "revision",
+    "entries"
+  ],
+  "properties": {
+    "revision": {
+      "type": "integer",
+      "minimum": 1
+    },
+    "entries": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "identity",
+          "product",
+          "name",
+          "source",
+          "category",
+          "reviewed"
+        ],
+        "properties": {
+          "identity": {
+            "type": "string",
+            "pattern": "^(mac|win):[a-zA-Z0-9._:-]+$"
+          },
+          "product": {
+            "type": "string",
+            "pattern": "^[a-z0-9-]+$"
+          },
+          "name": {
+            "type": "string",
+            "minLength": 1
+          },
+          "category": {
+            "enum": [
+              "ai_native",
+              "ai_infrastructure",
+              "ai_integrated",
+              "general"
+            ]
+          },
+          "source": {
+            "type": "string",
+            "pattern": "^https://"
+          },
+          "reviewed": {
+            "type": "string",
+            "pattern": "^\\d{4}-\\d{2}-\\d{2}$"
+          }
+        }
+      }
+    }
+  }
+}

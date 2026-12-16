@@ -1,0 +1,6 @@
+# 로컬 기록 형식과 호환성
+
+- [지원 형식](formats.json), [기록 규격](record.schema.json), [검증 도구](../packages/sdk/src/index.ts)는 파일을 로컬에서 판독합니다. 스키마의 `$id`는 식별자입니다.
+- 이전에 내보낸 자료를 검사할 수 있도록 게시·장면·앱·작업 세션의 데이터 규격과 합성 표본을 보존합니다. 이 저장소에는 게시 클라이언트와 모의 서버가 없습니다.
+- [기존 규격 지문](compat-sha256.json)의 15개 파일은 원문 바이트를 유지합니다. [초기 SDK 원문](archive/contracts-v1.0.0-index.ts.txt)은 과거 형식 대조용이며 빌드하지 않습니다. [민감한 키 목록](private-keys.json)은 거절 시험에 쓰는 필드 이름입니다.
+- `node contracts/generate.mjs --check`로 생성 결과를, `node --test scripts/qa/*.test.mjs`로 고정 지문과 앱의 오프라인 경계를 검사합니다.

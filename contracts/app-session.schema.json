@@ -1,0 +1,172 @@
+{
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schema",
+    "scope",
+    "catalogRevision",
+    "observedUntilMs",
+    "endKnown",
+    "apps",
+    "gaps",
+    "counts"
+  ],
+  "properties": {
+    "schema": {
+      "const": "app-session/1"
+    },
+    "scope": {
+      "enum": ["macos-regular-v1", "windows-desktop-v1"]
+    },
+    "catalogRevision": {
+      "type": "integer",
+      "minimum": 1,
+      "maximum": 9007199254740991
+    },
+    "observedUntilMs": {
+      "type": "integer",
+      "minimum": 0,
+      "maximum": 9007199254740991
+    },
+    "endKnown": {
+      "type": "boolean"
+    },
+    "apps": {
+      "type": "array",
+      "minItems": 1,
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "id",
+          "name",
+          "product",
+          "category",
+          "running",
+          "foreground"
+        ],
+        "properties": {
+          "id": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 9007199254740991
+          },
+          "name": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 120,
+            "pattern": "^[^\\u0000-\\u001f\\u007f-\\u009f\\u202a-\\u202e\\u2066-\\u2069/:@\\\\]+$"
+          },
+          "product": {
+            "type": ["string", "null"],
+            "pattern": "^[a-z0-9-]+$"
+          },
+          "category": {
+            "enum": [
+              "ai_native",
+              "ai_infrastructure",
+              "ai_integrated",
+              "general",
+              "unknown"
+            ]
+          },
+          "durationUnknown": { "const": true },
+          "running": {
+            "type": "array",
+            "items": {
+              "type": "array",
+              "items": {
+                "type": "integer",
+                "minimum": 0,
+                "maximum": 9007199254740991
+              },
+              "minItems": 2,
+              "maxItems": 2
+            }
+          },
+          "foreground": {
+            "type": "array",
+            "items": {
+              "type": "array",
+              "items": {
+                "type": "integer",
+                "minimum": 0,
+                "maximum": 9007199254740991
+              },
+              "minItems": 2,
+              "maxItems": 2
+            }
+          }
+        }
+      }
+    },
+    "gaps": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["fromMs", "toMs", "channel", "reason"],
+        "properties": {
+          "fromMs": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 9007199254740991
+          },
+          "toMs": {
+            "anyOf": [
+              {
+                "type": "integer",
+                "minimum": 0,
+                "maximum": 9007199254740991
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "channel": {
+            "enum": ["both", "foreground"]
+          },
+          "reason": {
+            "enum": [
+              "locked",
+              "sleep",
+              "session",
+              "permission",
+              "lost",
+              "stopped",
+              "crash"
+            ]
+          }
+        }
+      }
+    },
+    "counts": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["apps", "running", "foreground", "gaps"],
+      "properties": {
+        "apps": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 9007199254740991
+        },
+        "running": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 9007199254740991
+        },
+        "foreground": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 9007199254740991
+        },
+        "gaps": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 9007199254740991
+        }
+      }
+    }
+  }
+}

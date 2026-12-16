@@ -1,0 +1,26 @@
+{
+  "record": {
+    "schema_version": "1.0",
+    "analyzer": {
+      "id": "hhh.docx",
+      "version": "1.0.0"
+    },
+    "observation": {
+      "source": "local_snapshot",
+      "format": "docx",
+      "state": "changed",
+      "date": "2026-12-14",
+      "date_source": "observed",
+      "changes": {
+        "characters_added": 1,
+        "characters_removed": 0
+      },
+      "limits": [
+        "local_comparison"
+      ]
+    }
+  },
+  "presentation": {
+    "work_label": "첫 장"
+  }
+}

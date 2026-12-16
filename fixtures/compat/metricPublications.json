@@ -1,0 +1,142 @@
+[
+  {
+    "name": "legacy",
+    "raw": "{\"record\":{\"schema_version\":\"1.0\",\"analyzer\":{\"id\":\"hhh.pptx\",\"version\":\"1.0.0\"},\"observation\":{\"source\":\"local_snapshot\",\"format\":\"pptx\",\"state\":\"changed\",\"changes\":{\"slides_net_change\":1},\"limits\":[\"local_comparison\"]}}}",
+    "expected": "legacy"
+  },
+  {
+    "name": "zero",
+    "raw": "{\"record\":{\"schema_version\":\"2.0\",\"analyzer\":{\"id\":\"hhh.pptx\",\"version\":\"2.0.0\"},\"observation\":{\"source\":\"local_snapshot\",\"format\":\"pptx\",\"state\":\"changed\",\"changes\":{\"slides_modified\":0},\"limits\":[\"local_comparison\"]}}}",
+    "expected": "trial"
+  },
+  {
+    "name": "max",
+    "raw": "{\"record\":{\"schema_version\":\"2.0\",\"analyzer\":{\"id\":\"hhh.pptx\",\"version\":\"2.0.0\"},\"observation\":{\"source\":\"local_snapshot\",\"format\":\"pptx\",\"state\":\"changed\",\"changes\":{\"slides_modified\":2147483647},\"limits\":[\"local_comparison\"]}}}",
+    "expected": "trial"
+  },
+  {
+    "name": "presentation",
+    "raw": "{\"record\":{\"schema_version\":\"2.0\",\"analyzer\":{\"id\":\"hhh.pptx\",\"version\":\"2.0.0\"},\"observation\":{\"source\":\"local_snapshot\",\"format\":\"pptx\",\"state\":\"changed\",\"changes\":{\"slides_modified\":0},\"limits\":[\"local_comparison\"]}},\"presentation\":{\"work_label\":\"초안\",\"note\":\"승인한 설명\"}}",
+    "expected": "trial"
+  },
+  {
+    "name": "unknown-version",
+    "raw": "{\"record\":{\"schema_version\":\"4.0\",\"analyzer\":{\"id\":\"hhh.pptx\",\"version\":\"2.0.0\"},\"observation\":{\"source\":\"local_snapshot\",\"format\":\"pptx\",\"state\":\"changed\",\"changes\":{\"slides_modified\":0},\"limits\":[\"local_comparison\"]}}}",
+    "expected": "unsupported"
+  },
+  {
+    "name": "old-version",
+    "raw": "{\"record\":{\"schema_version\":\"1.0\",\"analyzer\":{\"id\":\"hhh.pptx\",\"version\":\"2.0.0\"},\"observation\":{\"source\":\"local_snapshot\",\"format\":\"pptx\",\"state\":\"changed\",\"changes\":{\"slides_modified\":0},\"limits\":[\"local_comparison\"]}}}",
+    "expected": "invalid"
+  },
+  {
+    "name": "wrong-analyzer",
+    "raw": "{\"record\":{\"schema_version\":\"2.0\",\"analyzer\":{\"id\":\"hhh.pptx\",\"version\":\"1.0.0\"},\"observation\":{\"source\":\"local_snapshot\",\"format\":\"pptx\",\"state\":\"changed\",\"changes\":{\"slides_modified\":0},\"limits\":[\"local_comparison\"]}}}",
+    "expected": "invalid"
+  },
+  {
+    "name": "missing",
+    "raw": "{\"record\":{\"schema_version\":\"2.0\",\"analyzer\":{\"id\":\"hhh.pptx\",\"version\":\"2.0.0\"},\"observation\":{\"source\":\"local_snapshot\",\"format\":\"pptx\",\"state\":\"changed\",\"changes\":{},\"limits\":[\"local_comparison\"]}}}",
+    "expected": "invalid"
+  },
+  {
+    "name": "negative",
+    "raw": "{\"record\":{\"schema_version\":\"2.0\",\"analyzer\":{\"id\":\"hhh.pptx\",\"version\":\"2.0.0\"},\"observation\":{\"source\":\"local_snapshot\",\"format\":\"pptx\",\"state\":\"changed\",\"changes\":{\"slides_modified\":-1},\"limits\":[\"local_comparison\"]}}}",
+    "expected": "invalid"
+  },
+  {
+    "name": "overflow",
+    "raw": "{\"record\":{\"schema_version\":\"2.0\",\"analyzer\":{\"id\":\"hhh.pptx\",\"version\":\"2.0.0\"},\"observation\":{\"source\":\"local_snapshot\",\"format\":\"pptx\",\"state\":\"changed\",\"changes\":{\"slides_modified\":2147483648},\"limits\":[\"local_comparison\"]}}}",
+    "expected": "invalid"
+  },
+  {
+    "name": "exponent",
+    "raw": "{\"record\":{\"schema_version\":\"2.0\",\"analyzer\":{\"id\":\"hhh.pptx\",\"version\":\"2.0.0\"},\"observation\":{\"source\":\"local_snapshot\",\"format\":\"pptx\",\"state\":\"changed\",\"changes\":{\"slides_modified\":0e0},\"limits\":[\"local_comparison\"]}}}",
+    "expected": "invalid"
+  },
+  {
+    "name": "fraction",
+    "raw": "{\"record\":{\"schema_version\":\"2.0\",\"analyzer\":{\"id\":\"hhh.pptx\",\"version\":\"2.0.0\"},\"observation\":{\"source\":\"local_snapshot\",\"format\":\"pptx\",\"state\":\"changed\",\"changes\":{\"slides_modified\":0.0},\"limits\":[\"local_comparison\"]}}}",
+    "expected": "invalid"
+  },
+  {
+    "name": "bool",
+    "raw": "{\"record\":{\"schema_version\":\"2.0\",\"analyzer\":{\"id\":\"hhh.pptx\",\"version\":\"2.0.0\"},\"observation\":{\"source\":\"local_snapshot\",\"format\":\"pptx\",\"state\":\"changed\",\"changes\":{\"slides_modified\":true},\"limits\":[\"local_comparison\"]}}}",
+    "expected": "invalid"
+  },
+  {
+    "name": "null",
+    "raw": "{\"record\":{\"schema_version\":\"2.0\",\"analyzer\":{\"id\":\"hhh.pptx\",\"version\":\"2.0.0\"},\"observation\":{\"source\":\"local_snapshot\",\"format\":\"pptx\",\"state\":\"changed\",\"changes\":{\"slides_modified\":null},\"limits\":[\"local_comparison\"]}}}",
+    "expected": "invalid"
+  },
+  {
+    "name": "string",
+    "raw": "{\"record\":{\"schema_version\":\"2.0\",\"analyzer\":{\"id\":\"hhh.pptx\",\"version\":\"2.0.0\"},\"observation\":{\"source\":\"local_snapshot\",\"format\":\"pptx\",\"state\":\"changed\",\"changes\":{\"slides_modified\":\"0\"},\"limits\":[\"local_comparison\"]}}}",
+    "expected": "invalid"
+  },
+  {
+    "name": "nested",
+    "raw": "{\"record\":{\"schema_version\":\"2.0\",\"analyzer\":{\"id\":\"hhh.pptx\",\"version\":\"2.0.0\"},\"observation\":{\"source\":\"local_snapshot\",\"format\":\"pptx\",\"state\":\"changed\",\"changes\":{\"slides_modified\":{\"path\":\"PRIVATE\"}},\"limits\":[\"local_comparison\"]}}}",
+    "expected": "invalid"
+  },
+  {
+    "name": "conflict",
+    "raw": "{\"record\":{\"schema_version\":\"2.0\",\"analyzer\":{\"id\":\"hhh.pptx\",\"version\":\"2.0.0\"},\"observation\":{\"source\":\"local_snapshot\",\"format\":\"pptx\",\"state\":\"changed\",\"changes\":{\"slides_modified\":0,\"slides_net_change\":0},\"limits\":[\"local_comparison\"]}}}",
+    "expected": "invalid"
+  },
+  {
+    "name": "duplicate",
+    "raw": "{\"record\":{\"schema_version\":\"2.0\",\"analyzer\":{\"id\":\"hhh.pptx\",\"version\":\"2.0.0\"},\"observation\":{\"source\":\"local_snapshot\",\"format\":\"pptx\",\"state\":\"changed\",\"changes\":{\"slides_modified\":0,\"slides_modifi\\u0065d\":1},\"limits\":[\"local_comparison\"]}}}",
+    "expected": "invalid"
+  },
+  {
+    "name": "wrong-state",
+    "raw": "{\"record\":{\"schema_version\":\"2.0\",\"analyzer\":{\"id\":\"hhh.pptx\",\"version\":\"2.0.0\"},\"observation\":{\"source\":\"local_snapshot\",\"format\":\"pptx\",\"state\":\"baseline\",\"changes\":{\"slides_modified\":0},\"limits\":[\"local_comparison\"]}}}",
+    "expected": "invalid"
+  },
+  {
+    "name": "private-time",
+    "raw": "{\"record\":{\"schema_version\":\"2.0\",\"analyzer\":{\"id\":\"hhh.pptx\",\"version\":\"2.0.0\"},\"observation\":{\"source\":\"local_snapshot\",\"format\":\"pptx\",\"active_seconds\":1,\"state\":\"changed\",\"changes\":{\"slides_modified\":0},\"limits\":[\"local_comparison\"]}}}",
+    "expected": "invalid"
+  },
+  {
+    "name": "wrong-format",
+    "raw": "{\"record\":{\"schema_version\":\"2.0\",\"analyzer\":{\"id\":\"hhh.pptx\",\"version\":\"2.0.0\"},\"observation\":{\"source\":\"local_snapshot\",\"format\":\"xlsx\",\"state\":\"changed\",\"changes\":{\"slides_modified\":0},\"limits\":[\"local_comparison\"]}}}",
+    "expected": "invalid"
+  },
+  {
+    "name": "private-top",
+    "raw": "{\"path\":\"PRIVATE\",\"record\":{\"schema_version\":\"2.0\",\"analyzer\":{\"id\":\"hhh.pptx\",\"version\":\"2.0.0\"},\"observation\":{\"source\":\"local_snapshot\",\"format\":\"pptx\",\"state\":\"changed\",\"changes\":{\"slides_modified\":0},\"limits\":[\"local_comparison\"]}}}",
+    "expected": "invalid"
+  },
+  {
+    "name": "private-details",
+    "raw": "{\"record\":{\"schema_version\":\"2.0\",\"tool\":{\"path\":\"PRIVATE\"},\"analyzer\":{\"id\":\"hhh.pptx\",\"version\":\"2.0.0\"},\"observation\":{\"source\":\"local_snapshot\",\"format\":\"pptx\",\"state\":\"changed\",\"changes\":{\"slides_modified\":0},\"limits\":[\"local_comparison\"]}}}",
+    "expected": "invalid"
+  },
+  {
+    "name": "wrong-limit",
+    "raw": "{\"record\":{\"schema_version\":\"2.0\",\"analyzer\":{\"id\":\"hhh.pptx\",\"version\":\"2.0.0\"},\"observation\":{\"source\":\"local_snapshot\",\"format\":\"pptx\",\"state\":\"changed\",\"changes\":{\"slides_modified\":0},\"limits\":[\"baseline\"]}}}",
+    "expected": "invalid"
+  },
+  {
+    "name": "source",
+    "raw": "{\"record\":{\"schema_version\":\"2.0\",\"analyzer\":{\"id\":\"hhh.pptx\",\"version\":\"2.0.0\"},\"observation\":{\"source\":\"rescan\",\"format\":\"pptx\",\"state\":\"changed\",\"changes\":{\"slides_modified\":0},\"limits\":[\"local_comparison\"]}}}",
+    "expected": "invalid"
+  },
+  {
+    "name": "private-presentation",
+    "raw": "{\"record\":{\"schema_version\":\"2.0\",\"analyzer\":{\"id\":\"hhh.pptx\",\"version\":\"2.0.0\"},\"observation\":{\"source\":\"local_snapshot\",\"format\":\"pptx\",\"state\":\"changed\",\"changes\":{\"slides_modified\":0},\"limits\":[\"local_comparison\"]}},\"presentation\":{\"path\":\"PRIVATE\"}}",
+    "expected": "invalid"
+  },
+  {
+    "name": "long-label",
+    "raw": "{\"record\":{\"schema_version\":\"2.0\",\"analyzer\":{\"id\":\"hhh.pptx\",\"version\":\"2.0.0\"},\"observation\":{\"source\":\"local_snapshot\",\"format\":\"pptx\",\"state\":\"changed\",\"changes\":{\"slides_modified\":0},\"limits\":[\"local_comparison\"]}},\"presentation\":{\"work_label\":\"가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가\"}}",
+    "expected": "invalid"
+  },
+  {
+    "name": "negative-zero",
+    "raw": "{\"record\":{\"schema_version\":\"2.0\",\"analyzer\":{\"id\":\"hhh.pptx\",\"version\":\"2.0.0\"},\"observation\":{\"source\":\"local_snapshot\",\"format\":\"pptx\",\"state\":\"changed\",\"changes\":{\"slides_modified\":-0},\"limits\":[\"local_comparison\"]}}}",
+    "expected": "invalid"
+  }
+]

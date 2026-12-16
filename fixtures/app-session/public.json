@@ -1,0 +1,84 @@
+{
+  "schema": "app-session/1",
+  "scope": "macos-regular-v1",
+  "catalogRevision": 7,
+  "observedUntilMs": 60000,
+  "endKnown": true,
+  "apps": [
+    {
+      "id": 1,
+      "name": "Editor",
+      "category": "ai_integrated",
+      "product": "sample-editor",
+      "running": [
+        [
+          0,
+          40000
+        ],
+        [
+          50000,
+          60000
+        ]
+      ],
+      "foreground": [
+        [
+          0,
+          12000
+        ],
+        [
+          18000,
+          40000
+        ],
+        [
+          50000,
+          60000
+        ]
+      ]
+    },
+    {
+      "id": 2,
+      "name": "Assistant",
+      "category": "ai_native",
+      "product": "sample-assistant",
+      "running": [
+        [
+          10000,
+          30000
+        ]
+      ],
+      "foreground": [
+        [
+          12000,
+          18000
+        ]
+      ]
+    },
+    {
+      "id": 3,
+      "name": "NovelTool",
+      "category": "unknown",
+      "product": null,
+      "running": [
+        [
+          5000,
+          25000
+        ]
+      ],
+      "foreground": []
+    }
+  ],
+  "gaps": [
+    {
+      "fromMs": 40000,
+      "toMs": 50000,
+      "channel": "both",
+      "reason": "locked"
+    }
+  ],
+  "counts": {
+    "apps": 3,
+    "running": 4,
+    "foreground": 4,
+    "gaps": 1
+  }
+}

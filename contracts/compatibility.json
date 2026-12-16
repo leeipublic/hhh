@@ -1,0 +1,35 @@
+{
+  "snapshot": "contracts-v1.0.0",
+  "sha256": {
+    "record.schema.json": "5858C2985C5E63F92F51C29F6672488BB9778122ED8EF5DA94F24EDD98039FA1",
+    "publication.schema.json": "3E61BB3AE1E98AD26D666CC94B106C39ECA1EA9ACE848CF9A04AE9BCD97F1B5A",
+    "formats.json": "7C6B13DFB6A5AA43E42378C21778704462620DC0890B670DFD7B60E26E8F7220"
+  },
+  "appSession": {"version":"app-session/1","schemaSha256":"d1120af23289250244847ae991bad3ef1fa4ebfb8a9e0f2b8a70f8abbedef7ab","maxBytes":1048576},
+  "matrix": [
+    {
+      "client": "1.0.0",
+      "revision": 2,
+      "name": "legacy",
+      "expected": "accepted"
+    },
+    {
+      "client": "1.1.0",
+      "revision": 1,
+      "name": "fixture-only",
+      "expected": "wait"
+    },
+    {
+      "client": "1.1.0",
+      "revision": 2,
+      "name": "fixture-only",
+      "expected": "accepted"
+    },
+    {
+      "client": "1.0.0",
+      "revision": 3,
+      "name": "legacy",
+      "expected": "retired"
+    }
+  ]
+}

@@ -1,0 +1,21 @@
+{
+  "revision": 7,
+  "entries": [
+    {
+      "identity": "mac:TEST:demo",
+      "product": "sample-assistant",
+      "name": "Assistant",
+      "category": "ai_native",
+      "source": "https://example.org/demo",
+      "reviewed": "2026-12-15"
+    },
+    {
+      "identity": "win:TEST:editor",
+      "product": "sample-editor",
+      "name": "Editor",
+      "category": "ai_integrated",
+      "source": "https://example.org/editor",
+      "reviewed": "2026-12-15"
+    }
+  ]
+}

@@ -1,0 +1,392 @@
+//! Explicit file inspection. This is a local diagnostic, never a publication,
+//! approved record or automatic lineage decision. No hints can grant access.
+use crate::{
+    probe::{Probe, probe},
+    registry::format,
+    scope::{Opened, Scope},
+};
+use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    fs::File,
+    io::{Read, Seek},
+    path::{Component, Path},
+};
+
+mod candidates;
+mod creative;
+pub use candidates::suggest;
+mod geometry;
+mod paragraphs;
+pub(crate) mod sheets;
+mod tiles;
+pub(crate) use paragraphs::Layout;
+type Tag = [u8; 32];
+fn tag(key: &Tag, domain: u8, value: &str) -> Tag {
+    use hmac::{Hmac, KeyInit, Mac};
+    use unicode_normalization::UnicodeNormalization;
+    let mut mac = Hmac::<Sha256>::new_from_slice(key).expect("fixed key");
+    mac.update(&[domain]);
+    mac.update(value.nfc().collect::<String>().as_bytes());
+    mac.finalize().into_bytes().into()
+}
+type Result<T> = std::result::Result<T, &'static str>;
+const BAD: &str = "damaged";
+const LIMIT: &str = "limited";
+const MAX_INPUT: u64 = 128 * 1024 * 1024;
+
+#[derive(Default)]
+struct Snapshot {
+    office: Option<sheets::Contents>,
+    samples: Option<tiles::TileSet>,
+    paragraphs: Option<(Tag, Vec<Tag>)>,
+    metrics: BTreeMap<&'static str, u64>,
+    limits: BTreeSet<&'static str>,
+}
+impl Snapshot {
+    fn count(&mut self, key: &'static str, value: u32) {
+        self.metrics.insert(key, value.into());
+    }
+    fn limit(&mut self, reason: &'static str) {
+        self.limits.insert(reason);
+    }
+}
+
+fn fingerprint(mut file: &File) -> Result<([u8; 32], u64)> {
+    if file.metadata().map_err(|_| BAD)?.len() > MAX_INPUT {
+        return Err(LIMIT);
+    }
+    file.rewind().map_err(|_| BAD)?;
+    let mut hash = Sha256::new();
+    let mut input = file.take(MAX_INPUT + 1);
+    let mut buf = [0; 65536];
+    let mut n = 0;
+    loop {
+        let len = input.read(&mut buf).map_err(|_| BAD)?;
+        if len == 0 {
+            break;
+        }
+        hash.update(&buf[..len]);
+        n += len as u64;
+    }
+    if n > MAX_INPUT {
+        return Err(LIMIT);
+    }
+    Ok((hash.finalize().into(), n))
+}
+
+struct Input {
+    handle: Opened,
+    digest: ([u8; 32], u64),
+}
+impl Input {
+    fn open(scope: &Scope, relative: &Path) -> Result<Self> {
+        if relative
+            .components()
+            .any(|c| !matches!(c, Component::Normal(_)))
+        {
+            return Err("outside_scope");
+        }
+        let handle = scope.open(&scope.root().join(relative))?;
+        let digest = fingerprint(&handle.file)?;
+        Ok(Self { handle, digest })
+    }
+    fn verify(&self, scope: &Scope) -> Result<()> {
+        if fingerprint(&self.handle.file)? != self.digest
+            || !self
+                .handle
+                .unchanged(&scope.open(&scope.root().join(&self.handle.relative))?)
+        {
+            return Err("unstable");
+        }
+        Ok(())
+    }
+}
+
+/// Paths are relative to the same explicit grant. The optional previous input
+/// is chosen by the caller. This function does not infer chronological order.
+/// Run in an isolated process with a deadline (as in the CLI).
+pub fn inspect(scope: &Scope, current: &Path, previous: Option<&Path>) -> Result<Value> {
+    let ext = format(current).ok_or("unsupported")?;
+    if previous.is_some_and(|p| format(p) != Some(ext)) {
+        return Err("different_format");
+    }
+    if previous.is_none() {
+        if current
+            .components()
+            .any(|c| !matches!(c, Component::Normal(_)))
+        {
+            return Err("outside_scope");
+        }
+        let path = scope.root().join(current);
+        let opened = scope.open(&path)?;
+        let report = inspect_file(&opened.file, ext)?;
+        if !opened.unchanged(&scope.open(&path)?) {
+            return Err("unstable");
+        }
+        return Ok(report);
+    }
+    let after = Input::open(scope, current)?;
+    let before = previous.map(|p| Input::open(scope, p)).transpose()?;
+    let mut key = [0; 32];
+    getrandom::fill(&mut key).map_err(|_| "unavailable")?;
+    let mut now = read(&after.handle.file, ext, &key)?;
+    let mut changes = BTreeMap::new();
+    if let Some(old) = &before {
+        let then = read(&old.handle.file, ext, &key)?;
+        for (&field, &n) in &now.metrics {
+            if field == "editor_seconds" {
+                continue;
+            }
+            if let Some(&m) = then.metrics.get(field) {
+                changes.insert(field, n as i64 - m as i64);
+            }
+        }
+        if let (Some(a), Some(b)) = (&then.paragraphs, &now.paragraphs) {
+            if let Some((edits, moves)) = paragraphs::align(a, b) {
+                changes.insert("paragraph_edits", edits as i64);
+                changes.insert("paragraph_moves", moves as i64);
+            } else {
+                now.limit("paragraph_alignment_unavailable");
+            }
+        }
+        if let (Some(a), Some(b)) = (&then.samples, &now.samples) {
+            if let Some((area, _)) = tiles::upper_bound(a, b) {
+                changes.insert("changed_sample_area_upper_bound", area as i64);
+            } else {
+                now.limit("sample_geometry_changed");
+            }
+        }
+        if let (Some(a), Some(b)) = (&then.office, &now.office)
+            && !sheets::compare(a, b, &mut changes)
+        {
+            now.limit("part_alignment_unavailable");
+        }
+        if !then.limits.is_empty() {
+            now.limit("previous_limited");
+        }
+        old.verify(scope)?;
+    }
+    after.verify(scope)?;
+    let mut report =
+        json!({"format":ext,"bytes":after.digest.1,"metrics":now.metrics,"limits":now.limits});
+    if let Some(old) = before {
+        report["bytes_changed"] = json!(old.digest != after.digest);
+        report["changes"] = json!(changes);
+    }
+    Ok(report)
+}
+
+fn read(file: &File, ext: &str, key: &[u8; 32]) -> Result<Snapshot> {
+    let mut result = Snapshot::default();
+    match probe(file, ext) {
+        Probe::Damaged => return Err(BAD),
+        Probe::Mismatch => return Err("mismatch"),
+        Probe::Limited => return Err(LIMIT),
+        Probe::Unconfirmed => result.limit("format_unconfirmed"),
+        Probe::Matched => (),
+    }
+    match ext {
+        "docx" | "hwpx" => paragraphs::read(file, ext, key, &mut result)?,
+        "kra" | "psd" => {
+            if ext == "kra" {
+                let data = crate::kra::inspect(file, |w, h, channels, pixels| {
+                    if channels != 4 {
+                        return;
+                    }
+                    result.samples = tiles::tiles(
+                        w as usize,
+                        h as usize,
+                        1,
+                        pixels.chunks(w as usize * 4),
+                        || false,
+                    );
+                })?;
+                if let Some(time) = data.editor_seconds {
+                    result.count("editor_seconds", time);
+                }
+            } else {
+                let data = crate::psd::read_psd(file)?;
+                result.count("layers", data.layers);
+                result.samples = raw_rgb(file);
+            }
+            if let Some(samples) = &result.samples {
+                let (width, height) = samples.dimensions();
+                result.count("width", width);
+                result.count("height", height);
+                result.limit("encoded_samples_only");
+            } else {
+                result.limit("sample_comparison_unavailable");
+            }
+        }
+        "ai" | "clip" | "prproj" => {
+            result.limit(creative::container(file, ext).unwrap_or("container_unavailable"))
+        }
+        "blend" | "dwg" => {
+            if geometry::read(file, ext, &mut result).is_none() {
+                result.limit("directory_unavailable");
+            }
+        }
+        "pptx" | "xlsx" => sheets::read(file, ext, key, &mut result)?,
+        "tscn" => {
+            let counts = crate::tscn::declarations(file)?;
+            result.count("nodes", counts.nodes);
+            result.count("instances", counts.instances);
+            result.count("external_declarations", counts.external);
+            result.count("labels", counts.labels);
+            result.count("nodes_2d", counts.nodes_2d);
+        }
+        "rpp" => match music::read(file) {
+            Ok((tracks, items)) => {
+                result.count("declared_tracks", tracks);
+                result.count("declared_items", items);
+            }
+            Err(reason) => result.limit(reason),
+        },
+        _ => result.limit("version_only"),
+    }
+    Ok(result)
+}
+mod music;
+
+// Adobe PSD v1, raw RGB8. Additional channels may be spot colors, not alpha.
+// Compare encoded channel samples, without inferring rendered color or edits.
+fn raw_rgb(file: &File) -> Option<tiles::TileSet> {
+    let (width, height, rgba) = rgb_pixels(file)?;
+    tiles::tiles(width, height, 2, rgba.chunks_exact(width * 4), || false)
+}
+fn rgb_layout(mut file: &File) -> Option<(usize, usize)> {
+    file.rewind().ok()?;
+    let mut header = [0; 26];
+    file.read_exact(&mut header).ok()?;
+    if &header[..12] != b"8BPS\0\x01\0\0\0\0\0\0"
+        || header[12..14] != [0, 3]
+        || header[22..26] != [0, 8, 0, 3]
+    {
+        return None;
+    }
+    let height = u32::from_be_bytes(header[14..18].try_into().ok()?) as usize;
+    let width = u32::from_be_bytes(header[18..22].try_into().ok()?) as usize;
+    let count = width.checked_mul(height)?;
+    if count == 0 || count > 16 * 1024 * 1024 || width > 16384 || height > 16384 {
+        return None;
+    }
+    for _ in 0..3 {
+        let mut length = [0; 4];
+        file.read_exact(&mut length).ok()?;
+        file.seek_relative(i64::from(u32::from_be_bytes(length)))
+            .ok()?;
+    }
+    let mut method = [0; 2];
+    file.read_exact(&mut method).ok()?;
+    if method != [0; 2]
+        || file.stream_position().ok()? + (count * 3) as u64 != file.metadata().ok()?.len()
+    {
+        return None;
+    }
+    Some((width, height))
+}
+
+// Tracking needs only equality of three complete channel planes. Stream
+// them in file order without allocating another full canvas for the reader.
+pub(super) fn rgb_digest(mut file: &File) -> Option<(u32, u32, Tag)> {
+    if file.metadata().ok()?.len() > MAX_INPUT {
+        return None;
+    }
+    let (width, height) = rgb_layout(file)?;
+    let mut remaining = width * height * 3;
+    let mut hash = Sha256::new();
+    let mut buffer = [0; 65536];
+    while remaining != 0 {
+        if super::cancelled() {
+            return None;
+        }
+        let len = remaining.min(buffer.len());
+        file.read_exact(&mut buffer[..len]).ok()?;
+        hash.update(&buffer[..len]);
+        remaining -= len;
+    }
+    Some((width as u32, height as u32, hash.finalize().into()))
+}
+
+pub(crate) fn rgb_pixels(mut file: &File) -> Option<(usize, usize, Vec<u8>)> {
+    let (width, height) = rgb_layout(file)?;
+    let count = width * height;
+    let mut rgba = vec![255; count * 4];
+    let mut plane = vec![0; count];
+    for channel in 0..3 {
+        file.read_exact(&mut plane).ok()?;
+        for (pixel, &value) in rgba.as_chunks_mut::<4>().0.iter_mut().zip(&plane) {
+            pixel[channel] = value;
+        }
+    }
+    Some((width, height, rgba))
+}
+
+/// The parent process must authorize the handle and recheck the path's identity.
+/// A child can independently verify only the contents of its inherited handle.
+pub(super) fn inspect_file(file: &File, ext: &str) -> Result<Value> {
+    let initial = fingerprint(file)?;
+    let mut key = [0; 32];
+    getrandom::fill(&mut key).map_err(|_| "unavailable")?;
+    let now = read(file, ext, &key)?;
+    if fingerprint(file)? != initial {
+        return Err("unstable");
+    }
+    Ok(json!({"format":ext,"bytes":initial.1,"metrics":now.metrics,"limits":now.limits}))
+}
+
+/// Opt-in: the grant root must be the Godot project root. Enumerate approved
+/// entries independently before reading the source. Never open a declared
+/// target on the strength of a reference. No recursion or persisted edges.
+pub fn references(scope: &Scope, current: &Path) -> Result<Value> {
+    use super::asset_refs::folded;
+    use std::collections::{HashMap, HashSet};
+    if format(current) != Some("tscn") {
+        return Err("unsupported");
+    }
+    let approved = scope.complete_files(10000)?;
+    let mut index = HashMap::new();
+    for path in &approved {
+        if format(path) != Some("tscn") {
+            continue;
+        }
+        let name = path
+            .strip_prefix(scope.root())
+            .map_err(|_| BAD)?
+            .to_str()
+            .ok_or(BAD)?
+            .replace(std::path::MAIN_SEPARATOR, "/");
+        if let Some(k) = folded(&name) {
+            index
+                .entry(k)
+                .and_modify(|x| *x = None)
+                .or_insert(Some(name));
+        }
+    }
+    let src = Input::open(scope, current)?;
+    let (total, paths) = crate::tscn::paths(&src.handle.file)?;
+    let mut ids = HashSet::new();
+    let mut matched = 0u32;
+    for (id, relative) in paths {
+        if !ids.insert(id) {
+            return Err(BAD);
+        }
+        if let Some(path) = relative
+            && let Some(k) = folded(&path)
+            && index
+                .get(&k)
+                .is_some_and(|name| name.as_ref() == Some(&path))
+        {
+            matched += 1;
+        }
+    }
+    src.verify(scope)?;
+    if approved != scope.complete_files(10000)? {
+        return Err("unstable");
+    }
+    Ok(
+        json!({"format":"tscn","matched_declarations":matched,"unresolved":total-matched,"partial":total>256}),
+    )
+}

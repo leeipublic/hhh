@@ -1,0 +1,1159 @@
+import { useEffect, useState, useMemo, useRef, type ReactNode } from "react";
+import { invoke } from "@tauri-apps/api/core";
+import { Icon } from "./Icons";
+import { Help, AppTile } from "./RunningApps";
+import { Breakdown, seconds, type Preview, LiveTable } from "./SessionApps";
+import {
+  liveVersion,
+  analysisLimit,
+  metricSeries,
+  currentPath,
+  connected,
+  inLocation,
+  summary,
+  type Row,
+  type Project,
+  type Live,
+} from "./log";
+import { rowTime } from "./workSummary";
+import { importResult } from "./Import";
+import type { Counts } from "./log";
+
+import type { Part, Session, Journal } from "./log";
+export type { Journal } from "./log";
+type Action = (name: string, args?: Record<string, unknown>) => void;
+const began = (s: Session) => s.parts[0].at;
+const end = (s: Session) => s.parts.at(-1)!.to;
+const stamp = (t: number) =>
+  new Date(t).toLocaleTimeString("ko-KR", {
+    hourCycle: "h23",
+    hour: "2-digit",
+    minute: "2-digit",
+  });
+function date(t: number) {
+  const d = new Date(t);
+  return [
+    d.getFullYear(),
+    String(d.getMonth() + 1).padStart(2, "0"),
+    String(d.getDate()).padStart(2, "0"),
+  ].join("-");
+}
+function day(t: number) {
+  const d = new Date();
+  if (date(t) === date(+d)) return "오늘";
+  d.setDate(d.getDate() - 1);
+  return date(t) === date(+d) ? "어제" : date(t);
+}
+export const duration = (s: Session, work = true) =>
+  s.parts.reduce(
+    (v, p) =>
+      v +
+      ((work ? p.kind === "running" : p.kind === "manual" || p.kind === "auto")
+        ? Math.max(0, p.to - p.at)
+        : 0),
+    0,
+  );
+function timer(ms: number) {
+  return [
+    Math.floor(ms / 3600000),
+    Math.floor(ms / 60000) % 60,
+    Math.floor(ms / 1000) % 60,
+  ]
+    .map((n) => String(n).padStart(2, "0"))
+    .join(":");
+}
+const labels = {
+  running: "기록 중",
+  manual: "일시정지",
+  auto: "자동 일시정지",
+  gap: "확인 불가",
+  ended: "기록 완료",
+  recovered: "중단된 기록",
+};
+function Strip({ s }: { s: Session }) {
+  return (
+    <div className="ribbon" aria-label="작업과 휴식 구간">
+      {s.parts.map((v, i) => (
+        <i
+          key={i}
+          data-kind={v.kind}
+          style={{ flexGrow: Math.max(1, v.to - v.at) }}
+          title={labels[v.kind] + " · " + stamp(v.at) + " – " + stamp(v.to)}
+        />
+      ))}
+    </div>
+  );
+}
+export function SessionControl({
+  p,
+  j,
+  counts,
+  act,
+  busy,
+  stale,
+  children,
+  refresh,
+  open,
+  view,
+  apps,
+}: {
+  p: Project;
+  j: Journal;
+  counts?: Counts | null;
+  act: Action;
+  busy: boolean;
+  stale: boolean;
+  children: ReactNode;
+  refresh: () => void;
+  open: () => void;
+  view: () => void;
+  apps: boolean;
+}) {
+  const s = j.active[p.id],
+    imp = p.importState;
+  return (
+    <>
+      <section className="nowCard" data-phase={s?.state}>
+        <div className="spread">
+          <div className="row">
+            <h2 aria-live="polite">
+              {stale ? (
+                "연결 확인 중"
+              ) : s ? (
+                <>
+                  <i className={p.tracking ? "dot live" : "dot rest"} />
+                  {labels[s.state]}
+                </>
+              ) : (
+                "기록 시작 전"
+              )}
+            </h2>
+            <Help label="기록 범위와 지원 형식">
+              선택한 프로젝트와 하위 폴더 전체에서 저장을 확인해요. 제외한
+              경로는 건너뛰어요.
+              <p>
+                지원 형식 · AI, BLEND, CLIP, DOCX, DWG, HWPX, KRA, PPTX, PRPROJ,
+                PSD, RPP, TSCN, XLSX
+              </p>
+              {!!counts?.formats.length && (
+                <p>이 폴더 · {counts.formats.join(", ")}</p>
+              )}
+            </Help>
+          </div>
+          {!s ? (
+            <small>
+              {counts === null ? (
+                <button onClick={refresh}>폴더 확인 실패 · 다시 확인</button>
+              ) : counts === undefined ? (
+                "파일 확인 중…"
+              ) : (
+                <>
+                  <Icon name="doc" /> 지원 파일{" "}
+                  {counts.candidates.toLocaleString()}개
+                </>
+              )}
+            </small>
+          ) : (
+            <small>
+              {stamp(began(s))} 시작 · {s.apps ? "파일과 앱" : "파일만"} 기록
+            </small>
+          )}
+        </div>
+        <div className="spread">
+          <div className="actions">
+            {s ? (
+              <>
+                <strong className="readout" aria-label="작업 시간">
+                  {timer(duration(s))}
+                </strong>
+                <small>
+                  휴식 {seconds(duration(s, false))} · 저장 {s.rows.length}건
+                </small>
+              </>
+            ) : (
+              children
+            )}
+          </div>
+          <div className="actions">
+            {s ? (
+              <>
+                <button
+                  className="solid"
+                  disabled={busy || (stale && !p.tracking)}
+                  onClick={() =>
+                    act(p.tracking ? "pause_tracking" : "work_action", {
+                      id: p.id,
+                      kind: "resume",
+                      session: s.id,
+                    })
+                  }
+                >
+                  <Icon name={p.tracking ? "pause" : "play"} />
+                  {p.tracking ? "일시정지" : "재개"}
+                </button>
+                <button
+                  className="border finish"
+                  disabled={busy}
+                  onClick={() =>
+                    act("work_action", {
+                      id: p.id,
+                      kind: "stop",
+                      session: s.id,
+                    })
+                  }
+                >
+                  <Icon name="stop" />
+                  기록 중지
+                </button>
+              </>
+            ) : (
+              <button className="border" onClick={open}>
+                <Icon name="history" />
+                과거 작업 가져오기
+              </button>
+            )}
+          </div>
+        </div>
+        {s && <Strip s={s} />}
+        {s?.state === "auto" && (
+          <small>
+            {j.settings.enabled && j.settings.resume
+              ? "활동이 감지되면 이어서 기록해요."
+              : "재개를 누르면 이어서 기록해요."}
+          </small>
+        )}
+        {apps && (
+          <button
+            disabled={busy}
+            className="appOnly"
+            onClick={() => act("stop_session_apps", { projectId: p.id })}
+          >
+            <Icon name="tile" />앱 기록만 중단
+          </button>
+        )}
+        {!s && counts?.candidates === 0 && (
+          <small>지원하는 파일을 저장하면 여기에 표시돼요.</small>
+        )}
+      </section>
+      {imp && (
+        <div className="notice">
+          {importResult(imp)} <button onClick={open}>처리 내역 보기</button>
+          {!!imp.report.new_versions && (
+            <button onClick={view}>가져온 파일 보기</button>
+          )}
+        </div>
+      )}
+    </>
+  );
+}
+const historical = (r: Row) =>
+  r.record.observation.source === "historical_import";
+const filename = (r: Row) => currentPath(r).split("/").at(-1)!;
+const ext = (r: Row) => r.record.observation.format?.toUpperCase() || "기타";
+function Chips({ r }: { r: Row }) {
+  const o = r.record.observation,
+    c = o.changes,
+    add = c?.characters_added,
+    del = c?.characters_removed;
+  const safe = !r.correction && !analysisLimit(o.limits);
+  return (
+    <div className="chips">
+      {safe &&
+        o.state === "baseline" &&
+        !summary(r).startsWith("첫 저장본") && (
+          <span data-tone="blue">
+            <Icon name="save" />첫 저장본
+          </span>
+        )}
+      {safe && (add || del) ? (
+        <>
+          {!!add && <span data-tone="green">+{add}자 추가</span>}
+          {!!del && <span data-tone="red">−{del}자 삭제</span>}
+        </>
+      ) : (
+        <span
+          data-tone={!safe ? "gray" : o.state === "changed" ? "gold" : "blue"}
+        >
+          <Icon name={o.state === "changed" ? "pencil" : "doc"} />
+          {summary(r)}
+        </span>
+      )}
+      {currentPath(r) !== r.relative && <span data-tone="purple">↗ 이동</span>}
+      {historical(r) && <span>가져옴</span>}
+    </div>
+  );
+}
+function FileLine({
+  r,
+  onClick,
+  count,
+}: {
+  r: Row;
+  onClick: () => void;
+  count?: number;
+}) {
+  const when =
+    rowTime(r.record)?.replace("T", " ").slice(0, 16) ??
+    r.record.observation.date ??
+    "날짜 미상";
+  return (
+    <button className="entry" onClick={onClick}>
+      <span
+        className="format"
+        data-kind={
+          /PSD|KRA|AI/.test(ext(r))
+            ? "art"
+            : ext(r) === "XLSX"
+              ? "sheet"
+              : "doc"
+        }
+      >
+        <Icon name="doc" />
+        {ext(r)}
+      </span>
+      <span className="fileInfo">
+        <b title={currentPath(r)}>{filename(r)}</b>
+        <small>
+          {when}
+          {count != null && " · 저장 " + count + "건"}
+        </small>
+      </span>
+      <Chips r={r} />
+      <Icon name="arrow" />
+    </button>
+  );
+}
+function Chart({ rows }: { rows: Row[] }) {
+  const keys = [
+    "characters",
+    "layers",
+    "slides",
+    "nodes",
+    "worksheets",
+  ] as const;
+  const i = keys.findIndex((k) =>
+    rows.some((r) => r.record.observation.metrics?.[k] != null),
+  );
+  if (i < 0) return null;
+  const values = metricSeries(rows, keys[i]).slice(-24);
+  const max = Math.max(1, ...values.map((v) => v ?? 0));
+  return (
+    <div className="plot">
+      <b>
+        {
+          [
+            "본문 글자 수",
+            "레이어 수",
+            "슬라이드 수",
+            "노드 수",
+            "워크시트 수",
+          ][i]
+        }
+      </b>
+      <small>
+        최근 {values.length}개 저장본 · 최대{" "}
+        {Math.max(...values.map((v) => v ?? 0))}
+      </small>
+      <div>
+        {values.map((v, k) => (
+          <span
+            key={k}
+            title={k + 1 + "번째 · " + (v ?? "미확인")}
+            style={{
+              height:
+                (v === undefined ? 0 : Math.max(2, (100 * v) / max)) + "%",
+            }}
+          >
+            <b>{values.length <= 6 ? (v ?? "–") : ""}</b>
+          </span>
+        ))}
+      </div>
+    </div>
+  );
+}
+function AppDetail({ id, project }: { id: string; project: string }) {
+  const [view, set] = useState<Preview | null>();
+  useEffect(() => {
+    let alive = true;
+    invoke<Preview>("preview_session_apps", {
+      project,
+      sessionId: id,
+    }).then(
+      (v) => alive && set(v),
+      () => alive && set(null),
+    );
+    return () => {
+      alive = false;
+    };
+  }, [id, project]);
+  return view ? (
+    <Breakdown
+      view={view}
+      item={{
+        id,
+        links: {},
+        startedAt: view.startedAt,
+        end: view.payload.observedUntilMs,
+      }}
+    />
+  ) : (
+    <p>
+      {view === null
+        ? "삭제되었거나 확인할 수 없는 앱 기록이에요."
+        : "앱 기록을 불러오는 중…"}
+    </p>
+  );
+}
+type Target = { session: string } | { file: number };
+function Detail({
+  s,
+  row,
+  rows,
+  byRow,
+  go,
+  back,
+  act,
+  live,
+  stale,
+}: {
+  s?: Session;
+  row?: Row;
+  rows: Row[];
+  byRow: Map<number, Session>;
+  go: (target: Target) => void;
+  back: () => void;
+  act: Action;
+  live?: Live;
+  stale: boolean;
+}) {
+  const modal = useRef<HTMLDialogElement>(null);
+  const [tab, pick] = useState(0),
+    [limit, more] = useState(30);
+  const [title, rename] = useState(s?.title ?? "");
+  useEffect(() => {
+    const el = modal.current!;
+    el.showModal();
+    return () => el.close();
+  }, []);
+  const versions = useMemo(() => {
+    const ids = row ? connected(rows, row.id) : new Set(s?.rows);
+    return rows.filter((r) => ids.has(r.id));
+  }, [rows, row?.id, s?.rows]);
+  const timeline = useMemo(() => {
+    const list: { at: number; r?: Row; part?: Part }[] = versions.map((r) => ({
+      at:
+        Date.parse(
+          (rowTime(r.record) ?? r.record.observation.date ?? "").replace(
+            /\.(\d{3})\d+/,
+            ".$1",
+          ),
+        ) || 0,
+      r,
+      part: undefined as Part | undefined,
+    }));
+    if (s && tab === 0)
+      for (const part of s.parts) list.push({ at: part.at, part });
+    return list.sort((a, b) => b.at - a.at);
+  }, [versions, s, tab]);
+  return (
+    <dialog
+      className="deskDialog sheetDetail"
+      ref={modal}
+      onCancel={(e) => {
+        e.preventDefault();
+        back();
+      }}
+      aria-label={s ? "세션 상세" : "파일 상세"}
+    >
+      <div className="spread">
+        <h2>{row ? filename(row) : s?.title || "세션 상세"}</h2>
+        <button onClick={back}>
+          <Icon name="close" />
+          돌아가기
+        </button>
+      </div>
+      {row && (
+        <>
+          <small>
+            {currentPath(row)} · 저장 {versions.length}건
+          </small>
+          <Chart rows={versions} />
+        </>
+      )}
+      {s && (
+        <>
+          <small>
+            {date(began(s))} · {stamp(began(s))} – {stamp(end(s))} ·{" "}
+            {labels[s.state]}
+          </small>
+          <div className="actions shareLine">
+            <form
+              className="renameWork"
+              onSubmit={(e) => {
+                e.preventDefault();
+                act("work_action", {
+                  id: s.project,
+                  session: s.id,
+                  kind: "rename",
+                  title,
+                });
+              }}
+            >
+              <input
+                aria-label="세션 이름"
+                maxLength={64}
+                placeholder="세션 이름"
+                value={title}
+                onChange={(e) => rename(e.target.value)}
+              />
+              <button disabled={title === s.title} className="border">
+                이름 저장
+              </button>
+            </form>
+          </div>
+          <Strip s={s} />
+          <div className="spread">
+            <b>작업 {seconds(duration(s))}</b>
+            <small>
+              휴식 {seconds(duration(s, false))} · 저장 {versions.length}건
+            </small>
+          </div>
+          <div className="switches">
+            {["타임라인", "파일", "앱"].map((v, i) => (
+              <button key={i} aria-pressed={tab === i} onClick={() => pick(i)}>
+                {v}
+              </button>
+            ))}
+          </div>
+        </>
+      )}
+      {s && tab === 2 ? (
+        <>
+          {live && <LiveTable live={live} stale={stale} />}
+          {!s.captures.length && !live && <p>함께 기록된 앱이 없어요.</p>}
+          {s.captures
+            .filter((id) => id !== live?.id)
+            .map((id, i) => (
+              <section className="breakdown" key={id}>
+                <h3>앱 기록 · 구간 {i + 1}</h3>
+                <AppDetail id={id} project={s.project} />
+              </section>
+            ))}
+        </>
+      ) : (
+        <>
+          {!timeline.length && <p>저장한 파일이 없어요.</p>}
+          <div className="trace">
+            {timeline.slice(0, limit).map(({ r, part }, i) =>
+              part ? (
+                <div className="moment" key={"part" + i}>
+                  {stamp(part.at)} · {labels[part.kind]} ·{" "}
+                  {seconds(part.to - part.at)}
+                </div>
+              ) : !r ? null : (
+                <div key={r.id} aria-current={row?.id === r.id}>
+                  {s ? (
+                    <FileLine r={r} onClick={() => go({ file: r.id })} />
+                  ) : (
+                    <>
+                      <small>
+                        {rowTime(r.record)?.replace("T", " ").slice(0, 19) ??
+                          r.record.observation.date ??
+                          "날짜 미상"}
+                      </small>
+                      <Chips r={r} />
+                      {byRow.has(r.id) ? (
+                        <button
+                          onClick={() => go({ session: byRow.get(r.id)!.id })}
+                        >
+                          이 세션 보기 <Icon name="arrow" />
+                        </button>
+                      ) : (
+                        <small>
+                          {historical(r) ? "과거 작업" : "연결된 세션 없음"}
+                        </small>
+                      )}
+                    </>
+                  )}
+                </div>
+              ),
+            )}
+          </div>
+          {timeline.length > limit && (
+            <button onClick={() => more(limit + 30)}>이전 기록 더 보기</button>
+          )}
+        </>
+      )}
+    </dialog>
+  );
+}
+
+function grouped(rows: Row[]) {
+  const parent = new Map<number, Row[]>(),
+    forks = new Map<number, number>();
+  for (const r of rows)
+    if (r.previous != null && liveVersion(r))
+      forks.set(r.previous, (forks.get(r.previous) ?? 0) + 1);
+  const groups: Row[][] = [];
+  for (const r of rows) {
+    const prior =
+      r.previous != null && forks.get(r.previous) === 1 && liveVersion(r)
+        ? parent.get(r.previous)
+        : undefined;
+    const group = prior && ext(prior[0]) === ext(r) ? prior : [];
+    if (!group.length) groups.push(group);
+    group.push(r);
+    if (liveVersion(r)) parent.set(r.id, group);
+  }
+  return groups.sort((a, b) => b.at(-1)!.id - a.at(-1)!.id);
+}
+// Resolve only displayed cards. Icon handles are local, revocable and
+// never stored in a work session.
+function LastApps({ session: s }: { session: Session }) {
+  const id = s.captures.at(-1);
+  const [items, set] = useState<{ name: string; iconKey?: string | null }[]>(
+    [],
+  );
+  useEffect(() => {
+    if (!id) return;
+    let mounted = true;
+    invoke<Preview>("preview_session_apps", {
+      project: s.project,
+      sessionId: id,
+    }).then(
+      (v) => {
+        if (!mounted) return;
+        const front = (a: Preview["payload"]["apps"][number]) =>
+          a.foreground.reduce((n, [l, r]) => n + r - l, 0);
+        set(
+          [...v.payload.apps]
+            .sort((a, b) => front(b) - front(a))
+            .map((a) => ({ name: a.name, iconKey: v.icons?.[a.id] }))
+            .filter((a) => a.iconKey)
+            .slice(0, 3),
+        );
+      },
+      () => {
+        if (mounted) set([]);
+      },
+    );
+    return () => {
+      mounted = false;
+    };
+  }, [id, s.project]);
+  return (
+    <>
+      {items.map((a, i) => (
+        <AppTile key={i} {...a} />
+      ))}
+    </>
+  );
+}
+function AppTotals({ list }: { list: Session[] }) {
+  const [totals, set] =
+    useState<{ name: string; ms: number; iconKey?: string | null }[]>();
+  const [missed, skip] = useState(false);
+  const [open, toggle] = useState(false);
+  const identity = JSON.stringify(list.flatMap((s) => s.captures));
+  const project = list[0]?.project;
+  useEffect(() => {
+    if (!open) return;
+    let ok = true;
+    const result = new Map<
+      string,
+      { name: string; ms: number; iconKey?: string | null }
+    >();
+    async function calculate() {
+      set(undefined);
+      skip(false);
+      for (const id of JSON.parse(identity) as string[]) {
+        if (!ok) return;
+        try {
+          const v = await invoke<Preview>("preview_session_apps", {
+            project,
+            sessionId: id,
+          });
+          for (const a of v.payload.apps) {
+            if (!a.running.length) continue;
+            const item = result.get(a.name) ?? {
+              name: a.name,
+              ms: 0,
+              iconKey: v.icons?.[a.id],
+            };
+            item.ms += a.running.reduce(
+              (acc, [start, end]) => acc + Math.max(0, end - start),
+              0,
+            );
+            result.set(a.name, item);
+          }
+        } catch {
+          if (ok) skip(true);
+        }
+      }
+      if (ok) set([...result.values()].sort((a, b) => b.ms - a.ms));
+    }
+    void calculate();
+    return () => {
+      ok = false;
+    };
+  }, [identity, project, open]);
+  return (
+    <details className="archive" onToggle={(e) => toggle(e.currentTarget.open)}>
+      <summary>앱별 합계 실행 시간</summary>
+      {open && (
+        <>
+          <small>
+            완료한 앱 기록을 이름별로 합산해요. 앱을 동시에 실행한 시간은 겹칠
+            수 있어요.
+          </small>
+          {missed && <p>삭제되었거나 열 수 없는 구간은 제외했어요.</p>}
+          {!totals ? (
+            <p>시간을 계산하고 있어요…</p>
+          ) : !totals.length ? (
+            <p>확인된 앱 기록이 없어요.</p>
+          ) : (
+            totals.map((a) => (
+              <div className="row appname" key={a.name}>
+                <AppTile name={a.name} iconKey={a.iconKey} />
+                <b>{a.name}</b>
+                <meter
+                  min={0}
+                  max={Math.max(1, totals[0].ms)}
+                  value={a.ms}
+                  aria-label={a.name}
+                />
+                <small>{seconds(a.ms)}</small>
+              </div>
+            ))
+          )}
+        </>
+      )}
+    </details>
+  );
+}
+function Stats({
+  list,
+  rows,
+  select,
+  show,
+}: {
+  list: Session[];
+  rows: Row[];
+  select: (v: string) => void;
+  show: (t: Target) => void;
+}) {
+  const days = new Map<string, number>();
+  for (const s of list) {
+    const k = date(began(s));
+    days.set(k, (days.get(k) ?? 0) + duration(s));
+  }
+  const all = [...days].sort(([a], [b]) => b.localeCompare(a)),
+    max = Math.max(1, ...days.values());
+  return (
+    <>
+      <div className="figures">
+        {[
+          [list.length + "회", "세션"],
+          [seconds(list.reduce((v, s) => v + duration(s), 0)), "작업 시간"],
+          [seconds(list.reduce((v, s) => v + duration(s, false), 0)), "휴식"],
+          [rows.length + "건", "저장본"],
+        ].map(([v, label]) => (
+          <div key={label}>
+            <small>{label}</small>
+            <b>{v}</b>
+          </div>
+        ))}
+      </div>
+      <h3>시작일별 작업 시간</h3>
+      {all.length ? (
+        all.slice(0, 31).map(([d, v]) => (
+          <button className="daybar" key={d} onClick={() => select(d)}>
+            <small>{d}</small>
+            <span>
+              <i style={{ width: (100 * v) / max + "%" }} />
+            </span>
+            {seconds(v)}
+          </button>
+        ))
+      ) : (
+        <small>아직 기록된 작업 시간이 없어요.</small>
+      )}
+      <h3>자주 저장한 파일</h3>
+      {grouped(rows)
+        .sort((a, b) => b.length - a.length)
+        .slice(0, 5)
+        .map((g) => (
+          <FileLine
+            key={g[0].id}
+            r={g.at(-1)!}
+            count={g.length}
+            onClick={() => show({ file: g.at(-1)!.id })}
+          />
+        ))}
+      {list.some((s) => s.captures.length > 0) && <AppTotals list={list} />}
+    </>
+  );
+}
+export function JournalView({
+  j,
+  p,
+  path,
+  past,
+  showRows,
+  act,
+  live,
+  stale,
+  children,
+}: {
+  j: Journal;
+  p: Project;
+  path: string;
+  past: boolean;
+  showRows: boolean;
+  act: Action;
+  live?: Live;
+  stale: boolean;
+  children: (page?: "all" | "stats") => ReactNode;
+}) {
+  const [data, set] = useState<Session[]>([]),
+    [error, fail] = useState(false),
+    [retry, again] = useState(0);
+  const [page, tab] = useState(path ? 1 : 0),
+    [query, search] = useState(""),
+    [period, range] = useState(""),
+    [start, from] = useState(""),
+    [stop, to] = useState(""),
+    [format, filter] = useState(""),
+    [limit, more] = useState(8),
+    [stack, nav] = useState<Target[]>([]),
+    [reverse, sort] = useState(false),
+    [source, choose] = useState("");
+  const active = j.active[p.id];
+  useEffect(() => {
+    let ok = true;
+    invoke<Session[]>("work_history", { id: p.id }).then(
+      (v) => {
+        if (ok) {
+          set(v);
+          fail(false);
+        }
+      },
+      () => ok && fail(true),
+    );
+    return () => {
+      ok = false;
+    };
+  }, [p.id, j.revision, retry]);
+  useEffect(() => {
+    if (path || showRows) {
+      tab(1);
+      search("");
+      filter("");
+      range("");
+      choose("");
+    }
+  }, [path, past, showRows]);
+  useEffect(() => more(8), [page, query, period, format, start, stop, source]);
+  const list = active
+    ? [active, ...data.filter((s) => s.id !== active.id)]
+    : data;
+  const byRow = new Map<number, Session>();
+  for (const item of list) for (const id of item.rows) byRow.set(id, item);
+  const q = query.trim().toLowerCase();
+  const min = new Date();
+  min.setDate(min.getDate() - Number(period || 1) + 1);
+  function within(t: string) {
+    return (
+      !period ||
+      (period === "custom"
+        ? !!t && (!start || t >= start) && (!stop || t <= stop)
+        : t >= date(+min) && t <= date(Date.now()))
+    );
+  }
+  const rows = p.rows.filter(
+    (r) =>
+      inLocation(r, path, past) &&
+      (!format || ext(r) === format) &&
+      (!source ||
+        (source === "old"
+          ? !byRow.has(r.id)
+          : source === "import"
+            ? historical(r)
+            : byRow.has(r.id))) &&
+      currentPath(r).toLowerCase().includes(q) &&
+      within(
+        (rowTime(r.record) ?? r.record.observation.date ?? "").slice(0, 10),
+      ),
+  );
+  const groups = page === 1 ? grouped(rows) : [];
+  const match = new Set(rows.map((r) => byRow.get(r.id)?.id));
+  const sessions = list.filter(
+    (s) =>
+      within(date(began(s))) &&
+      (!path || match.has(s.id)) &&
+      (!q || s.title.toLowerCase().includes(q) || match.has(s.id)),
+  );
+  if (reverse) {
+    groups.reverse();
+    sessions.reverse();
+  }
+  const target = stack.at(-1);
+  const go = (v: Target) => nav((old) => [...old, v]);
+  const extra = p.rows.filter((r) => !byRow.has(r.id)).length;
+  const [tools, open] = useState(false);
+  useEffect(() => {
+    if (showRows) open(false);
+  }, [showRows]);
+  return (
+    <section className="journal">
+      <div className="spread">
+        <div className="switches" role="group" aria-label="작업 기록 보기">
+          {["세션별", "파일별", "통계"].map((label, i) => (
+            <button
+              key={label}
+              aria-pressed={i === page}
+              onClick={() => {
+                tab(i);
+                filter("");
+                choose("");
+                search("");
+                open(false);
+              }}
+            >
+              <Icon name={i === 0 ? "history" : i === 1 ? "doc" : "chart"} />
+              {label}
+            </button>
+          ))}
+        </div>
+        <button
+          className="border"
+          onClick={() => open(!tools)}
+          aria-expanded={tools}
+        >
+          <Icon name="settings" />
+          저장본 분석
+        </button>
+      </div>
+      {tools && (
+        <div className="legacy">
+          <div className="fullLog">
+            {children(page === 2 ? "stats" : "all")}
+          </div>
+        </div>
+      )}
+      {!tools && (
+        <>
+          <div className="filters">
+            {page !== 2 && (
+              <input
+                type="search"
+                aria-label="기록 검색"
+                placeholder={
+                  page ? "파일 이름 또는 폴더" : "세션 이름 또는 파일 검색"
+                }
+                value={query}
+                onChange={(e) => search(e.target.value)}
+              />
+            )}
+            <select
+              aria-label="기간"
+              value={period}
+              onChange={(e) => range(e.target.value)}
+            >
+              <option value="">전체 기간</option>
+              <option value="1">오늘</option>
+              <option value="7">최근 7일</option>
+              <option value="30">최근 30일</option>
+              <option value="custom">직접 선택</option>
+            </select>
+            {period === "custom" && (
+              <>
+                <input
+                  type="date"
+                  aria-label="시작일"
+                  value={start}
+                  onChange={(e) => from(e.target.value)}
+                />
+                <input
+                  type="date"
+                  aria-label="종료일"
+                  value={stop}
+                  onChange={(e) => to(e.target.value)}
+                />
+              </>
+            )}
+            {page === 1 && (
+              <>
+                <select
+                  value={format}
+                  aria-label="파일 형식"
+                  onChange={(e) => filter(e.target.value)}
+                >
+                  <option value="">모든 형식</option>
+                  {[...new Set(p.rows.map(ext))].map((v) => (
+                    <option key={v}>{v}</option>
+                  ))}
+                </select>
+                <select
+                  value={source}
+                  aria-label="기록 종류"
+                  onChange={(e) => choose(e.target.value)}
+                >
+                  <option value="">전체 기록</option>
+                  <option value="session">세션 기록</option>
+                  <option value="old">세션 밖 기록</option>
+                  <option value="import">가져온 기록</option>
+                </select>
+              </>
+            )}
+            {page !== 2 && (
+              <button onClick={() => sort(!reverse)}>
+                {reverse ? "오래된순" : "최신순"}
+                <Icon name={reverse ? "up" : "down"} />
+              </button>
+            )}
+          </div>
+          {error && (
+            <button onClick={() => again(retry + 1)}>
+              세션을 불러오지 못했어요 · 다시 시도
+            </button>
+          )}
+          {!!p.pending && <p role="status">파일 {p.pending}개 분석 중…</p>}
+          {page === 0 ? (
+            sessions.slice(0, limit).map((s, i) => (
+              <div key={s.id}>
+                {(!i || day(began(s)) !== day(began(sessions[i - 1]))) && (
+                  <h3 className="dateTag">{day(began(s))}</h3>
+                )}
+                <button
+                  className="sessionRow"
+                  onClick={() => go({ session: s.id })}
+                >
+                  <span className="medal">
+                    <Icon
+                      name={
+                        s.state === "running"
+                          ? "play"
+                          : s.state === "ended"
+                            ? "history"
+                            : "pause"
+                      }
+                    />
+                  </span>
+                  <span className="fileInfo">
+                    <b title={s.title}>
+                      {s.title ||
+                        stamp(began(s)) +
+                          " – " +
+                          (active === s ? "지금" : stamp(end(s)))}
+                    </b>
+                    <small>
+                      {s.title && stamp(began(s)) + " · "}
+                      {labels[s.state]} · 저장 {s.rows.length}건
+                      {duration(s, false) > 0 &&
+                        " · 휴식 " + seconds(duration(s, false))}
+                    </small>
+                  </span>
+                  {active === s &&
+                    live?.apps
+                      ?.slice(0, 3)
+                      .map((a) => (
+                        <AppTile key={a.id} name={a.name} iconKey={a.iconKey} />
+                      ))}
+                  {active !== s && s.captures.length > 0 && (
+                    <LastApps session={s} />
+                  )}
+                  <span className="miniTime">
+                    {timer(duration(s))}
+                    <Strip s={s} />
+                  </span>
+                  <Icon name="arrow" />
+                </button>
+              </div>
+            ))
+          ) : page === 1 ? (
+            groups
+              .slice(0, limit)
+              .map((g) => (
+                <FileLine
+                  key={g[0].id}
+                  r={g.at(-1)!}
+                  count={g.length}
+                  onClick={() => go({ file: g.at(-1)!.id })}
+                />
+              ))
+          ) : (
+            <Stats
+              rows={rows}
+              list={sessions}
+              show={go}
+              select={(v) => {
+                range("custom");
+                from(v);
+                to(v);
+                tab(0);
+              }}
+            />
+          )}
+          {page !== 2 &&
+            (!(page ? groups : sessions).length ? (
+              <div className="noData">
+                <Icon name="history" />
+                {q || period || path || format || source
+                  ? "조건에 맞는 기록이 없어요."
+                  : page
+                    ? "저장한 파일이 여기에 표시돼요."
+                    : "기록을 시작하면 첫 세션이 생겨요."}
+              </div>
+            ) : (
+              (page ? groups : sessions).length > limit && (
+                <button className="border" onClick={() => more(limit + 16)}>
+                  기록 더 보기
+                </button>
+              )
+            ))}
+          {page === 0 && extra > 0 && (
+            <button
+              className="loose"
+              onClick={() => {
+                tab(1);
+                choose("old");
+                range("");
+                search("");
+              }}
+            >
+              <Icon name="folder" />
+              이전·가져온 기록 등 세션 밖 저장본 {extra}건<Icon name="arrow" />
+            </button>
+          )}
+        </>
+      )}
+      {target && (
+        <Detail
+          key={stack.length}
+          s={
+            "session" in target
+              ? list.find((s) => s.id === target.session)
+              : undefined
+          }
+          row={
+            "file" in target
+              ? p.rows.find((r) => r.id === target.file)
+              : undefined
+          }
+          rows={p.rows}
+          byRow={byRow}
+          go={go}
+          back={() => nav((old) => old.slice(0, -1))}
+          live={
+            "session" in target && active?.id === target.session
+              ? live
+              : undefined
+          }
+          stale={stale}
+          act={act}
+        />
+      )}
+    </section>
+  );
+}

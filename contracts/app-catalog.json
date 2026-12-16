@@ -1,0 +1,29 @@
+{
+  "revision": 1,
+  "entries": [
+    {
+      "identity": "mac:2DC432GLL2:com.openai.codex",
+      "product": "openai-chatgpt",
+      "name": "ChatGPT",
+      "source": "https://chatgpt.com/download/",
+      "category": "ai_native",
+      "reviewed": "2026-12-15"
+    },
+    {
+      "identity": "mac:Q6L2SF6YDW:com.anthropic.claudefordesktop",
+      "product": "anthropic-claude",
+      "name": "Claude",
+      "source": "https://support.claude.com/en/articles/18483812-set-up-computer-use-for-team-and-enterprise-plans",
+      "category": "ai_native",
+      "reviewed": "2026-12-15"
+    },
+    {
+      "identity": "mac:EQHXZ8M8AV:com.google.antigravity",
+      "product": "google-antigravity",
+      "name": "Antigravity",
+      "source": "https://antigravity.google/",
+      "category": "ai_native",
+      "reviewed": "2026-12-15"
+    }
+  ]
+}

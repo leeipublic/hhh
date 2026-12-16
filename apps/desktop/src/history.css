@@ -1,0 +1,460 @@
+.studio {
+  .rail .tree {
+    min-height: 68px;
+  }
+  .rail .group {
+    display: flex;
+    flex-direction: column;
+    min-height: 90px;
+  }
+  .rail .group .openApps {
+    min-height: 0;
+  }
+  .dock {
+    position: relative;
+    flex: none;
+    border-top: 1px solid var(--line);
+    padding-top: 10px;
+  }
+  button.identity,
+  .sheet button {
+    width: 100%;
+    justify-content: flex-start;
+    text-align: left;
+    gap: 10px;
+  }
+  .identity .who,
+  .fileInfo,
+  .slot {
+    flex: 1;
+    min-width: 0;
+    display: grid;
+    gap: 2px;
+  }
+  .who b,
+  .fileInfo b,
+  .rank b,
+  .slot b {
+    overflow: hidden;
+    white-space: nowrap;
+    text-overflow: ellipsis;
+  }
+  .identity small,
+  .fileInfo small,
+  .slot small,
+  .rank small {
+    font-size: 13px;
+    font-weight: 400;
+  }
+  .portrait {
+    display: grid;
+    place-items: center;
+    width: 34px;
+    height: 34px;
+    background: var(--pine);
+    color: var(--paper);
+    border-radius: 50%;
+    flex: none;
+  }
+  .sheet {
+    background: var(--paper);
+    position: absolute;
+    bottom: calc(100% + 2px);
+    left: 0;
+    right: 0;
+    z-index: 6;
+    border: 1px solid var(--line);
+    border-radius: 14px;
+    box-shadow: 0 10px 35px #102f2624;
+    padding: 6px;
+    max-height: calc(100dvh - 160px);
+    overflow: auto;
+  }
+  .sheet p {
+    padding: 10px;
+    font-size: 14px;
+  }
+  .sheet button:last-child {
+    border-top: 1px solid var(--line);
+  }
+  .tile {
+    background: var(--mint);
+    color: var(--sub);
+    border-radius: 8px;
+  }
+  .tile img {
+    display: block;
+    height: 100%;
+    width: 100%;
+    object-fit: contain;
+  }
+  .tile:has(img) {
+    background: none;
+  }
+  .recap {
+    padding-block: 14px 4px;
+    margin-top: 14px;
+    border-top: 1px solid var(--line);
+  }
+  .recap h4 {
+    font-size: 13px;
+    color: var(--sub);
+    margin: 14px 0 6px;
+  }
+  .moment {
+    border: 1px solid var(--line);
+    border-radius: 12px;
+    margin-bottom: 8px;
+  }
+  .moment:has([aria-expanded="true"]) {
+    border-color: var(--green);
+  }
+  button.sessionLine,
+  button.fileLine {
+    width: 100%;
+    text-align: left;
+    gap: 12px;
+    padding: 12px;
+    justify-content: flex-start;
+    font-variant-numeric: tabular-nums;
+  }
+  .stack {
+    display: flex;
+    align-items: center;
+  }
+  .stack .tile + .tile {
+    margin-left: -6px;
+    box-shadow: 0 0 0 2px var(--paper);
+  }
+  .stack small {
+    padding-left: 6px;
+  }
+  .duration {
+    color: var(--green);
+    font-size: 14px;
+  }
+  .track {
+    display: flex;
+    height: 9px;
+    border-radius: 5px;
+    overflow: hidden;
+    position: relative;
+    background: var(--line);
+  }
+  .track i {
+    position: absolute;
+    inset-block: 0;
+  }
+  .gap {
+    background: repeating-linear-gradient(
+      125deg,
+      var(--line) 0 3px,
+      var(--sub) 3px 5px
+    );
+  }
+  .breakdown,
+  .fileDetail {
+    margin: 0 12px 12px;
+    background: var(--mist);
+    padding: 14px;
+    border-radius: 10px;
+    font-size: 14px;
+  }
+  .breakdown > .track {
+    margin: 8px 0 4px;
+    height: 15px;
+  }
+  .rank {
+    display: grid;
+    align-items: center;
+    grid-template-columns: 30px minmax(0, 1fr) auto;
+    gap: 5px 10px;
+    margin-top: 12px;
+    font-variant-numeric: tabular-nums;
+  }
+  .rank .tile {
+    grid-row: span 2;
+  }
+  .rank .track {
+    height: 6px;
+  }
+  .rank small {
+    text-align: right;
+  }
+  .breakdown summary,
+  .fileDetail summary {
+    cursor: pointer;
+    padding: 10px 0;
+    font-weight: bold;
+  }
+  .fileHead {
+    display: flex;
+    gap: 8px;
+    justify-content: space-between;
+    align-items: center;
+    flex-wrap: wrap;
+    margin-bottom: 10px;
+  }
+  .switches {
+    display: flex;
+    background: var(--mist);
+    border: 1px solid var(--line);
+    padding: 3px;
+    border-radius: 11px;
+  }
+  .switches button {
+    font-size: 14px;
+    min-height: 36px;
+    padding: 5px 10px;
+    font-weight: 500;
+    color: var(--sub);
+  }
+  .switches button[aria-pressed="true"] {
+    background: var(--paper);
+    color: var(--green);
+    font-weight: 700;
+    box-shadow: 0 1px 4px #18392e24;
+  }
+  .fileUnit {
+    border-top: 1px solid var(--line);
+  }
+  .fileLine[aria-expanded="true"],
+  .sessionLine[aria-expanded="true"] {
+    background: var(--mist);
+  }
+  .format {
+    display: grid;
+    place-items: center;
+    flex: none;
+    position: relative;
+    width: 38px;
+    height: 42px;
+    color: #315baf;
+    background: #e7efff;
+    border-radius: 7px;
+    font: 700 10px/1.1 Arial;
+  }
+  .format[data-kind="art"] {
+    background: #f0e9ff;
+    color: #6740a6;
+  }
+  .format[data-kind="sheet"] {
+    background: #daf1e7;
+    color: #175d45;
+  }
+  .format[data-kind="pdf"] {
+    background: #ffebe5;
+    color: #9e391e;
+  }
+  .format svg {
+    width: 18px;
+    height: 18px;
+    align-self: end;
+  }
+  .fileInfo small {
+    color: var(--green);
+  }
+  .fileLine time {
+    font-size: 13px;
+    font-weight: 400;
+  }
+  .fileLine .pill {
+    font-size: 12px;
+  }
+  .fileDetail {
+    margin: 0 0 12px;
+    overflow-wrap: anywhere;
+  }
+  .fileDetail p {
+    margin-top: 6px;
+  }
+  .fileDetail li {
+    padding: 4px;
+  }
+  .files {
+    min-width: 0;
+  }
+  .files .fullLog {
+    max-width: 100%;
+  }
+  @media (max-width: 620px) {
+    button.fileLine,
+    button.sessionLine {
+      display: grid;
+      grid-template-columns: auto minmax(0, 1fr) auto;
+      gap: 6px 9px;
+      padding: 10px 6px;
+    }
+    .sessionLine > svg,
+    .fileLine > svg {
+      grid-area: 1/3/3;
+    }
+    .fileLine .pill,
+    .duration {
+      grid-area: 2/1;
+      justify-self: start;
+    }
+    .fileLine time {
+      grid-area: 2/2;
+    }
+    .duration {
+      grid-column: 1/3;
+    }
+    .rank {
+      grid-template-columns: 24px minmax(0, 1fr);
+      gap: 3px 7px;
+    }
+    .rank .tile {
+      width: 24px;
+      height: 24px;
+    }
+    .rank small,
+    .rank .track {
+      grid-column: 2;
+      text-align: left;
+    }
+    .breakdown {
+      margin: 0;
+      padding: 10px;
+    }
+    .switches button {
+      padding-inline: 7px;
+    }
+    .stack .tile {
+      height: 24px;
+      width: 24px;
+    }
+  }
+}
+
+.studio {
+  .files [hidden],
+  .recap [hidden] {
+    display: none !important;
+  }
+  .sheet > span {
+    display: block;
+    padding: 6px;
+  }
+  .sheet [role="alert"] {
+    max-height: 120px;
+    overflow: auto;
+  }
+  .sheet button,
+  .identity {
+    min-height: 44px;
+  }
+  .sheet .portrait {
+    background: var(--pine);
+  }
+  .rail .dock {
+    margin-top: auto;
+  }
+  .files .legacy .fullLog {
+    height: auto;
+    min-height: 0;
+  }
+  .files .legacy .fullLog > [aria-label="작업 이력"] {
+    height: clamp(280px, 56vh, 680px);
+    flex: auto;
+  }
+  .recap .rank small {
+    min-width: 0;
+  }
+  .recap .breakdown p {
+    margin: 6px 0;
+  }
+  .recap .breakdown > details {
+    margin-top: 10px;
+  }
+  .recap .breakdown button {
+    font-size: 14px;
+  }
+  .recap .breakdown .remove {
+    color: var(--sub);
+  }
+  .recap .breakdown .gapKey {
+    display: inline-block;
+    height: 12px;
+    width: 18px;
+    border-radius: 3px;
+    margin-right: 6px;
+  }
+  .recap .rank strong {
+    font-size: 14px;
+  }
+  .recap .breakdown .segment {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    padding: 6px 0;
+  }
+  .recap .breakdown .segment i {
+    width: 10px;
+    height: 10px;
+    border-radius: 4px;
+    flex: none;
+  }
+  .recap .breakdown .segment time {
+    margin-left: auto;
+  }
+  .files .fileDetail summary {
+    min-height: 42px;
+  }
+  .files .fileDetail ol {
+    margin: 0;
+    padding-left: 22px;
+  }
+  .files .fileDetail li {
+    font-size: 14px;
+  }
+  .files .fileDetail time {
+    margin-right: 10px;
+  }
+  .files .fileDetail li[aria-current="true"] {
+    font-weight: bold;
+    color: var(--green);
+  }
+}
+
+.studio {
+  .slot small {
+    overflow: hidden;
+    white-space: nowrap;
+    text-overflow: ellipsis;
+  }
+  .sheet button:last-child {
+    border-radius: 0 0 8px 8px;
+  }
+  .rail .sheet button:focus-visible {
+    outline-offset: -2px;
+  }
+  .rail .tree {
+    flex: 1 1 auto;
+    min-height: 0;
+  }
+  .rail > .group {
+    max-height: min(32vh, 184px);
+    flex: none;
+    min-height: 0;
+  }
+  .rail > .dock {
+    z-index: 3;
+  }
+  .rank .tile img,
+  .tile img {
+    border-radius: 0;
+  }
+  .files .fileDetail {
+    word-break: break-word;
+  }
+  @media (max-height: 580px) {
+    .rail {
+      padding-block: 6px;
+      gap: 5px;
+    }
+    .rail > .group {
+      max-height: 106px;
+    }
+  }
+}

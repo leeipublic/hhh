@@ -1,0 +1,125 @@
+.album {
+  flex: none;
+  border-bottom: 1px solid var(--edge);
+  padding: 6px 18px;
+  background: var(--paper);
+  overflow: auto;
+  max-height: 30vh;
+}
+.album[data-open="true"] {
+  max-height: 70vh;
+  min-height: 130px;
+}
+.album fieldset {
+  border: 0;
+  margin: 0;
+  padding: 12px 0;
+  min-width: 0;
+}
+.album h2 {
+  font-size: 17px;
+  margin: 20px 0 10px;
+}
+.album p,
+.album small {
+  color: var(--muted);
+  line-height: 1.6;
+  margin: 4px 0;
+  overflow-wrap: anywhere;
+}
+.album button,
+.album input:not([type="checkbox"]),
+.album select {
+  padding: 7px 10px;
+  background: var(--soft);
+  color: var(--ink);
+  border: 1px solid var(--edge);
+  border-radius: 8px;
+  font: inherit;
+  margin: 3px;
+  max-width: 100%;
+}
+.album label {
+  display: block;
+  margin: 8px 0;
+}
+.album button {
+  cursor: pointer;
+}
+.album button:disabled {
+  opacity: 0.5;
+}
+.album button[aria-pressed="true"] {
+  background: var(--wash);
+  border-color: var(--green);
+}
+.album .primary {
+  background: var(--primary);
+  color: var(--contrast);
+}
+.head {
+  display: flex;
+  gap: 6px;
+  align-items: center;
+  flex-wrap: wrap;
+}
+.album img {
+  display: block;
+  width: 100%;
+  object-fit: contain;
+  background: var(--soft);
+  border-radius: 6px;
+  min-width: 0;
+}
+.album .thumb {
+  width: 46px;
+  padding: 1px;
+  margin: 0;
+}
+.thumb img {
+  height: 34px;
+}
+.strip {
+  display: flex;
+  gap: 12px;
+  margin: 12px 0;
+  overflow-x: auto;
+  scroll-snap-type: x proximity;
+}
+.strip article {
+  flex: 0 0 min(240px, 90%);
+  scroll-snap-align: start;
+}
+.strip img {
+  height: 155px;
+}
+.album .image {
+  padding: 2px;
+  margin: 0;
+  width: 100%;
+}
+.pair,
+.row {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 12px;
+  align-items: center;
+  margin: 16px 0;
+}
+.pair img {
+  max-height: 46vh;
+}
+.row {
+  grid-template-columns: minmax(72px, 22%) minmax(0, 1fr);
+  border-top: 1px solid var(--edge);
+  padding-top: 14px;
+}
+.row img {
+  max-height: 145px;
+}
+.row input:not([type="checkbox"]) {
+  width: 95%;
+}
+.row label {
+  display: inline-block;
+}

@@ -1,0 +1,524 @@
+//! Only inspect validated, explicitly listed OOXML parts. Ignore formula
+//! caches and never evaluate expressions. No text, addresses or part names
+//! survive the invocation.
+use super::{BAD, LIMIT, Result, Snapshot, Tag, tag};
+use crate::{
+    office,
+    package::{Package, get},
+};
+use quick_xml::{
+    NsReader,
+    events::Event,
+    name::{Namespace, ResolveResult::Bound},
+};
+use serde::{Deserialize, Serialize};
+use std::{
+    collections::{BTreeMap, HashMap},
+    fs::File,
+    io::Read,
+};
+
+// Keep the private cache comfortably below both the 8 MiB child pipe
+// and the existing comparison-cache budget even with JSON array encoding.
+const MAX_TRACKED_PARTS: u32 = 256;
+const MAX_TRACKED_CELLS: usize = 4096;
+type Cells = Vec<(Tag, (bool, Tag))>;
+#[derive(Serialize, Deserialize)]
+pub(crate) enum Contents {
+    Book(Vec<(Tag, Cells)>),
+    Deck(Vec<(Tag, Tag, Tag)>),
+}
+
+impl Contents {
+    pub(crate) fn count(&self) -> u32 {
+        match self {
+            Self::Book(v) => v.len() as u32,
+            Self::Deck(v) => v.len() as u32,
+        }
+    }
+
+    pub(crate) fn bounded(&self) -> bool {
+        self.count() <= MAX_TRACKED_PARTS
+            && match self {
+                Self::Book(v) => {
+                    v.iter().map(|(_, cells)| cells.len()).sum::<usize>() <= MAX_TRACKED_CELLS
+                }
+                Self::Deck(_) => true,
+            }
+    }
+
+    pub(crate) fn protect(&mut self, mut protect: impl FnMut(&mut Tag)) {
+        match self {
+            Self::Book(v) => {
+                for (id, cells) in v {
+                    protect(id);
+                    for (address, (_, value)) in cells {
+                        protect(address);
+                        protect(value);
+                    }
+                }
+            }
+            Self::Deck(v) => {
+                for (id, text, objects) in v {
+                    protect(id);
+                    protect(text);
+                    protect(objects);
+                }
+            }
+        }
+    }
+}
+
+// Child process only. The host authenticates every digest under the project
+// key before comparison or storage. Never pass that key to a parser child.
+pub(crate) fn tracked(file: &File, ext: &str) -> Result<(u32, Option<Contents>)> {
+    let format = if ext == "xlsx" {
+        &crate::xlsx::FORMAT
+    } else {
+        &crate::pptx::FORMAT
+    };
+    let manifest = office::manifest(file, format)?;
+    let n = manifest.parts.len() as u32;
+    let detail =
+        if n <= MAX_TRACKED_PARTS && file.metadata().is_ok_and(|m| m.len() <= super::MAX_INPUT) {
+            parse(file, ext, &[0; 32], manifest, MAX_TRACKED_CELLS).ok()
+        } else {
+            None
+        };
+    Ok((n, detail))
+}
+
+pub(super) fn read(file: &File, ext: &str, key: &Tag, out: &mut Snapshot) -> Result<()> {
+    let (metric, format) = if ext == "xlsx" {
+        ("worksheets", &crate::xlsx::FORMAT)
+    } else {
+        ("slides", &crate::pptx::FORMAT)
+    };
+    let manifest = office::manifest(file, format)?;
+    out.count(metric, manifest.parts.len() as u32);
+    match parse(file, ext, key, manifest, 100000) {
+        Ok(data) => {
+            if let Contents::Book(sheets) = &data {
+                let cells = sheets.iter().flat_map(|(_, cells)| cells);
+                out.count("populated_cells", cells.clone().count() as u32);
+                out.count(
+                    "formula_cells",
+                    cells.filter(|(_, (formula, _))| *formula).count() as u32,
+                );
+            }
+            out.office = Some(data);
+        }
+        Err(_) => out.limit("part_details_unavailable"),
+    }
+    Ok(())
+}
+
+fn part(package: &mut Package, path: &str) -> Result<String> {
+    let mut xml = String::new();
+    package.read(path, |input, _| {
+        if input
+            .take(4_194_305)
+            .read_to_string(&mut xml)
+            .map_err(|_| BAD)?
+            > 4_194_304
+        {
+            return Err(LIMIT);
+        }
+        Ok(())
+    })?;
+    Ok(xml)
+}
+
+fn parse(
+    file: &File,
+    ext: &str,
+    key: &Tag,
+    manifest: office::Manifest,
+    mut remaining: usize,
+) -> Result<Contents> {
+    let mut package = Package::open(file)?;
+    let mut deck = Vec::new();
+    let mut book = Vec::new();
+    let strings = match manifest.strings.as_slice() {
+        [] => vec![],
+        [path] if ext == "xlsx" => runs(&part(&mut package, path)?, key, None)?,
+        _ => return Err(BAD),
+    };
+    for (number, path) in manifest.parts {
+        let id = tag(key, 0, &format!("{number}/{path}"));
+        let xml = part(&mut package, &path)?;
+        if ext == "pptx" {
+            use sha2::{Digest, Sha256};
+            let mut h = Sha256::new();
+            let mut counts = [0; 5];
+            for t in runs(&xml, key, Some(&mut counts))? {
+                h.update(t);
+            }
+            let mut objects = Sha256::new();
+            for count in counts {
+                objects.update(count.to_be_bytes());
+            }
+            deck.push((id, h.finalize().into(), objects.finalize().into()));
+        } else {
+            let mut cells = Cells::new();
+            sheet(&xml, key, &id, &strings, &mut cells, &mut remaining)?;
+            book.push((id, cells));
+        }
+    }
+    Ok(if ext == "pptx" {
+        Contents::Deck(deck)
+    } else {
+        book.sort_unstable_by_key(|(id, _)| *id);
+        Contents::Book(book)
+    })
+}
+
+fn plain(raw: &str) -> Result<String> {
+    if raw.contains('<') || raw.len() > 262144 {
+        return Err(BAD);
+    }
+    Ok(quick_xml::escape::unescape(raw)
+        .map_err(|_| BAD)?
+        .into_owned())
+}
+
+fn runs(xml: &str, key: &Tag, mut objects: Option<&mut [u32; 5]>) -> Result<Vec<Tag>> {
+    let shared = objects.is_none();
+    let mut tree = false;
+    let mut reader = NsReader::from_str(xml);
+    reader.config_mut().expand_empty_elements = true;
+    let mut out = Vec::new();
+    let mut depth = 0usize;
+    let mut item = String::new();
+    let mut found = false;
+    let mut root = false;
+    let mut paragraph = None;
+    loop {
+        match reader.read_event().map_err(|_| BAD)? {
+            Event::Start(e) => {
+                let (ns, name) = reader.resolver().resolve_element(e.name());
+                // Restrict shape counts to the declared slide tree. No
+                // linked images, notes, masters or embedded files are read.
+                if let Some(counts) = objects.as_mut()
+                    && matches!(ns, Bound(Namespace(n)) if crate::pptx::FORMAT.namespace.contains(&n))
+                {
+                    if depth == 2 && name.as_ref() == "spTree" {
+                        tree = true;
+                    } else if tree
+                        && let Some(i) = ["sp", "pic", "graphicFrame", "cxnSp", "grpSp"]
+                            .iter()
+                            .position(|part| *part == name.as_ref())
+                    {
+                        counts[i] += 1;
+                    }
+                }
+                if shared {
+                    if !matches!(ns,Bound(Namespace(n)) if crate::xlsx::FORMAT.namespace.contains(&n))
+                    {
+                        return Err(BAD);
+                    }
+                    match (depth, name.as_ref()) {
+                        (0, "sst") if !root => root = true,
+                        (1, "si") => {
+                            item.clear();
+                            found = false;
+                        }
+                        (2, "r" | "t") | (3, "t" | "rPr") => (),
+                        (4, n) if n != "t" => (),
+                        _ => return Err(BAD),
+                    }
+                }
+                let drawing = matches!(
+                    ns,
+                    Bound(Namespace(
+                        "http://schemas.openxmlformats.org/drawingml/2006/main"
+                            | "http://purl.oclc.org/ooxml/drawingml/main"
+                    ))
+                );
+                if !shared && drawing && name.as_ref() == "p" {
+                    if paragraph.replace(depth).is_some() || out.len() >= 100000 {
+                        return Err(BAD);
+                    }
+                    item.clear();
+                }
+                if drawing && name.as_ref() == "br" && paragraph.is_some() {
+                    item.push('\n');
+                }
+                if name.as_ref() == "t" && (shared || drawing) {
+                    if out.len() >= 100000 {
+                        return Err(LIMIT);
+                    }
+                    let text = plain(&reader.read_text(e.name()).map_err(|_| BAD)?)?;
+                    if shared || paragraph.is_some() {
+                        item.push_str(&text);
+                        found = true;
+                    } else {
+                        out.push(tag(key, 1, &text));
+                    }
+                } else {
+                    depth += 1;
+                }
+            }
+            Event::End(_) => {
+                depth = depth.checked_sub(1).ok_or(BAD)?;
+                if depth == 2 {
+                    tree = false;
+                }
+                if paragraph == Some(depth) {
+                    paragraph = None;
+                    out.push(tag(key, 1, &item));
+                }
+                if shared && depth == 1 {
+                    if !found {
+                        return Err(BAD);
+                    }
+                    out.push(tag(key, 1, &item));
+                }
+            }
+            Event::DocType(_) => return Err(BAD),
+            Event::Eof => break,
+            _ => (),
+        }
+    }
+    if depth != 0 || (shared && !root) {
+        return Err(BAD);
+    }
+    Ok(out)
+}
+
+// Equal decimal encodings must compare alike after an editor re-save.
+// Keep the significant digits exact rather than rounding through f64.
+fn number(raw: &str) -> Result<String> {
+    if !raw.parse::<f64>().is_ok_and(f64::is_finite) {
+        return Err(BAD);
+    }
+    let (mantissa, exponent) = match raw.split_once(['e', 'E']) {
+        Some((base, exp)) => (base, exp.parse::<i64>().map_err(|_| BAD)?),
+        None => (raw, 0),
+    };
+    let sign = if mantissa.starts_with('-') { "-" } else { "" };
+    let fraction = mantissa.split_once('.').map_or(0, |(_, s)| s.len());
+    let digits = mantissa.trim_start_matches(['-', '+']).replace('.', "");
+    let digits = digits.trim_start_matches('0');
+    let significant = digits.trim_end_matches('0');
+    if significant.is_empty() {
+        return Ok("0".into());
+    }
+    let scale = (digits.len() - significant.len()) as i64 - fraction as i64;
+    let power = exponent.checked_add(scale).ok_or(BAD)?;
+    Ok(format!("{sign}{significant}e{power}"))
+}
+
+fn address(raw: &str, parent: Option<&str>) -> Result<()> {
+    let boundary = raw.find(|c: char| c.is_ascii_digit()).ok_or(BAD)?;
+    let (col, row) = raw.split_at(boundary);
+    if !(1..=3).contains(&col.len())
+        || (col.len() == 3 && col > "XFD")
+        || !col.bytes().all(|c| c.is_ascii_uppercase())
+        || row.starts_with('0')
+        || parent.is_some_and(|n| row != n)
+        || !(1..=1048576).contains(&row.parse::<u32>().map_err(|_| BAD)?)
+    {
+        return Err(BAD);
+    }
+    Ok(())
+}
+
+fn sheet(
+    xml: &str,
+    key: &Tag,
+    id: &Tag,
+    strings: &[Tag],
+    cells: &mut Cells,
+    remaining: &mut usize,
+) -> Result<()> {
+    let mut reader = NsReader::from_str(xml);
+    reader.config_mut().expand_empty_elements = true;
+    let mut current = None;
+    let mut kind = String::new();
+    let mut row = None;
+    let mut seen = std::collections::HashSet::new();
+    let mut inline = None;
+    let (mut value, mut formula) = (None, None);
+    let mut in_data = false;
+    let mut found = false;
+    let mut depth = 0usize;
+    loop {
+        match reader.read_event().map_err(|_| BAD)? {
+            Event::Start(e) => {
+                let (ns, name) = reader.resolver().resolve_element(e.name());
+                let known =
+                    matches!(ns,Bound(Namespace(n)) if crate::xlsx::FORMAT.namespace.contains(&n));
+                if known && name.as_ref() == "sheetData" && depth == 1 {
+                    if found {
+                        return Err(BAD);
+                    }
+                    found = true;
+                    in_data = true;
+                }
+                if in_data {
+                    if !known {
+                        return Err(BAD);
+                    }
+                    match (depth, name.as_ref()) {
+                        (1, "sheetData") => (),
+                        (2, "row") => {
+                            row = e
+                                .try_get_attribute("r")
+                                .map_err(|_| BAD)?
+                                .map(|_| get(&e, "r"))
+                                .transpose()?;
+                        }
+                        (3, "c") => {
+                            let raw = get(&e, "r")?;
+                            address(&raw, row.as_deref())?;
+                            let addr = tag(id, 2, &raw);
+                            *remaining = remaining.checked_sub(1).ok_or(LIMIT)?;
+                            if !seen.insert(addr) {
+                                return Err(BAD);
+                            }
+                            current = Some(addr);
+                            kind = if e.try_get_attribute("t").map_err(|_| BAD)?.is_some() {
+                                get(&e, "t")?
+                            } else {
+                                "n".to_owned()
+                            };
+                        }
+                        (4, "is") if kind == "inlineStr" && inline.is_none() => {
+                            inline = Some(String::new())
+                        }
+                        (5, "r") if inline.is_some() => (),
+                        (5 | 6, "t") if inline.is_some() => {
+                            inline
+                                .as_mut()
+                                .ok_or(BAD)?
+                                .push_str(&plain(&reader.read_text(e.name()).map_err(|_| BAD)?)?);
+                            continue;
+                        }
+                        (4, "v") if value.is_none() && kind != "inlineStr" => {
+                            value = Some(plain(&reader.read_text(e.name()).map_err(|_| BAD)?)?);
+                            continue;
+                        }
+                        (4, "f")
+                            if formula.is_none()
+                                && kind != "inlineStr"
+                                && e.attributes().next().is_none() =>
+                        {
+                            formula = Some(plain(&reader.read_text(e.name()).map_err(|_| BAD)?)?);
+                            continue;
+                        }
+                        _ => return Err(BAD),
+                    }
+                }
+                depth += 1;
+            }
+            Event::End(_) => {
+                depth = depth.checked_sub(1).ok_or(BAD)?;
+                if in_data && depth == 3 {
+                    let addr = current.take().ok_or(BAD)?;
+                    let raw = value.take();
+                    let entry = if let Some(f) = formula.take() {
+                        if f.is_empty() {
+                            return Err(BAD);
+                        }
+                        (true, tag(key, 3, &f))
+                    } else if let Some(text) = inline.take() {
+                        (false, tag(key, 1, &text))
+                    } else if let Some(v) = raw {
+                        (
+                            false,
+                            match kind.as_str() {
+                                "s" => *strings
+                                    .get(v.parse::<usize>().map_err(|_| BAD)?)
+                                    .ok_or(BAD)?,
+                                "n" => tag(key, 4, &number(&v)?),
+                                "b" if matches!(v.as_str(), "1" | "0") => tag(key, 5, &v),
+                                _ => return Err(BAD),
+                            },
+                        )
+                    } else {
+                        continue;
+                    };
+                    cells.push((addr, entry));
+                }
+                if depth == 1 {
+                    in_data = false;
+                }
+            }
+            Event::Eof => break,
+            Event::DocType(_) => return Err(BAD),
+            _ => (),
+        }
+    }
+    if !found {
+        return Err(BAD);
+    }
+    Ok(())
+}
+
+pub(crate) fn compare(a: &Contents, b: &Contents, out: &mut BTreeMap<&'static str, i64>) -> bool {
+    match (a, b) {
+        (Contents::Book(a), Contents::Book(b)) if a.len() == b.len() => {
+            let mut formulas = 0;
+            let mut values = 0;
+            let mut added = 0;
+            let mut removed = 0;
+            let mut sheets = 0;
+            for ((id, x), (next, y)) in a.iter().zip(b) {
+                if id != next {
+                    return false;
+                }
+                let before = (formulas, values, added, removed);
+                let mut x: HashMap<_, _> = x.iter().copied().collect();
+                for (addr, v) in y {
+                    let Some(old) = x.remove(addr) else {
+                        added += 1;
+                        continue;
+                    };
+                    if old != *v {
+                        if old.0 || v.0 {
+                            formulas += 1;
+                        } else {
+                            values += 1;
+                        }
+                    }
+                }
+                removed += x.len() as i64;
+                sheets += i64::from(before != (formulas, values, added, removed));
+            }
+            out.insert("worksheets_changed", sheets);
+            out.insert("cell_values_changed", values);
+            out.insert("formulas_changed", formulas);
+            out.insert("cells_added", added);
+            out.insert("cells_removed", removed);
+        }
+        (Contents::Deck(x), Contents::Deck(y)) if x.len() == y.len() => {
+            let old: HashMap<_, _> = x
+                .iter()
+                .enumerate()
+                .map(|(i, (id, text, objects))| (id, (i, text, objects)))
+                .collect();
+            let mut tails = Vec::new();
+            let mut edits = 0;
+            let mut changed_objects = 0;
+            for (id, text, objects) in y {
+                let Some(&(index, before, previous_objects)) = old.get(id) else {
+                    return false;
+                };
+                edits += i64::from(before != text);
+                changed_objects += i64::from(previous_objects != objects);
+                let k = tails.partition_point(|&n| n < index);
+                if k == tails.len() {
+                    tails.push(index);
+                } else {
+                    tails[k] = index;
+                }
+            }
+            out.insert("slide_moves", (y.len() - tails.len()) as i64);
+            out.insert("slides_with_changed_text_runs", edits);
+            out.insert("slides_with_changed_object_counts", changed_objects);
+        }
+        _ => return false,
+    }
+    true
+}

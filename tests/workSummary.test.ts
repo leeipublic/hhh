@@ -1,0 +1,172 @@
+import { expect, test } from "vitest";
+import {
+  summarize,
+  type Observation,
+} from "../apps/desktop/src/workSummary.js";
+
+function row(
+  id: number,
+  time: string | null,
+  added = 1,
+  removed = 0,
+): Observation {
+  return {
+    project: "book",
+    file: "main",
+    branch: "draft",
+    rule: "clusters-v1",
+    epoch: 1,
+    relative: "chapters/A.docx",
+    id,
+    seq: id,
+    revision: 1,
+    at: time && "2026-12-14T" + time + "+07:00",
+    kind: id === 1 ? "baseline" : "save",
+    comparison: id === 1 ? undefined : { basis: id - 1, added, removed },
+  };
+}
+const base = row(1, "09:40:00");
+const a = row(2, "09:42:00", 8);
+const b = row(3, "09:45:00", 10);
+const c = row(4, "09:49:59.999", 5);
+const daily = (...rows: Observation[]) => summarize(rows, "book")[0];
+test("group in observation order, count unique files and keep explicit zero", () => {
+  const result = daily(c, b, base, a, b);
+  expect(result.groups.map((g) => g.ids)).toEqual([[1], [2, 3, 4]]);
+  expect(result.changedFiles).toBe(1);
+  expect(result.total).toEqual({ added: 23, removed: 0, net: 23 });
+  expect(daily(base, a, row(3, "09:43:00", 0, 8)).groups[1]).toMatchObject({
+    ids: [2, 3],
+    total: { added: 8, removed: 8, net: 0 },
+  });
+  expect(daily(base, row(2, "09:41:00", 0)).changedFiles).toBe(0);
+});
+test("five minutes exactly, clock reversal, midnight, resume and movement split groups", () => {
+  for (const next of [
+    row(3, "09:47:00"),
+    row(3, "09:41:59"),
+    { ...b, epoch: 2 },
+    { ...b, relative: "chapter/B.docx" },
+  ])
+    expect(daily(base, a, next).groups.map((g) => g.ids)).toEqual([
+      [1],
+      [2],
+      [3],
+    ]);
+  const midnight = summarize(
+    [base, row(2, "23:59:59"), { ...b, at: "2026-12-15T00:00:00+07:00" }],
+    "book",
+  );
+  expect(midnight.map((d) => d.day)).toEqual(["2026-12-14", "2026-12-15"]);
+});
+test("partial comparisons, stale rules and missing lineage never yield a fabricated sum", () => {
+  for (const next of [
+    { ...b, comparison: undefined },
+    { ...b, branch: "other" },
+    { ...b, rule: "other" },
+    { ...b, comparison: { basis: 1, added: 3, removed: 0 } },
+    { ...b, comparison: { basis: 2, added: -1, removed: 0 } },
+  ]) {
+    const result = daily(base, a, next);
+    expect(result.total).toBeNull();
+    expect(result.groups.at(-1)?.total).toBeNull();
+  }
+  expect(daily(base, a, c).total).toBeNull();
+  expect(
+    daily(
+      base,
+      a,
+      b,
+      { ...b, revision: 2, comparison: undefined },
+      c,
+    ).groups.at(-1)?.ids,
+  ).toEqual([4]);
+});
+test("historical, undated, rescan, baseline and location events are not daily work", () => {
+  for (const kind of ["historical", "baseline", "rescan", "move"] as const) {
+    const result = daily(base, { ...a, kind });
+    expect(result.changedFiles).toBe(0);
+    expect(result.total).toBeNull();
+  }
+  for (const at of [null, "invalid", "2026-02-30T12:00:00Z"]) {
+    const other = summarize([base, { ...a, at }], "book").at(-1)!;
+    expect(other.day).toBeNull();
+    expect(other.changedFiles).toBe(0);
+    expect(other.total).toBeNull();
+  }
+});
+test("project ownership, file identity, path boundaries and revision corrections are independent", () => {
+  const other = {
+    ...base,
+    id: 3,
+    seq: 3,
+    file: "other",
+    relative: "chapters-old/A.docx",
+  };
+  const edit = {
+    ...row(4, "09:44:00"),
+    file: other.file,
+    relative: other.relative,
+  };
+  const rows = [
+    base,
+    a,
+    other,
+    edit,
+    { ...a, project: "foreign", revision: 9 },
+  ];
+  expect(daily(...rows).changedFiles).toBe(2);
+  expect(summarize(rows, "book", "chapters")[0].changedFiles).toBe(1);
+  expect(summarize(rows, "book", "chapters/A.docx")[0].total?.added).toBe(8);
+  const revised = { ...a, revision: 2, at: "2026-12-15T03:00:00+07:00" };
+  expect(
+    summarize([revised, ...rows], "book").map((d) => d.changedFiles),
+  ).toEqual([1, 1]);
+});
+test("movement breaks a chain of saves without adding movement to activity", () => {
+  const moved = { ...b, kind: "move" as const, relative: "later/A.docx" };
+  const edit = {
+    ...c,
+    relative: moved.relative,
+    comparison: { basis: a.id, added: 2, removed: 3 },
+  };
+  const day = daily(base, a, moved, edit);
+  expect(day.groups.map((g) => g.ids)).toEqual([[1], [2], [3], [4]]);
+  expect(day.total).toEqual({ added: 10, removed: 3, net: 7 });
+  expect(
+    summarize([base, a, moved, edit], "book", "later")[0].total?.added,
+  ).toBe(2);
+});
+
+test("only compatible safe integer counts can form a group or a daily total", () => {
+  const huge = row(2, "09:42:00", Number.MAX_SAFE_INTEGER);
+  const result = daily(base, huge, b);
+  expect(result.total).toBeNull();
+  expect(result.groups.map((g) => g.ids)).toEqual([[1], [2], [3]]);
+  for (const malformed of [
+    { ...a, comparison: { basis: 1, added: 1, removed: undefined } as never },
+    { ...a, epoch: 0 },
+    { ...a, comparison: { basis: 1, unit: "composite", net: 0 } as const },
+    {
+      ...a,
+      comparison: {
+        basis: 1,
+        unit: "layers",
+        net: 0,
+        changed: "false",
+      } as never,
+    },
+  ]) {
+    expect(daily(base, malformed).total).toBeNull();
+    expect(daily(base, malformed).structures).toEqual([]);
+  }
+});
+test("a mixed-rule day never adds separately confirmed incompatible deltas", () => {
+  const other = { ...base, id: 4, seq: 4, file: "new", rule: "clusters-v2" };
+  const save = { ...row(5, "09:45:00", 6), rule: other.rule, file: other.file };
+  expect(daily(base, a, other, save)).toMatchObject({
+    total: null,
+    changes: 2,
+    changedFiles: 2,
+  });
+});

@@ -1,0 +1,1198 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://hhh.zone/contracts/1.0/record.schema.json",
+  "type": "object",
+  "additionalProperties": false,
+  "properties": {
+    "schema_version": {
+      "const": "1.0"
+    },
+    "analyzer": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "id": {
+          "type": "string"
+        },
+        "version": {
+          "type": "string",
+          "pattern": "^[0-9]+[.][0-9]+[.][0-9]+$"
+        }
+      },
+      "required": [
+        "id",
+        "version"
+      ]
+    },
+    "observation": {
+      "$ref": "#/$defs/observation"
+    },
+    "observed_at": {
+      "type": "string",
+      "format": "date-time",
+      "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(?:[.][0-9]+)?(?:Z|[+-][0-9]{2}:[0-9]{2})$"
+    },
+    "analyzed_at": {
+      "type": "string",
+      "format": "date-time",
+      "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(?:[.][0-9]+)?(?:Z|[+-][0-9]{2}:[0-9]{2})$"
+    },
+    "delivered_file_sha256": {
+      "type": "string",
+      "pattern": "^[a-f0-9]{64}$"
+    }
+  },
+  "required": [
+    "schema_version",
+    "analyzer",
+    "observation"
+  ],
+  "allOf": [
+    {
+      "if": {
+        "properties": {
+          "observation": {
+            "properties": {
+              "source": {
+                "const": "local_snapshot"
+              }
+            },
+            "required": [
+              "source"
+            ]
+          }
+        }
+      },
+      "then": {
+        "not": {
+          "required": [
+            "analyzed_at"
+          ]
+        }
+      },
+      "else": {
+        "not": {
+          "required": [
+            "observed_at"
+          ]
+        },
+        "properties": {
+          "observation": {
+            "not": {
+              "properties": {
+                "date_source": {
+                  "const": "observed"
+                }
+              },
+              "required": [
+                "date_source"
+              ]
+            }
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "required": [
+          "observed_at"
+        ]
+      },
+      "then": {
+        "properties": {
+          "observation": {
+            "not": {
+              "required": [
+                "date"
+              ]
+            }
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "observation": {
+            "properties": {
+              "format": {
+                "const": "docx"
+              }
+            },
+            "required": [
+              "format"
+            ]
+          }
+        }
+      },
+      "then": {
+        "properties": {
+          "analyzer": {
+            "properties": {
+              "id": {
+                "const": "hhh.docx"
+              }
+            },
+            "required": [
+              "id"
+            ]
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "observation": {
+            "properties": {
+              "format": {
+                "const": "hwpx"
+              }
+            },
+            "required": [
+              "format"
+            ]
+          }
+        }
+      },
+      "then": {
+        "properties": {
+          "analyzer": {
+            "properties": {
+              "id": {
+                "const": "hhh.hwpx"
+              }
+            },
+            "required": [
+              "id"
+            ]
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "observation": {
+            "properties": {
+              "format": {
+                "const": "psd"
+              }
+            },
+            "required": [
+              "format"
+            ]
+          }
+        }
+      },
+      "then": {
+        "properties": {
+          "analyzer": {
+            "properties": {
+              "id": {
+                "const": "hhh.psd"
+              }
+            },
+            "required": [
+              "id"
+            ]
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "observation": {
+            "properties": {
+              "format": {
+                "const": "kra"
+              }
+            },
+            "required": [
+              "format"
+            ]
+          }
+        }
+      },
+      "then": {
+        "properties": {
+          "analyzer": {
+            "properties": {
+              "id": {
+                "const": "hhh.kra"
+              }
+            },
+            "required": [
+              "id"
+            ]
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "observation": {
+            "properties": {
+              "format": {
+                "const": "xlsx"
+              }
+            },
+            "required": [
+              "format"
+            ]
+          }
+        }
+      },
+      "then": {
+        "properties": {
+          "analyzer": {
+            "properties": {
+              "id": {
+                "const": "hhh.xlsx"
+              }
+            },
+            "required": [
+              "id"
+            ]
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "observation": {
+            "properties": {
+              "format": {
+                "const": "pptx"
+              }
+            },
+            "required": [
+              "format"
+            ]
+          }
+        }
+      },
+      "then": {
+        "properties": {
+          "analyzer": {
+            "properties": {
+              "id": {
+                "const": "hhh.pptx"
+              }
+            },
+            "required": [
+              "id"
+            ]
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "observation": {
+            "properties": {
+              "format": {
+                "const": "tscn"
+              }
+            },
+            "required": [
+              "format"
+            ]
+          }
+        }
+      },
+      "then": {
+        "properties": {
+          "analyzer": {
+            "properties": {
+              "id": {
+                "const": "hhh.tscn"
+              }
+            },
+            "required": [
+              "id"
+            ]
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "observation": {
+            "properties": {
+              "format": {
+                "const": "ai"
+              }
+            },
+            "required": [
+              "format"
+            ]
+          }
+        }
+      },
+      "then": {
+        "properties": {
+          "analyzer": {
+            "properties": {
+              "id": {
+                "const": "hhh.ai"
+              }
+            },
+            "required": [
+              "id"
+            ]
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "observation": {
+            "properties": {
+              "format": {
+                "const": "clip"
+              }
+            },
+            "required": [
+              "format"
+            ]
+          }
+        }
+      },
+      "then": {
+        "properties": {
+          "analyzer": {
+            "properties": {
+              "id": {
+                "const": "hhh.clip"
+              }
+            },
+            "required": [
+              "id"
+            ]
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "observation": {
+            "properties": {
+              "format": {
+                "const": "dwg"
+              }
+            },
+            "required": [
+              "format"
+            ]
+          }
+        }
+      },
+      "then": {
+        "properties": {
+          "analyzer": {
+            "properties": {
+              "id": {
+                "const": "hhh.dwg"
+              }
+            },
+            "required": [
+              "id"
+            ]
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "observation": {
+            "properties": {
+              "format": {
+                "const": "blend"
+              }
+            },
+            "required": [
+              "format"
+            ]
+          }
+        }
+      },
+      "then": {
+        "properties": {
+          "analyzer": {
+            "properties": {
+              "id": {
+                "const": "hhh.blend"
+              }
+            },
+            "required": [
+              "id"
+            ]
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "observation": {
+            "properties": {
+              "format": {
+                "const": "prproj"
+              }
+            },
+            "required": [
+              "format"
+            ]
+          }
+        }
+      },
+      "then": {
+        "properties": {
+          "analyzer": {
+            "properties": {
+              "id": {
+                "const": "hhh.prproj"
+              }
+            },
+            "required": [
+              "id"
+            ]
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "observation": {
+            "properties": {
+              "format": {
+                "const": "rpp"
+              }
+            },
+            "required": [
+              "format"
+            ]
+          }
+        }
+      },
+      "then": {
+        "properties": {
+          "analyzer": {
+            "properties": {
+              "id": {
+                "const": "hhh.rpp"
+              }
+            },
+            "required": [
+              "id"
+            ]
+          }
+        }
+      }
+    }
+  ],
+  "$defs": {
+    "count": {
+      "type": "integer",
+      "minimum": 0,
+      "maximum": 2147483647
+    },
+    "net": {
+      "type": "integer",
+      "minimum": -2147483647,
+      "maximum": 2147483647
+    },
+    "flag": {
+      "type": "boolean"
+    },
+    "observation": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "source": {
+          "enum": [
+            "local_snapshot",
+            "historical_import",
+            "rescan"
+          ]
+        },
+        "format": {
+          "enum": [
+            "docx",
+            "hwpx",
+            "psd",
+            "kra",
+            "xlsx",
+            "pptx",
+            "tscn",
+            "ai",
+            "clip",
+            "dwg",
+            "blend",
+            "prproj",
+            "rpp"
+          ]
+        },
+        "state": {
+          "enum": [
+            "baseline",
+            "changed",
+            "standalone"
+          ]
+        },
+        "date": {
+          "type": "string",
+          "anyOf": [
+            {
+              "pattern": "^[0-9]{4}$"
+            },
+            {
+              "format": "date"
+            }
+          ]
+        },
+        "date_source": {
+          "enum": [
+            "observed",
+            "document_modified",
+            "filesystem",
+            "creator_assigned"
+          ]
+        },
+        "limits": {
+          "type": "array",
+          "uniqueItems": true,
+          "items": {
+            "enum": [
+              "baseline",
+              "unordered",
+              "missing_basis",
+              "unsupported",
+              "damaged",
+              "encrypted",
+              "limited",
+              "unavailable",
+              "local_comparison",
+              "format_unconfirmed",
+              "gap"
+            ]
+          }
+        },
+        "metrics": true,
+        "changes": true,
+        "revision_marks": true
+      },
+      "required": [
+        "source",
+        "format",
+        "state",
+        "limits"
+      ],
+      "dependentRequired": {
+        "date": [
+          "date_source"
+        ],
+        "date_source": [
+          "date"
+        ]
+      },
+      "allOf": [
+        {
+          "if": {
+            "properties": {
+              "limits": {
+                "contains": {
+                  "const": "format_unconfirmed"
+                }
+              }
+            }
+          },
+          "then": {
+            "not": {
+              "anyOf": [
+                {
+                  "required": [
+                    "changes"
+                  ]
+                },
+                {
+                  "required": [
+                    "metrics"
+                  ]
+                },
+                {
+                  "required": [
+                    "revision_marks"
+                  ]
+                }
+              ]
+            }
+          }
+        },
+        {
+          "if": {
+            "required": [
+              "changes"
+            ]
+          },
+          "then": {
+            "properties": {
+              "state": {
+                "const": "changed"
+              },
+              "limits": {
+                "contains": {
+                  "const": "local_comparison"
+                }
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "format": {
+                "const": "docx"
+              }
+            },
+            "required": [
+              "format"
+            ]
+          },
+          "then": {
+            "properties": {
+              "metrics": {
+                "type": "object",
+                "additionalProperties": false,
+                "properties": {
+                  "characters": {
+                    "$ref": "#/$defs/count"
+                  }
+                },
+                "required": [],
+                "minProperties": 1
+              },
+              "changes": {
+                "type": "object",
+                "additionalProperties": false,
+                "properties": {
+                  "characters_added": {
+                    "$ref": "#/$defs/count"
+                  },
+                  "characters_removed": {
+                    "$ref": "#/$defs/count"
+                  }
+                },
+                "required": [],
+                "minProperties": 1
+              },
+              "revision_marks": {
+                "type": "object",
+                "additionalProperties": false,
+                "properties": {
+                  "insertions": {
+                    "$ref": "#/$defs/count"
+                  },
+                  "deletions": {
+                    "$ref": "#/$defs/count"
+                  }
+                },
+                "required": [],
+                "minProperties": 1
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "format": {
+                "const": "hwpx"
+              }
+            },
+            "required": [
+              "format"
+            ]
+          },
+          "then": {
+            "properties": {
+              "metrics": {
+                "type": "object",
+                "additionalProperties": false,
+                "properties": {
+                  "characters": {
+                    "$ref": "#/$defs/count"
+                  }
+                },
+                "required": [],
+                "minProperties": 1
+              },
+              "changes": {
+                "type": "object",
+                "additionalProperties": false,
+                "properties": {
+                  "characters_added": {
+                    "$ref": "#/$defs/count"
+                  },
+                  "characters_removed": {
+                    "$ref": "#/$defs/count"
+                  }
+                },
+                "required": [],
+                "minProperties": 1
+              },
+              "revision_marks": false
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "format": {
+                "const": "psd"
+              }
+            },
+            "required": [
+              "format"
+            ]
+          },
+          "then": {
+            "properties": {
+              "metrics": {
+                "type": "object",
+                "additionalProperties": false,
+                "properties": {
+                  "layers": {
+                    "$ref": "#/$defs/count"
+                  }
+                },
+                "required": [],
+                "minProperties": 1
+              },
+              "changes": {
+                "type": "object",
+                "additionalProperties": false,
+                "properties": {
+                  "layers_net_change": {
+                    "$ref": "#/$defs/net"
+                  },
+                  "mask_changed": {
+                    "$ref": "#/$defs/flag"
+                  }
+                },
+                "required": [],
+                "minProperties": 1
+              },
+              "revision_marks": false
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "format": {
+                "const": "kra"
+              }
+            },
+            "required": [
+              "format"
+            ]
+          },
+          "then": {
+            "properties": {
+              "metrics": {
+                "type": "object",
+                "additionalProperties": false,
+                "properties": {
+                  "editor_seconds": {
+                    "$ref": "#/$defs/count"
+                  }
+                },
+                "required": [],
+                "minProperties": 1
+              },
+              "changes": {
+                "type": "object",
+                "additionalProperties": false,
+                "properties": {
+                  "composite_changed": {
+                    "$ref": "#/$defs/flag"
+                  }
+                },
+                "required": [],
+                "minProperties": 1
+              },
+              "revision_marks": false
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "format": {
+                "const": "xlsx"
+              }
+            },
+            "required": [
+              "format"
+            ]
+          },
+          "then": {
+            "properties": {
+              "metrics": {
+                "type": "object",
+                "additionalProperties": false,
+                "properties": {
+                  "worksheets": {
+                    "$ref": "#/$defs/count"
+                  }
+                },
+                "required": [],
+                "minProperties": 1
+              },
+              "changes": {
+                "type": "object",
+                "additionalProperties": false,
+                "properties": {
+                  "worksheets_net_change": {
+                    "$ref": "#/$defs/net"
+                  }
+                },
+                "required": [],
+                "minProperties": 1
+              },
+              "revision_marks": false
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "format": {
+                "const": "pptx"
+              }
+            },
+            "required": [
+              "format"
+            ]
+          },
+          "then": {
+            "properties": {
+              "metrics": {
+                "type": "object",
+                "additionalProperties": false,
+                "properties": {
+                  "slides": {
+                    "$ref": "#/$defs/count"
+                  }
+                },
+                "required": [],
+                "minProperties": 1
+              },
+              "changes": {
+                "type": "object",
+                "additionalProperties": false,
+                "properties": {
+                  "slides_net_change": {
+                    "$ref": "#/$defs/net"
+                  }
+                },
+                "required": [],
+                "minProperties": 1
+              },
+              "revision_marks": false
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "format": {
+                "const": "tscn"
+              }
+            },
+            "required": [
+              "format"
+            ]
+          },
+          "then": {
+            "properties": {
+              "metrics": {
+                "type": "object",
+                "additionalProperties": false,
+                "properties": {
+                  "nodes": {
+                    "$ref": "#/$defs/count"
+                  }
+                },
+                "required": [],
+                "minProperties": 1
+              },
+              "changes": {
+                "type": "object",
+                "additionalProperties": false,
+                "properties": {
+                  "nodes_net_change": {
+                    "$ref": "#/$defs/net"
+                  }
+                },
+                "required": [],
+                "minProperties": 1
+              },
+              "revision_marks": false
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "format": {
+                "const": "ai"
+              }
+            },
+            "required": [
+              "format"
+            ]
+          },
+          "then": {
+            "properties": {
+              "metrics": false,
+              "changes": false,
+              "revision_marks": false
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "format": {
+                "const": "clip"
+              }
+            },
+            "required": [
+              "format"
+            ]
+          },
+          "then": {
+            "properties": {
+              "metrics": false,
+              "changes": false,
+              "revision_marks": false
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "format": {
+                "const": "dwg"
+              }
+            },
+            "required": [
+              "format"
+            ]
+          },
+          "then": {
+            "properties": {
+              "metrics": false,
+              "changes": false,
+              "revision_marks": false
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "format": {
+                "const": "blend"
+              }
+            },
+            "required": [
+              "format"
+            ]
+          },
+          "then": {
+            "properties": {
+              "metrics": false,
+              "changes": false,
+              "revision_marks": false
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "format": {
+                "const": "prproj"
+              }
+            },
+            "required": [
+              "format"
+            ]
+          },
+          "then": {
+            "properties": {
+              "metrics": false,
+              "changes": false,
+              "revision_marks": false
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "format": {
+                "const": "rpp"
+              }
+            },
+            "required": [
+              "format"
+            ]
+          },
+          "then": {
+            "properties": {
+              "metrics": false,
+              "changes": false,
+              "revision_marks": false
+            }
+          }
+        },
+        {
+          "not": {
+            "required": [
+              "metrics",
+              "changes"
+            ],
+            "properties": {
+              "metrics": {
+                "required": [
+                  "characters"
+                ]
+              },
+              "changes": {
+                "anyOf": [
+                  {
+                    "required": [
+                      "characters_added"
+                    ]
+                  },
+                  {
+                    "required": [
+                      "characters_removed"
+                    ]
+                  }
+                ]
+              }
+            }
+          }
+        },
+        {
+          "not": {
+            "required": [
+              "metrics",
+              "changes"
+            ],
+            "properties": {
+              "metrics": {
+                "required": [
+                  "layers"
+                ]
+              },
+              "changes": {
+                "anyOf": [
+                  {
+                    "required": [
+                      "layers_net_change"
+                    ]
+                  }
+                ]
+              }
+            }
+          }
+        },
+        {
+          "not": {
+            "required": [
+              "metrics",
+              "changes"
+            ],
+            "properties": {
+              "metrics": {
+                "required": [
+                  "worksheets"
+                ]
+              },
+              "changes": {
+                "anyOf": [
+                  {
+                    "required": [
+                      "worksheets_net_change"
+                    ]
+                  }
+                ]
+              }
+            }
+          }
+        },
+        {
+          "not": {
+            "required": [
+              "metrics",
+              "changes"
+            ],
+            "properties": {
+              "metrics": {
+                "required": [
+                  "slides"
+                ]
+              },
+              "changes": {
+                "anyOf": [
+                  {
+                    "required": [
+                      "slides_net_change"
+                    ]
+                  }
+                ]
+              }
+            }
+          }
+        },
+        {
+          "not": {
+            "required": [
+              "metrics",
+              "changes"
+            ],
+            "properties": {
+              "metrics": {
+                "required": [
+                  "nodes"
+                ]
+              },
+              "changes": {
+                "anyOf": [
+                  {
+                    "required": [
+                      "nodes_net_change"
+                    ]
+                  }
+                ]
+              }
+            }
+          }
+        }
+      ]
+    }
+  }
+}

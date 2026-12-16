@@ -1,0 +1,15 @@
+.settings {
+  flex: none;
+  max-height: min(64vh, calc(100vh - 176px));
+  overflow-y: auto;
+  overflow-wrap: anywhere;
+  line-height: 1.55;
+}
+
+.scopeHint {
+  padding: 8px 16px 0;
+  color: var(--muted);
+  font-size: 13px;
+  line-height: 1.5;
+  word-break: keep-all;
+}

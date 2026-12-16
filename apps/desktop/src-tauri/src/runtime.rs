@@ -1,0 +1,1482 @@
+mod work;
+use hhh_core::{
+    contract::validate_record,
+    import::{ImportBatch, ImportReport},
+    scope::Scope,
+    store::{
+        HistoryEdit, Store, database_root, matching_grant,
+        migration::{rebind_v1, root_parts},
+    },
+    vault::{existing_project_key, project_key},
+    watch::{PendingPage, Tracker, database_path},
+};
+use serde::Serialize;
+use serde_json::Value;
+use std::{
+    fs::File,
+    io::Write,
+    path::{Path, PathBuf},
+    sync::mpsc::{self, RecvTimeoutError, SyncSender},
+    thread,
+    time::Duration,
+};
+
+type Result<T> = std::result::Result<T, &'static str>;
+
+fn marker(filename: &str) -> Option<(&str, bool)> {
+    let (id, mode) = filename.rsplit_once('.')?;
+    if id.len() != 64
+        || !id
+            .bytes()
+            .all(|b| b.is_ascii_digit() || matches!(b, b'a'..=b'f'))
+    {
+        return None;
+    }
+    match mode {
+        "tracking" => Some((id, true)),
+        "paused" => Some((id, false)),
+        _ => None,
+    }
+}
+
+// Use precisely the same path comparison at registration and rebind.
+fn overlap(a: &Path, b: &Path) -> bool {
+    match (root_parts(a), root_parts(b)) {
+        (Ok(a), Ok(b)) => a.starts_with(&b) || b.starts_with(&a),
+        _ => true,
+    }
+}
+
+fn marker_valid(path: &Path) -> Result<bool> {
+    match path.symlink_metadata() {
+        Ok(m) if m.is_file() && m.len() == 0 => Ok(true),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        _ => Err("storage"),
+    }
+}
+
+fn pause_registration(db: &Path) -> Result<()> {
+    let paused = db.with_extension("paused");
+    let tracking = db.with_extension("tracking");
+    match (marker_valid(&paused)?, marker_valid(&tracking)?) {
+        (false, true) => std::fs::rename(tracking, paused).map_err(|_| "storage"),
+        (true, false) => Ok(()),
+        _ => Err("storage"),
+    }
+}
+
+pub(crate) fn write_export(path: &Path, bytes: &[u8]) -> Result<()> {
+    if !path
+        .extension()
+        .is_some_and(|s| s.eq_ignore_ascii_case("json"))
+    {
+        return Err("export_extension");
+    }
+    let mut file = File::create_new(path).map_err(|e| match e.kind() {
+        std::io::ErrorKind::AlreadyExists => "export_exists",
+        _ => "storage",
+    })?;
+    file.write_all(bytes)
+        .and_then(|_| file.sync_all())
+        .map_err(|_| "storage")
+}
+
+#[derive(Clone, Serialize)]
+pub(crate) struct View {
+    id: String,
+    name: String,
+    tracking: bool,
+    #[serde(rename = "startedAt")]
+    started_at: Option<u64>,
+    #[serde(rename = "elapsedMs")]
+    elapsed_ms: u64,
+    #[serde(rename = "scopeRevision")]
+    scope_revision: u64,
+    #[serde(rename = "importState")]
+    import_state: Option<Value>,
+    pending: usize,
+    rows: Vec<Value>,
+    error: Option<&'static str>,
+}
+
+struct Project {
+    root: PathBuf,
+    canonical: PathBuf,
+    identity: String,
+    db: PathBuf,
+    tracker: Option<Tracker>,
+    exclusions: Option<Vec<PathBuf>>,
+    since: Option<std::time::Instant>,
+    scan: std::sync::Arc<std::sync::atomic::AtomicU64>,
+    // Only for automatic album reads following a successful restore. Never
+    // serialized, shared across projects or extended by an access.
+    startup: Option<StartupKey>,
+    importing: ImportState,
+    view: View,
+}
+
+struct StartupKey {
+    loaded: std::time::SystemTime,
+    key: zeroize::Zeroizing<[u8; 32]>,
+}
+
+impl StartupKey {
+    fn expired(&self) -> bool {
+        // Include sleep and fail closed if the wall clock went backwards.
+        !self
+            .loaded
+            .elapsed()
+            .is_ok_and(|d| d < Duration::from_secs(30))
+    }
+}
+
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct HistoryCommand {
+    project: String,
+    pub(crate) kind: String,
+    #[serde(skip)]
+    pub(crate) picked: Option<PathBuf>,
+    earlier: Option<i64>,
+    later: Option<i64>,
+    day: Option<String>,
+    day_source: Option<String>,
+    revision: Option<usize>,
+    middle_revision: Option<usize>,
+    #[serde(default)]
+    exclusions: Vec<PathBuf>,
+}
+
+#[derive(Default)]
+struct ImportState {
+    stopped: bool,
+    batch: Option<ImportBatch>,
+    report: ImportReport,
+    resume_report: Option<ImportReport>,
+    single_file: bool,
+    error: Option<&'static str>,
+}
+
+impl Project {
+    fn invalidate_scope(&mut self) {
+        self.exclusions = None;
+        self.view.scope_revision += 1;
+        self.scan.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    }
+    fn verified_scope(&self) -> Result<Scope> {
+        let scope = Scope::new(&self.root, &[])?;
+        if scope.root_identity()? != self.identity {
+            return Err("root_changed");
+        }
+        Ok(scope)
+    }
+
+    fn check_folder(&self) -> Result<()> {
+        self.check_folder_using(existing_project_key)
+    }
+
+    fn check_folder_using(&self, key_for: impl FnOnce(&Path) -> Result<[u8; 32]>) -> Result<()> {
+        let scope = self.verified_scope()?;
+        if database_path(&self.root)? != self.db
+            && !matching_grant(&self.db, key_for(&self.db)?, &scope)?.1
+        {
+            return Err("root_mismatch");
+        }
+        Ok(())
+    }
+
+    // Reopening a paused marker restores only the checkpoint. Reading files
+    // starts on a fresh, explicit action, after validating the selection.
+    fn load_history(&mut self, store: &Store, reopened: bool) -> Result<()> {
+        self.exclusions = Some(store.exclusions()?);
+        self.view.rows = store.rows()?;
+        self.importing.resume_report = store.import_progress()?;
+        if reopened {
+            self.importing.report = self
+                .importing
+                .resume_report
+                .clone()
+                .or(store.last_folder_import()?)
+                .unwrap_or_default();
+        }
+        Ok(())
+    }
+    fn begin_import(&mut self, exclusions: &[PathBuf], picked: Option<&Path>) -> Result<()> {
+        if self.importing.batch.is_some() {
+            return Err("busy");
+        }
+        if self.tracker.is_some() && !exclusions.is_empty() {
+            return Err("pause_required");
+        }
+        self.check_folder()?;
+        let key = project_key(&self.db)?;
+        if !exclusions.is_empty() {
+            self.invalidate_scope()
+        }
+        let batch = if let Some(path) = picked {
+            ImportBatch::one(&self.root, &self.db, key, exclusions, &self.identity, path)
+        } else {
+            ImportBatch::open_paged(&self.root, &self.db, key, exclusions, &self.identity)
+        };
+        if !exclusions.is_empty() {
+            // The grant may have changed before enumeration failed. Do not
+            // leave stale paths or comparisons in the next desktop snapshot.
+            self.view.rows.clear();
+            self.importing = ImportState::default();
+            if self.db.is_file() {
+                self.load_history(&Store::open(&self.db, &self.root, key)?, true)?;
+            }
+        }
+        let batch = batch?;
+        self.exclusions = Some(batch.exclusions());
+        // Import-only projects must reopen without activating observation.
+        if self.tracker.is_none() {
+            let marker = self.db.with_extension("paused");
+            if !marker.try_exists().map_err(|_| "storage")? {
+                File::create_new(marker).map_err(|_| "storage")?;
+            }
+        }
+        self.importing = ImportState {
+            stopped: false,
+            single_file: picked.is_some(),
+            resume_report: None,
+            report: if batch.enumerating() {
+                self.importing.resume_report.clone().unwrap_or_default()
+            } else {
+                batch.report.clone()
+            },
+            batch: Some(batch),
+            error: None,
+        };
+        Ok(())
+    }
+    fn finish_import(&mut self, error: Option<&'static str>) {
+        self.importing.batch = None;
+        self.importing.error = error;
+        let result = self
+            .check_folder()
+            .and_then(|_| Store::open(&self.db, &self.root, existing_project_key(&self.db)?))
+            .and_then(|store| self.load_history(&store, false));
+        if let Err(reason) = result {
+            self.importing.error = Some(reason);
+        }
+    }
+    fn advance_import(&mut self) {
+        let Some(batch) = self.importing.batch.as_mut() else {
+            return;
+        };
+        let outcome = batch.step_background();
+        self.importing
+            .report
+            .counts
+            .clone_from(&batch.report.counts);
+        if !batch.enumerating() {
+            self.importing.report = batch.report.clone();
+        }
+        match outcome {
+            Ok(true) => (),
+            Ok(false) => self.finish_import(None),
+            Err(e) => self.finish_import(Some(e)),
+        }
+    }
+    fn edit_import(&mut self, input: HistoryCommand) -> Result<()> {
+        if self.importing.batch.is_some() {
+            return Err("busy");
+        }
+        self.check_folder()?;
+        if !self.db.is_file() {
+            return Err("unknown_record");
+        }
+        let mut store = Store::open(&self.db, &self.root, existing_project_key(&self.db)?)?;
+        self.apply_edit(&mut store, input)
+    }
+
+    fn apply_edit(&mut self, store: &mut Store, input: HistoryCommand) -> Result<()> {
+        let later = input.later.ok_or("invalid")?;
+        match input.kind.as_str() {
+            "insert" | "link" | "separate" | "date" | "undo_history" => {
+                let action = match input.kind.as_str() {
+                    "link" => HistoryEdit::Link(input.earlier.ok_or("invalid_link")?),
+                    "insert" => HistoryEdit::Insert {
+                        middle: input.earlier.ok_or("invalid_link")?,
+                        middle_revision: input.middle_revision.ok_or("stale")?,
+                    },
+                    "separate" => HistoryEdit::Separate,
+                    "date" => HistoryEdit::Date(input.day.as_deref(), input.day_source.as_deref()),
+                    _ => HistoryEdit::Undo,
+                };
+                store.edit_history(later, Some(input.revision.ok_or("stale")?), action)?;
+            }
+            "live_separate" => store.correct(later, hhh_core::store::Correction::Separate)?,
+            "live_restore" => store.correct(later, hhh_core::store::Correction::Restore)?,
+            "live_link" => store.correct(
+                later,
+                hhh_core::store::Correction::Link(input.earlier.ok_or("invalid_link")?),
+            )?,
+            _ => return Err("invalid"),
+        }
+        self.view.rows = store.rows()?;
+        Ok(())
+    }
+}
+
+impl Project {
+    fn new(root: PathBuf) -> Result<Self> {
+        // Validate the selected path via Scope before resolving links for overlap checks.
+        let identity = Scope::new(&root, &[])?.root_identity()?;
+        let db = database_path(&root)?;
+        let canonical = root.canonicalize().map_err(|_| "scope")?;
+        let id = db
+            .file_stem()
+            .and_then(|n| n.to_str())
+            .ok_or("storage")?
+            .to_owned();
+        let name = root
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("프로젝트")
+            .to_owned();
+        Ok(Self {
+            root,
+            canonical,
+            identity,
+            db,
+            tracker: None,
+            exclusions: Some(vec![]),
+            since: None,
+            scan: Default::default(),
+            startup: None,
+            importing: ImportState::default(),
+            view: View {
+                id,
+                name,
+                tracking: false,
+                started_at: None,
+                elapsed_ms: 0,
+                scope_revision: 0,
+                import_state: None,
+                pending: 0,
+                rows: vec![],
+                error: None,
+            },
+        })
+    }
+
+    fn start(&mut self, exclusions: &[PathBuf], restored: Option<[u8; 32]>) -> Result<()> {
+        if self.tracker.is_some() {
+            return Ok(());
+        }
+        if self.importing.batch.is_some() {
+            return Err("busy");
+        }
+        if !exclusions.is_empty() || restored.is_some() {
+            self.invalidate_scope();
+        }
+        let tracker = if let Some(key) = restored {
+            self.check_folder_using(|_| Ok(key))?;
+            Tracker::start_selected_using(&self.root, &self.db, exclusions, &self.identity, |_| {
+                Ok(key)
+            })?
+        } else {
+            self.startup = None;
+            self.check_folder()?;
+            Tracker::start_selected(&self.root, &self.db, exclusions, &self.identity)?
+        };
+        let rows = tracker.rows()?;
+        self.set_mode("paused", "tracking")?;
+        if !exclusions.is_empty() {
+            self.importing = ImportState::default();
+        }
+        self.view.pending = tracker.pending();
+        self.view.rows = rows;
+        self.exclusions = Some(tracker.exclusions());
+        self.since = Some(std::time::Instant::now());
+        self.view.started_at = Some(crate::now_ms());
+        self.view.elapsed_ms = 0;
+        self.view.tracking = true;
+        self.view.error = None;
+        self.tracker = Some(tracker);
+        Ok(())
+    }
+
+    fn pause(&mut self) -> Result<()> {
+        self.stop(None);
+        self.set_mode("tracking", "paused").map_err(|_| {
+            self.view.error = Some("pause_storage");
+            "pause_storage"
+        })
+    }
+
+    fn set_mode(&self, old: &str, new: &str) -> Result<()> {
+        // An empty file is the entire preference. Rename commits a mode change atomically.
+        let before = self.db.with_extension(old);
+        let after = self.db.with_extension(new);
+        let exists = marker_valid(&after)?;
+        if marker_valid(&before)? {
+            if exists {
+                return Err("storage");
+            }
+            std::fs::rename(before, after).map_err(|_| "storage")?;
+        } else if !exists {
+            if new == "paused" {
+                return Err("not_tracking");
+            }
+            File::create_new(after).map_err(|_| "storage")?;
+        }
+        Ok(())
+    }
+
+    fn stop(&mut self, error: Option<&'static str>) {
+        if let Some(start) = self.since.take() {
+            self.view.elapsed_ms = start.elapsed().as_millis() as u64;
+        }
+        self.tracker = None;
+        self.startup = None;
+        self.view.error = error;
+        self.view.pending = 0;
+        self.view.tracking = false;
+    }
+
+    fn expire_startup(&mut self) {
+        if self.startup.as_ref().is_some_and(StartupKey::expired) {
+            self.startup = None;
+        }
+    }
+
+    fn tick(&mut self) -> Result<Option<i64>> {
+        self.expire_startup();
+        let mut inserted = None;
+        if let Some(tracker) = &mut self.tracker {
+            tracker.tick(Duration::ZERO)?;
+            let relocated = tracker.location_changed();
+            inserted = tracker.last_insert.take();
+            if inserted.is_some() || relocated {
+                self.view.rows = tracker.rows()?;
+            }
+            self.view.pending = tracker.pending();
+            self.view.error = tracker.issues().first().copied();
+        }
+        Ok(inserted)
+    }
+}
+
+#[derive(Default)]
+pub(crate) struct Projects {
+    pub(crate) journal: crate::journal::Journal,
+    pub(crate) sessions: crate::app_sessions::consent::Consent,
+    items: Vec<Project>,
+    cursor: usize,
+    unavailable: std::collections::BTreeSet<String>,
+}
+
+impl Projects {
+    // Rotate the first chance to claim a shared slot without changing display order.
+    fn service_round(&mut self) {
+        self.withdraw_lost(false);
+        self.journal_tick();
+        self.sessions.retain(|id| {
+            self.items
+                .iter()
+                .any(|p| p.view.id == id && p.view.tracking)
+        });
+        let n = self.items.len();
+        if n == 0 {
+            return;
+        }
+        let start = self.cursor % n;
+        self.cursor = (start + 1) % n;
+        for offset in 0..n {
+            let p = &mut self.items[(start + offset) % n];
+            match p.tick() {
+                Err(error) => p.stop(Some(error)),
+                Ok(Some(row)) => {
+                    self.sessions.link(&p.view.id, row);
+                    if let Some(s) = self.journal.active.get_mut(&p.view.id)
+                        && s.state == crate::journal::Phase::Running
+                        && p.view.rows.iter().any(|v| {
+                            v["id"].as_i64() == Some(row)
+                                && v["record"]["observation"]["source"] == "local_snapshot"
+                        })
+                    {
+                        s.rows.push(row);
+                        if self
+                            .sessions
+                            .storage()
+                            .and_then(|store| store.save_work(&s.id, s))
+                            .is_err()
+                        {
+                            self.journal.error = true
+                        }
+                    }
+                }
+                Ok(None) => {}
+            }
+        }
+        for offset in 0..n {
+            self.items[(start + offset) % n].advance_import();
+        }
+    }
+    fn delay(&self) -> Duration {
+        // An idle project still needs to pull native hints. Ready completions
+        // and simultaneous checks do not each incur a 100 ms host round-trip.
+        self.items
+            .iter()
+            .fold(Duration::from_millis(100), |wait, p| {
+                let wait = if p.importing.batch.is_some() {
+                    wait.min(Duration::from_millis(10))
+                } else {
+                    wait
+                };
+                p.tracker.as_ref().map_or(wait, |t| wait.min(t.next_wake()))
+            })
+    }
+
+    // No pending result may reach a writer after the approved directory
+    // disappears. Drop both owners, including their in-flight workers.
+    fn withdraw_lost(&mut self, selecting: bool) {
+        self.items.retain_mut(|p| {
+            // A paused registration does not poll its old filesystem. Recheck
+            // it only on explicit selection or when an attempted open failed.
+            if !selecting
+                && p.tracker.is_none()
+                && p.importing.batch.is_none()
+                && !matches!(
+                    p.view.error,
+                    Some("root_changed" | "outside_scope" | "unavailable" | "pause_storage")
+                )
+            {
+                return true;
+            }
+            if p.verified_scope().is_ok() {
+                return true;
+            }
+            p.stop(Some("root_changed"));
+            p.importing.batch = None;
+            if marker_valid(&p.db.with_extension("tracking")) != Ok(false)
+                || marker_valid(&p.db.with_extension("paused")) != Ok(false)
+            {
+                if pause_registration(&p.db).is_err() {
+                    p.view.error = Some("pause_storage");
+                    p.view.rows.clear();
+                    return true;
+                }
+                self.unavailable.insert(p.view.id.clone());
+            }
+            false
+        });
+    }
+
+    fn restore(&mut self, directory: &Path) {
+        // A crash can leave a tracking marker. Reopen the history without
+        // starting a file watcher until the user explicitly begins a new session.
+        if let Ok(entries) = std::fs::read_dir(directory) {
+            for entry in entries.flatten() {
+                if entry
+                    .file_name()
+                    .to_str()
+                    .and_then(marker)
+                    .is_some_and(|(_, active)| active)
+                {
+                    let db = entry.path().with_extension("sqlite");
+                    let _ = pause_registration(&db);
+                }
+            }
+        }
+        self.restore_with(directory, existing_project_key, Project::new);
+    }
+
+    fn restore_with(
+        &mut self,
+        directory: &Path,
+        key_for: impl Fn(&Path) -> Result<[u8; 32]>,
+        select: impl Fn(PathBuf) -> Result<Project>,
+    ) {
+        let files = match std::fs::read_dir(directory) {
+            Ok(files) => files,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return,
+            Err(_) => {
+                self.unavailable.insert(String::new());
+                return;
+            }
+        };
+        for entry in files {
+            let Ok(entry) = entry else {
+                self.unavailable.insert(String::new());
+                continue;
+            };
+            let filename = entry.file_name();
+            let Some((id, active)) = filename.to_str().and_then(marker) else {
+                continue;
+            };
+            if active
+                && entry
+                    .path()
+                    .with_extension("paused")
+                    .try_exists()
+                    .unwrap_or(false)
+            {
+                // A paused marker takes precedence even after an interrupted transition.
+                continue;
+            }
+            let db = entry.path().with_extension("sqlite");
+            if marker_valid(&entry.path()) != Ok(true)
+                || !db.symlink_metadata().is_ok_and(|m| m.is_file())
+                || key_for(&db)
+                    .and_then(|key| self.reopen(&db, active, key, &select))
+                    .is_err()
+            {
+                self.unavailable.insert(id.to_owned());
+            }
+        }
+    }
+
+    fn reopen(
+        &mut self,
+        db: &Path,
+        active: bool,
+        key: [u8; 32],
+        select: impl Fn(PathBuf) -> Result<Project>,
+    ) -> Result<()> {
+        // No CLI-only databases are activated. The encrypted grant must resolve
+        // back to the exact database whose desktop marker we found.
+        let root = database_root(db, key)?;
+        let verified = (|| {
+            let project = select(root)?;
+            let scope = project.verified_scope()?;
+            let (_, rebound) = matching_grant(db, key, &scope)?;
+            Ok((project, rebound))
+        })();
+        let (mut project, rebound) = match verified {
+            Ok(pair) => pair,
+            Err(error) => {
+                if active {
+                    pause_registration(db)?;
+                }
+                return Err(error);
+            }
+        };
+        if project.db != db {
+            if !rebound || project.db.parent() != db.parent() {
+                return Err("root_mismatch");
+            }
+            project.db = db.to_owned();
+            project.view.id = db
+                .file_stem()
+                .and_then(|v| v.to_str())
+                .ok_or("storage")?
+                .to_owned();
+        }
+        self.check(&project)?;
+        let result = if active
+            && !db
+                .with_extension("paused")
+                .try_exists()
+                .map_err(|_| "storage")?
+        {
+            project.start(&[], Some(key))
+        } else {
+            Store::open(db, &project.root, key).and_then(|store| project.load_history(&store, true))
+        };
+        if let Err(error) = result {
+            project.invalidate_scope();
+            project.stop(Some(error));
+        } else {
+            project.startup = Some(StartupKey {
+                loaded: std::time::SystemTime::now(),
+                key: zeroize::Zeroizing::new(key),
+            });
+        }
+        self.items.push(project);
+        Ok(())
+    }
+
+    fn check(&self, project: &Project) -> Result<()> {
+        if self
+            .items
+            .iter()
+            .any(|p| p.identity == project.identity || overlap(&p.canonical, &project.canonical))
+        {
+            return Err("nested_root");
+        }
+        Ok(())
+    }
+
+    pub(crate) fn reconnect(&mut self, root: PathBuf) -> Result<String> {
+        let project = Project::new(root)?;
+        self.reconnect_selected(project, existing_project_key)
+    }
+
+    fn reconnect_selected(
+        &mut self,
+        mut project: Project,
+        key_for: impl Fn(&Path) -> Result<[u8; 32]>,
+    ) -> Result<String> {
+        self.withdraw_lost(true);
+        self.check(&project)?;
+        let scope = project.verified_scope()?;
+        let mut others = self
+            .items
+            .iter()
+            .map(|p| p.canonical.clone())
+            .collect::<Vec<_>>();
+        let directory = project.db.parent().ok_or("storage")?;
+        let mut candidate = None;
+        for id in &self.unavailable {
+            if id.is_empty() {
+                continue;
+            }
+            let db = directory.join(format!("{id}.sqlite"));
+            if !db.symlink_metadata().is_ok_and(|m| m.is_file()) {
+                return Err("storage");
+            }
+            let key = key_for(&db)?;
+            let epoch = match matching_grant(&db, key, &scope) {
+                Ok((epoch, _)) => epoch,
+                Err("root_changed") => {
+                    others.push(database_root(&db, key)?);
+                    continue;
+                }
+                Err(e) => return Err(e),
+            };
+            if candidate.is_some() {
+                return Err("ambiguous");
+            }
+            candidate = Some((id.clone(), db, key, epoch));
+        }
+        let (id, db, key, epoch) = candidate.ok_or("root_changed")?;
+        if project.db != db {
+            match project.db.symlink_metadata() {
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => (),
+                Ok(_) => return Err("overlap"),
+                Err(_) => return Err("storage"),
+            }
+        }
+        if others.iter().any(|p| overlap(p, &project.canonical)) {
+            return Err("nested_root");
+        }
+        // Pause before changing the grant. This durable choice also covers
+        // a crash after SQLite commits but before the UI sees the new path.
+        pause_registration(&db)?;
+        #[cfg(test)]
+        reconnection::checkpoint(&db, "before");
+        let backup = db.with_extension(format!("{}.recovery", uuid::Uuid::new_v4()));
+        let committed = rebind_v1(&db, &backup, key, epoch, &scope, &others)?;
+        #[cfg(test)]
+        reconnection::checkpoint(&db, "after");
+        if database_root(&db, key)? != project.root
+            || matching_grant(&db, key, &project.verified_scope()?)? != (committed, true)
+        {
+            return Err("stale");
+        }
+        project.load_history(&Store::open(&db, &project.root, key)?, true)?;
+        project.verified_scope()?;
+        project.db = db;
+        project.view.id = id.clone();
+        self.unavailable.remove(&id);
+        self.items.push(project);
+        Ok(id)
+    }
+
+    // A fresh selection must not bypass reconnect by using the old
+    // pathname (different directory) or the old identity (different path).
+    fn check_unavailable(
+        &self,
+        project: &Project,
+        key_for: impl Fn(&Path) -> Result<[u8; 32]>,
+    ) -> Result<()> {
+        let scope = project.verified_scope()?;
+        let directory = project.db.parent().ok_or("storage")?;
+        for id in self.unavailable.iter().filter(|id| !id.is_empty()) {
+            if *id == project.view.id {
+                return Err("root_changed");
+            }
+            let db = directory.join(format!("{id}.sqlite"));
+            if !db.symlink_metadata().is_ok_and(|m| m.is_file()) {
+                return Err("storage");
+            }
+            let key = key_for(&db)?;
+            match matching_grant(&db, key, &scope) {
+                Ok(_) => return Err("root_changed"),
+                Err("root_changed") => (),
+                Err(e) => return Err(e),
+            }
+            if overlap(&database_root(&db, key)?, &project.canonical) {
+                return Err("nested_root");
+            }
+        }
+        Ok(())
+    }
+
+    pub(crate) fn choose(&mut self, root: PathBuf) -> Result<String> {
+        self.withdraw_lost(true);
+        let mut project = Project::new(root)?;
+        let id = project.view.id.clone();
+        if let Some(existing) = self
+            .items
+            .iter()
+            .find(|p| p.canonical == project.canonical && p.identity == project.identity)
+        {
+            return Ok(existing.view.id.clone());
+        }
+        if let Some(existing) = self.items.iter().find(|p| p.view.id == id) {
+            return if project.identity == existing.identity {
+                Ok(id)
+            } else {
+                Err("root_changed")
+            };
+        }
+        self.check(&project)?;
+        self.check_unavailable(&project, existing_project_key)?;
+        if project.db.try_exists().map_err(|_| "storage")? {
+            let store = Store::open(
+                &project.db,
+                &project.root,
+                existing_project_key(&project.db)?,
+            )?;
+            project.load_history(&store, true)?;
+        }
+        project.verified_scope()?;
+        self.items.push(project);
+        Ok(id)
+    }
+
+    pub(crate) fn tracking(
+        &mut self,
+        id: &str,
+        enabled: bool,
+        exclusions: &[PathBuf],
+    ) -> Result<()> {
+        let p = self
+            .items
+            .iter_mut()
+            .find(|p| p.view.id == id)
+            .ok_or("unknown_project")?;
+        if enabled {
+            p.start(exclusions, None).inspect_err(|e| p.stop(Some(e)))
+        } else {
+            p.pause()
+        }
+    }
+
+    pub(crate) fn import(&mut self, input: HistoryCommand) -> Result<Value> {
+        let project = self
+            .items
+            .iter_mut()
+            .find(|p| p.view.id == input.project)
+            .ok_or("unknown_project")?;
+        match input.kind.as_str() {
+            "start" => project.begin_import(&input.exclusions, None)?,
+            "pick" => project.begin_import(
+                &input.exclusions,
+                Some(input.picked.as_deref().ok_or("invalid")?),
+            )?,
+            "status" => (),
+            "stop" => {
+                if project.importing.batch.is_some() {
+                    project.importing.stopped = true;
+                    project.finish_import(None)
+                }
+            }
+            "insert" | "link" | "separate" | "date" | "undo_history" | "live_separate"
+            | "live_restore" | "live_link" => project.edit_import(input)?,
+            _ => return Err("invalid"),
+        }
+        let state = &project.importing;
+        Ok(serde_json::json!({
+            "enumerating":state.batch.as_ref().is_some_and(ImportBatch::enumerating),
+            "stopped":state.stopped,"running":state.batch.is_some(),"report":state.report,"error":state.error,
+            "single_file":state.single_file,
+            "resumable":state.resume_report.is_some(),"resume_report":state.resume_report
+        }))
+    }
+
+    pub(crate) fn inspection(&self, id: &str, row_id: i64) -> Result<hhh_core::watch::Inspection> {
+        let project = self
+            .items
+            .iter()
+            .find(|p| p.view.id == id)
+            .ok_or("unknown_project")?;
+        let row = project
+            .view
+            .rows
+            .iter()
+            .find(|r| r["id"] == row_id)
+            .ok_or("unknown_record")?;
+        project.tracker.as_ref().ok_or("not_tracking")?.inspection(
+            row.get("currentRelative")
+                .unwrap_or(&row["relative"])
+                .as_str()
+                .ok_or("unknown_record")?,
+            row_id,
+        )
+    }
+    pub(crate) fn verify_inspection(
+        &self,
+        id: &str,
+        row_id: i64,
+        task: hhh_core::watch::Inspection,
+    ) -> Result<()> {
+        self.items
+            .iter()
+            .find(|p| p.view.id == id)
+            .and_then(|p| p.tracker.as_ref())
+            .ok_or("not_tracking")?
+            .verify_inspection(&task, row_id)
+    }
+    pub(crate) fn album(
+        &mut self,
+        id: &str,
+        op: &str,
+        key_for: impl FnOnce(&Path) -> Result<[u8; 32]>,
+    ) -> Result<Store> {
+        let project = self
+            .items
+            .iter_mut()
+            .find(|p| p.view.id == id)
+            .ok_or("unknown_project")?;
+        project.expire_startup();
+        project.verified_scope()?;
+        if !project.db.symlink_metadata().is_ok_and(|m| m.is_file()) {
+            project.startup = None;
+            return Err("storage");
+        }
+        let key = match (&project.startup, op) {
+            (Some(cached), "list" | "image") => *cached.key,
+            _ => {
+                project.startup = None;
+                key_for(&project.db)?
+            }
+        };
+        project.check_folder_using(|_| Ok(key))?;
+        Store::open(&project.db, &project.root, key)
+    }
+    pub(crate) fn history_database(&self, id: &str) -> Result<PathBuf> {
+        self.items
+            .iter()
+            .find(|p| p.view.id == id)
+            .map(|p| p.db.clone())
+            .ok_or("unknown_project")
+    }
+
+    pub(crate) fn pending_page(
+        &self,
+        id: &str,
+        path: &Path,
+        after: Option<&Path>,
+        count_only: bool,
+    ) -> Result<PendingPage> {
+        let project = self
+            .items
+            .iter()
+            .find(|p| p.view.id == id)
+            .ok_or("unknown_project")?;
+        Ok(project
+            .tracker
+            .as_ref()
+            .map(|tracker| tracker.pending_page(path, after, count_only))
+            .unwrap_or_default())
+    }
+
+    pub(crate) fn folder(
+        &self,
+        id: &str,
+        revision: u64,
+        additions: Vec<PathBuf>,
+    ) -> Result<(Scope, std::sync::Arc<std::sync::atomic::AtomicU64>)> {
+        let p = self
+            .items
+            .iter()
+            .find(|p| p.view.id == id)
+            .ok_or("unknown_project")?;
+        if p.view.scope_revision != revision {
+            return Err("stale");
+        }
+        let mut excluded = p.exclusions.clone().ok_or("scope")?;
+        excluded.extend(additions);
+        let scope = Scope::new(&p.root, &excluded)?;
+        if scope.root_identity()? != p.identity {
+            return Err("root_changed");
+        }
+        Ok((scope, p.scan.clone()))
+    }
+
+    pub(crate) fn views(&self) -> (Vec<View>, bool) {
+        (
+            self.items.iter().map(|p| {
+                let mut v = p.view.clone();
+                if let Some(start) = p.since {
+                    v.elapsed_ms = start.elapsed().as_millis() as u64;
+                }
+                let i = &p.importing;
+                if i.batch.is_some() || i.stopped || i.error.is_some() || i.report.counts.is_some() || i.report.total > 0 {
+                    v.import_state = Some(serde_json::json!({
+                        "running": i.batch.is_some(), "report": i.report, "error": i.error,
+                        "single_file": i.single_file, "resumable": i.resume_report.is_some(),
+                        "stopped": i.stopped, "enumerating": i.batch.as_ref().is_some_and(ImportBatch::enumerating)
+                    }));
+                }
+                v
+            }).collect(),
+            !self.unavailable.is_empty(),
+        )
+    }
+
+    pub(crate) fn export(&self, id: &str, row_id: i64) -> Result<Vec<u8>> {
+        let project = self
+            .items
+            .iter()
+            .find(|p| p.view.id == id)
+            .ok_or("unknown_project")?;
+        let row = project
+            .view
+            .rows
+            .iter()
+            .find(|r| r["id"] == row_id)
+            .ok_or("unknown_record")?;
+        let mut record = row["record"].clone();
+        hhh_core::project_record::omit_private_time(&mut record["observation"]);
+        let bytes = serde_json::to_vec_pretty(&record).map_err(|_| "invalid")?;
+        validate_record(&bytes)?;
+        Ok(bytes)
+    }
+}
+
+#[derive(Serialize)]
+pub(crate) struct StorageReport {
+    current: hhh_core::store::migration::ReadStatus,
+    staged: Option<hhh_core::store::migration::ReadStatus>,
+    staged_state: Option<hhh_core::store::migration::CopyState>,
+}
+
+// The IPC caller supplies only a registered project ID. Inspect the host's
+// database and the optional sibling upgrade copy using the original key.
+// Keep credential access and the integrity scan off the watcher thread.
+pub(crate) fn storage_report(
+    db: &Path,
+    key_for: impl FnOnce(&Path) -> Result<[u8; 32]>,
+) -> Result<Option<StorageReport>> {
+    use hhh_core::store::migration::read_status;
+    fn present(path: &Path) -> Result<bool> {
+        match path.symlink_metadata() {
+            Ok(meta) if meta.is_file() => Ok(true),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
+            _ => Err("storage"),
+        }
+    }
+    if !present(db)? {
+        return Ok(None);
+    }
+    let key = key_for(db)?;
+    let current = read_status(db, key)?;
+    let copy = db.with_extension("upgrade");
+    if current.schema == 1 && present(&copy)? {
+        let (current, staged, state) = hhh_core::store::migration::staged_status(db, &copy, key)?;
+        return Ok(Some(StorageReport {
+            current,
+            staged: Some(staged),
+            staged_state: Some(state),
+        }));
+    }
+    Ok(Some(StorageReport {
+        current,
+        staged: None,
+        staged_state: None,
+    }))
+}
+
+type Request = Box<dyn FnOnce(&mut Projects) + Send>;
+
+/// Only this thread touches trackers and their SQLite connections.
+pub(crate) struct Host(SyncSender<Request>);
+
+impl Host {
+    pub(crate) fn launch(directory: PathBuf) -> std::io::Result<Self> {
+        let (tx, rx) = mpsc::sync_channel::<Request>(16);
+        thread::Builder::new()
+            .name("hhh-tracking".into())
+            .spawn(move || {
+                let mut projects = Projects::default();
+                if std::fs::create_dir_all(&directory).is_err() {
+                    projects.journal.error = true;
+                }
+                projects.restore(&directory);
+                projects
+                    .sessions
+                    .init(directory.with_file_name("app-sessions.sqlite"));
+                projects.journal.supported = cfg!(any(target_os = "macos", windows));
+                if let Some(store) = projects.sessions.existing()
+                    && projects.journal.load(store).is_err()
+                {
+                    projects.journal.error = true
+                }
+                for p in &mut projects.items {
+                    if p.view.tracking {
+                        let _ = p.pause();
+                    }
+                }
+                loop {
+                    match rx.recv_timeout(projects.delay()) {
+                        Ok(action) => action(&mut projects),
+                        Err(RecvTimeoutError::Timeout) => (),
+                        Err(RecvTimeoutError::Disconnected) => break,
+                    }
+                    projects.service_round();
+                }
+            })?;
+        Ok(Self(tx))
+    }
+
+    pub(crate) fn shutdown_sessions(&self) {
+        let (tx, rx) = mpsc::channel();
+        if self
+            .0
+            .send(Box::new(move |projects| {
+                projects.finish_work();
+                let _ = tx.send(projects.sessions.shutdown());
+            }))
+            .is_ok()
+        {
+            let _ = rx.recv();
+        }
+    }
+    pub(crate) fn call<T: Send + 'static>(
+        &self,
+        action: impl FnOnce(&mut Projects) -> Result<T> + Send + 'static,
+    ) -> Result<T> {
+        let (tx, rx) = mpsc::channel();
+        self.0
+            .try_send(Box::new(move |projects| {
+                let _ = tx.send(action(projects));
+            }))
+            .map_err(|_| "busy")?;
+        rx.recv().map_err(|_| "worker")?
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn import_commands_never_accept_paths_as_projects_or_enable_tracking() {
+        let mut projects = Projects {
+            items: vec![example_project(PathBuf::new())],
+            ..Default::default()
+        };
+        let dispatch = |projects: &mut Projects, kind: &str, id: &str| {
+            projects.import(
+                serde_json::from_value(serde_json::json!({"kind":kind,"project":id})).unwrap(),
+            )
+        };
+        assert_eq!(
+            dispatch(&mut projects, "start", "../drafts").err(),
+            Some("unknown_project")
+        );
+        assert_eq!(
+            dispatch(&mut projects, "status", "selected").unwrap()["running"],
+            false
+        );
+        assert!(dispatch(&mut projects, "link", "selected").is_err());
+        assert!(!projects.items[0].view.tracking);
+    }
+
+    #[test]
+    fn restore_only_opaque_project_markers() {
+        let id = "ab".repeat(32);
+        assert_eq!(marker(&format!("{id}.tracking")), Some((id.as_str(), true)));
+        assert_eq!(marker(&format!("{id}.paused")), Some((id.as_str(), false)));
+        for invalid in [
+            format!("../{id}.tracking"),
+            format!("{id}.sqlite"),
+            format!("{id}.tracking.bak"),
+            format!("{}.tracking", "z".repeat(64)),
+            ".tracking".into(),
+        ] {
+            assert_eq!(marker(&invalid), None);
+        }
+    }
+
+    #[test]
+    fn reject_nested_roots_in_both_directions_but_allow_siblings() {
+        let base = std::env::temp_dir().join("projects");
+        let root = &base.join("book");
+        assert!(overlap(root, root));
+        assert!(overlap(root, &root.join("chapter")));
+        assert!(overlap(&base.join("BOOK"), root));
+        assert!(overlap(root, &base));
+        assert!(!overlap(root, &base.join("bookmark")));
+        assert!(overlap(
+            &base.join("café"),
+            &base.join("CAFE\u{301}/chapter")
+        ));
+    }
+
+    #[test]
+    fn export_never_overwrites_the_destination() {
+        let path = std::env::temp_dir().join(format!("hhh-test-{}.json", std::process::id()));
+        write_export(&path, b"{}").unwrap();
+        assert_eq!(write_export(&path, b"[]"), Err("export_exists"));
+        assert_eq!(std::fs::read(&path).unwrap(), b"{}");
+        std::fs::remove_file(path).unwrap();
+    }
+
+    pub(super) fn example_project(db: PathBuf) -> Project {
+        let fixture: Value = serde_json::from_str(include_str!(
+            "../../../../fixtures/contracts/approved-docx.json"
+        ))
+        .unwrap();
+        Project {
+            root: PathBuf::from("private"),
+            canonical: PathBuf::from("private"),
+            identity: "sample".into(),
+            db,
+            tracker: None,
+            exclusions: Some(vec![]),
+            since: None,
+            scan: Default::default(),
+            startup: None,
+            importing: ImportState::default(),
+            view: View {
+                id: "selected".into(),
+                name: "private".into(),
+                tracking: false,
+                started_at: None,
+                elapsed_ms: 0,
+                scope_revision: 0,
+                import_state: None,
+                pending: 0,
+                rows: vec![
+                    serde_json::json!({"id": 42, "relative": "private.docx", "record": fixture["record"]}),
+                ],
+                error: None,
+            },
+        }
+    }
+
+    #[test]
+    fn storage_status_binds_only_selected_ids_and_never_returns_content() {
+        use hhh_core::store::{Commit, migration};
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("private.sqlite");
+        let projects = Projects {
+            items: vec![example_project(db.clone())],
+            ..Projects::default()
+        };
+        assert_eq!(
+            projects.history_database("private.sqlite"),
+            Err("unknown_project")
+        );
+        let selected = projects.history_database("selected").unwrap();
+        assert!(
+            storage_report(&selected, |_| panic!("missing DB"))
+                .unwrap()
+                .is_none()
+        );
+        let key = [35; 32];
+        let mut store = Store::open(&db, dir.path(), key).unwrap();
+        let epoch = store.begin_epoch().unwrap();
+        for hash in ["first", "last"] {
+            store
+                .commit(Commit {
+                    epoch,
+                    previous: if hash == "last" { Some(1) } else { None },
+                    relative: "private.docx",
+                    identity: "private",
+                    hash,
+                    record: &serde_json::json!({"private":true}),
+                    tokens: None,
+                })
+                .unwrap();
+        }
+        drop(store);
+        let copy = db.with_extension("upgrade");
+        migration::stage_upgrade(&db, &copy, key, 1).unwrap();
+        let before = std::fs::read(&db).unwrap();
+        let progress = storage_report(&selected, |_| Ok(key)).unwrap().unwrap();
+        assert_eq!(progress.current.total, 2);
+        assert_eq!(progress.staged.unwrap().mapped, 1);
+        assert!(
+            !serde_json::to_string(&progress)
+                .unwrap()
+                .contains("private")
+        );
+        assert!(storage_report(&selected, |_| Ok([11; 32])).is_err());
+        assert_eq!(std::fs::read(&db).unwrap(), before);
+        migration::resume_upgrade(&copy, key, 1).unwrap();
+        assert!(
+            storage_report(&selected, |_| Ok(key))
+                .unwrap()
+                .unwrap()
+                .staged
+                .unwrap()
+                .complete
+        );
+        let backup = db.with_extension("backup");
+        migration::backup_v1(&db, &backup, key).unwrap();
+        migration::activate_copy(&db, &copy, &backup, key).unwrap();
+        let state = || {
+            serde_json::to_value(storage_report(&selected, |_| Ok(key)).unwrap().unwrap()).unwrap()
+        };
+        assert_eq!(state()["staged_state"], "selected");
+        migration::rollback_copy(&db, &copy, &backup, key).unwrap();
+        assert_eq!(state()["staged_state"], "reverted");
+        Store::open(&db, dir.path(), key)
+            .unwrap()
+            .begin_epoch()
+            .unwrap();
+        let stale = state();
+        assert_eq!(stale["staged_state"], "stale");
+        assert_eq!(stale["staged"]["total"], stale["current"]["total"]);
+        assert!(!stale.to_string().contains("private"));
+    }
+
+    #[test]
+    fn pending_paths_require_a_selected_project_and_are_not_in_state() {
+        let projects = Projects {
+            items: vec![example_project(PathBuf::new())],
+            ..Projects::default()
+        };
+        assert_eq!(
+            projects
+                .pending_page("other", Path::new(""), None, true)
+                .err(),
+            Some("unknown_project")
+        );
+        assert_eq!(
+            projects
+                .pending_page("selected", Path::new(""), None, false)
+                .unwrap()
+                .total,
+            0
+        );
+        assert!(
+            !serde_json::to_string(&projects.views())
+                .unwrap()
+                .contains("pendingFiles")
+        );
+    }
+
+    #[test]
+    fn export_uses_project_and_row_and_omits_local_metadata() {
+        let projects = Projects {
+            items: vec![example_project(PathBuf::new())],
+            ..Projects::default()
+        };
+        assert_eq!(projects.export("other", 42), Err("unknown_project"));
+        assert_eq!(projects.export("selected", 43), Err("unknown_record"));
+        let bytes = projects.export("selected", 42).unwrap();
+        let record: Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(record, projects.items[0].view.rows[0]["record"]);
+    }
+
+    #[test]
+    fn export_keeps_editor_totals_private() {
+        let mut item = example_project(PathBuf::new());
+        item.view.rows[0]["record"] = serde_json::json!({"schema_version":"1.0","analyzer":{"id":"hhh.kra","version":"1.0.0"},"observed_at":"2026-12-14T09:00:00+07:00","observation":{"source":"local_snapshot","state":"baseline","format":"kra","metrics":{"editor_seconds":420},"limits":["baseline"]}});
+        let projects = Projects {
+            items: vec![item],
+            ..Projects::default()
+        };
+        let raw = projects.export("selected", 42).unwrap();
+        assert!(!String::from_utf8(raw).unwrap().contains("editor_seconds"));
+        assert_eq!(
+            projects.items[0].view.rows[0]["record"]["observation"]["metrics"]["editor_seconds"],
+            420
+        );
+    }
+    #[test]
+    fn reconnect_requires_the_same_grant_and_preserves_project_id_while_paused() {
+        let dir = tempfile::tempdir().unwrap();
+        let base = dir.path().canonicalize().unwrap();
+        let original = base.join("first");
+        let moved = base.join("second");
+        std::fs::create_dir(&original).unwrap();
+        let id = "ea".repeat(32);
+        let db = base.join(format!("{id}.sqlite"));
+        let key = [8; 32];
+        let mut tracker = Tracker::with_key(&original, &db, &["hidden".into()], key).unwrap();
+        std::fs::write(original.join("test.tscn"), "[gd_scene format=3]\n").unwrap();
+        tracker.reconcile().unwrap();
+        drop(tracker);
+        File::create_new(db.with_extension("tracking")).unwrap();
+        std::fs::rename(&original, &moved).unwrap();
+        std::fs::create_dir(&original).unwrap();
+        let mut projects = Projects::default();
+        projects.unavailable.insert(id.clone());
+        let selected = |path: &Path| {
+            let mut project = example_project(base.join("new.sqlite"));
+            project.root = path.to_owned();
+            project.canonical = path.to_owned();
+            project.identity = Scope::new(path, &[]).unwrap().root_identity().unwrap();
+            project
+        };
+        assert_eq!(
+            projects.reconnect_selected(selected(&original), |_| Ok(key)),
+            Err("root_changed")
+        );
+        assert_eq!(
+            projects.reconnect_selected(selected(&moved), |_| Err("key_unavailable")),
+            Err("key_unavailable")
+        );
+        assert!(db.with_extension("tracking").exists());
+        assert_eq!(
+            projects.reconnect_selected(selected(&moved), |_| Ok(key)),
+            Ok(id.clone())
+        );
+        assert!(!db.with_extension("tracking").exists());
+        assert!(db.with_extension("paused").is_file());
+        let project = &projects.items[0];
+        assert_eq!(project.view.id, id);
+        assert_eq!(project.db, db);
+        assert!(!project.view.tracking);
+        assert_eq!(project.view.rows.len(), 1);
+        assert!(projects.unavailable.is_empty());
+        assert!(
+            matching_grant(&db, key, &Scope::new(&moved, &[]).unwrap())
+                .unwrap()
+                .1
+        );
+        let backup = std::fs::read_dir(&base)
+            .unwrap()
+            .flatten()
+            .map(|e| e.path())
+            .find(|p| p.extension().is_some_and(|e| e == "recovery"))
+            .unwrap();
+        assert_eq!(database_root(&backup, key).unwrap(), original);
+        assert_eq!(database_root(&db, key).unwrap(), moved);
+    }
+
+    #[test]
+    fn pause_switches_only_the_empty_project_marker() {
+        let dir = std::env::temp_dir().join(format!("hhh-mode-{}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        let db = dir.join("ab".repeat(32)).with_extension("sqlite");
+        let mut project = example_project(db.clone());
+        project.set_mode("paused", "tracking").unwrap();
+        project.pause().unwrap();
+        assert!(!db.with_extension("tracking").exists());
+        assert!(
+            std::fs::read(db.with_extension("paused"))
+                .unwrap()
+                .is_empty()
+        );
+        project.set_mode("paused", "tracking").unwrap();
+        assert!(!db.with_extension("paused").exists());
+        std::fs::remove_file(db.with_extension("tracking")).unwrap();
+        std::fs::remove_dir(dir).unwrap();
+    }
+
+    #[test]
+    fn failed_pause_persistence_still_stops_collection() {
+        let mut project = example_project(std::env::temp_dir().join("hhh-nonexistent/db.sqlite"));
+        project.view.pending = 1;
+        project.view.tracking = true;
+        assert_eq!(project.pause(), Err("pause_storage"));
+        assert!(!project.view.tracking);
+        assert_eq!(project.view.pending, 0);
+        assert_eq!(project.view.error, Some("pause_storage"));
+    }
+}
+
+#[cfg(test)]
+mod reconnection;
