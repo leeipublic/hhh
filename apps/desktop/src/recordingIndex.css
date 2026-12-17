@@ -52,7 +52,7 @@
   border-radius: 50%;
   animation: indexRoll 1s linear infinite;
 }
-.studio .projectSignal.live::before {
+.studio .projectSignal.recordingSignal::before {
   content: "";
   width: 7px;
   height: 7px;
@@ -60,7 +60,7 @@
   border-radius: 50%;
   animation: recordBeat 2s ease-in-out infinite;
 }
-.studio .projectSignal.error {
+.studio .projectSignal.indexFailed {
   color: #e45446;
   font-weight: 700;
 }
@@ -76,7 +76,7 @@
 }
 @media (prefers-reduced-motion: reduce) {
   .studio .projectSignal.spin,
-  .studio .projectSignal.live::before {
+  .studio .projectSignal.recordingSignal::before {
     animation: none;
   }
 }

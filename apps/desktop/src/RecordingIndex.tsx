@@ -257,9 +257,9 @@ export function useBatch(
   function signal(p: Project) {
     const state = p.index?.state;
     const [kind, description] = p.tracking
-      ? ["live", tr("기록 중", "Recording")]
+      ? ["recordingSignal", tr("기록 중", "Recording")]
       : state === "failed"
-        ? ["error", tr("색인 실패", "Indexing failed")]
+        ? ["indexFailed", tr("색인 실패", "Indexing failed")]
         : p.index?.ticket
           ? ["spin", tr("색인 후 자동 시작", "Starting after indexing")]
           : state === "queued" || state === "indexing"
@@ -279,7 +279,7 @@ export function useBatch(
         aria-label={description}
         title={description}
       >
-        {kind === "error" ? "!" : kind === "paused" ? "Ⅱ" : null}
+        {kind === "indexFailed" ? "!" : kind === "paused" ? "Ⅱ" : null}
       </span>
     ) : null;
   }

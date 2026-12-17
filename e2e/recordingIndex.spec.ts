@@ -93,7 +93,12 @@ test("independent recording, failure retry, selection and local byte report", as
   await page.keyboard.press("Escape");
   await expect(tick("a")).toHaveCount(0);
   await expect(history).toHaveJSProperty("open", true);
-  await expect(page.locator(".projectSignal.live")).toHaveCount(1);
+  const badge = page.locator(".projectSignal.recordingSignal");
+  await expect(badge).toHaveCount(1);
+  await expect(badge).toHaveCSS("box-shadow", "none");
+  expect(
+    await badge.evaluate((el) => getComputedStyle(el, "::before").width),
+  ).toBe("7px");
   await expect(page.locator(".selectTools")).toContainText("1 기록 중");
   await page.locator(".otherFiles summary").click();
   await expect(page.locator(".otherFiles")).toContainText("순증감 +256 B");
@@ -146,7 +151,7 @@ test("indexing is distinct from recording and cancellation is scoped", async ({
     "animation-name",
     "none",
   );
-  await expect(page.locator(".projectSignal.live")).toHaveCount(0);
+  await expect(page.locator(".projectSignal.recordingSignal")).toHaveCount(0);
   await page.getByRole("button", { name: "시작 대기 취소" }).click();
   await expect(page.locator(".indexWait")).toHaveCount(0);
   await expect(page.locator(".projectSignal.spin")).toBeVisible();
