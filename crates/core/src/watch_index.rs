@@ -5,6 +5,7 @@ use crate::{
 };
 use std::collections::BTreeSet;
 enum Command {
+    Fallback(PathBuf, Action, Option<Stamp>),
     Prepare,
     Bind(String),
     Scan,
@@ -24,6 +25,7 @@ pub(super) struct Worker {
     pending: Arc<AtomicBool>,
     incoming: Arc<std::sync::atomic::AtomicUsize>,
     enabled: Arc<AtomicBool>,
+    tracked: Arc<std::sync::atomic::AtomicUsize>,
     pub scanning: bool,
     source: Source,
     touched: BTreeSet<PathBuf>,
@@ -47,7 +49,9 @@ impl Worker {
         let pending = Arc::new(AtomicBool::new(false));
         let incoming = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let enabled = Arc::new(AtomicBool::new(true));
+        let tracked = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let mut state = State {
+            tracked: tracked.clone(),
             rx,
             tx: tx.clone(),
             cancel: cancel.clone(),
@@ -81,6 +85,7 @@ impl Worker {
             pending,
             incoming,
             enabled,
+            tracked,
             scanning: true,
             source: Source::Recovery,
             touched: Default::default(),
@@ -98,6 +103,26 @@ impl Worker {
         self.counts = Default::default();
         self.touched.clear();
         self.send.try_send(Command::Scan).map_err(|_| "index")
+    }
+    pub(super) fn fallback(
+        &self,
+        path: &Path,
+        action: Action,
+        stamp: Option<Stamp>,
+        lost: &AtomicBool,
+    ) {
+        if !self.enabled.load(Ordering::Acquire) {
+            return;
+        }
+        self.incoming.fetch_add(1, Ordering::AcqRel);
+        if self
+            .send
+            .try_send(Command::Fallback(path.to_owned(), action, stamp))
+            .is_err()
+        {
+            self.incoming.fetch_sub(1, Ordering::AcqRel);
+            lost.store(true, Ordering::Release);
+        }
     }
     pub fn hint(&mut self, path: &Path, kind: EventKind, received: Instant, lost: &AtomicBool) {
         if eligible(path) && self.scanning && !matches!(kind, EventKind::Access(_)) {
@@ -143,6 +168,7 @@ struct State {
     pending: Arc<AtomicBool>,
     incoming: Arc<std::sync::atomic::AtomicUsize>,
     enabled: Arc<AtomicBool>,
+    tracked: Arc<std::sync::atomic::AtomicUsize>,
     session: Option<String>,
 }
 struct Change {
@@ -160,6 +186,7 @@ impl State {
         let mut queue = BTreeMap::<PathBuf, Change>::new();
         let mut retired = BTreeSet::new();
         let mut periodic = false;
+        let mut tracked = BTreeSet::new();
         let mut warmed = BTreeMap::new();
         for p in cat.candidates(scope)? {
             if self.cancel.load(Ordering::Acquire) {
@@ -194,6 +221,34 @@ impl State {
                     .rx
                     .recv_timeout(if i == 0 { delay } else { Duration::ZERO })
                 {
+                    Ok(Command::Fallback(p, action, stamp)) => {
+                        if cat.policy.enabled
+                            && !(cat.policy.skip && suggested(scope.approved(&p)?))
+                        {
+                            let result = cat.promote_skipped(
+                                scope,
+                                &p,
+                                stamp,
+                                action,
+                                self.session.as_deref(),
+                            );
+                            match result {
+                                Ok(true) => {
+                                    tracked.insert(p);
+                                }
+                                Ok(false) => {
+                                    tracked.remove(&p);
+                                }
+                                Err("locked" | "unstable") => {
+                                    self.tx.send(Err("overflow")).map_err(|_| "cancelled")?;
+                                    return Ok(());
+                                }
+                                Err(e) => return Err(e),
+                            }
+                            self.tracked.store(tracked.len(), Ordering::Release);
+                        }
+                        self.incoming.fetch_sub(1, Ordering::AcqRel);
+                    }
                     Ok(Command::Prepare) => cat.quiet = true,
                     Ok(Command::Bind(s)) => {
                         cat.quiet = false;
@@ -259,6 +314,7 @@ impl State {
                     continue;
                 }
                 scope.verified_selection()?;
+                let sample = cat.sample(scope, &p, true);
                 let observed = cat.transaction(|cat| {
                     let result = cat.observe(
                         scope,
@@ -266,7 +322,7 @@ impl State {
                         self.session.as_deref(),
                         e.create,
                         e.at,
-                        e.attempt >= 4,
+                        (e.attempt >= 4, sample),
                     );
                     if self.cancel.load(Ordering::Acquire) {
                         return Err("cancelled");
@@ -304,9 +360,30 @@ impl State {
             let mut files = vec![];
             let mut candidates = vec![];
             {
-                let _guard = IO.lock().map_err(|_| "index")?;
-                page.step(scope, |p, f| files.push((p, f)))?;
-                if !files.is_empty() || page.extra.as_ref().is_some_and(|v| !v.is_empty()) {
+                {
+                    let _guard = IO.lock().map_err(|_| "index")?;
+                    page.step(scope, |p, f| files.push((p, f)))?;
+                }
+                let mut extra = vec![];
+                if let Some(paths) = &mut page.extra {
+                    for p in paths.drain(..) {
+                        if queue.contains_key(&p)
+                            || retired.contains(&p)
+                            || cat.policy.skip && suggested(scope.approved(&p)?)
+                        {
+                            continue;
+                        }
+                        if periodic && !cat.missing(scope, &p)? {
+                            cat.recheck(scope, &p)?;
+                            continue;
+                        }
+                        match cat.sample(scope, &p, false) {
+                            Ok(entry) => extra.push((p, entry)),
+                            Err(_) => page.incomplete = true,
+                        }
+                    }
+                }
+                if !files.is_empty() || !extra.is_empty() {
                     cat.transaction(|cat| {
                         for (p, f) in files {
                             let stamp = f.as_ref().map(crate::scope::Opened::stamp);
@@ -319,26 +396,8 @@ impl State {
                                 candidates.push((p, stamp));
                             }
                         }
-                        if let Some(paths) = &mut page.extra {
-                            for p in paths.drain(..) {
-                                if queue.contains_key(&p) || retired.contains(&p) {
-                                    continue;
-                                }
-                                if periodic && !cat.missing(scope, &p)? {
-                                    cat.recheck(scope, &p)?;
-                                    continue;
-                                }
-                                if cat.policy.skip && suggested(scope.approved(&p)?) {
-                                    continue;
-                                }
-                                if scope
-                                    .open_other(&p)
-                                    .and_then(|f| cat.baseline(scope, &p, f, true, true))
-                                    .is_err()
-                                {
-                                    page.incomplete = true;
-                                }
-                            }
+                        for (p, e) in extra {
+                            cat.save_sample(scope, &p, e)?;
                         }
                         if self.cancel.load(Ordering::Acquire) {
                             return Err("cancelled");
@@ -403,7 +462,7 @@ impl Tracker {
                 "counts": w.counts,
                 "incomplete": self.incomplete,
                 "pending": w.busy(),
-                "skipped": self.skipped.len(),
+                "skipped": self.skipped.len(), "byteTrackedSkipped":w.tracked.load(Ordering::Acquire).min(self.skipped.len()),
             })
         })
     }

@@ -114,6 +114,7 @@ mod tests {
 
     fn job(source: Source, due: Instant) -> Job {
         Job {
+            sample: None,
             #[cfg(windows)]
             move_from: None,
             #[cfg(debug_assertions)]

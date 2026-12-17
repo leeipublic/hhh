@@ -271,7 +271,7 @@ fn large_tree() {
 }
 
 #[test]
-fn invalid_scene_does_not_block_ready_and_is_rechecked_after_repair() {
+fn skipped_repair_once() {
     let tmp = tempfile::tempdir().unwrap();
     let root = tmp.path().join("art");
     fs::create_dir(&root).unwrap();
@@ -287,6 +287,7 @@ fn invalid_scene_does_not_block_ready_and_is_rechecked_after_repair() {
     };
     save(&valid, "One");
     fs::write(&bad, b"junk").unwrap();
+    enable(&root, &db);
     let mut t = start(&root, &db);
     t.prepare_recording().unwrap();
     let end = Instant::now() + Duration::from_secs(10);
@@ -306,6 +307,7 @@ fn invalid_scene_does_not_block_ready_and_is_rechecked_after_repair() {
     pump(std::slice::from_mut(&mut t), 2500);
     assert!(t.issues().is_empty());
     assert_eq!(t.inventory().unwrap()["skipped"], 0);
+    assert_eq!(catalog::report(&db,&Scope::new(&root,&[]).unwrap(),KEY,Query::default()).unwrap()["rows"].as_array().unwrap().len(),0);
     let store = hhh_core::store::Store::open(&db, &root, KEY).unwrap();
     assert!(store.head("first.tscn").unwrap().is_some());
     assert!(
@@ -421,4 +423,195 @@ fn locked_extra_file_cannot_be_declared_ready() {
     pump(std::slice::from_mut(&mut t), 600);
     assert!(!t.prepared());
     assert!(!t.issues().is_empty());
+}
+#[test]
+fn skipped_live_deltas() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("music");
+    fs::create_dir(&root).unwrap();
+    let db = tmp.path().join("r.sqlite");
+    let bad = root.join("bad.tscn");
+    fs::write(&bad, b"junk").unwrap();
+    enable(&root, &db);
+    let mut t = start(&root, &db);
+    t.prepare_recording().unwrap();
+    let end = Instant::now() + Duration::from_secs(12);
+    while !t.prepared() && Instant::now() < end {
+        t.tick(Duration::from_millis(10)).unwrap();
+    }
+    t.activate_recording().unwrap();
+    t.bind_session("one").unwrap();
+    for size in [1, 1, 2, 0, 3] {
+        if size == 0 {
+            fs::remove_file(&bad).unwrap()
+        } else {
+            fs::write(&bad, vec![size; if size == 3 { 10 } else { 9 }]).unwrap()
+        }
+        pump(std::slice::from_mut(&mut t), 1750);
+    }
+    let report =
+        catalog::report(&db, &Scope::new(&root, &[]).unwrap(), KEY, Query::default()).unwrap();
+    assert_eq!(report["plus"], "15", "{report}");
+    assert_eq!(report["minus"], "9");
+    assert_eq!(report["net"], "6");
+    assert_eq!(report["totals"]["changed"], 2);
+}
+#[test]
+fn skipped_baseline_before_first_save() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("art");
+    fs::create_dir(&root).unwrap();
+    let db = tmp.path().join("test.sqlite");
+    enable(&root, &db);
+    for i in 0..72 {
+        let ext = if i < 70 { "tscn" } else { "docx" };
+        fs::write(root.join(format!("bad{i}.{ext}")), b"junk").unwrap();
+    }
+    let mut t = start(&root, &db);
+    t.prepare_recording().unwrap();
+    let end = Instant::now() + Duration::from_secs(45);
+    while !t.prepared() && Instant::now() < end {
+        t.tick(Duration::from_millis(10)).unwrap();
+    }
+    assert!(t.prepared(), "{:?}", t.issues());
+    let v = t.inventory().unwrap();
+    assert_eq!(v["skipped"], 72);
+    assert_eq!(v["byteTrackedSkipped"], 72);
+}
+
+#[test]
+#[ignore = "isolated resource matrix"]
+fn recording_resource_matrix() {
+    let tmp = tempfile::tempdir().unwrap();
+    let base = std::env::var_os("HHH_BENCH_ROOT")
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|| tmp.path().join("samples"));
+    let sizes = std::env::var("HHH_BENCH_SIZES").unwrap_or_else(|_| "1000,220000,1000000".into());
+    for size in sizes.split(',').map(|s| s.parse::<usize>().unwrap()) {
+        let cohort = base.join(format!("set-{size}"));
+        let roots: Vec<_> = (0..10).map(|i| cohort.join(i.to_string())).collect();
+        if !cohort.join(".synthetic").exists() {
+            assert!(!cohort.exists());
+            for (id, root) in roots.iter().enumerate() {
+                fs::create_dir_all(root).unwrap();
+                for n in 0..if id == 0 { size - 74 } else { 26 } {
+                    let dir = root.join((n / 1000).to_string());
+                    if n % 1000 == 0 {
+                        fs::create_dir(&dir).unwrap();
+                    }
+                    fs::File::create(dir.join(n.to_string())).unwrap();
+                }
+                for n in 0..72 {
+                    fs::write(
+                        root.join(format!("{n}.{}", if n < 70 { "tscn" } else { "docx" })),
+                        b"junk",
+                    )
+                    .unwrap();
+                }
+                fs::File::create(root.join("large.bin"))
+                    .unwrap()
+                    .set_len(17 * 1024 * 1024)
+                    .unwrap();
+                fs::write(
+                    root.join("scene.tscn"),
+                    b"[gd_scene format=3]\n[node name=\"A\" type=\"Node\"]\n",
+                )
+                .unwrap();
+            }
+            fs::write(cohort.join(".synthetic"), b"isolated").unwrap();
+        }
+        assert_eq!(fs::read(cohort.join(".synthetic")).unwrap(), b"isolated");
+        let rounds = std::env::var("HHH_BENCH_ROUNDS")
+            .ok()
+            .map(|s| s.parse::<usize>().unwrap())
+            .unwrap_or(if size >= 1_000_000 { 3 } else { 30 });
+        for enabled in [false, true] {
+            if std::env::var("HHH_BENCH_POLICY").is_ok_and(|p| p != enabled.to_string()) {
+                continue;
+            }
+            let dir = tempfile::tempdir().unwrap();
+            for round in 0..rounds {
+                let count = if round == 0 {
+                    1
+                } else {
+                    [1, 2, 5, 10][round % 4]
+                };
+                let begin = Instant::now();
+                let mut ts = Vec::new();
+                for (i, root) in roots.iter().take(count).enumerate() {
+                    let db = dir.path().join(format!("{i}.sqlite"));
+                    if enabled && !db.exists() {
+                        enable(root, &db);
+                    }
+                    let scope = Scope::new(root, &[]).unwrap();
+                    let mut t = Tracker::start_selected_using(
+                        root,
+                        &db,
+                        &[],
+                        &scope.root_identity().unwrap(),
+                        |_| Ok(KEY),
+                    )
+                    .unwrap();
+                    t.prepare_recording().unwrap();
+                    ts.push(t);
+                }
+                let mut ready = 0;
+                let mut activation = 0;
+                let mut first = 0;
+                let mut started = vec![false; count];
+                while !started.iter().all(|s| *s) {
+                    for (i, t) in ts.iter_mut().enumerate() {
+                        if started[i] {
+                            continue;
+                        }
+                        t.tick(Duration::ZERO).unwrap();
+                        assert!(t.issues().is_empty(), "{:?}", t.issues());
+                        if t.prepared() {
+                            if i == 0 {
+                                ready = begin.elapsed().as_millis();
+                                assert_eq!(t.inventory().unwrap()["counts"]["checked"], size);
+                            }
+                            let at = Instant::now();
+                            t.activate_recording().unwrap();
+                            t.bind_session(&format!("bench-{round}-{i}")).unwrap();
+                            if i == 0 {
+                                activation = at.elapsed().as_micros();
+                            }
+                            if first == 0 {
+                                first = begin.elapsed().as_millis();
+                            }
+                            started[i] = true;
+                        }
+                    }
+                    assert!(begin.elapsed().as_secs() < 900);
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+                let before = ts[0].rows().unwrap().len();
+                let at = Instant::now();
+                fs::write(
+                    roots[0].join("scene.tscn"),
+                    format!(
+                        "[gd_scene format=3]\n[node name=\"R{}{}\" type=\"Node\"]\n",
+                        round, enabled
+                    ),
+                )
+                .unwrap();
+                loop {
+                    ts[0].tick(Duration::from_millis(4)).unwrap();
+                    if ts[0].rows().unwrap().len() > before {
+                        break;
+                    }
+                    assert!(at.elapsed().as_secs() < 10);
+                    std::thread::sleep(Duration::from_millis(6));
+                }
+                println!(
+                    "MATRIX {size} {enabled} {round} {count} {first} {ready} {activation} {}",
+                    at.elapsed().as_millis()
+                );
+                for t in &mut ts {
+                    t.release_inventory();
+                }
+            }
+        }
+    }
 }

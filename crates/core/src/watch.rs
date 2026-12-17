@@ -103,6 +103,7 @@ impl Source {
 }
 
 struct Job {
+    sample: Option<crate::scope::Stamp>,
     #[cfg(windows)]
     move_from: Option<(PathBuf, crate::scope::Stamp)>,
     #[cfg(debug_assertions)]
@@ -204,8 +205,11 @@ struct CallbackStats {
     peak_ns: std::sync::atomic::AtomicU64,
 }
 
+#[path = "watch_fallback.rs"]
+pub(crate) mod fallback;
 #[path = "watch_index.rs"]
 mod index;
+use fallback::Action;
 pub struct Tracker {
     // Latest verified basis only. No open handles, scene captures or published
     // history until the desktop explicitly activates this observer.
@@ -698,6 +702,7 @@ impl Tracker {
                 queued,
                 #[cfg(target_os = "macos")]
                 early,
+                sample: None,
                 first: None,
                 worker: None,
                 due: queued + quiet,
@@ -967,7 +972,9 @@ impl Tracker {
                 if let Some(job) = self.pending.remove(&path) {
                     self.cancel(job.intent)?;
                 }
-                self.skipped.remove(&path);
+                if self.skipped.remove(&path) {
+                    self.fallback(&path, Action::Remove, None)
+                }
                 self.failed.remove(&path);
                 continue;
             }
@@ -1406,11 +1413,24 @@ impl Tracker {
                 // An invalid document is not a missing scan. Keep it under watch
                 // without committing a stale baseline. I/O and scope errors still block.
                 if matches!(e, "mismatch" | "damaged" | "limited")
-                    && (self.staged.is_some() || self.skipped.contains(&path))
+                    && job.sample.is_some()
+                    && (self.staged.is_some()
+                        || self.session.is_some()
+                        || self.skipped.contains(&path))
                 {
                     if let Some(staged) = &mut self.staged {
                         staged.remove(&path);
                     }
+                    let action = if self.staged.is_some() || job.source != Source::Live {
+                        Action::Baseline
+                    } else if self.skipped.contains(&path)
+                        || self.present.get(&path).is_some_and(Option::is_some)
+                    {
+                        Action::Update
+                    } else {
+                        Action::Add
+                    };
+                    self.fallback(&path, action, job.sample);
                     self.present.remove(&path);
                     self.skipped.insert(path);
                 } else {
@@ -1418,7 +1438,12 @@ impl Tracker {
                 }
             }
             Ok(()) => {
-                self.skipped.remove(&path);
+                let recovered = self.skipped.remove(&path);
+                if (recovered || job.source == Source::Live)
+                    && let Some(stamp) = self.present.get(&path).and_then(Option::as_ref)
+                {
+                    self.fallback(&path, Action::Detailed, Some(stamp.clone()));
+                }
                 self.recovery.remove(&path);
                 self.cancel(job.intent)?
             }
@@ -1461,6 +1486,7 @@ impl Tracker {
                 {
                     job.progress.stable = Some(stable);
                 }
+                job.sample = Some(stamp);
                 job.worker = Some(worker);
             }
             Err("reader_busy") => job.first = Some((stamp, large)),

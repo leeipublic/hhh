@@ -2,6 +2,7 @@
 //! Attach both under SQLite's rollback journal for atomic state/event updates.
 use super::{Result, cipher, mac, seal, storage, unseal};
 use crate::scope::{FileCounts, InventoryPage, Opened, Scope};
+use crate::watch::fallback::Action;
 use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -23,7 +24,7 @@ impl Default for Policy {
     }
 }
 #[derive(Serialize, Deserialize)]
-struct Entry {
+pub(crate) struct Entry {
     baseline_at: Option<u64>,
     path: String,
     id: String,
@@ -40,9 +41,20 @@ pub(crate) struct Catalog {
     pub policy: Policy,
     warm: Vec<String>,
     generation: i64,
-    budget: u64,
+    budget: std::sync::Arc<std::sync::atomic::AtomicU64>,
     pub suggested: u64,
     pub bytes: u128,
+}
+fn shared_budget() -> std::sync::Arc<std::sync::atomic::AtomicU64> {
+    use std::sync::{Arc, Weak, atomic::AtomicU64};
+    static POOL: Mutex<Weak<AtomicU64>> = Mutex::new(Weak::new());
+    let mut pool = POOL.lock().unwrap_or_else(|p| p.into_inner());
+    if let Some(b) = pool.upgrade() {
+        return b;
+    }
+    let b = Arc::new(AtomicU64::new(64 * 1024 * 1024));
+    *pool = Arc::downgrade(&b);
+    b
 }
 fn now() -> u64 {
     std::time::UNIX_EPOCH
@@ -232,7 +244,7 @@ impl Catalog {
             key,
             scope_id,
             policy,
-            budget: 64 * 1024 * 1024,
+            budget: shared_budget(),
             suggested: 0,
             bytes: 0,
         })
@@ -300,11 +312,21 @@ impl Catalog {
         let mut fingerprint = None;
         if hash
             && file.size <= if live { 16 * 1024 * 1024 } else { 1024 * 1024 }
-            && (live || file.size <= self.budget)
+            && (live
+                || self
+                    .budget
+                    .try_update(
+                        std::sync::atomic::Ordering::Relaxed,
+                        std::sync::atomic::Ordering::Relaxed,
+                        |n| n.checked_sub(file.size),
+                    )
+                    .is_ok())
         {
-            if !live {
-                self.budget -= file.size;
-            }
+            let _permit = if file.size >= crate::watch::hashing::THRESHOLD {
+                Some(crate::watch::hashing::Permit::reserve(true).map_err(|_| "locked")?)
+            } else {
+                None
+            };
             let mut sha = Sha256::new();
             let mut input = (&mut file.file).take(file.size + 1);
             let mut bytes = [0u8; 64 * 1024];
@@ -317,7 +339,7 @@ impl Catalog {
                 sha.update(&bytes[..got]);
                 n += got as u64;
             }
-            let again = scope.open_other(path)?;
+            let again = Self::open_byte(scope, path)?;
             if n != file.size || !file.unchanged(&again) {
                 return Err("locked");
             }
@@ -414,6 +436,82 @@ impl Catalog {
             .map_err(storage)?;
         Ok(())
     }
+    fn open_byte(scope: &Scope, path: &Path) -> Result<Opened> {
+        if crate::scope::eligible(path) {
+            scope.open(path)
+        } else {
+            scope.open_other(path)
+        }
+    }
+    pub(crate) fn sample(&mut self, scope: &Scope, path: &Path, live: bool) -> Result<Entry> {
+        let f = Self::open_byte(scope, path)?;
+        self.entry(scope, path, f, live, true)
+    }
+    pub(crate) fn save_sample(&self, scope: &Scope, path: &Path, e: Entry) -> Result<()> {
+        let k = self.token(scope.approved(path)?)?;
+        if self.lookup(&k)?.is_none() {
+            self.save(&k, &e)?
+        }
+        Ok(())
+    }
+    pub(crate) fn promote_skipped(
+        &mut self,
+        scope: &Scope,
+        path: &Path,
+        stamp: Option<crate::scope::Stamp>,
+        action: Action,
+        session: Option<&str>,
+    ) -> Result<bool> {
+        let k = self.token(scope.approved(path)?)?;
+        if action == Action::Remove {
+            if scope.open(path).is_ok() {
+                return Ok(false);
+            }
+            if let Some(old) = self.lookup(&k)?
+                && scope.confirmed_absent(path, &old.parent) == Ok(true)
+            {
+                self.transaction(|cat| {
+                    cat.db
+                        .execute("DELETE FROM idx.files WHERE k=?", [k])
+                        .map_err(storage)?;
+                    if !cat.quiet {
+                        cat.log(
+                            session,
+                            scope.approved(path)?,
+                            "deleted",
+                            (Some(old.size), Some(0)),
+                            None,
+                            now(),
+                        )?
+                    }
+                    Ok(())
+                })?;
+            }
+            return Ok(false);
+        }
+        let f = scope.open(path).map_err(|_| "locked")?;
+        if !stamp.is_some_and(|s| s.matches(&f)) {
+            return Err("unstable");
+        }
+        let live = !self.quiet && action != Action::Baseline;
+        let e = self.entry(scope, path, f, live, action != Action::Detailed)?;
+        scope.verified_selection()?;
+        if !live || action == Action::Detailed {
+            self.save(&k, &e)?
+        } else {
+            self.transaction(|cat| {
+                cat.observe(
+                    scope,
+                    path,
+                    session,
+                    action == Action::Add,
+                    now(),
+                    (true, Ok(e)),
+                )
+            })?;
+        }
+        Ok(action != Action::Detailed)
+    }
     pub fn observe(
         &mut self,
         scope: &Scope,
@@ -421,7 +519,7 @@ impl Catalog {
         session: Option<&str>,
         create: bool,
         at: u64,
-        last: bool,
+        (last, sample): (bool, Result<Entry>),
     ) -> Result<()> {
         let rel = scope.approved(path)?;
         if !self.policy.enabled || self.policy.skip && suggested(rel) {
@@ -438,7 +536,7 @@ impl Catalog {
         {
             old = None;
         }
-        let file = match scope.open_other(path) {
+        let new = match sample {
             Ok(f) => f,
             Err(_) if scope.folder_id(path).is_ok() => return Ok(()),
             Err(_) => {
@@ -464,20 +562,6 @@ impl Catalog {
                 if !last {
                     return Err("locked");
                 }
-                return self.log(
-                    session,
-                    rel,
-                    "unknown",
-                    (old.map(|e| e.size), None),
-                    None,
-                    at,
-                );
-            }
-        };
-        let new = match self.entry(scope, path, file, true, true) {
-            Ok(e) => e,
-            Err(_) if !last => return Err("locked"),
-            Err(_) => {
                 return self.log(
                     session,
                     rel,
@@ -601,7 +685,8 @@ impl Catalog {
             && let Ok(f) = scope.open_other(p)
             && (e.modified != f.modified || e.size != f.size || e.id != f.identity)
         {
-            self.observe(scope, p, None, false, now(), true)?;
+            let sample = self.sample(scope, p, true);
+            self.transaction(|cat| cat.observe(scope, p, None, false, now(), (true, sample)))?;
         }
         Ok(())
     }
