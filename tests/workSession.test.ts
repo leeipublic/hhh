@@ -42,3 +42,34 @@ test("lineage indices cannot encode external references or cycles", () => {
   for (const bad of [[1, 0], [0, -1], [2, -1], [-1], [-2, 0]])
     expect(() => read(bad)).toThrow();
 });
+
+test("legacy and expanded work sessions keep all saves in order", () => {
+  const read = (size: number, basis?: number[]) => {
+    const records = Array.from(
+      { length: size },
+      (_, i) => "work_00000000-0000-4000-a000-" + String(i).padStart(12, "0"),
+    );
+    return validateWorkSession(
+      Buffer.from(JSON.stringify({ ...sample, records, basis })),
+    );
+  };
+  for (const size of [1, 5, 32, 33, 100, 1024])
+    expect(read(size).records).toHaveLength(size);
+  const chain = Array.from({ length: 1024 }, (_, i) =>
+    i === 1023 ? -1 : i + 1,
+  );
+  expect(read(1024, chain).basis).toEqual(chain);
+  expect(
+    read(
+      1024,
+      chain.map((_, i) => i - 1),
+    ).basis?.at(-1),
+  ).toBe(1022);
+  expect(() => read(1025)).toThrow();
+  expect(() => read(1024, [...chain, -1])).toThrow();
+  expect(() => read(1024, chain.slice(1))).toThrow();
+  for (const invalid of [0, 1023, 1024]) {
+    chain[1023] = invalid;
+    expect(() => read(1024, chain)).toThrow();
+  }
+});

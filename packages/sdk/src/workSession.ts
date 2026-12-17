@@ -25,11 +25,14 @@ export function validateWorkSession(bytes: Uint8Array): WorkSessionV1 {
   if (s.basis) {
     const refs = s.basis;
     if (refs.length !== s.records.length) throw Error("basis");
+    // A prior walk already verified its entire chain, so visit each edge once.
+    const visited = new Uint16Array(refs.length);
     for (let i = 0; i < refs.length; i++) {
-      const seen = new Set<number>();
+      const walk = i + 1;
       for (let j = i; j !== -1; j = refs[j]) {
-        if (j >= refs.length || seen.has(j)) throw Error("basis");
-        seen.add(j);
+        if (j >= refs.length || visited[j] === walk) throw Error("basis");
+        if (visited[j]) break;
+        visited[j] = walk;
       }
     }
   }

@@ -1,0 +1,92 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schema",
+    "workMs",
+    "records",
+    "apps"
+  ],
+  "properties": {
+    "schema": {
+      "const": "work-session/1"
+    },
+    "title": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 64,
+      "pattern": "^[^\\x00-\\x1f\\x7f\\u202a-\\u202e\\u2066-\\u2069]+$"
+    },
+    "workMs": {
+      "type": "integer",
+      "minimum": 0,
+      "maximum": 31536000000
+    },
+    "restMs": {
+      "type": "integer",
+      "minimum": 0,
+      "maximum": 31536000000
+    },
+    "parts": {
+      "type": "array",
+      "minItems": 1,
+      "maxItems": 512,
+      "items": {
+        "type": "array",
+        "prefixItems": [
+          {
+            "enum": [
+              "work",
+              "auto",
+              "manual",
+              "gap"
+            ]
+          },
+          {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 31536000000
+          }
+        ],
+        "minItems": 2,
+        "maxItems": 2,
+        "items": false
+      }
+    },
+    "records": {
+      "type": "array",
+      "uniqueItems": true,
+      "minItems": 1,
+      "maxItems": 32,
+      "items": {
+        "type": "string",
+        "pattern": "^work_[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$"
+      }
+    },
+    "apps": {
+      "type": "array",
+      "uniqueItems": true,
+      "maxItems": 16,
+      "items": {
+        "type": "string",
+        "pattern": "^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$"
+      }
+    },
+    "basis": {
+      "type": "array",
+      "minItems": 2,
+      "maxItems": 32,
+      "items": {
+        "type": "integer",
+        "minimum": -1,
+        "maximum": 31
+      }
+    }
+  },
+  "dependentRequired": {
+    "parts": [
+      "restMs"
+    ]
+  }
+}
