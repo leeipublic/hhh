@@ -142,6 +142,7 @@ export type Project = Log & {
     remaining: number;
   } | null;
   inventory?: {
+    skipped?: number;
     scanning: boolean;
     counts: Counts;
     incomplete: boolean;

@@ -358,18 +358,29 @@ function Directory(props: BrowserProps) {
             key={path}
             className="file"
             aria-label={entry.name}
+            aria-description={
+              recorded.has(path) ? tr("기록 있음", "Recorded") : undefined
+            }
             aria-current={path === selected || undefined}
             onClick={() => onSelect(path)}
           >
             <Icon name="doc" />
             <span>{entry.name}</span>
-            <small>
-              {recorded.has(path)
-                ? tr("기록 있음", "Recorded")
-                : entry.supported
+            {recorded.has(path) ? (
+              <small
+                className="recordedMark"
+                title={tr("기록 있음", "Recorded")}
+                aria-hidden="true"
+              >
+                <Icon name="history" />
+              </small>
+            ) : (
+              <small>
+                {entry.supported
                   ? tr("지원", "Supported")
                   : tr("미지원", "Unsupported")}
-            </small>
+              </small>
+            )}
           </button>
         );
       })}

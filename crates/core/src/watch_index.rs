@@ -397,7 +397,15 @@ impl Tracker {
         Ok(())
     }
     pub fn inventory(&self) -> Option<Value> {
-        self.index.as_ref().map(|w|json!({"scanning":w.scanning,"counts":w.counts,"incomplete":self.incomplete,"pending":w.busy()}))
+        self.index.as_ref().map(|w| {
+            json!({
+                "scanning": w.scanning,
+                "counts": w.counts,
+                "incomplete": self.incomplete,
+                "pending": w.busy(),
+                "skipped": self.skipped.len(),
+            })
+        })
     }
     pub(super) fn read_index(&mut self) -> Result<()> {
         for _ in 0..4 {

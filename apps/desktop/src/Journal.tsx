@@ -125,6 +125,7 @@ export function SessionControl({
   apps: boolean;
 }) {
   const s = j.active[p.id];
+  const skipped = p.inventory?.skipped ?? 0;
   const waiting = p.index?.ticket;
   if (waiting)
     return (
@@ -212,7 +213,19 @@ export function SessionControl({
           </div>
           {!s ? (
             <small>
-              {counts === null ? (
+              {p.index?.state === "failed" ? (
+                p.error === "unavailable" ? (
+                  tr(
+                    "폴더 접근 권한과 변경 중인 파일을 확인하세요.",
+                    "Check folder access and files still being changed.",
+                  )
+                ) : p.error === "locked" ? (
+                  tr(
+                    "잠긴 파일을 닫고 다시 시도하세요.",
+                    "Close locked files and try again.",
+                  )
+                ) : null
+              ) : counts === null ? (
                 <button onClick={refresh}>
                   {tr(
                     "폴더 확인 실패 · 다시 확인",
@@ -239,6 +252,14 @@ export function SessionControl({
             </small>
           )}
         </div>
+        {skipped > 0 && (
+          <small className="indexNotice" role="status">
+            {tr(
+              `파일 ${skipped.toLocaleString(locale())}개를 분석하지 못했어요. 다시 저장하면 자동으로 확인해요.`,
+              `Skipped ${skipped.toLocaleString(locale())} ${skipped === 1 ? "file" : "files"} during analysis. Saving again triggers a new check.`,
+            )}
+          </small>
+        )}
         <div className="spread">
           <div className="actions">
             {s ? (

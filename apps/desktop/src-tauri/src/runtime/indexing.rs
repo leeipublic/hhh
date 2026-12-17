@@ -7,6 +7,7 @@ pub(super) struct Preparation {
     pub(super) warm: Option<Tracker>,
     pub(super) request: Option<RequestStart>,
     failed: bool,
+    retried_inventory: bool,
     pub(super) cleared: bool,
 }
 pub(super) struct RequestStart {
@@ -20,6 +21,20 @@ impl Preparation {
             queued: true,
             ..Default::default()
         }
+    }
+    fn inventory_result(&mut self, issues: &[&'static str]) -> Result<()> {
+        let Some(&first) = issues.first() else {
+            return Ok(());
+        };
+        // A build can remove a directory between enumeration and opening it.
+        // Require a fresh, complete pass, preserving the pending start and consent.
+        if !self.retried_inventory && issues.iter().all(|&e| e == "unavailable") {
+            self.retried_inventory = true;
+            self.warm = None;
+            self.queued = true;
+            return Ok(());
+        }
+        Err(first)
     }
     pub(super) fn ready(&self) -> bool {
         self.warm.as_ref().is_some_and(Tracker::prepared)
@@ -131,9 +146,8 @@ impl Project {
         }
         if let Some(t) = self.index.warm.as_mut() {
             t.tick(Duration::ZERO)?;
-            if let Some(&error) = t.issues().first() {
-                return Err(error);
-            }
+            let issues = t.issues();
+            self.index.inventory_result(&issues)?;
         }
         Ok(())
     }
@@ -204,5 +218,34 @@ impl Projects {
                 let _ = self.change(&id, Phase::Manual, crate::now_ms(), false);
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn transient_inventory_failure_requeues_only_once_without_losing_start() {
+        let mut index = Preparation {
+            request: Some(RequestStart {
+                token: "ticket".into(),
+                session: Some("session".into()),
+                apps: None,
+            }),
+            ..Default::default()
+        };
+        assert_eq!(
+            index.inventory_result(&["unavailable", "locked"]),
+            Err("unavailable")
+        );
+        assert!(!index.queued);
+        index.inventory_result(&["unavailable"]).unwrap();
+        assert!(index.queued);
+        assert!(!index.ready());
+        assert_eq!(index.status().unwrap()["ticket"], "ticket");
+        index.queued = false;
+        assert_eq!(index.inventory_result(&["unavailable"]), Err("unavailable"));
+        assert!(!index.queued);
     }
 }

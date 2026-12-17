@@ -271,6 +271,53 @@ fn large_tree() {
 }
 
 #[test]
+fn invalid_scene_does_not_block_ready_and_is_rechecked_after_repair() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("art");
+    fs::create_dir(&root).unwrap();
+    let db = tmp.path().join("test.sqlite");
+    let valid = root.join("story.tscn");
+    let bad = root.join("first.tscn");
+    let save = |file: &Path, name: &str| {
+        fs::write(
+            file,
+            format!("[gd_scene format=3]\n[node name=\"{name}\" type=\"Node\"]\n"),
+        )
+        .unwrap();
+    };
+    save(&valid, "One");
+    fs::write(&bad, b"junk").unwrap();
+    let mut t = start(&root, &db);
+    t.prepare_recording().unwrap();
+    let end = Instant::now() + Duration::from_secs(10);
+    while !t.prepared() && Instant::now() < end {
+        t.tick(Duration::from_millis(10)).unwrap();
+        assert!(t.issues().is_empty(), "{:?}", t.issues());
+    }
+    assert!(t.prepared());
+    assert_eq!(t.inventory().unwrap()["skipped"], 1);
+    assert!(t.rows().unwrap().is_empty());
+    t.activate_recording().unwrap();
+    let rows = t.rows().unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0]["relative"], "story.tscn");
+    save(&valid, "Two");
+    save(&bad, "Repaired");
+    pump(std::slice::from_mut(&mut t), 2500);
+    assert!(t.issues().is_empty());
+    assert_eq!(t.inventory().unwrap()["skipped"], 0);
+    let store = hhh_core::store::Store::open(&db, &root, KEY).unwrap();
+    assert!(store.head("first.tscn").unwrap().is_some());
+    assert!(
+        t.rows()
+            .unwrap()
+            .iter()
+            .any(|r| r["relative"] == "story.tscn"
+                && r["record"]["observation"]["source"] == "local_snapshot")
+    );
+}
+
+#[test]
 fn prepared_first_save_compares_only_the_last_idle_state() {
     let tmp = tempfile::tempdir().unwrap();
     let root = tmp.path().join("art");

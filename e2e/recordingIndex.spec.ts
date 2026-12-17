@@ -156,3 +156,44 @@ test("indexing is distinct from recording and cancellation is scoped", async ({
   await expect(page.locator(".indexWait")).toHaveCount(0);
   await expect(page.locator(".projectSignal.spin")).toBeVisible();
 });
+
+test("skipped documents allow recording and recorded files use a compact history icon", async ({
+  page,
+}) => {
+  await page.addInitScript({ path: "e2e/fixtures/local.js" });
+  await page.addInitScript(() => {
+    const ipc = Reflect.get(window, "__TAURI_INTERNALS__");
+    const orig = ipc.invoke;
+    ipc.invoke = async (cmd: string, args: any = {}) => {
+      const v = await orig(cmd, args);
+      if (cmd === "state") {
+        v.projects[0].index = { state: "ready", ticket: null, remaining: 0 };
+        v.projects[0].inventory = {
+          scanning: false,
+          pending: false,
+          incomplete: false,
+          skipped: 2,
+          counts: { candidates: 4, checked: 4, formats: ["PSD", "DOCX"] },
+        };
+      }
+      return v;
+    };
+  });
+  await page.goto("/");
+  await expect(page.locator(".indexNotice")).toContainText("파일 2개");
+  await expect(
+    page.getByRole("button", { name: "기록 시작", exact: true }),
+  ).toBeEnabled();
+  await page.locator(".tree button.name").first().click();
+  const file = page
+    .locator(".tree .file")
+    .filter({ hasText: "여행 원고.docx" })
+    .first();
+  await expect(file).toHaveAccessibleDescription("기록 있음");
+  await expect(file).toHaveText("여행 원고.docx");
+  await expect(file.locator(".recordedMark")).toHaveAttribute(
+    "title",
+    "기록 있음",
+  );
+  await expect(file.locator(".recordedMark svg")).toHaveCSS("width", "14px");
+});

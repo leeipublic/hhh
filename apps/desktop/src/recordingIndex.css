@@ -303,3 +303,20 @@
 .studio .changeLine + .changeLine {
   margin-top: 6px;
 }
+
+.studio .tree .file .recordedMark {
+  display: inline-grid;
+  place-items: center;
+  width: 18px;
+  height: 18px;
+  color: var(--sub);
+}
+.studio .tree .file .recordedMark svg {
+  width: 14px;
+  height: 14px;
+}
+.studio .nowCard .indexNotice {
+  display: block;
+  color: var(--sub);
+  line-height: 1.5;
+}

@@ -250,6 +250,7 @@ pub struct Tracker {
     #[cfg(debug_assertions)]
     last_timing: Option<SaveTiming>,
     _lock: Option<std::fs::File>,
+    skipped: std::collections::BTreeSet<PathBuf>,
     failed: BTreeMap<PathBuf, &'static str>,
 }
 
@@ -469,6 +470,7 @@ impl Tracker {
             #[cfg(debug_assertions)]
             last_timing: None,
             _lock: None,
+            skipped: Default::default(),
             failed: BTreeMap::new(),
         };
         t.recover()?;
@@ -781,6 +783,7 @@ impl Tracker {
         if !self.incomplete {
             // All present failures are being retried. Confirmed missing
             // paths cannot leave the root dirty forever.
+            self.skipped.clear();
             self.failed.clear();
         }
         paths.sort();
@@ -964,6 +967,7 @@ impl Tracker {
                 if let Some(job) = self.pending.remove(&path) {
                     self.cancel(job.intent)?;
                 }
+                self.skipped.remove(&path);
                 self.failed.remove(&path);
                 continue;
             }
@@ -1119,6 +1123,7 @@ impl Tracker {
                 {
                     live.insert(path.clone());
                 }
+                self.skipped.remove(&path);
                 self.failed.remove(&path);
                 self.recovery.remove(&path);
             }
@@ -1224,6 +1229,7 @@ impl Tracker {
             self.inspection = InspectionLease(Arc::new(AtomicBool::new(false)));
             self.ignore_before = Some(Instant::now());
             self.recovery.clear();
+            self.skipped.clear();
             self.failed.clear();
             self.epoch = self.store.renew_epoch(self.epoch)?;
             self.pending = schedule::Pending::default();
@@ -1397,9 +1403,22 @@ impl Tracker {
             Err(e) => {
                 self.cancel(job.intent)?;
                 self.recovery.remove(&path);
-                self.failed.insert(path, e);
+                // An invalid document is not a missing scan. Keep it under watch
+                // without committing a stale baseline. I/O and scope errors still block.
+                if matches!(e, "mismatch" | "damaged" | "limited")
+                    && (self.staged.is_some() || self.skipped.contains(&path))
+                {
+                    if let Some(staged) = &mut self.staged {
+                        staged.remove(&path);
+                    }
+                    self.present.remove(&path);
+                    self.skipped.insert(path);
+                } else {
+                    self.failed.insert(path, e);
+                }
             }
             Ok(()) => {
+                self.skipped.remove(&path);
                 self.recovery.remove(&path);
                 self.cancel(job.intent)?
             }
