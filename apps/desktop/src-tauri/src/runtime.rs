@@ -581,7 +581,14 @@ impl Projects {
                 && p.importing.batch.is_none()
                 && !matches!(
                     p.view.error,
-                    Some("root_changed" | "outside_scope" | "unavailable" | "pause_storage")
+                    Some(
+                        "root_changed"
+                            | "outside_scope"
+                            | "unavailable"
+                            | "folder_unavailable"
+                            | "network_folder"
+                            | "pause_storage"
+                    )
                 )
             {
                 return true;
@@ -1107,7 +1114,7 @@ impl Projects {
             .collect();
         (
             self.items.iter().map(|p| {
-                let mut v = p.view.clone();v.split_parent=parents.get(&p.view.id).copied().cloned();v.inventory=p.tracker.as_ref().or(p.index.warm.as_ref()).and_then(Tracker::inventory);v.index=p.index.status();
+                let mut v = p.view.clone();v.split_parent=parents.get(&p.view.id).copied().cloned();v.inventory=p.tracker.as_ref().or(p.index.warm.as_ref()).and_then(Tracker::inventory).or_else(|| p.index.kept());v.index=p.index.status();
                 if let Some(start) = p.since {
                     v.elapsed_ms = start.elapsed().as_millis() as u64;
                 }
@@ -1710,6 +1717,46 @@ mod tests {
             serde_json::from_slice(&stored.iter().find(|(k, _)| k == "settings").unwrap().1)
                 .unwrap();
         assert_eq!((settings.minutes, settings.resume), (10, false));
+    }
+    #[test]
+    fn failed_project_still_shows_its_last_inventory() {
+        let tmp = tempfile::tempdir().unwrap();
+        let base = tmp.path().canonicalize().unwrap();
+        let root = base.join("book");
+        std::fs::create_dir(&root).unwrap();
+        // Every supported document is a hard link, so none can be opened.
+        for name in ["one.tscn", "two.tscn"] {
+            std::fs::write(base.join(name), "[gd_scene format=3]\n").unwrap();
+            std::fs::hard_link(base.join(name), root.join(name)).unwrap();
+        }
+        let key = [13; 32];
+        let mut p = example_project(base.join(format!("{}.sqlite", "cd".repeat(32))));
+        p.identity = Scope::new(&root, &[]).unwrap().root_identity().unwrap();
+        p.canonical = root.clone();
+        p.root = root;
+        p.register(key).unwrap();
+        p.open_index(key).unwrap();
+        let mut projects = Projects {
+            items: vec![p],
+            ..Default::default()
+        };
+        let until = std::time::Instant::now() + Duration::from_secs(10);
+        while projects.items[0].index.status().unwrap()["state"] != "failed" {
+            assert!(std::time::Instant::now() < until);
+            projects.prepare_round();
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(projects.items[0].view.error, Some("unopenable"));
+        assert!(projects.items[0].index.warm.is_none());
+        let (views, _) = projects.views();
+        let inventory = views[0].inventory.clone().unwrap();
+        assert_eq!(inventory["unreadable"], 2, "{inventory}");
+        assert_eq!(
+            inventory["unreadablePaths"],
+            serde_json::json!(["one.tscn", "two.tscn"])
+        );
+        assert_eq!(inventory["scanning"], false);
+        assert_eq!(views[0].index.as_ref().unwrap()["state"], "failed");
     }
     #[test]
     fn failed_auto_resume_requires_manual_retry() {

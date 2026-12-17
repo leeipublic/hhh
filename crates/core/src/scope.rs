@@ -11,6 +11,14 @@ use unicode_normalization::UnicodeNormalization;
 type Checked<T> = Result<T, &'static str>;
 const DENIED: &str = "outside_scope";
 const UNAVAILABLE: &str = "unavailable";
+/// The folder is on a network volume. Recording needs a folder on this device.
+pub const NETWORK: &str = "network_folder";
+
+/// Only the root check and the inventory report a network volume apart.
+/// Every other caller keeps the scope error its handling already expects.
+fn local(e: &'static str) -> &'static str {
+    if e == NETWORK { DENIED } else { e }
+}
 
 /// The discovery policy covers all v1 formats. Content probes remain mandatory.
 pub fn eligible(path: &Path) -> bool {
@@ -172,6 +180,8 @@ pub(crate) struct InventoryPage {
     current: Option<(PathBuf, File, Listing)>,
     /// A folder could not be listed. The pass did not see everything.
     pub(crate) incomplete: bool,
+    /// One of those folders is on a network volume.
+    pub(crate) network: bool,
     /// Supported documents that were listed but could not be opened, such as
     /// hard links, files without read permission or cloud placeholders. Each
     /// is a gap in one file, not in the folder. Consumers may drain it.
@@ -226,6 +236,7 @@ impl InventoryPage {
             suggested: None,
             current: None,
             incomplete: false,
+            network: false,
             unreadable: Vec::new(),
             suspects: Vec::new(),
         }
@@ -272,13 +283,20 @@ impl InventoryPage {
                 let Some(path) = self.todo.pop() else { break };
                 let relative = path.strip_prefix(&scope.root).map_err(|_| DENIED)?;
                 let parent = scope.directory()?;
-                let Ok((dir, list)) = descend(parent, relative).and_then(|dir| {
+                let opened = descend_reporting_network(parent, relative);
+                #[cfg(test)]
+                let opened = opened.and_then(|dir| inject::network(&path).map_or(Ok(dir), Err));
+                let (dir, list) = match opened.and_then(|dir| {
                     platform::verify(&dir, &path, true)?;
                     let list = Listing::new(&dir)?;
                     Ok((dir, list))
-                }) else {
-                    self.incomplete = true;
-                    continue;
+                }) {
+                    Ok(opened) => opened,
+                    Err(e) => {
+                        self.network |= e == NETWORK;
+                        self.incomplete = true;
+                        continue;
+                    }
                 };
                 // Keep discovering supported documents in recommended folders,
                 // but never open their excluded siblings just to compute sizes.
@@ -533,7 +551,7 @@ impl Scope {
     }
 
     fn directory(&self) -> Checked<File> {
-        let now = walk(&self.root)?;
+        let now = walk(&self.root).map_err(local)?;
         if platform::identity(&now)? != platform::identity(&self.grant)? {
             return Err(DENIED);
         }
@@ -581,7 +599,7 @@ impl Scope {
         known.insert(path.clone(), platform::identity(&handle)?);
         for name in relative.parent().ok_or(DENIED)?.iter().take(64) {
             path.push(name);
-            handle = platform::child(&handle, name, true)?;
+            handle = platform::child(&handle, name, true).map_err(local)?;
             platform::verify(&handle, &path, true)?;
             known.insert(path.clone(), platform::identity(&handle)?);
         }
@@ -708,7 +726,8 @@ impl Scope {
         self.open_child(path, relative, &parent)
     }
     fn open_child(&self, path: &Path, relative: &Path, parent: &File) -> Checked<Opened> {
-        let file = platform::child(parent, relative.file_name().ok_or(DENIED)?, false)?;
+        let file =
+            platform::child(parent, relative.file_name().ok_or(DENIED)?, false).map_err(local)?;
         Self::checked_file(path, relative, file)
     }
     fn checked_file(path: &Path, relative: &Path, file: File) -> Checked<Opened> {
@@ -761,7 +780,40 @@ impl Scope {
     }
 }
 
-fn descend(mut dir: File, relative: &Path) -> Checked<File> {
+/// Test-only: report a folder as being on a network volume when the
+/// inventory opens it. Inventory runs on its own thread, so folders are keyed
+/// by absolute path. Tests running in parallel must use their own folders.
+#[cfg(test)]
+pub(crate) mod inject {
+    use std::{
+        path::{Path, PathBuf},
+        sync::Mutex,
+    };
+    static NETWORK: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
+    pub(crate) struct Network(PathBuf);
+    impl Drop for Network {
+        fn drop(&mut self) {
+            let mut list = NETWORK.lock().unwrap_or_else(|p| p.into_inner());
+            list.retain(|p| *p != self.0);
+        }
+    }
+    /// Listing `folder` fails as a network folder until the guard is dropped.
+    pub(crate) fn network_folder(folder: &Path) -> Network {
+        let mut list = NETWORK.lock().unwrap_or_else(|p| p.into_inner());
+        list.push(folder.to_owned());
+        Network(folder.to_owned())
+    }
+    pub(super) fn network(folder: &Path) -> Option<&'static str> {
+        let list = NETWORK.lock().unwrap_or_else(|p| p.into_inner());
+        list.iter().any(|p| p == folder).then_some(super::NETWORK)
+    }
+}
+
+fn descend(dir: File, relative: &Path) -> Checked<File> {
+    descend_reporting_network(dir, relative).map_err(local)
+}
+
+fn descend_reporting_network(mut dir: File, relative: &Path) -> Checked<File> {
     for part in relative.components() {
         let Component::Normal(name) = part else {
             return Err(DENIED);
@@ -812,16 +864,23 @@ mod platform {
             return Err(DENIED);
         };
         let (Prefix::Disk(letter) | Prefix::VerbatimDisk(letter)) = p.kind() else {
-            return Err(DENIED);
+            // A share such as \\server\share is a network folder.
+            return Err(match p.kind() {
+                Prefix::UNC(..) | Prefix::VerbatimUNC(..) => NETWORK,
+                _ => DENIED,
+            });
         };
         if parts.next() != Some(Component::RootDir) {
             return Err(DENIED);
         }
         let root = format!("{}:\\", letter as char);
         let wide: Vec<_> = root.encode_utf16().chain([0]).collect();
-        // SAFETY: NUL-terminated drive root. Accept removable, fixed and RAM disks only.
-        if !matches!(unsafe { GetDriveTypeW(wide.as_ptr()) }, 2 | 3 | 6) {
-            return Err(DENIED);
+        // SAFETY: NUL-terminated drive root. Accept removable, fixed and RAM
+        // disks only. A mapped network drive (DRIVE_REMOTE) is reported apart.
+        match unsafe { GetDriveTypeW(wide.as_ptr()) } {
+            2 | 3 | 6 => {}
+            4 => return Err(NETWORK),
+            _ => return Err(DENIED),
         }
         let dir = OpenOptions::new()
             .read(true)
@@ -1142,9 +1201,13 @@ mod platform {
         let md = file.metadata().map_err(|_| UNAVAILABLE)?;
         // SAFETY: fstatfs fills a statfs for the live file descriptor.
         let mut mount: libc::statfs = unsafe { std::mem::zeroed() };
-        if unsafe { libc::fstatfs(opened, &mut mount) } != 0
-            || mount.f_flags & libc::MNT_LOCAL as u32 == 0
-            || md.dev() != before.st_dev as u64
+        if unsafe { libc::fstatfs(opened, &mut mount) } != 0 {
+            return Err(DENIED);
+        }
+        if mount.f_flags & libc::MNT_LOCAL as u32 == 0 {
+            return Err(NETWORK);
+        }
+        if md.dev() != before.st_dev as u64
             || md.ino() != before.st_ino
             || md.st_flags() & SF_DATALESS != 0
             || (directory && !md.is_dir())
@@ -1418,8 +1481,14 @@ mod tests {
     fn offline_files_and_network_roots_are_rejected() {
         use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
         use windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_OFFLINE;
-        assert!(Scope::new(Path::new(r"\\example.invalid\share"), &[]).is_err());
-        assert!(Scope::new(Path::new(r"\\?\UNC\example.invalid\share"), &[]).is_err());
+        assert_eq!(
+            Scope::new(Path::new(r"\\example.invalid\share"), &[]).err(),
+            Some(NETWORK)
+        );
+        assert_eq!(
+            Scope::new(Path::new(r"\\?\UNC\example.invalid\share"), &[]).err(),
+            Some(NETWORK)
+        );
 
         let tmp = workspace();
         let path = tmp.path().join("placeholder.docx");

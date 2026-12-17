@@ -1113,6 +1113,48 @@ fn only_unreadable_documents_keep_the_pass_incomplete() {
     assert_eq!(t.unreadable().total, 1);
 }
 
+#[cfg(unix)]
+#[test]
+fn unreadable_folder_still_blocks_with_folder_code() {
+    use std::os::unix::fs::PermissionsExt;
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("book");
+    let closed = root.join("chapters");
+    fs::create_dir_all(&closed).unwrap();
+    let db = tmp.path().join("record.sqlite");
+    docx::write_docx(&root.join("draft.docx"), "Draft", "Draft");
+    docx::write_docx(&closed.join("one.docx"), "One", "One");
+    fs::set_permissions(&closed, fs::Permissions::from_mode(0o000)).unwrap();
+    if fs::read_dir(&closed).is_ok() {
+        // Permission bits do not apply to this user (for example root).
+        fs::set_permissions(&closed, fs::Permissions::from_mode(0o755)).unwrap();
+        return;
+    }
+    let scope = Scope::new(&root, &[]).unwrap();
+    let mut t =
+        Tracker::start_selected_using(&root, &db, &[], &scope.root_identity().unwrap(), |_| {
+            Ok(KEY)
+        })
+        .unwrap();
+    t.prepare_recording().unwrap();
+    pump_until(&mut t, 8000, |t| !t.pass_issues().is_empty());
+    // A folder that cannot be listed is a folder problem with its own code.
+    // Its documents are not file gaps, and the file code is not used.
+    assert_eq!(t.issues(), ["folder_unavailable"]);
+    assert!(t.file_issues().is_empty());
+    assert_eq!(t.unreadable().total, 0);
+    assert_eq!(t.inventory().unwrap()["incomplete"], true);
+    pump(std::slice::from_mut(&mut t), 300);
+    assert!(!t.prepared());
+    assert_eq!(t.issues(), ["folder_unavailable"]);
+    // With access restored, a fresh pass finishes and the code clears.
+    fs::set_permissions(&closed, fs::Permissions::from_mode(0o755)).unwrap();
+    t.reconcile().unwrap();
+    pump_until(&mut t, 8000, Tracker::prepared);
+    assert!(t.issues().is_empty(), "{:?}", t.issues());
+    assert_eq!(t.inventory().unwrap()["incomplete"], false);
+}
+
 #[test]
 fn vanished_document_during_enumeration_is_not_incomplete() {
     let tmp = tempfile::tempdir().unwrap();
@@ -1149,7 +1191,13 @@ fn vanished_document_during_enumeration_is_not_incomplete() {
     while !t.prepared() {
         assert!(Instant::now() < end, "{:?} {:?}", t.issues(), t.inventory());
         t.tick(Duration::from_millis(6)).unwrap();
-        assert!(!t.issues().contains(&"unavailable"), "{:?}", t.issues());
+        assert!(
+            !t.issues()
+                .iter()
+                .any(|e| matches!(*e, "unavailable" | "folder_unavailable")),
+            "{:?}",
+            t.issues()
+        );
     }
     deleter.join().unwrap();
     pump(std::slice::from_mut(&mut t), 300);

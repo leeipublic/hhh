@@ -40,6 +40,10 @@ const QUIET: Duration = Duration::from_millis(750);
 const PACKAGE_QUIET: Duration = Duration::from_millis(50);
 const VERIFY: Duration = Duration::from_millis(250);
 const INTERVAL: Duration = Duration::from_secs(900);
+/// A pass could not list every folder: one was moved, deleted or not
+/// accessible. Only this code may clear on a fresh pass. The file code
+/// "unavailable" remains for a document that failed after reader retries.
+pub const FOLDER_UNAVAILABLE: &str = "folder_unavailable";
 #[path = "watch_hash.rs"]
 pub(crate) mod hashing;
 #[path = "watch_schedule.rs"]
@@ -248,7 +252,10 @@ pub struct Tracker {
     present: BTreeMap<PathBuf, Option<crate::scope::Stamp>>,
     next_scan: Instant,
     periodic: Option<crate::scope::InventoryPage>,
+    // The last pass could not list every folder.
     incomplete: bool,
+    // One of those folders is on a network volume.
+    network: bool,
     // A late hint with unchanged metadata must not date an offline edit.
     recovery: BTreeMap<PathBuf, (Instant, crate::scope::Stamp)>,
     ignore_before: Option<Instant>,
@@ -485,6 +492,7 @@ impl Tracker {
             next_scan: Instant::now() + INTERVAL,
             periodic: None,
             incomplete: false,
+            network: false,
             recovery: Default::default(),
             ignore_before: None,
             last_insert: None,
@@ -665,10 +673,17 @@ impl Tracker {
         self.failed.values().copied().collect()
     }
     /// Problems with the pass, not with any one file: a folder could not be
-    /// listed, or none of the supported documents could be opened.
+    /// listed ("folder_unavailable", or "network_folder" when it is on a
+    /// network volume), or none of the supported documents could be opened
+    /// ("unopenable"). The file code "unavailable" is never used for these.
     pub fn pass_issues(&self) -> Vec<&'static str> {
+        let folder = if self.network {
+            crate::scope::NETWORK
+        } else {
+            FOLDER_UNAVAILABLE
+        };
         self.incomplete
-            .then_some("unavailable")
+            .then_some(folder)
             .into_iter()
             .chain(self.unopenable.then_some("unopenable"))
             .collect()
@@ -901,6 +916,7 @@ impl Tracker {
             })?;
         }
         self.incomplete = inventory.incomplete;
+        self.network = inventory.network;
         self.scan_unreadable
             .extend(std::mem::take(&mut inventory.unreadable));
         self.finish_pass(inventory.counts.candidates, false);
@@ -942,6 +958,7 @@ impl Tracker {
             self.periodic = Some(page);
         } else {
             self.incomplete = page.incomplete;
+            self.network = page.network;
             self.finish_pass(page.counts.candidates, false);
             if !self.incomplete {
                 self.failed.retain(|path, _| {
@@ -2236,6 +2253,78 @@ mod unreadable_tests {
         pump_until(&mut t, |t| t.issues().is_empty());
         pump_until(&mut t, |t| t.pending.jobs.is_empty() && !t.checkpoint_open);
         assert_eq!(t.unreadable().total, 2);
+    }
+
+    #[test]
+    fn folder_gaps_use_folder_codes_not_the_file_code() {
+        let (_temp, base, root) = folder();
+        fs::write(root.join("draft.tscn"), SCENE).unwrap();
+        let mut t = Tracker::with_key(&root, &base.join("log"), &[], [5; 32]).unwrap();
+        t.reconcile().unwrap();
+        assert!(t.issues().is_empty(), "{:?}", t.issues());
+        t.incomplete = true;
+        assert_eq!(t.pass_issues(), [FOLDER_UNAVAILABLE]);
+        t.network = true;
+        assert_eq!(t.pass_issues(), [crate::scope::NETWORK]);
+        // A file that failed after reader retries keeps the file code.
+        t.failed.insert(root.join("draft.tscn"), "unavailable");
+        assert_eq!(t.issues(), ["unavailable", "network_folder"]);
+        // A complete pass clears both folder codes.
+        t.failed.clear();
+        t.reconcile().unwrap();
+        assert!(t.pass_issues().is_empty(), "{:?}", t.pass_issues());
+    }
+
+    #[test]
+    fn network_subfolder_is_reported_by_every_pass() {
+        use crate::scope::{NETWORK, inject};
+        let (_temp, base, root) = folder();
+        let share = root.join("share");
+        fs::create_dir(&share).unwrap();
+        fs::write(root.join("draft.tscn"), SCENE).unwrap();
+        fs::write(share.join("one.tscn"), SCENE).unwrap();
+        // A full pass without the streaming index.
+        let guard = inject::network_folder(&share);
+        let mut t = Tracker::with_key(&root, &base.join("log"), &[], [5; 32]).unwrap();
+        t.reconcile().unwrap();
+        assert_eq!(t.issues(), [NETWORK]);
+        assert!(t.file_issues().is_empty());
+        let periodic = |t: &mut Tracker| {
+            t.next_scan = Instant::now();
+            t.tick(Duration::ZERO).unwrap();
+            pump_until(t, |t| t.periodic.is_none());
+        };
+        // Once the folder can be listed, a complete periodic pass clears it,
+        // and the next one that cannot list it reports it again.
+        drop(guard);
+        periodic(&mut t);
+        assert!(t.pass_issues().is_empty(), "{:?}", t.pass_issues());
+        let guard = inject::network_folder(&share);
+        periodic(&mut t);
+        assert_eq!(t.pass_issues(), [NETWORK]);
+        drop(guard);
+        drop(t);
+
+        // The streaming index reports it the same way.
+        let guard = inject::network_folder(&share);
+        let scope = Scope::new(&root, &[]).unwrap();
+        let mut t = Tracker::start_selected_using(
+            &root,
+            &base.join("index.sqlite"),
+            &[],
+            &scope.root_identity().unwrap(),
+            |_| Ok([6; 32]),
+        )
+        .unwrap();
+        t.prepare_recording().unwrap();
+        pump_until(&mut t, |t| !t.pass_issues().is_empty());
+        assert_eq!(t.issues(), [NETWORK]);
+        assert_eq!(t.inventory().unwrap()["incomplete"], true);
+        assert!(!t.prepared());
+        drop(guard);
+        t.reconcile().unwrap();
+        pump_until(&mut t, Tracker::prepared);
+        assert!(t.issues().is_empty(), "{:?}", t.issues());
     }
 
     #[test]

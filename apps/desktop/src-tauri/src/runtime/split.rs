@@ -29,7 +29,13 @@ impl Plan {
         let start = Instant::now();
         while !t.prepared() {
             t.tick(Duration::from_millis(8))?;
-            if !t.issues().is_empty() || start.elapsed() > Duration::from_secs(900) {
+            // Report the cause instead of a generic index failure. Documents
+            // that cannot be opened are counted, not issues, so a folder with
+            // only some of them missing can still be split.
+            if let Some(&first) = t.issues().first() {
+                return Err(first);
+            }
+            if start.elapsed() > Duration::from_secs(900) {
                 return Err("index");
             }
             thread::sleep(Duration::from_millis(4));
@@ -346,6 +352,30 @@ impl Projects {
             }
         }
     }
+}
+#[test]
+fn probe_reports_the_cause_and_allows_partly_unreadable_folders() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("book");
+    std::fs::create_dir(&root).unwrap();
+    let scene = "[gd_scene format=3]\n";
+    std::fs::write(tmp.path().join("outside.tscn"), scene).unwrap();
+    std::fs::hard_link(tmp.path().join("outside.tscn"), root.join("linked.tscn")).unwrap();
+    let plan = Plan {
+        parent: "parent".into(),
+        root: root.clone(),
+        child: Delegation {
+            child_id: "child".into(),
+            relative: "book".into(),
+            identity: Scope::new(&root, &[]).unwrap().root_identity().unwrap(),
+            revision: 0,
+        },
+    };
+    // No document can be opened. The cause is reported, not "index".
+    assert_eq!(plan.probe(), Err("unopenable"));
+    // One readable document is enough. The linked one is only counted.
+    std::fs::write(root.join("own.tscn"), scene).unwrap();
+    assert_eq!(plan.probe(), Ok(()));
 }
 #[test]
 fn split_restart_at_each_boundary() {

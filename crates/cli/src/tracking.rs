@@ -106,10 +106,13 @@ impl Coverage {
 #[test]
 fn skipped_count_includes_only_files() {
     let folder = Coverage {
-        pass: vec!["unavailable"],
+        pass: vec!["folder_unavailable"],
         ..Default::default()
     };
-    assert_eq!(folder.lines(), ["Folder check incomplete: unavailable"]);
+    assert_eq!(
+        folder.lines(),
+        ["Folder check incomplete: folder_unavailable"]
+    );
     let mixed = Coverage {
         files: vec!["damaged"],
         unreadable: 4,

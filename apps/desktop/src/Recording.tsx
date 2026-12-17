@@ -69,13 +69,15 @@ export function useSurvey(
       counts: project?.index?.state === "failed" ? null : undefined,
       checked: undefined,
     };
-  if ((project?.tracking || nativeIndex) && project?.inventory)
+  if ((project?.tracking || nativeIndex) && project?.inventory) {
+    // A failed check keeps its last inventory, but nothing is scanning.
+    const scanning =
+      project.inventory.scanning && project.index?.state !== "failed";
     return {
-      counts: project.inventory.scanning ? undefined : project.inventory.counts,
-      checked: project.inventory.scanning
-        ? project.inventory.counts.checked
-        : undefined,
+      counts: scanning ? undefined : project.inventory.counts,
+      checked: scanning ? project.inventory.counts.checked : undefined,
     };
+  }
   return {
     counts: result?.key === key ? result.value : undefined,
     checked: progress?.key === key ? progress.checked : undefined,

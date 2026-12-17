@@ -17,6 +17,7 @@ struct Page {
     partial: bool,
     done: bool,
     incomplete: bool,
+    network: bool,
     // Supported documents in this page that could not be opened or indexed.
     unreadable: Vec<PathBuf>,
 }
@@ -239,6 +240,7 @@ impl State {
                     partial: false,
                     done: false,
                     incomplete: false,
+                    network: false,
                     unreadable: vec![],
                 }))
                 .map_err(|_| "cancelled")?;
@@ -659,6 +661,7 @@ impl State {
                     partial,
                     done,
                     incomplete: page.incomplete,
+                    network: page.network,
                     unreadable,
                 }))
                 .map_err(|_| "cancelled")?;
@@ -767,8 +770,10 @@ impl Tracker {
                 let candidates = w.counts.candidates;
                 if page.partial {
                     self.incomplete |= page.incomplete;
+                    self.network |= page.network;
                 } else {
                     self.incomplete = page.incomplete;
+                    self.network = page.network;
                     self.next_scan = Instant::now() + INTERVAL;
                 }
                 self.finish_pass(candidates, page.partial);
@@ -1243,7 +1248,13 @@ mod per_file_failures {
         };
         // Storage errors stop the index. They are never a file or folder gap.
         assert_eq!(err, "storage");
-        assert!(!t.issues().contains(&"unavailable"), "{:?}", t.issues());
+        assert!(
+            !t.issues()
+                .iter()
+                .any(|e| matches!(*e, "unavailable" | "folder_unavailable")),
+            "{:?}",
+            t.issues()
+        );
         assert_eq!(t.unreadable().total, 0);
         assert!(!t.prepared());
         t.release_inventory();

@@ -1,5 +1,6 @@
 use super::*;
 use crate::app_sessions::consent::Choice;
+use hhh_core::watch::FOLDER_UNAVAILABLE;
 
 #[derive(Default)]
 pub(super) struct Preparation {
@@ -9,6 +10,9 @@ pub(super) struct Preparation {
     failed: bool,
     retried_inventory: bool,
     pub(super) cleared: bool,
+    // The inventory at the time of a failure, with the counts and up to three
+    // unreadable paths, so the failed state can still explain itself.
+    last: Option<Value>,
 }
 pub(super) struct RequestStart {
     pub(super) token: String,
@@ -27,14 +31,41 @@ impl Preparation {
             return Ok(());
         };
         // A build can remove a directory between enumeration and opening it.
-        // Require a fresh, complete pass, preserving the pending start and consent.
-        if !self.retried_inventory && issues.iter().all(|&e| e == "unavailable") {
+        // Require a fresh, complete pass, preserving the pending start and
+        // consent. Other codes do not change on a second pass. Return them
+        // as they are.
+        if !self.retried_inventory && issues.iter().all(|&e| e == FOLDER_UNAVAILABLE) {
             self.retried_inventory = true;
+            // Keep the counts in case the next pass fails before it starts.
+            self.last = self.inventory().or(self.last.take());
             self.warm = None;
             self.queued = true;
             return Ok(());
         }
         Err(first)
+    }
+    /// Enter the failed state. Keep the last inventory so the counts and
+    /// unreadable paths stay visible after the observer is dropped.
+    pub(super) fn fail(&mut self) {
+        let last = self.inventory().or_else(|| self.last.take());
+        *self = Self {
+            failed: true,
+            last,
+            ..Default::default()
+        };
+    }
+    /// The observer's inventory as a finished pass. Nothing scans or waits
+    /// once the observer is dropped, so the kept copy must not say so.
+    fn inventory(&self) -> Option<Value> {
+        self.warm
+            .as_ref()
+            .and_then(Tracker::inventory)
+            .map(finished)
+    }
+    /// The inventory kept from a failure, shown only in the failed state.
+    /// A requeued pass keeps it too, but shows its own progress instead.
+    pub(super) fn kept(&self) -> Option<Value> {
+        self.last.clone().filter(|_| self.failed)
     }
     pub(super) fn ready(&self) -> bool {
         self.warm.as_ref().is_some_and(Tracker::prepared)
@@ -57,6 +88,13 @@ impl Preparation {
             serde_json::json!({"state":state,"ticket":self.request.as_ref().map(|r|&r.token),"remaining":self.warm.as_ref().map_or(0,Tracker::pending)}),
         )
     }
+}
+fn finished(mut v: Value) -> Value {
+    if let Some(m) = v.as_object_mut() {
+        m.insert("scanning".into(), false.into());
+        m.insert("pending".into(), false.into());
+    }
+    v
 }
 impl Project {
     pub(super) fn register(&mut self, key: [u8; 32]) -> Result<()> {
@@ -178,10 +216,7 @@ impl Projects {
                 }
                 let result = p.prepare_step();
                 if let Err(e) = result {
-                    p.index = Preparation {
-                        failed: true,
-                        ..Default::default()
-                    };
+                    p.index.fail();
                     failures.push(p.view.id.clone());
                     p.view.error = Some(e);
                 } else if requested && p.index.ready() {
@@ -199,10 +234,7 @@ impl Projects {
                 if p.view.tracking {
                     let _ = p.pause();
                 }
-                p.index = Preparation {
-                    failed: true,
-                    ..Default::default()
-                };
+                p.index.fail();
                 failures.push(id);
                 p.view.error = Some(e);
             }
@@ -236,16 +268,140 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(
-            index.inventory_result(&["unavailable", "locked"]),
-            Err("unavailable")
+            index.inventory_result(&["locked", FOLDER_UNAVAILABLE]),
+            Err("locked")
         );
         assert!(!index.queued);
-        index.inventory_result(&["unavailable"]).unwrap();
+        index.inventory_result(&[FOLDER_UNAVAILABLE]).unwrap();
         assert!(index.queued);
         assert!(!index.ready());
         assert_eq!(index.status().unwrap()["ticket"], "ticket");
         index.queued = false;
-        assert_eq!(index.inventory_result(&["unavailable"]), Err("unavailable"));
+        assert_eq!(
+            index.inventory_result(&[FOLDER_UNAVAILABLE]),
+            Err(FOLDER_UNAVAILABLE)
+        );
         assert!(!index.queued);
+    }
+
+    #[test]
+    fn deterministic_file_codes_fail_without_requeue_and_keep_their_code() {
+        for code in [
+            "index",
+            "unopenable",
+            "network_folder",
+            "unavailable",
+            "locked",
+            "outside_scope",
+            "damaged",
+        ] {
+            let mut index = Preparation {
+                request: Some(RequestStart {
+                    token: "ticket".into(),
+                    session: None,
+                    apps: None,
+                }),
+                ..Default::default()
+            };
+            assert_eq!(index.inventory_result(&[code]), Err(code), "{code}");
+            assert!(!index.queued && !index.retried_inventory, "{code}");
+            // A folder gap reported with it does not make it retryable.
+            assert_eq!(
+                index.inventory_result(&[code, FOLDER_UNAVAILABLE]),
+                Err(code),
+                "{code}"
+            );
+            assert!(!index.queued, "{code}");
+        }
+    }
+
+    // An observer whose supported documents are all hard links, so none can
+    // be opened, after its first pass finished.
+    fn unopenable(tmp: &std::path::Path) -> Tracker {
+        let root = tmp.join("book");
+        std::fs::create_dir(&root).unwrap();
+        for name in ["one.tscn", "two.tscn"] {
+            let outside = tmp.join(name);
+            std::fs::write(&outside, "[gd_scene format=3]\n").unwrap();
+            std::fs::hard_link(&outside, root.join(name)).unwrap();
+        }
+        let scope = Scope::new(&root, &[]).unwrap();
+        let mut t = Tracker::start_selected_using(
+            &root,
+            &tmp.join("record.sqlite"),
+            &[],
+            &scope.root_identity().unwrap(),
+            |_| Ok([9; 32]),
+        )
+        .unwrap();
+        t.prepare_recording().unwrap();
+        let end = std::time::Instant::now() + Duration::from_secs(10);
+        while t.issues().is_empty() {
+            assert!(std::time::Instant::now() < end, "{:?}", t.inventory());
+            t.tick(Duration::from_millis(6)).unwrap();
+        }
+        t
+    }
+
+    #[test]
+    fn failure_keeps_the_last_inventory_and_unreadable_paths() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut index = Preparation {
+            warm: Some(unopenable(tmp.path())),
+            ..Default::default()
+        };
+        let issues = index.warm.as_ref().unwrap().issues();
+        assert_eq!(index.inventory_result(&issues), Err("unopenable"));
+        index.fail();
+        assert!(index.warm.is_none());
+        assert_eq!(index.status().unwrap()["state"], "failed");
+        let last = index.kept().unwrap();
+        assert_eq!(last["unreadable"], 2, "{last}");
+        assert_eq!(
+            last["unreadablePaths"],
+            serde_json::json!(["one.tscn", "two.tscn"])
+        );
+        assert_eq!(last["counts"]["candidates"], 2);
+        assert_eq!(
+            (&last["scanning"], &last["pending"]),
+            (&false.into(), &false.into())
+        );
+        // A second failure before a new observer keeps the same inventory.
+        index.fail();
+        assert_eq!(index.kept(), Some(last));
+        // A new preparation starts without it.
+        assert!(Preparation::queued().kept().is_none());
+    }
+
+    #[test]
+    fn requeue_keeps_the_inventory_for_a_failure_before_the_next_pass() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut index = Preparation {
+            warm: Some(unopenable(tmp.path())),
+            ..Default::default()
+        };
+        index.inventory_result(&[FOLDER_UNAVAILABLE]).unwrap();
+        assert!(index.queued && index.warm.is_none());
+        // While the pass is queued again, the old counts are not shown.
+        assert!(index.kept().is_none());
+        // The next pass fails before it opens an observer, for example in
+        // check_folder. The failed state still has the counts.
+        index.fail();
+        let last = index.kept().unwrap();
+        assert_eq!(last["unreadable"], 2, "{last}");
+        assert_eq!(last["counts"]["candidates"], 2);
+    }
+
+    #[test]
+    fn kept_inventory_never_claims_a_scan_in_progress() {
+        let v = finished(serde_json::json!({
+            "scanning": true,
+            "pending": true,
+            "counts": {"checked": 7},
+        }));
+        assert_eq!(
+            v,
+            serde_json::json!({"scanning": false, "pending": false, "counts": {"checked": 7}})
+        );
     }
 }

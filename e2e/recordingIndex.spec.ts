@@ -82,7 +82,7 @@ test("independent recording, failure retry, selection and local byte report", as
   const button = (name: string) =>
     page.getByRole("button", { name, exact: true });
   await expect(
-    page.getByText(/기타 파일 2개는 추적하지 못했어요/),
+    page.getByText(/바이트 변경을 추적하지 못한 파일 2개가 있어요/),
   ).toBeVisible();
   const history = page.locator(".tree .folderHistory").first();
   await history.evaluate((e) => {
@@ -194,6 +194,7 @@ test("skipped documents allow recording and recorded files use a compact history
           pending: false,
           incomplete: false,
           skipped: 2,
+          byteTrackedSkipped: 0,
           counts: { candidates: 4, checked: 4, formats: ["PSD", "DOCX"] },
         };
       }
@@ -483,3 +484,175 @@ for (const change of ["scope", "mode"] as const)
     await expect(sent).toHaveAttribute("data-sent", /"id":"b"/);
     await expect(notice).toHaveCount(0);
   });
+
+// Each code the folder check can end with, as the project card shows it.
+const failures: [string, string][] = [
+  [
+    "folder_unavailable",
+    "일부 폴더를 확인하지 못했습니다. 폴더가 이동·삭제됐거나 접근 권한이 없는지 확인한 뒤 다시 시도하세요.",
+  ],
+  [
+    "unopenable",
+    "지원 파일을 열 수 없습니다. 하드 링크이거나 아직 내려받지 않은 클라우드 파일일 수 있습니다. 파일을 내려받거나 일반 파일로 복사한 뒤 다시 시도하세요.",
+  ],
+  [
+    "network_folder",
+    "네트워크 폴더는 기록할 수 없습니다. 이 기기의 폴더를 선택하세요.",
+  ],
+  [
+    "index",
+    "색인이 중단됐습니다. 색인 설정에서 ‘색인 다시 만들기’를 누르세요.",
+  ],
+  [
+    "encode",
+    "색인이 중단됐습니다. 색인 설정에서 ‘색인 다시 만들기’를 누르세요.",
+  ],
+];
+
+// The project's error code and inventory come from the address.
+const failedState = () => {
+  const ipc = Reflect.get(window, "__TAURI_INTERNALS__");
+  const orig = ipc.invoke;
+  const query = new URLSearchParams(location.search);
+  ipc.invoke = async (cmd: string, args: any = {}) => {
+    const v = await orig(cmd, args);
+    if (cmd === "state") {
+      const code = query.get("code");
+      const unreadable = Number(query.get("unreadable") ?? 0);
+      v.projects[0].error = code;
+      v.projects[0].index = {
+        state: code ? "failed" : "ready",
+        ticket: null,
+        remaining: 0,
+      };
+      const scanning = query.get("scanning") === "1";
+      v.projects[0].inventory = {
+        scanning,
+        pending: scanning,
+        incomplete: code === "folder_unavailable",
+        skipped: 0,
+        byteTrackedSkipped: 0,
+        unreadable,
+        unreadablePaths: ["원고/1장.docx", "표지.psd", "부록.hwpx"].slice(
+          0,
+          unreadable,
+        ),
+        counts: {
+          candidates: Number(query.get("candidates") ?? 6),
+          checked: 9,
+          formats: ["PSD", "DOCX"],
+        },
+      };
+    }
+    return v;
+  };
+};
+
+test("index failure explains its cause", async ({ page }) => {
+  await page.addInitScript({ path: "e2e/fixtures/local.js" });
+  await page.addInitScript(failedState);
+  const card = page.locator(".nowCard");
+  for (const [code, text] of failures) {
+    await page.goto("/?code=" + code);
+    await expect(card.getByRole("heading", { level: 2 })).toHaveText(
+      "폴더 확인 실패",
+    );
+    await expect(card.getByRole("alert")).toHaveText(text);
+    // The guidance is shown once, not again as a separate banner.
+    await expect(page.getByRole("alert").filter({ hasText: text })).toHaveCount(
+      1,
+    );
+    // Files still being changed are reported as "locked" or "unstable".
+    await expect(page.getByText(/변경 중인 파일/)).toHaveCount(0);
+    await expect(
+      page.getByRole("button", { name: "다시 확인하고 기록 시작" }),
+    ).toBeEnabled();
+  }
+  // A file that failed after the reader retried keeps its own message.
+  await page.goto("/?code=unavailable");
+  await expect(card.getByRole("alert")).toHaveText(
+    "기록을 시작하기 전에 폴더를 다시 확인하세요.",
+  );
+  // The card hint is the only alert about it. The folder-move banner of the
+  // old code is not shown next to it.
+  await expect(card.getByRole("alert")).toHaveCount(1);
+  await expect(
+    page
+      .getByRole("alert")
+      .filter({ hasText: "일부 경로를 확인하지 못했습니다" }),
+  ).toHaveCount(0);
+  await expect(page.getByText(/변경 중인 파일/)).toHaveCount(0);
+  // A failed check keeps the inventory it had, but no longer scans and does
+  // not invite saving files while every folder could not be listed.
+  await page.goto("/?code=folder_unavailable&candidates=0&scanning=1");
+  await expect(card.getByRole("alert")).toHaveText(failures[0][1]);
+  await expect(page.getByText(/파일 확인 중/)).toHaveCount(0);
+  await expect(page.getByText(/지원하는 파일을 저장하면/)).toHaveCount(0);
+  // When no document could be opened, the paths are listed without
+  // claiming that the rest is still recorded.
+  await page.goto("/?code=unopenable&unreadable=2");
+  const notice = card.locator(".unreadableNotice");
+  await expect(notice).toHaveRole("status");
+  await expect(notice).toContainText("지원 파일 2개를 열지 못했어요.");
+  await expect(notice).not.toContainText("계속 기록돼요");
+  await expect(notice.getByRole("listitem")).toHaveText([
+    "원고/1장.docx",
+    "표지.psd",
+  ]);
+});
+
+test.describe("in English", () => {
+  test.use({ locale: "en-US" });
+  test("index failure explains its cause in English", async ({ page }) => {
+    await page.addInitScript({ path: "e2e/fixtures/local.js" });
+    await page.addInitScript(failedState);
+    const card = page.locator(".nowCard");
+    for (const [code, text] of [
+      [
+        "folder_unavailable",
+        "Some folders couldn’t be checked. Check for moved or deleted folders or missing access, then retry.",
+      ],
+      [
+        "unopenable",
+        "Supported files can’t be opened. They may be hard links or cloud files not yet downloaded. Download them or save a regular copy, then retry.",
+      ],
+      [
+        "network_folder",
+        "Network folders can’t be recorded. Choose a folder on this device.",
+      ],
+      ["index", "Indexing stopped. Use Rebuild index in index settings."],
+      ["encode", "Indexing stopped. Use Rebuild index in index settings."],
+    ]) {
+      await page.goto("/?code=" + code);
+      await expect(card.getByRole("alert")).toHaveText(text);
+      await expect(page.getByText(/still being changed/)).toHaveCount(0);
+    }
+  });
+});
+
+test("per-file partial coverage is shown without failing the project", async ({
+  page,
+}) => {
+  await page.addInitScript({ path: "e2e/fixtures/local.js" });
+  await page.addInitScript(failedState);
+  await page.goto("/?unreadable=5");
+  const card = page.locator(".nowCard");
+  await expect(card.getByRole("heading", { level: 2 })).toHaveText("기록 준비");
+  const notice = card.locator(".unreadableNotice");
+  await expect(notice).toHaveRole("status");
+  await expect(notice).toContainText(
+    "지원 파일 5개를 열지 못했어요. 나머지 파일은 계속 기록돼요.",
+  );
+  // At most three paths, then the rest as a count.
+  await expect(notice.getByRole("listitem")).toHaveText([
+    "원고/1장.docx",
+    "표지.psd",
+    "부록.hwpx",
+    "외 2개",
+  ]);
+  await expect(card.getByRole("alert")).toHaveCount(0);
+  await expect(page.locator(".problem, [class*=problem]")).toHaveCount(0);
+  await expect(
+    page.getByRole("button", { name: "기록 시작", exact: true }),
+  ).toBeEnabled();
+});

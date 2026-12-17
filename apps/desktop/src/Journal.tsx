@@ -20,6 +20,11 @@ import {
 } from "./log";
 import { rowTime } from "./workSummary";
 import { importResult } from "./Import";
+import {
+  indexFailureHint,
+  moreUnreadable,
+  unreadableNotice,
+} from "./errorText";
 import type { Choice, Counts } from "./log";
 
 import type { Part, Session, Journal } from "./log";
@@ -137,6 +142,8 @@ export function SessionControl({
 }) {
   const s = j.active[p.id];
   const skipped = p.inventory?.skipped ?? 0;
+  const unreadable = p.inventory?.unreadable ?? 0;
+  const unreadablePaths = (p.inventory?.unreadablePaths ?? []).slice(0, 3);
   const waiting = p.index?.ticket;
   if (waiting)
     return (
@@ -222,22 +229,7 @@ export function SessionControl({
           {!s ? (
             <small role={p.index?.state === "failed" ? "alert" : undefined}>
               {p.index?.state === "failed" ? (
-                p.error === "unavailable" ? (
-                  tr(
-                    "폴더의 위치와 접근 권한, 변경 중인 파일을 확인하세요.",
-                    "Check the folder location, permissions and files still being changed.",
-                  )
-                ) : p.error === "locked" ? (
-                  tr(
-                    "잠긴 파일을 닫고 다시 시도하세요.",
-                    "Close locked files and try again.",
-                  )
-                ) : (
-                  tr(
-                    "기록을 시작하기 전에 폴더를 다시 확인하세요.",
-                    "Check the folder before recording.",
-                  )
-                )
+                indexFailureHint(p.error)
               ) : counts === null ? (
                 <button onClick={refresh}>
                   {tr(
@@ -273,13 +265,28 @@ export function SessionControl({
             )}
           </small>
         )}
-        {skipped > 0 && p.inventory?.byteTrackedSkipped === undefined && (
+        {skipped > 0 && (
           <small className="indexNotice" role="status">
             {tr(
               `파일 ${skipped.toLocaleString(locale())}개를 분석하지 못했어요. 다시 저장하면 자동으로 확인해요.`,
               `Skipped ${skipped.toLocaleString(locale())} ${skipped === 1 ? "file" : "files"} during analysis. Saving again triggers a new check.`,
             )}
           </small>
+        )}
+        {unreadable > 0 && (
+          <div className="indexNotice unreadableNotice" role="status">
+            {unreadableNotice(unreadable, p.index?.state === "failed")}
+            {unreadablePaths.length > 0 && (
+              <ul aria-label={tr("열지 못한 파일", "Files not opened")}>
+                {unreadablePaths.map((path) => (
+                  <li key={path}>{path}</li>
+                ))}
+                {unreadable > unreadablePaths.length && (
+                  <li>{moreUnreadable(unreadable, unreadablePaths.length)}</li>
+                )}
+              </ul>
+            )}
+          </div>
         )}
         <div className="spread">
           <div className="actions">
@@ -379,7 +386,7 @@ export function SessionControl({
             {tr("앱 기록만 중단", "Stop app recording")}
           </button>
         )}
-        {!s && counts?.candidates === 0 && (
+        {!s && p.index?.state !== "failed" && counts?.candidates === 0 && (
           <small>
             {tr(
               "지원하는 파일을 저장하면 여기에 표시돼요.",

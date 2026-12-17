@@ -388,7 +388,8 @@ export function OtherFiles({
     unknown: tr("확인 필요", "Unverified"),
   };
   const args = { id: p.id, revision: p.scopeRevision ?? 0 };
-  const scanning = p.inventory?.scanning;
+  // A failed check keeps its last inventory, but nothing is scanning.
+  const scanning = p.inventory?.scanning && p.index?.state !== "failed";
   const progress = scanning
     ? p.inventory?.counts.checked
     : p.tracking
@@ -565,8 +566,8 @@ export function OtherFiles({
       {policy.enabled && unavailable > 0 && (
         <small role="status">
           {tr(
-            `기타 파일 ${unavailable.toLocaleString()}개는 추적하지 못했어요. 잠긴 파일이나 하드 링크일 수 있어요. 나머지 파일은 계속 확인해요.`,
-            `Couldn’t track ${unavailable.toLocaleString()} other ${unavailable === 1 ? "file" : "files"}. Check for locks or hard links. Checking continues for the remaining files.`,
+            `바이트 변경을 추적하지 못한 파일 ${unavailable.toLocaleString()}개가 있어요. 잠긴 파일이나 하드 링크일 수 있어요. 나머지 파일은 계속 확인해요.`,
+            `Couldn’t track byte changes in ${unavailable.toLocaleString()} ${unavailable === 1 ? "file" : "files"}. Check for locks or hard links. Checking continues for the remaining files.`,
           )}
         </small>
       )}
@@ -653,7 +654,7 @@ export function OtherFiles({
                 }
               }}
             >
-              {tr("다시 확인", "Rebuild index")}
+              {tr("색인 다시 만들기", "Rebuild index")}
             </button>
           </div>
         )}

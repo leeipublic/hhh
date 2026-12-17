@@ -158,6 +158,10 @@ export type Project = Log & {
     skipped?: number;
     byteTrackedSkipped?: number;
     untrackedOther?: number;
+    // Supported documents that could not be opened, with up to three
+    // relative paths. They do not block recording unless all are.
+    unreadable?: number;
+    unreadablePaths?: string[];
     scanning: boolean;
     counts: Counts;
     incomplete: boolean;
@@ -172,6 +176,8 @@ export type Project = Log & {
   id: string;
   name: string;
   tracking: boolean;
+  // A runtime error code, such as one of the index codes
+  // "folder_unavailable", "unopenable", "network_folder" and "index".
   error: string | null;
 };
 export type Part = {
