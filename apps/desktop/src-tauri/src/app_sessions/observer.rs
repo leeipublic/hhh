@@ -263,10 +263,113 @@ fn stable_sample(mut read: impl FnMut() -> (Sample, u32), changes: u32) -> (Samp
         (next, 2)
     }
 }
+/// Reads the apps that are open. The app uses the native observer; tests
+/// inject a scripted one through [`Opener`].
+pub trait Source {
+    /// The record scope. "test" skips lookups of real processes and icons.
+    fn scope(&self) -> &'static str;
+    /// Counts the changes signaled since the last call.
+    fn changed(&mut self) -> u32;
+    fn snapshot(&mut self) -> Sample;
+    /// Windows reads only the foreground window between full inventories.
+    fn foreground_frame(&mut self) -> Sample {
+        self.snapshot()
+    }
+}
+impl Source for native::Observer {
+    fn scope(&self) -> &'static str {
+        native::SCOPE
+    }
+    fn changed(&mut self) -> u32 {
+        native::Observer::changed(self)
+    }
+    fn snapshot(&mut self) -> Sample {
+        native::Observer::snapshot(self)
+    }
+    #[cfg(windows)]
+    fn foreground_frame(&mut self) -> Sample {
+        native::Observer::foreground_frame(self)
+    }
+}
+/// Checks and opens the observer for a consented start. Everything that
+/// decides whether apps record runs the same way with any opener.
+#[derive(Clone, Copy)]
+pub struct Opener {
+    /// Whether the console can be observed for a new start right now.
+    pub ready: fn() -> bool,
+    /// `None` when the observer cannot start.
+    pub open: fn() -> Option<Box<dyn Source>>,
+}
+impl Opener {
+    pub const NATIVE: Self = Self {
+        #[cfg(windows)]
+        ready: crate::windows::recording_available,
+        #[cfg(not(windows))]
+        ready: || true,
+        open: || native::Observer::start().map(|o| Box::new(o) as Box<dyn Source>),
+    };
+}
+impl Default for Opener {
+    #[cfg(not(test))]
+    fn default() -> Self {
+        Self::NATIVE
+    }
+    /// Tests never read this machine's console or apps. A test that reaches
+    /// the observer must inject one, for example [`scripted::STEADY`].
+    #[cfg(test)]
+    fn default() -> Self {
+        Self {
+            ready: || panic!("inject an app observer"),
+            open: || panic!("inject an app observer"),
+        }
+    }
+}
+/// Scripted observers for tests of the real start path.
+#[cfg(test)]
+pub(crate) mod scripted {
+    use super::*;
+    /// One app that stays in front.
+    struct Steady;
+    impl Source for Steady {
+        fn scope(&self) -> &'static str {
+            "test"
+        }
+        fn changed(&mut self) -> u32 {
+            0
+        }
+        fn snapshot(&mut self) -> Sample {
+            let key = Execution {
+                session: 1,
+                pid: 1,
+                start: 1,
+            };
+            Ok(Frame {
+                apps: [(key, "app".into())].into(),
+                front: Some(key),
+            })
+        }
+    }
+    /// The console is ready and the observer starts.
+    pub(crate) const STEADY: Opener = Opener {
+        ready: || true,
+        open: || Some(Box::new(Steady)),
+    };
+    /// The console is locked, asleep or another user's.
+    pub(crate) const NOT_READY: Opener = Opener {
+        ready: || false,
+        open: || panic!("checked before opening"),
+    };
+    /// The console is ready but the observer cannot start.
+    pub(crate) const FAILS: Opener = Opener {
+        ready: || true,
+        open: || None,
+    };
+}
 #[derive(Default)]
 pub struct Sessions {
     live: BTreeMap<String, Capture>,
-    source: Option<native::Observer>,
+    source: Option<Box<dyn Source>>,
+    opener: Opener,
     checked: Option<Instant>,
     #[cfg(windows)]
     inventory_at: Option<Instant>,
@@ -290,18 +393,40 @@ impl Sessions {
         }
     }
 
-    pub fn start(&mut self, id: &str, catalog: super::catalog::Catalog) -> crate::Result<()> {
+    #[cfg(test)]
+    pub(crate) fn inject(&mut self, opener: Opener) {
+        self.opener = opener;
+    }
+    /// Whether the console can be observed for a new start right now.
+    pub fn ready(&self) -> bool {
+        (self.opener.ready)()
+    }
+    /// Starts a capture for a project. A capture stopped by a pause that the
+    /// service round has not sealed yet is sealed here first, so a quick
+    /// resume records apps again and keeps the earlier part. A failed seal
+    /// is a storage error (`"storage"`), not a blocked start.
+    pub fn start(
+        &mut self,
+        id: &str,
+        catalog: super::catalog::Catalog,
+        store: &mut Store,
+    ) -> crate::Result<()> {
+        if let Some(c) = self.live.get_mut(id) {
+            if !c.stopped {
+                return Err("already_tracking");
+            }
+            c.save(store, c.elapsed(), true).map_err(|_| "storage")?;
+            self.live.remove(id);
+        }
         if self.source.is_none() {
-            self.source = Some(native::Observer::start().ok_or("unsupported")?);
+            self.source = Some((self.opener.open)().ok_or("unsupported")?);
             #[cfg(windows)]
             {
                 self.inventory_at = None;
             }
         }
-        if self.live.contains_key(id) {
-            return Err("already_tracking");
-        }
-        let mut capture = Capture::new(id, native::SCOPE);
+        let scope = self.source.as_ref().map_or(native::SCOPE, |s| s.scope());
+        let mut capture = Capture::new(id, scope);
         capture.record.revision = catalog.revision;
         capture.catalog = catalog;
         self.live.insert(id.into(), capture);

@@ -41,3 +41,25 @@ jobs:
       - run: cargo test --workspace --locked
       - run: cargo build -p hhh-cli -p hhh-desktop --locked --features custom-protocol
       - run: cargo clippy --workspace --all-targets --all-features --locked -- -D warnings
+  # The default builds record files only. This build records apps too, and
+  # its build script records the runner's own macOS build, so the app must
+  # report app recording as available here.
+  mac-app-recording:
+    runs-on: macos-15
+    env:
+      HHH_EXPECT_APP_RECORDING: "1"
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v6
+        with:
+          node-version: 24.24.0
+      - run: npm install --global pnpm@10.34.10
+      - run: pnpm install --frozen-lockfile
+      - run: pnpm --filter @hhh/desktop build
+      - name: Use the physical temporary directory for Rust tests
+        run: echo "TMPDIR=$(realpath "$RUNNER_TEMP")" >> "$GITHUB_ENV"
+      - name: Require Apple Silicon
+        run: test "$(uname -m)" = arm64
+      - run: cargo test --locked -p hhh-desktop --features mac-session-recording --lib -- consent console "macos::"

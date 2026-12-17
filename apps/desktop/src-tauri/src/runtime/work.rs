@@ -92,14 +92,7 @@ impl Projects {
     /// Starts app recording for a running session. A remembered answer was
     /// already saved when the start was requested, so only `enabled` counts.
     pub(super) fn capture(&mut self, id: &str, enabled: bool) {
-        self.sessions.start(
-            id,
-            Some(Choice {
-                enabled,
-                remember: false,
-            }),
-            false,
-        );
+        self.sessions.start(id, enabled);
         if let Some(s) = self.journal.active.get_mut(id) {
             s.apps = false;
             if let Some(cid) = self.sessions.capture(id) {

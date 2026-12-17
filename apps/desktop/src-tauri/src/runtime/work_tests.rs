@@ -141,14 +141,13 @@ fn never_stops_recording_apps_and_a_resume_does_not_restart_them() {
     let dir = tempfile::tempdir().unwrap();
     let (mut projects, id) = ready(&dir.path().canonicalize().unwrap());
     start(&mut projects, &id, choice(true, false));
-    assert!(recording_apps(&projects, &id));
+    assert!(recording_apps(&projects, &id) && projects.journal.active[&id].apps);
     projects.set_preference("never").unwrap();
     assert!(!recording_apps(&projects, &id));
     assert!(!projects.journal.active[&id].apps);
     // Files keep recording.
     assert!(projects.items[0].view.tracking);
-    // Tests cannot start a real recorder, so mark the session's earlier
-    // answer by hand: "never" still wins over it.
+    // Mark the session's earlier answer again: "never" still wins over it.
     projects.journal.active.get_mut(&id).unwrap().apps = true;
     assert!(!pause_and_resume(&mut projects, &id, None));
     projects.journal.active.get_mut(&id).unwrap().apps = true;
@@ -187,6 +186,23 @@ fn a_resume_follows_the_current_mode() {
     projects.set_preference("always").unwrap();
     projects.journal.active.get_mut(&id).unwrap().apps = false;
     assert!(pause_and_resume(&mut projects, &id, None));
+}
+
+#[test]
+fn a_quick_resume_records_apps_again_and_keeps_the_earlier_part() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut projects, id) = ready(&dir.path().canonicalize().unwrap());
+    start(&mut projects, &id, choice(true, false));
+    let first = projects.journal.active[&id].captures.clone();
+    assert_eq!(first.len(), 1);
+    // No service round runs between the pause and the resume.
+    assert!(pause_and_resume(&mut projects, &id, choice(true, false)));
+    let captures = &projects.journal.active[&id].captures;
+    assert_eq!(captures.len(), 2);
+    assert_eq!(captures[0], first[0]);
+    let store = projects.sessions.existing().unwrap();
+    assert!(store.verified(&first[0]).is_ok());
+    assert_eq!(store.ids("sealed").unwrap(), first);
 }
 
 #[test]
@@ -265,7 +281,7 @@ fn apps_stopped_for_a_session_stay_off_after_an_automatic_resume() {
     let (mut projects, id) = ready(&dir.path().canonicalize().unwrap());
     projects.set_preference("always").unwrap();
     start(&mut projects, &id, choice(true, false));
-    projects.journal.active.get_mut(&id).unwrap().apps = true;
+    assert!(projects.journal.active[&id].apps);
     projects.stop_session_apps(&id);
     assert!(!recording_apps(&projects, &id) && projects.items[0].view.tracking);
     // Idle and back, or a sleep gap, keeps the person's stop.

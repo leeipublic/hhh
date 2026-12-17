@@ -125,10 +125,16 @@ impl Consent {
     pub(crate) fn test_keys(&mut self, keys: Option<Keys>) {
         self.keys = keys;
     }
-    /// Lets runtime tests exercise a recorder this build may lack.
+    /// Lets runtime tests exercise a recorder this build may lack, through
+    /// the real start path with a scripted observer.
     #[cfg(test)]
     pub(crate) fn test_available(&mut self) {
+        self.test_observer(super::observer::scripted::STEADY);
+    }
+    #[cfg(test)]
+    pub(crate) fn test_observer(&mut self, opener: super::observer::Opener) {
         self.available = true;
+        self.captures.inject(opener);
     }
     #[cfg(test)]
     pub(crate) fn test_storage(&mut self) {
@@ -193,51 +199,43 @@ impl Consent {
         self.unsaved_never = false;
         Ok(())
     }
-    pub fn start(&mut self, id: &str, choice: Option<Choice>, restore: bool) {
-        #[cfg(all(windows, not(test)))]
-        let ready = crate::windows::recording_available;
-        #[cfg(not(all(windows, not(test))))]
-        let ready = || true;
-        self.start_checked(id, choice, restore, ready);
-    }
-    fn start_checked(
-        &mut self,
-        id: &str,
-        choice: Option<Choice>,
-        restore: bool,
-        ready: impl FnOnce() -> bool,
-    ) {
+    /// Starts app recording for a running session when the person agreed to
+    /// it (`enabled`). The answer was saved when the start was requested, if
+    /// it was remembered. A relaunch never resumes app recording on its own:
+    /// sessions left by a quit load as recovered history, and their app
+    /// captures are sealed as interrupted.
+    pub fn start(&mut self, id: &str, enabled: bool) {
         self.blocked.remove(id);
-        let enabled = if restore {
-            self.mode == "always"
-        } else {
-            choice.is_some_and(|v| v.enabled)
-        };
-        let saved = !restore && choice.is_some_and(|v| v.remember);
-        if saved && self.set(if enabled { "always" } else { "never" }).is_err() {
-            self.error = true;
+        if !self.available || !enabled {
+            return;
         }
-        if self.available && enabled {
-            if !ready() {
-                self.blocked.insert(id.into());
-                return;
-            }
-            let Ok(_) = self.storage() else {
+        if !self.captures.ready() {
+            self.blocked.insert(id.into());
+            return;
+        }
+        if self.storage().is_err() {
+            self.error = true;
+            return;
+        }
+        let Some(store) = self.store.as_mut() else {
+            return;
+        };
+        let catalog = super::catalog::Catalog::bundled();
+        match self.captures.start(id, catalog, store) {
+            Ok(()) => {}
+            // The part before a quick pause could not be saved.
+            Err("storage") => {
                 self.error = true;
                 return;
-            };
-            let catalog = super::catalog::Catalog::bundled();
-            if !cfg!(test) && self.captures.start(id, catalog).is_err() {
+            }
+            Err(_) => {
                 self.blocked.insert(id.into());
                 return;
             }
-            self.active.insert(id.into());
-            // The store accepted this session. A remembered choice already
-            // reported its own save result above.
-            if !saved {
-                self.error = false;
-            }
         }
+        self.active.insert(id.into());
+        // The store accepted this session.
+        self.error = false;
     }
     pub fn stop(&mut self, id: &str) {
         self.blocked.remove(id);
@@ -280,8 +278,9 @@ mod tests {
                 Store::open(&path, [7; 32]).unwrap().preference().unwrap(),
                 mode
             );
-            c.start_checked("p", None, true, || panic!("unavailable"));
-            assert!(c.active.is_empty());
+            // An unavailable recorder is never checked or opened.
+            c.start("p", true);
+            assert!(c.active.is_empty() && c.blocked.is_empty());
         }
     }
     const KEY: [u8; 32] = [9; 32];
@@ -360,7 +359,7 @@ mod tests {
             };
             c.init(path.into());
             // Exercise a recorder this build may lack.
-            c.available = true;
+            c.test_available();
             assert!(c.existing().is_some());
             assert_eq!((c.mode(), c.status().error), ("ask", true));
             c
@@ -373,11 +372,7 @@ mod tests {
             .set_preference("never")
             .unwrap();
         let mut c = open(&path);
-        let choice = Some(Choice {
-            enabled: true,
-            remember: false,
-        });
-        c.start_checked("p", choice, false, || true);
+        c.start("p", true);
         assert_eq!(c.status().active, ["p"]);
         assert!(!c.status().error);
     }
@@ -473,23 +468,30 @@ mod tests {
     }
     #[test]
     fn a_blocked_start_does_not_disable_the_next_session() {
-        let mut c = Consent {
-            available: true,
-            ..Default::default()
-        };
+        use super::super::observer::scripted::{FAILS, NOT_READY, STEADY};
+        let mut c = Consent::default();
         c.test_storage();
-        c.start_checked("p", None, false, || panic!("no consent"));
-        let choice = Some(Choice {
-            enabled: true,
-            remember: false,
-        });
-        c.start_checked("p", choice, false, || false);
+        // The console is locked or another user's.
+        c.test_observer(NOT_READY);
+        c.start("p", true);
         assert_eq!(c.status().blocked, ["p"]);
         assert!(!c.status().error && c.active.is_empty());
+        assert!(c.capture("p").is_none());
+        // Files only: the console is not checked and the block is cleared.
+        c.start("p", false);
+        assert!(c.status().blocked.is_empty());
+        c.start("p", true);
         c.stop("p");
         assert!(c.status().blocked.is_empty());
-        c.start_checked("p", choice, false, || true);
+        // The observer cannot start.
+        c.test_observer(FAILS);
+        c.start("p", true);
+        assert_eq!(c.status().blocked, ["p"]);
+        assert!(c.capture("p").is_none());
+        c.test_observer(STEADY);
+        c.start("p", true);
         assert_eq!(c.status().active, ["p"]);
+        assert!(c.status().blocked.is_empty() && c.capture("p").is_some());
     }
     #[cfg(windows)]
     #[test]
@@ -513,37 +515,57 @@ mod tests {
         assert!(crate::windows::recording_available());
     }
     #[test]
+    fn a_failed_save_on_a_quick_resume_is_a_storage_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("apps.sqlite");
+        let mut c = Consent::default();
+        c.test_available();
+        c.test_storage_at(&path);
+        c.start("p", true);
+        c.retain(|_| true);
+        // Paused, then resumed before the next service round.
+        c.stop("p");
+        let block = "CREATE TRIGGER b1 BEFORE INSERT ON batches BEGIN SELECT RAISE(ABORT,'x'); END;
+            CREATE TRIGGER b2 BEFORE UPDATE ON sessions BEGIN SELECT RAISE(ABORT,'x'); END;";
+        let db = rusqlite::Connection::open(&path).unwrap();
+        db.execute_batch(block).unwrap();
+        c.start("p", true);
+        let status = c.status();
+        assert!(status.error && status.blocked.is_empty() && status.active.is_empty());
+        // Once writes work again the earlier part is sealed and apps record.
+        db.execute_batch("DROP TRIGGER b1; DROP TRIGGER b2;")
+            .unwrap();
+        c.start("p", true);
+        let status = c.status();
+        assert!(!status.error && status.blocked.is_empty());
+        assert_eq!(status.active, ["p"]);
+        assert_eq!(c.existing().unwrap().ids("sealed").unwrap().len(), 1);
+    }
+    #[test]
     fn grant_is_project_bound() {
-        let mut c = Consent {
-            available: true,
-            store: Some(Store::open(std::path::Path::new(":memory:"), [4; 32]).unwrap()),
-            ..Default::default()
-        };
-        c.start(
-            "A",
-            Some(Choice {
-                enabled: true,
-                remember: false,
-            }),
-            false,
-        );
-        c.start("B", None, true);
+        let mut c = Consent::default();
+        c.test_available();
+        c.test_storage();
+        c.start("A", true);
+        c.start("B", false);
         assert_eq!(c.status().active, ["A"]);
+        assert!(c.capture("A").is_some() && c.capture("B").is_none());
         c.stop("A");
+        assert!(c.capture("A").is_none());
+        // The mode alone never starts apps; only the session's answer does.
         c.set("always").unwrap();
-        c.start("C", None, true);
-        c.start("D", None, false);
+        c.start("C", true);
+        c.start("D", false);
         assert_eq!(c.status().active, ["C"]);
+        // Sessions that stopped tracking are saved and sealed.
+        c.retain(|id| id == "C");
+        assert_eq!(c.status().active, ["C"]);
+        assert_eq!(c.existing().unwrap().ids("recording").unwrap().len(), 1);
+        assert!(!c.status().error && c.capture("C").is_some());
         c.retain(|_| false);
-        assert!(c.active.is_empty());
-        c.start(
-            "D",
-            Some(Choice {
-                enabled: false,
-                remember: true,
-            }),
-            false,
-        );
-        assert_eq!(c.mode, "never");
+        assert!(c.active.is_empty() && c.capture("C").is_none());
+        let store = c.existing().unwrap();
+        assert!(store.ids("recording").unwrap().is_empty());
+        assert_eq!(store.ids("sealed").unwrap().len(), 2);
     }
 }
