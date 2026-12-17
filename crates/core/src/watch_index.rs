@@ -411,17 +411,27 @@ impl State {
             {
                 {
                     let _guard = IO.lock().map_err(|_| "index")?;
-                    page.step(scope, |p, f| files.push((p, f)))?;
+                    page.step_bounded(
+                        scope,
+                        !periodic && queue.is_empty() && removals.is_empty(),
+                        |p, f| files.push((p, f)),
+                    )?;
                 }
                 let mut extra = vec![];
-                let mut directory = crate::scope::PageDirectory::default();
+                let mut batch = vec![];
+                let mut suggestions = crate::scope::PageDirectory::default();
                 if let Some(paths) = &mut page.extra {
                     for p in paths.drain(..) {
+                        if self.cancel.load(Ordering::Acquire) {
+                            return Ok(());
+                        }
                         if queue.contains_key(&p) || retired.contains(&p) {
                             continue;
                         }
-                        if suggested(scope.approved(&p)?) {
-                            if let Ok(file) = scope.open_other(&p) {
+                        // Suggested directories still report readable sizes. Reuse
+                        // the checked parent, and never read contents just for counts.
+                        if (cat.policy.skip || periodic) && suggested(scope.approved(&p)?) {
+                            if let Ok(file) = suggestions.open(scope, &p) {
                                 cat.suggested += 1;
                                 cat.bytes += u128::from(file.size)
                             }
@@ -433,8 +443,18 @@ impl State {
                             cat.recheck(scope, &p)?;
                             continue;
                         }
-                        match cat.page_sample(scope, &p, &mut directory) {
-                            Ok(entry) => extra.push((p, entry)),
+                        batch.push(p);
+                    }
+                    let samples = cat.sample_page(scope, &batch, &self.cancel)?;
+                    for (p, sample) in batch.into_iter().zip(samples) {
+                        match sample {
+                            Ok(entry) => {
+                                if !cat.policy.skip && !periodic && suggested(scope.approved(&p)?) {
+                                    cat.suggested += 1;
+                                    cat.bytes += u128::from(entry.size);
+                                }
+                                extra.push((p, entry));
+                            }
                             Err(_) => page.incomplete = true,
                         }
                     }
@@ -578,5 +598,59 @@ impl Tracker {
             }
         }
         Ok(())
+    }
+}
+
+#[cfg(all(test, any(windows, target_os = "macos")))]
+#[test]
+fn initial_inventory_coalesces_progress_without_losing_a_baseline() {
+    use crate::store::catalog::{Policy, Query, report};
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join("project");
+    std::fs::create_dir(&root).unwrap();
+    for i in 0..513 {
+        std::fs::write(root.join(format!("{i}.bin")), []).unwrap();
+    }
+    let scope = Scope::new(&root, &[]).unwrap();
+    for enabled in [false, true] {
+        let key = [53; 32];
+        let db = temp.path().join(format!("{enabled}.sqlite"));
+        report(
+            &db,
+            &scope,
+            key,
+            Query {
+                policy: Some(Policy {
+                    enabled,
+                    skip: true,
+                }),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let mut w = Worker::start(&scope, &db, key, None).unwrap();
+        // The report needs fewer than one channel's worth of pages, and
+        // completion must include the trailing entry of the partial batch.
+        let mut messages = 0;
+        loop {
+            let pg = w
+                .recv
+                .recv_timeout(Duration::from_secs(5))
+                .unwrap()
+                .unwrap();
+            messages += 1;
+            if pg.done {
+                assert_eq!(pg.counts.checked, 513);
+                break;
+            }
+        }
+        assert!(messages <= 8, "{enabled} generated {messages} messages");
+        let con = rusqlite::Connection::open(db.with_extension("inventory")).unwrap();
+        let rows: i64 = con
+            .query_row("SELECT count(*) FROM files", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(rows, if enabled { 513 } else { 0 });
+        w.cancel.store(true, Ordering::Release);
+        w.task.take().unwrap().join().unwrap();
     }
 }

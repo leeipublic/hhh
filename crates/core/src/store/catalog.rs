@@ -29,7 +29,7 @@ pub(crate) struct Entry {
     path: String,
     id: String,
     parent: String,
-    size: u64,
+    pub(crate) size: u64,
     modified: std::time::SystemTime,
     hash: Option<[u8; 32]>,
 }
@@ -329,18 +329,16 @@ impl Catalog {
     }
     fn lookup(&self, k: &[u8]) -> Result<Option<Entry>> {
         self.db
-            .query_row(
-                "SELECT v FROM idx.files WHERE k=? AND g=?",
-                params![k, self.generation],
-                |r| r.get::<_, Vec<u8>>(0),
-            )
+            .prepare_cached("SELECT v FROM idx.files WHERE k=? AND g=?")
+            .map_err(storage)?
+            .query_row(params![k, self.generation], |r| r.get::<_, Vec<u8>>(0))
             .optional()
             .map_err(storage)?
             .map(|b| decode(&self.key, k, &b))
             .transpose()
     }
     fn entry(
-        &mut self,
+        budget: &std::sync::atomic::AtomicU64,
         scope: &Scope,
         path: &Path,
         mut file: Opened,
@@ -352,8 +350,7 @@ impl Catalog {
         if hash
             && file.size <= if live { 16 * 1024 * 1024 } else { 1024 * 1024 }
             && (live
-                || self
-                    .budget
+                || budget
                     .try_update(
                         std::sync::atomic::Ordering::Relaxed,
                         std::sync::atomic::Ordering::Relaxed,
@@ -364,7 +361,9 @@ impl Catalog {
             let _permit = if file.size >= crate::watch::hashing::THRESHOLD {
                 match crate::watch::hashing::Permit::reserve(true) {
                     Ok(p) => Some(p),
-                    Err(_) => return self.entry(scope, path, file, live, false, directory),
+                    Err(_) => {
+                        return Self::entry(budget, scope, path, file, live, false, directory);
+                    }
                 }
             } else {
                 None
@@ -405,15 +404,14 @@ impl Catalog {
     }
     fn save(&self, k: &[u8], e: &Entry) -> Result<()> {
         self.db
-            .execute(
-                "INSERT OR REPLACE INTO idx.files VALUES(?,?,?,?)",
-                params![
-                    k,
-                    mac(&self.scope_id, e.id.as_bytes()),
-                    self.generation,
-                    encode(&self.key, k, e)?
-                ],
-            )
+            .prepare_cached("INSERT OR REPLACE INTO idx.files VALUES(?,?,?,?)")
+            .map_err(storage)?
+            .execute(params![
+                k,
+                mac(&self.scope_id, e.id.as_bytes()),
+                self.generation,
+                encode(&self.key, k, e)?
+            ])
             .map_err(storage)?;
         Ok(())
     }
@@ -440,7 +438,15 @@ impl Catalog {
         if !other && self.warm.len() < 64 {
             self.warm.push(file.relative.clone());
         }
-        let e = self.entry(scope, path, file, false, recording && other, None)?;
+        let e = Self::entry(
+            &self.budget,
+            scope,
+            path,
+            file,
+            false,
+            recording && other,
+            None,
+        )?;
         self.save(&k, &e)
     }
     pub fn transaction<T>(&mut self, f: impl FnOnce(&mut Self) -> Result<T>) -> Result<T> {
@@ -493,16 +499,61 @@ impl Catalog {
     }
     pub(crate) fn sample(&mut self, scope: &Scope, path: &Path, live: bool) -> Result<Entry> {
         let f = Self::open_byte(scope, path)?;
-        self.entry(scope, path, f, live, true, None)
+        Self::entry(&self.budget, scope, path, f, live, true, None)
     }
-    pub(crate) fn page_sample(
-        &mut self,
+    /// Sample only detached paths here. No SQLite connection, write
+    /// transaction or enumeration lock crosses a helper boundary.
+    pub(crate) fn sample_page(
+        &self,
         scope: &Scope,
-        path: &Path,
-        directory: &mut crate::scope::PageDirectory,
-    ) -> Result<Entry> {
-        let file = directory.open(scope, path)?;
-        self.entry(scope, path, file, false, true, Some(directory))
+        paths: &[std::path::PathBuf],
+        cancel: &std::sync::atomic::AtomicBool,
+    ) -> Result<Vec<Result<Entry>>> {
+        // At most two extra readers across all projects, only on dense pages.
+        // Contending scanners keep working on their own thread without waiting.
+        static HELPERS: [Mutex<()>; 2] = [Mutex::new(()), Mutex::new(())];
+        let budget = self.budget.as_ref();
+        let sample = |chunk: &[std::path::PathBuf]| -> Result<Vec<Result<Entry>>> {
+            let mut directory = crate::scope::PageDirectory::default();
+            let mut rows = Vec::with_capacity(chunk.len());
+            for path in chunk {
+                if cancel.load(std::sync::atomic::Ordering::Acquire) {
+                    return Err("cancelled");
+                }
+                rows.push(directory.open(scope, path).and_then(|f| {
+                    Self::entry(budget, scope, path, f, false, true, Some(&mut directory))
+                }));
+            }
+            Ok(rows)
+        };
+        if paths.len() < 128 {
+            return sample(paths);
+        }
+        let permits: Vec<_> = HELPERS.iter().filter_map(|s| s.try_lock().ok()).collect();
+        if permits.is_empty() {
+            return sample(paths);
+        }
+        std::thread::scope(|threads| {
+            let mut chunks = paths.chunks(paths.len().div_ceil(1 + permits.len()));
+            let first = chunks.next().ok_or("index")?;
+            let jobs: Vec<_> = chunks
+                .map(|part| {
+                    let job = std::thread::Builder::new()
+                        .name("inventory-sample".into())
+                        .spawn_scoped(threads, move || sample(part));
+                    (part, job)
+                })
+                .collect();
+            let mut results = sample(first)?;
+            for (part, job) in jobs {
+                let rows = match job {
+                    Ok(worker) => worker.join().map_err(|_| "index")??,
+                    Err(_) => sample(part)?,
+                };
+                results.extend(rows);
+            }
+            Ok(results)
+        })
     }
     pub(crate) fn save_sample(&self, scope: &Scope, path: &Path, e: Entry) -> Result<()> {
         let k = self.token(scope.approved(path)?)?;
@@ -556,7 +607,15 @@ impl Catalog {
             action
         };
         let live = !self.quiet && action != Action::Baseline;
-        let e = self.entry(scope, path, f, live, action != Action::Detailed, None)?;
+        let e = Self::entry(
+            &self.budget,
+            scope,
+            path,
+            f,
+            live,
+            action != Action::Detailed,
+            None,
+        )?;
         scope.verified_selection()?;
         if !live || action == Action::Detailed {
             self.save(&k, &e)?
@@ -966,4 +1025,52 @@ fn replay_repair_after_interruption() {
     assert_eq!(r["plus"], "5");
     assert_eq!(r["rows"][0]["session"], "original");
     assert_eq!(r["totals"]["changed"], 1);
+}
+
+#[cfg(all(test, any(windows, target_os = "macos")))]
+#[test]
+fn parallel_page_preserves_order_failures_and_shared_budget() {
+    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("project");
+    std::fs::create_dir(&root).unwrap();
+    let scope = Scope::new(&root, &["private".into()]).unwrap();
+    let paths: Vec<_> = (0..257)
+        .map(|i| {
+            let p = root.join(format!("asset-{i}.bin"));
+            std::fs::write(&p, (i as u32).to_le_bytes()).unwrap();
+            p
+        })
+        .collect();
+    let mut catalog = Catalog::open(&tmp.path().join("db.sqlite"), &scope, [17; 32]).unwrap();
+    let mut paths = paths;
+    paths[103] = root.join("private/hidden.bin");
+    paths[195] = root.join("missing.bin");
+    let cancelled = AtomicBool::new(true);
+    assert!(matches!(
+        catalog.sample_page(&scope, &paths, &cancelled),
+        Err("cancelled")
+    ));
+    cancelled.store(false, Ordering::Release);
+    catalog.budget = std::sync::Arc::new(AtomicU64::new(4 * 90));
+    let results = catalog.sample_page(&scope, &paths, &cancelled).unwrap();
+    assert_eq!(results.len(), 257);
+    let mut verified = 0;
+    for (i, result) in results.into_iter().enumerate() {
+        if i == 103 || i == 195 {
+            assert!(result.is_err());
+            continue;
+        }
+        let row = result.unwrap();
+        assert_eq!(row.path, format!("asset-{i}.bin"));
+        if let Some(hash) = row.hash {
+            assert_eq!(
+                hash,
+                <[u8; 32]>::from(Sha256::digest((i as u32).to_le_bytes()))
+            );
+            verified += 1;
+        }
+    }
+    assert_eq!(verified, 90);
+    assert_eq!(catalog.budget.load(Ordering::Acquire), 0);
 }

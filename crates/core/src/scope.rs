@@ -195,6 +195,17 @@ impl InventoryPage {
     pub(crate) fn step(
         &mut self,
         scope: &Scope,
+        check: impl FnMut(PathBuf, Option<Opened>),
+    ) -> Checked<()> {
+        self.step_bounded(scope, false, check)
+    }
+
+    // Large runs of names can share the same scope check. Limit live handles
+    // independently, and keep the time slice for other projects.
+    pub(crate) fn step_bounded(
+        &mut self,
+        scope: &Scope,
+        bulk: bool,
         mut check: impl FnMut(PathBuf, Option<Opened>),
     ) -> Checked<()> {
         let start = std::time::Instant::now();
@@ -205,7 +216,9 @@ impl InventoryPage {
                 self.current = None
             }
         }
-        for _ in 0..64 {
+        let mut candidates = 0;
+        let mut path_bytes = 0;
+        for _ in 0..if bulk { 1024 } else { 64 } {
             if self.current.is_none() {
                 let Some(path) = self.todo.pop() else { break };
                 let relative = path.strip_prefix(&scope.root).map_err(|_| DENIED)?;
@@ -241,6 +254,7 @@ impl InventoryPage {
                                 continue;
                             }
                             self.counts.candidates += 1;
+                            candidates += 1;
                             self.counts.formats.insert(rule.to_ascii_uppercase());
                             if self.names_only {
                                 continue;
@@ -255,6 +269,7 @@ impl InventoryPage {
                             if let Some(extra) = &mut self.extra
                                 && other(&child)
                             {
+                                path_bytes += child.as_os_str().len();
                                 extra.push(child)
                             }
                         }
@@ -266,7 +281,10 @@ impl InventoryPage {
                     self.current = None;
                 }
             }
-            if start.elapsed() >= std::time::Duration::from_millis(5) {
+            if candidates >= 64
+                || path_bytes >= 512 * 1024
+                || start.elapsed() >= std::time::Duration::from_millis(5)
+            {
                 break;
             }
         }
@@ -779,11 +797,29 @@ mod platform {
 
     pub(super) fn verify(file: &File, path: &Path, dir: bool) -> Checked<()> {
         inspect(file, dir)?;
-        let mut buf = vec![0u16; 32768];
-        // SAFETY: count is the number of available UTF-16 units.
-        let n = unsafe {
-            GetFinalPathNameByHandleW(file.as_raw_handle(), buf.as_mut_ptr(), buf.len() as u32, 0)
-        } as usize;
+        // Most paths fit on the stack. A long path still gets the full
+        // buffer and a fresh length check in case the handle moved.
+        let read_path = |buf: &mut [u16]| {
+            // SAFETY: count is the number of writable UTF-16 units.
+            unsafe {
+                GetFinalPathNameByHandleW(
+                    file.as_raw_handle(),
+                    buf.as_mut_ptr(),
+                    buf.len() as u32,
+                    0,
+                ) as usize
+            }
+        };
+        let mut inline = [0u16; 512];
+        let mut n = read_path(&mut inline);
+        let mut long;
+        let buf: &[u16] = if n >= inline.len() {
+            long = vec![0u16; 32768];
+            n = read_path(&mut long);
+            &long
+        } else {
+            &inline
+        };
         if n == 0 || n >= buf.len() {
             return Err(DENIED);
         }
@@ -1127,6 +1163,25 @@ mod tests {
         #[cfg(windows)]
         let base = PathBuf::from(base.to_str().unwrap().strip_prefix(r"\\?\").unwrap());
         tempfile::tempdir_in(base).unwrap()
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn final_path_check_handles_long_paths_and_detects_rename() {
+        let tmp = workspace();
+        let root = tmp.path();
+        let mut nested = root.to_owned();
+        for _ in 0..6 {
+            nested.push("folder".repeat(16));
+        }
+        fs::create_dir_all(&nested).unwrap();
+        let p = nested.join("long.wav");
+        fs::write(&p, b"abc").unwrap();
+        let scope = Scope::new(root, &[]).unwrap();
+        let opened = scope.open_other(&p).unwrap();
+        assert_eq!(opened.size, 3);
+        fs::rename(&p, nested.join("moved.wav")).unwrap();
+        assert!(platform::verify(&opened.file, &p, false).is_err());
     }
 
     #[cfg(windows)]

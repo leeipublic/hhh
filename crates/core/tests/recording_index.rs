@@ -599,15 +599,17 @@ fn recording_resource_matrix() {
                     std::thread::sleep(Duration::from_millis(1));
                 }
                 let before = ts[0].rows().unwrap().len();
+                // A reused fixture may already contain the previous run's
+                // first save. Always make a real edit before timing detection.
+                let scene = roots[0].join("scene.tscn");
+                let mut body = format!(
+                    "[gd_scene format=3]\n[node name=\"R{round}{enabled}\" type=\"Node\"]\n"
+                );
+                if fs::read_to_string(&scene).unwrap() == body {
+                    body = body.replace("name=\"R", "name=\"S");
+                }
                 let at = Instant::now();
-                fs::write(
-                    roots[0].join("scene.tscn"),
-                    format!(
-                        "[gd_scene format=3]\n[node name=\"R{}{}\" type=\"Node\"]\n",
-                        round, enabled
-                    ),
-                )
-                .unwrap();
+                fs::write(scene, body).unwrap();
                 loop {
                     ts[0].tick(Duration::from_millis(4)).unwrap();
                     if ts[0].rows().unwrap().len() > before {
