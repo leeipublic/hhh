@@ -76,6 +76,17 @@ impl Stamp {
     }
 }
 impl Opened {
+    // The handle pins the same file ID for the duration of the read.
+    // Reject detached or moved handles, new aliases and changed metadata.
+    #[cfg(windows)]
+    pub(crate) fn confirm_sample(&self, path: &Path) -> Checked<()> {
+        let md = self.file.metadata().map_err(|_| UNAVAILABLE)?;
+        if md.len() != self.size || md.modified().map_err(|_| UNAVAILABLE)? != self.modified {
+            return Err("locked");
+        }
+        platform::verify_attached(&self.file)?;
+        platform::verify(&self.file, path, false)
+    }
     pub(crate) fn stamp(&self) -> Stamp {
         Stamp {
             identity: self.identity.clone(),
@@ -795,6 +806,25 @@ mod platform {
         ))
     }
 
+    pub(super) fn verify_attached(file: &File) -> Checked<()> {
+        let mut info = FILE_STANDARD_INFO::default();
+        // SAFETY: the handle remains open and the output matches FileStandardInfo.
+        if unsafe {
+            GetFileInformationByHandleEx(
+                file.as_raw_handle(),
+                FileStandardInfo,
+                (&raw mut info).cast(),
+                size_of::<FILE_STANDARD_INFO>() as u32,
+            )
+        } == 0
+            || info.DeletePending
+            || info.NumberOfLinks != 1
+        {
+            return Err(UNAVAILABLE);
+        }
+        Ok(())
+    }
+
     pub(super) fn verify(file: &File, path: &Path, dir: bool) -> Checked<()> {
         inspect(file, dir)?;
         // Most paths fit on the stack. A long path still gets the full
@@ -1135,6 +1165,27 @@ impl PageDirectory {
 mod tests {
     use super::*;
     use std::fs;
+
+    #[cfg(windows)]
+    #[test]
+    fn pinned_sample_defends_against_growth_replacement_and_links() {
+        let tmp = workspace();
+        let scope = Scope::new(tmp.path(), &[]).unwrap();
+        let path = tmp.path().join("note.bin");
+        fs::write(&path, []).unwrap();
+        let empty = scope.open_other(&path).unwrap();
+        empty.confirm_sample(&path).unwrap();
+        fs::write(&path, b"abc").unwrap();
+        assert!(empty.confirm_sample(&path).is_err());
+        let data = scope.open_other(&path).unwrap();
+        data.confirm_sample(&path).unwrap();
+        fs::rename(&path, tmp.path().join("previous.bin")).unwrap();
+        fs::write(&path, b"abc").unwrap();
+        assert!(data.confirm_sample(&path).is_err());
+        let latest = scope.open_other(&path).unwrap();
+        fs::hard_link(&path, tmp.path().join("linked.bin")).unwrap();
+        assert!(latest.confirm_sample(&path).is_err());
+    }
 
     #[test]
     fn page_directory_checks_each_file_and_folder_identity() {

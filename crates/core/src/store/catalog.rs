@@ -269,6 +269,11 @@ impl Catalog {
         )
         .map_err(storage)?;
         db.execute_batch("CREATE TABLE IF NOT EXISTS idx.files(k BLOB PRIMARY KEY,identity BLOB,g INTEGER,v BLOB); CREATE INDEX IF NOT EXISTS idx.by_file ON files(identity,g); CREATE TABLE IF NOT EXISTS idx.pass(n INTEGER PRIMARY KEY AUTOINCREMENT);").map_err(storage)?;
+        // Only this connection can promote old rows to the current scan.
+        // Keep the new observation time separate from the authenticated snapshot.
+        // No paths or file contents go into the transient membership table.
+        db.execute_batch("CREATE TEMP TABLE verified(r INTEGER PRIMARY KEY, g INTEGER NOT NULL, at INTEGER NOT NULL)")
+            .map_err(storage)?;
         db.execute("INSERT INTO idx.pass DEFAULT VALUES", [])
             .map_err(storage)?;
         let generation = db.last_insert_rowid();
@@ -306,7 +311,16 @@ impl Catalog {
     pub fn summary(&self, counts: &FileCounts, complete: bool) -> Result<()> {
         if complete {
             // Clean stale entries in bounded batches.
-            self.db.execute("DELETE FROM idx.files WHERE rowid IN (SELECT rowid FROM idx.files WHERE g<? LIMIT 512)",[self.generation]).map_err(storage)?;
+            self.db
+                .execute(
+                    "DELETE FROM idx.files WHERE rowid IN (
+                    SELECT f.rowid FROM idx.files f WHERE f.g<? AND NOT EXISTS (
+                        SELECT 1 FROM temp.verified t WHERE t.r=f.rowid AND t.g=f.g
+                    ) LIMIT 512
+                )",
+                    [self.generation],
+                )
+                .map_err(storage)?;
             put(&self.db, &self.key, "warm", &(self.scope_id, &self.warm))?;
         }
         put(
@@ -328,14 +342,30 @@ impl Catalog {
         ))
     }
     fn lookup(&self, k: &[u8]) -> Result<Option<Entry>> {
-        self.db
-            .prepare_cached("SELECT v FROM idx.files WHERE k=? AND g=?")
+        let row = self
+            .db
+            .prepare_cached(
+                "SELECT f.v,f.g,t.at FROM idx.files f LEFT JOIN temp.verified t ON t.r=f.rowid AND t.g=f.g
+                 WHERE f.k=? AND (f.g=? OR t.r IS NOT NULL)",
+            )
             .map_err(storage)?
-            .query_row(params![k, self.generation], |r| r.get::<_, Vec<u8>>(0))
+            .query_row(params![k, self.generation], |r| {
+                Ok((
+                    r.get::<_, Vec<u8>>(0)?,
+                    r.get::<_, i64>(1)?,
+                    r.get::<_, Option<i64>>(2)?,
+                ))
+            })
             .optional()
-            .map_err(storage)?
-            .map(|b| decode(&self.key, k, &b))
-            .transpose()
+            .map_err(storage)?;
+        let Some((v, g, at)) = row else {
+            return Ok(None);
+        };
+        let mut e: Entry = decode(&self.key, k, &v)?;
+        if g != self.generation {
+            e.baseline_at = at.and_then(|n| n.try_into().ok());
+        }
+        Ok(Some(e))
     }
     fn entry(
         budget: &std::sync::atomic::AtomicU64,
@@ -369,23 +399,36 @@ impl Catalog {
                 None
             };
             let mut sha = Sha256::new();
-            let mut input = (&mut file.file).take(file.size + 1);
-            let mut bytes = [0u8; 64 * 1024];
-            let mut n = 0;
-            loop {
-                let got = input.read(&mut bytes).map_err(|_| "locked")?;
-                if got == 0 {
-                    break;
+            if file.size != 0 || directory.is_none() {
+                let mut input = (&mut file.file).take(file.size + 1);
+                let mut bytes = [0u8; 64 * 1024];
+                let mut n = 0;
+                loop {
+                    let got = input.read(&mut bytes).map_err(|_| "locked")?;
+                    if got == 0 {
+                        break;
+                    }
+                    sha.update(&bytes[..got]);
+                    n += got as u64;
                 }
-                sha.update(&bytes[..got]);
-                n += got as u64;
+                if n != file.size {
+                    return Err("locked");
+                }
             }
-            let again = match directory.as_mut() {
-                Some(d) => d.open(scope, path)?,
-                None => Self::open_byte(scope, path)?,
-            };
-            if n != file.size || !file.unchanged(&again) {
-                return Err("locked");
+            match directory.as_deref_mut() {
+                #[cfg(windows)]
+                Some(_) => file.confirm_sample(path)?,
+                #[cfg(not(windows))]
+                Some(d) => {
+                    if !file.unchanged(&d.open(scope, path)?) {
+                        return Err("locked");
+                    }
+                }
+                None => {
+                    if !file.unchanged(&Self::open_byte(scope, path)?) {
+                        return Err("locked");
+                    }
+                }
             }
             fingerprint = Some(sha.finalize().into());
         }
@@ -557,10 +600,55 @@ impl Catalog {
     }
     pub(crate) fn save_sample(&self, scope: &Scope, path: &Path, e: Entry) -> Result<()> {
         let k = self.token(scope.approved(path)?)?;
-        if self.lookup(&k)?.is_none() {
-            self.save(&k, &e)?
+        // The key includes the root identity, exclusions and policy. Never
+        // substitute a cached hash for a fresh reading. When neither sample
+        // has a digest, identical metadata can be kept but content stays
+        // unknown. A digest gained or lost always requires a new row.
+        let stored = self
+            .db
+            .prepare_cached(
+                "SELECT f.rowid,f.g,f.identity,f.v,t.r IS NOT NULL
+                 FROM idx.files f LEFT JOIN temp.verified t ON t.r=f.rowid AND t.g=f.g
+                 WHERE f.k=?",
+            )
+            .map_err(storage)?
+            .query_row([k], |r| {
+                Ok((
+                    r.get::<_, i64>(0)?,
+                    r.get::<_, i64>(1)?,
+                    r.get::<_, Vec<u8>>(2)?,
+                    r.get::<_, Vec<u8>>(3)?,
+                    r.get::<_, bool>(4)?,
+                ))
+            })
+            .optional()
+            .map_err(storage)?;
+        if let Some((row, g, identity, blob, verified)) = stored {
+            let prior = decode::<Entry>(&self.key, &k, &blob);
+            // A live hint may have won the race with enumeration.
+            if g == self.generation || verified {
+                prior?;
+                return Ok(());
+            }
+            if let Ok(old) = prior
+                && let Some(at) = e.baseline_at.and_then(|n| i64::try_from(n).ok())
+                && old.hash == e.hash
+                && old.path == e.path
+                && old.id == e.id
+                && old.parent == e.parent
+                && old.size == e.size
+                && old.modified == e.modified
+                && identity == mac(&self.scope_id, e.id.as_bytes())
+            {
+                self.db
+                    .prepare_cached("INSERT OR REPLACE INTO temp.verified VALUES(?,?,?)")
+                    .map_err(storage)?
+                    .execute(params![row, g, at])
+                    .map_err(storage)?;
+                return Ok(());
+            }
         }
-        Ok(())
+        self.save(&k, &e)
     }
     pub(crate) fn promote_skipped(
         &mut self,
@@ -698,7 +786,8 @@ impl Catalog {
             let found = self
                 .db
                 .query_row(
-                    "SELECT k,v FROM idx.files WHERE identity=? AND g=?",
+                    "SELECT f.k,f.v FROM idx.files f LEFT JOIN temp.verified t ON t.r=f.rowid AND t.g=f.g
+                     WHERE f.identity=? AND (f.g=? OR t.r IS NOT NULL)",
                     params![mac(&self.scope_id, new.id.as_bytes()), self.generation],
                     |r| Ok((r.get::<_, Vec<u8>>(0)?, r.get::<_, Vec<u8>>(1)?)),
                 )
@@ -1073,4 +1162,168 @@ fn parallel_page_preserves_order_failures_and_shared_budget() {
     }
     assert_eq!(verified, 90);
     assert_eq!(catalog.budget.load(Ordering::Acquire), 0);
+}
+
+#[cfg(all(test, any(windows, target_os = "macos")))]
+#[test]
+fn verified_restart_keeps_ciphertext_but_rejects_stale_baselines() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("root");
+    std::fs::create_dir(&root).unwrap();
+    let db = tmp.path().join("store.sqlite");
+    let scope = Scope::new(&root, &[]).unwrap();
+    let key = [7; 32];
+    report(
+        &db,
+        &scope,
+        key,
+        Query {
+            policy: Some(Policy {
+                enabled: true,
+                skip: true,
+            }),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let path = root.join("file.bin");
+    let stale = root.join("gone.bin");
+    std::fs::write(&path, b"abcd").unwrap();
+    std::fs::write(&stale, b"gone").unwrap();
+    let sample = |cat: &mut Catalog, p: &Path| {
+        let entry = cat.sample(&scope, p, false).unwrap();
+        cat.transaction(|c| c.save_sample(&scope, p, entry))
+            .unwrap();
+    };
+    let mut first = Catalog::open(&db, &scope, key).unwrap();
+    let k = first.token(Path::new("file.bin")).unwrap();
+    let gone = first.token(Path::new("gone.bin")).unwrap();
+    let cipherbytes = |cat: &Catalog| {
+        cat.db
+            .query_row("SELECT v FROM idx.files WHERE k=?", [k], |r| {
+                r.get::<_, Vec<u8>>(0)
+            })
+            .unwrap()
+    };
+    sample(&mut first, &path);
+    sample(&mut first, &stale);
+    let saved = cipherbytes(&first);
+    let original_time = std::fs::metadata(&path).unwrap().modified().unwrap();
+    drop(first);
+    std::fs::remove_file(&stale).unwrap();
+    let mut second = Catalog::open(&db, &scope, key).unwrap();
+    assert!(second.lookup(&k).unwrap().is_none());
+    let fresh = second.sample(&scope, &path, false).unwrap();
+    let observed = fresh.baseline_at;
+    let failed = second.transaction(|cat| {
+        cat.save_sample(&scope, &path, fresh)?;
+        Err::<(), _>("cancelled")
+    });
+    assert_eq!(failed, Err("cancelled"));
+    assert!(second.lookup(&k).unwrap().is_none());
+    sample(&mut second, &path);
+    assert!(second.lookup(&k).unwrap().unwrap().baseline_at >= observed);
+    assert_eq!(
+        cipherbytes(&second),
+        saved,
+        "unchanged authenticated entry was rewritten"
+    );
+    assert!(second.lookup(&k).unwrap().is_some());
+    assert!(second.lookup(&gone).unwrap().is_none());
+    second.summary(&FileCounts::default(), true).unwrap();
+    assert!(second.lookup(&k).unwrap().is_some());
+    drop(second);
+    std::fs::write(&path, b"efgh").unwrap();
+    std::fs::File::options()
+        .write(true)
+        .open(&path)
+        .unwrap()
+        .set_modified(original_time)
+        .unwrap();
+    let mut third = Catalog::open(&db, &scope, key).unwrap();
+    sample(&mut third, &path);
+    assert_ne!(cipherbytes(&third), saved);
+    assert_eq!(
+        third.lookup(&k).unwrap().unwrap().hash,
+        Some(Sha256::digest(b"efgh").into())
+    );
+    third
+        .db
+        .execute("UPDATE idx.files SET v=x'00' WHERE k=?", [k])
+        .unwrap();
+    drop(third);
+    let mut fourth = Catalog::open(&db, &scope, key).unwrap();
+    sample(&mut fourth, &path);
+    assert_eq!(
+        fourth.lookup(&k).unwrap().unwrap().hash,
+        Some(Sha256::digest(b"efgh").into())
+    );
+}
+
+#[cfg(all(test, any(windows, target_os = "macos")))]
+#[test]
+fn restart_preserves_unknown_content_without_retaining_a_stale_digest() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("root");
+    std::fs::create_dir(&root).unwrap();
+    let db = tmp.path().join("store.sqlite");
+    let scope = Scope::new(&root, &[]).unwrap();
+    let key = [5; 32];
+    report(
+        &db,
+        &scope,
+        key,
+        Query {
+            policy: Some(Policy {
+                enabled: true,
+                skip: true,
+            }),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let p = root.join("asset.bin");
+    std::fs::write(&p, b"aaaa").unwrap();
+    let open = |hashed: bool| {
+        let mut cat = Catalog::open(&db, &scope, key).unwrap();
+        let file = scope.open_other(&p).unwrap();
+        let entry = Catalog::entry(
+            &std::sync::atomic::AtomicU64::new(4),
+            &scope,
+            &p,
+            file,
+            false,
+            hashed,
+            None,
+        )
+        .unwrap();
+        cat.transaction(|c| c.save_sample(&scope, &p, entry))
+            .unwrap();
+        cat
+    };
+    let first = open(true);
+    let k = first.token(Path::new("asset.bin")).unwrap();
+    assert!(first.lookup(&k).unwrap().unwrap().hash.is_some());
+    drop(first);
+    let second = open(false);
+    assert!(second.lookup(&k).unwrap().unwrap().hash.is_none());
+    let previous = second.generation;
+    drop(second);
+    let mut third = open(false);
+    assert_eq!(
+        third
+            .db
+            .query_row("SELECT g FROM idx.files WHERE k=?", [k], |r| r
+                .get::<_, i64>(0))
+            .unwrap(),
+        previous
+    );
+    assert!(third.lookup(&k).unwrap().unwrap().hash.is_none());
+    std::fs::write(&p, b"bbbb").unwrap();
+    let sample = third.sample(&scope, &p, true);
+    third
+        .transaction(|c| c.observe(&scope, &p, Some("run"), false, now(), (true, sample)))
+        .unwrap();
+    let report = report(&db, &scope, key, Query::default()).unwrap();
+    assert_eq!(report["totals"]["unknown"], 1, "{report}");
 }

@@ -401,6 +401,17 @@ fn prepared_first_save_compares_only_the_last_idle_state() {
 #[cfg(windows)]
 #[test]
 fn locked_extra_file_cannot_be_declared_ready() {
+    check_locked_inventory(false);
+}
+
+#[cfg(windows)]
+#[test]
+fn reopened_inventory_cannot_trust_a_now_locked_file() {
+    check_locked_inventory(true);
+}
+
+#[cfg(windows)]
+fn check_locked_inventory(reopen: bool) {
     use std::os::windows::fs::OpenOptionsExt;
     let tmp = tempfile::tempdir().unwrap();
     let root = tmp.path().join("art");
@@ -409,6 +420,9 @@ fn locked_extra_file_cannot_be_declared_ready() {
     enable(&root, &db);
     let f = root.join("private.txt");
     fs::write(&f, b"abc").unwrap();
+    if reopen {
+        prepare_inventory(&root, &db).release_inventory();
+    }
     let _hold = fs::OpenOptions::new()
         .read(true)
         .share_mode(0)
@@ -685,4 +699,61 @@ fn skipped_restore_same_bytes() {
     let r = catalog::report(&db, &Scope::new(&root, &[]).unwrap(), KEY, Query::default()).unwrap();
     assert_eq!(r["net"], "0", "{r}");
     assert_eq!(r["totals"]["changed"], 2);
+}
+
+fn prepare_inventory(root: &Path, db: &Path) -> Tracker {
+    let scope = Scope::new(root, &[]).unwrap();
+    let mut t =
+        Tracker::start_selected_using(root, db, &[], &scope.root_identity().unwrap(), |_| Ok(KEY))
+            .unwrap();
+    t.prepare_recording().unwrap();
+    let end = Instant::now() + Duration::from_secs(12);
+    while !t.prepared() && Instant::now() < end {
+        t.tick(Duration::from_millis(6)).unwrap();
+    }
+    assert!(t.prepared(), "{:?}", t.issues());
+    t
+}
+
+#[test]
+fn reopened_inventory_tracks_only_first_live_changes() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join("project");
+    let db = temp.path().join("store.sqlite");
+    fs::create_dir_all(&root).unwrap();
+    let scope = Scope::new(&root, &[]).unwrap();
+    enable(&root, &db);
+    let write = root.join("edit.bin");
+    let deleted = root.join("delete.bin");
+    let moved = root.join("source.bin");
+    let gone = root.join("gone.bin");
+    for file in [&write, &deleted, &moved, &gone] {
+        fs::write(file, b"abcd").unwrap();
+    }
+    prepare_inventory(&root, &db).release_inventory();
+    let when = fs::metadata(&write).unwrap().modified().unwrap();
+    fs::write(&write, b"efgh").unwrap();
+    fs::File::options()
+        .write(true)
+        .open(&write)
+        .unwrap()
+        .set_modified(when)
+        .unwrap();
+    fs::remove_file(&gone).unwrap();
+    let mut t = prepare_inventory(&root, &db);
+    let read = || catalog::report(&db, &scope, KEY, Query::default()).unwrap();
+    assert_eq!(read()["rows"], serde_json::json!([]));
+    t.activate_recording().unwrap();
+    t.bind_session("new").unwrap();
+    fs::write(&write, b"abcd").unwrap();
+    fs::remove_file(&deleted).unwrap();
+    fs::rename(&moved, root.join("destination.bin")).unwrap();
+    fs::write(&gone, b"123456").unwrap();
+    pump(std::slice::from_mut(&mut t), 2300);
+    let r = read();
+    assert_eq!(r["rows"].as_array().unwrap().len(), 4, "{r}");
+    for kind in ["added", "changed", "moved", "deleted"] {
+        assert_eq!(r["totals"][kind], 1, "{r}");
+    }
+    assert_eq!(r["net"], "2");
 }
