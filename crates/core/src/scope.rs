@@ -63,6 +63,9 @@ pub(crate) struct Stamp {
 pub(crate) const MAX_FOLDER_FILES: usize = 4096;
 
 impl Stamp {
+    pub(crate) fn len(&self) -> u64 {
+        self.size
+    }
     pub(crate) fn same_file(&self, opened: &Opened) -> bool {
         self.identity == opened.identity
     }

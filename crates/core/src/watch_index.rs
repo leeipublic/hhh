@@ -25,6 +25,7 @@ pub(super) struct Worker {
     pending: Arc<AtomicBool>,
     incoming: Arc<std::sync::atomic::AtomicUsize>,
     enabled: Arc<AtomicBool>,
+    skip: Arc<AtomicBool>,
     tracked: Arc<std::sync::atomic::AtomicUsize>,
     pub scanning: bool,
     source: Source,
@@ -50,7 +51,9 @@ impl Worker {
         let incoming = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let enabled = Arc::new(AtomicBool::new(true));
         let tracked = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let skip = Arc::new(AtomicBool::new(true));
         let mut state = State {
+            skip: skip.clone(),
             tracked: tracked.clone(),
             rx,
             tx: tx.clone(),
@@ -85,12 +88,17 @@ impl Worker {
             pending,
             incoming,
             enabled,
+            skip,
             tracked,
             scanning: true,
             source: Source::Recovery,
             touched: Default::default(),
             counts: Default::default(),
         })
+    }
+    pub(super) fn accepts_repair(&self, relative: &Path) -> bool {
+        self.enabled.load(Ordering::Acquire)
+            && !(self.skip.load(Ordering::Acquire) && suggested(relative))
     }
     pub fn busy(&self) -> bool {
         self.scanning
@@ -168,6 +176,7 @@ struct State {
     pending: Arc<AtomicBool>,
     incoming: Arc<std::sync::atomic::AtomicUsize>,
     enabled: Arc<AtomicBool>,
+    skip: Arc<AtomicBool>,
     tracked: Arc<std::sync::atomic::AtomicUsize>,
     session: Option<String>,
 }
@@ -181,7 +190,9 @@ struct Change {
 impl State {
     fn run(&mut self, scope: &Scope, path: &Path, key: [u8; 32]) -> Result<()> {
         let mut cat = Catalog::open(path, scope, key)?;
+        self.skip.store(cat.policy.skip, Ordering::Release);
         self.enabled.store(cat.policy.enabled, Ordering::Release);
+        cat.flush_repairs(path, scope, true)?;
         let mut pass = Some(InventoryPage::start(scope));
         let mut queue = BTreeMap::<PathBuf, Change>::new();
         let mut retired = BTreeSet::new();
@@ -237,6 +248,9 @@ impl State {
                                 continue;
                             }
                             removals.remove(&p);
+                            if action == Action::Recover {
+                                cat.flush_repairs(path, scope, true)?;
+                            }
                             let result = cat.promote_skipped(
                                 scope,
                                 &p,

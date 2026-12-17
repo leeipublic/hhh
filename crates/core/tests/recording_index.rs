@@ -468,16 +468,27 @@ fn skipped_baseline_before_first_save() {
         let ext = if i < 70 { "tscn" } else { "docx" };
         fs::write(root.join(format!("bad{i}.{ext}")), b"junk").unwrap();
     }
-    let mut t = start(&root, &db);
-    t.prepare_recording().unwrap();
-    let end = Instant::now() + Duration::from_secs(45);
-    while !t.prepared() && Instant::now() < end {
-        t.tick(Duration::from_millis(10)).unwrap();
+    for expected in [72, 0, 70] {
+        if expected == 70 {
+            fs::create_dir(root.join("node_modules")).unwrap();
+            for i in 0..2 {
+                let name = format!("bad{i}.tscn");
+                fs::rename(root.join(&name), root.join("node_modules").join(name)).unwrap()
+            }
+        }
+        let off = tmp.path().join("off.sqlite");
+        let mut t = start(&root, if expected == 0 { &off } else { &db });
+        t.prepare_recording().unwrap();
+        let end = Instant::now() + Duration::from_secs(45);
+        while !t.prepared() && Instant::now() < end {
+            t.tick(Duration::from_millis(10)).unwrap();
+        }
+        assert!(t.prepared(), "{:?}", t.issues());
+        let v = t.inventory().unwrap();
+        assert_eq!(v["skipped"], 72);
+        assert_eq!(v["byteTrackedSkipped"], expected);
+        t.release_inventory();
     }
-    assert!(t.prepared(), "{:?}", t.issues());
-    let v = t.inventory().unwrap();
-    assert_eq!(v["skipped"], 72);
-    assert_eq!(v["byteTrackedSkipped"], 72);
 }
 
 #[test]

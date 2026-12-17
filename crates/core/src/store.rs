@@ -470,9 +470,27 @@ impl Store {
         expected: Option<Revision>,
         local_changes: Option<&Value>,
     ) -> Result<Option<i64>> {
+        self.commit_with_repair(input, moved_from, intent, expected, local_changes, None)
+    }
+    pub(crate) fn commit_with_repair(
+        &mut self,
+        input: Commit<'_>,
+        moved_from: Option<&str>,
+        intent: Option<i64>,
+        expected: Option<Revision>,
+        local_changes: Option<&Value>,
+        repair: Option<&catalog::Repair>,
+    ) -> Result<Option<i64>> {
+        let detailed =
+            input.previous.is_some() && input.record["observation"]["source"] == "local_snapshot";
         let tx = rusqlite::Transaction::new_unchecked(&self.db, TransactionBehavior::Immediate)
             .map_err(storage)?;
         let id = self.write_observed(&tx, input, moved_from, intent, expected, local_changes)?;
+        if let Some(receipt) = repair
+            && !(detailed && id.is_some())
+        {
+            self.save_repair(receipt)?
+        }
         tx.commit().map_err(storage)?;
         Ok(id)
     }

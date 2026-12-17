@@ -255,7 +255,7 @@ pub struct Tracker {
     #[cfg(debug_assertions)]
     last_timing: Option<SaveTiming>,
     _lock: Option<std::fs::File>,
-    skipped: std::collections::BTreeSet<PathBuf>,
+    skipped: BTreeMap<PathBuf, u64>,
     failed: BTreeMap<PathBuf, &'static str>,
 }
 
@@ -974,7 +974,7 @@ impl Tracker {
                 if let Some(job) = self.pending.remove(&path) {
                     self.cancel(job.intent)?;
                 }
-                if self.skipped.remove(&path) {
+                if self.skipped.remove(&path).is_some() {
                     self.fallback(&path, Action::Remove, None)
                 }
                 self.failed.remove(&path);
@@ -1418,29 +1418,30 @@ impl Tracker {
                     && job.sample.is_some()
                     && (self.staged.is_some()
                         || self.session.is_some()
-                        || self.skipped.contains(&path))
+                        || self.skipped.contains_key(&path))
                 {
                     if let Some(staged) = &mut self.staged {
                         staged.remove(&path);
                     }
                     let action = if self.staged.is_some() || job.source != Source::Live {
                         Action::Baseline
-                    } else if self.skipped.contains(&path)
+                    } else if self.skipped.contains_key(&path)
                         || self.present.get(&path).is_some_and(Option::is_some)
                     {
                         Action::Update
                     } else {
                         Action::Add
                     };
+                    let size = job.sample.as_ref().ok_or("stale")?.len();
                     self.fallback(&path, action, job.sample);
                     self.present.remove(&path);
-                    self.skipped.insert(path);
+                    self.skipped.insert(path, size);
                 } else {
                     self.failed.insert(path, e);
                 }
             }
             Ok(()) => {
-                let recovered = self.skipped.remove(&path);
+                let recovered = self.skipped.remove(&path).is_some();
                 if (recovered || job.source == Source::Live)
                     && let Some(stamp) = self.present.get(&path).and_then(Option::as_ref)
                 {
@@ -1657,6 +1658,9 @@ impl Tracker {
                 if self.backlog || !opened.unchanged(&self.scope.open(path)?) {
                     return Err("unstable");
                 }
+                if let Some(repair) = self.repair(path, job, &opened) {
+                    self.store.save_repair(&repair)?
+                }
                 self.remember(path, opened);
             }
             return Ok(());
@@ -1761,7 +1765,8 @@ impl Tracker {
             self.remember(path, opened);
             return Ok(());
         }
-        let inserted = self.store.commit_observed(
+        let repair = self.repair(path, job, &opened);
+        let inserted = self.store.commit_with_repair(
             Commit {
                 epoch: write.epoch,
                 relative: &opened.relative,
@@ -1775,6 +1780,7 @@ impl Tracker {
             job.intent,
             write.expected,
             write.local_changes.as_ref(),
+            repair.as_ref(),
         )?;
         if !write.record.is_null() {
             job.detailed_change = inserted.is_some()

@@ -550,6 +550,11 @@ impl Catalog {
         if !stamp.is_some_and(|s| s.matches(&f)) {
             return Err("unstable");
         }
+        let action = if action == Action::Recover {
+            Action::Detailed
+        } else {
+            action
+        };
         let live = !self.quiet && action != Action::Baseline;
         let e = self.entry(scope, path, f, live, action != Action::Detailed, None)?;
         scope.verified_selection()?;
@@ -827,4 +832,138 @@ fn report_incremental_matches_full() {
 #[ignore = "encrypted report benchmark"]
 fn report_large() {
     check_refresh(100_000)
+}
+
+// The detailed writer commits either a real change or a sealed receipt.
+// The byte ledger deduplicates the ciphertext before acknowledging it, so a
+// crash between the two commits cannot charge the next session or replay twice.
+#[derive(Serialize, Deserialize)]
+pub(crate) struct Repair {
+    pub path: String,
+    pub before: u64,
+    pub after: u64,
+    pub session: String,
+    pub epoch: u64,
+    pub ticket: Option<i64>,
+    pub at: u64,
+}
+impl super::Store {
+    pub(crate) fn save_repair(&self, r: &Repair) -> Result<()> {
+        let data = seal(
+            &self.cipher,
+            b"byte-repair-v1",
+            &serde_json::to_vec(r).map_err(|_| "index")?,
+        )?;
+        self.db
+            .execute_batch("CREATE TABLE IF NOT EXISTS pending_repairs(v BLOB PRIMARY KEY) STRICT;")
+            .map_err(storage)?;
+        self.db
+            .execute("INSERT INTO pending_repairs(v) VALUES(?)", [data])
+            .map_err(storage)?;
+        Ok(())
+    }
+}
+impl Catalog {
+    pub(crate) fn flush_repairs(&mut self, path: &Path, scope: &Scope, ack: bool) -> Result<()> {
+        if !path.try_exists().map_err(|_| "storage")? {
+            return Ok(());
+        }
+        let db = Connection::open_with_flags(
+            path,
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE | rusqlite::OpenFlags::SQLITE_OPEN_NOFOLLOW,
+        )
+        .map_err(storage)?;
+        let pending = "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name='pending_repairs')";
+        if !db
+            .query_row(pending, [], |r| r.get::<_, bool>(0))
+            .map_err(storage)?
+        {
+            return Ok(());
+        }
+        let key = cipher(&self.key);
+        while let Some(data) = db
+            .query_row("SELECT v FROM pending_repairs LIMIT 1", [], |r| {
+                r.get::<_, Vec<u8>>(0)
+            })
+            .optional()
+            .map_err(storage)?
+        {
+            let item: Repair = serde_json::from_slice(&unseal(&key, b"byte-repair-v1", &data)?)
+                .map_err(|_| "integrity")?;
+            let token = mac(&self.key, &data);
+            let rel = Path::new(&item.path);
+            if self.policy.enabled
+                && !(self.policy.skip && suggested(rel))
+                && scope.approved(&scope.root().join(rel)).is_ok()
+            {
+                const CREATE: &str =
+                    "CREATE TABLE IF NOT EXISTS repair_receipts(k BLOB PRIMARY KEY) STRICT;";
+                const INSERT: &str = "INSERT OR IGNORE INTO repair_receipts(k) VALUES(?)";
+                self.transaction(|cat| {
+                    cat.db.execute_batch(CREATE).map_err(storage)?;
+                    if cat.db.execute(INSERT, [token]).map_err(storage)? == 1 {
+                        cat.log(
+                            Some(&item.session),
+                            rel,
+                            "changed",
+                            (Some(item.before), Some(item.after)),
+                            None,
+                            item.at,
+                        )?;
+                    }
+                    Ok(())
+                })?;
+            }
+            if !ack {
+                break;
+            }
+            db.execute("DELETE FROM pending_repairs WHERE v=?", [data])
+                .map_err(storage)?;
+        }
+        Ok(())
+    }
+}
+#[test]
+fn replay_repair_after_interruption() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("art");
+    std::fs::create_dir(&root).unwrap();
+    let db = tmp.path().join("r.sqlite");
+    let key = [42; 32];
+    let scope = Scope::new(&root, &[]).unwrap();
+    let store = super::Store::open(&db, &root, key).unwrap();
+    report(
+        &db,
+        &scope,
+        key,
+        Query {
+            policy: Some(Policy {
+                enabled: true,
+                skip: true,
+            }),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let receipt = Repair {
+        path: "a.tscn".to_owned(),
+        before: 4,
+        after: 9,
+        session: "original".to_owned(),
+        epoch: 1,
+        ticket: Some(9),
+        at: 123,
+    };
+    store.save_repair(&receipt).unwrap();
+    let mut cat = Catalog::open(&db, &scope, key).unwrap();
+    // Simulate interruption after the activity ledger committed but before acknowledgement.
+    cat.flush_repairs(&db, &scope, false).unwrap();
+    drop(cat);
+    let mut cat = Catalog::open(&db, &scope, key).unwrap();
+    cat.flush_repairs(&db, &scope, true).unwrap();
+    cat.flush_repairs(&db, &scope, true).unwrap();
+    let r = report(&db, &scope, key, Query::default()).unwrap();
+    assert_eq!(r["plus"], "5");
+    assert_eq!(r["rows"][0]["session"], "original");
+    assert_eq!(r["totals"]["changed"], 1);
 }
