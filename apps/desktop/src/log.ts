@@ -63,6 +63,7 @@ export type Live = {
 export type Status = {
   live?: Record<string, Live>;
   localTrial?: boolean;
+  blocked?: string[];
   mode: Mode;
   available: boolean;
   active: string[];

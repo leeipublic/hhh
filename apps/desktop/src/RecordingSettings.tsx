@@ -4,6 +4,16 @@ import s from "./work.module.css";
 import { Icon } from "./Icons";
 import type { Mode, Status, Choice } from "./log";
 export type { Choice } from "./log";
+export function TrialNotice() {
+  return (
+    <small>
+      {tr(
+        "앱 기록은 시험 기능입니다. 잠금, 절전, 빠른 창 전환 중에는 일부 시간이 누락될 수 있어요.",
+        "App recording is experimental. Some time may be missed during lock, sleep or quick window switches.",
+      )}
+    </small>
+  );
+}
 export function RecordingSettings({
   status,
   set,
@@ -18,7 +28,7 @@ export function RecordingSettings({
         <label key={mode}>
           <input
             type="radio"
-            disabled={!status.available}
+            value={mode}
             name="appMode"
             checked={status.mode === mode}
             onChange={() => set(mode)}
@@ -38,26 +48,25 @@ export function RecordingSettings({
           "App records include runtime and estimated interaction time based on recent input. Applies from the next session.",
         )}
       </small>
-      {status.localTrial && (
-        <small>
-          {tr(
-            "이 Mac의 시험 버전입니다. 잠금·절전이나 빠른 전환 중에는 일부 구간을 확인하지 못할 수 있습니다.",
-            "Experimental on this Mac. Some intervals may be missed during lock, sleep or quick switches.",
-          )}
-        </small>
-      )}
+      {status.localTrial && <TrialNotice />}
       {!status.available && (
         <small>
           {tr(
-            "이 환경은 잠금·전환 검증 전이라 파일만 기록합니다.",
-            "Lock and switch detection is unverified here. Only files are recorded.",
+            "현재는 파일만 기록해요. 선택은 저장되며 앱 기록을 지원하는 환경에서 적용돼요.",
+            "Only files are recorded here. Your choice is saved for sessions where app recording is supported.",
           )}
         </small>
       )}
     </fieldset>
   );
 }
-export function AskApps({ choose }: { choose: (choice?: Choice) => void }) {
+export function AskApps({
+  choose,
+  trial,
+}: {
+  trial?: boolean;
+  choose: (choice?: Choice) => void;
+}) {
   const dialog = useRef<HTMLDialogElement>(null);
   const [remember, set] = useState(false);
   useEffect(() => {
@@ -92,6 +101,7 @@ export function AskApps({ choose }: { choose: (choice?: Choice) => void }) {
           "Screens, window titles and input contents are never collected.",
         )}
       </p>
+      {trial && <TrialNotice />}
       <label>
         <input
           type="checkbox"

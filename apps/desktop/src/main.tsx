@@ -996,6 +996,7 @@ function App() {
               )}
               {asking && (
                 <AskApps
+                  trial={recording?.localTrial}
                   choose={(choice) => {
                     ask(undefined);
                     trackingButton.current?.focus();
@@ -1008,6 +1009,14 @@ function App() {
                       void start(choice);
                   }}
                 />
+              )}
+              {current && recording?.blocked?.includes(current.id) && (
+                <p role="alert">
+                  {tr(
+                    "이 프로젝트에서 앱 기록을 시작할 수 없어 파일만 기록 중이에요. 다음 기록을 시작할 때 다시 확인해요.",
+                    "App recording couldn’t start for this project. Only files are being recorded. We’ll check again next session.",
+                  )}
+                </p>
               )}
               {recording?.error && (
                 <p role="alert">

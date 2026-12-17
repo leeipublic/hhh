@@ -16,6 +16,7 @@ pub struct Status {
     mode: String,
     available: bool,
     active: Vec<String>,
+    blocked: Vec<String>,
     error: bool,
 }
 #[derive(Default)]
@@ -25,6 +26,7 @@ pub struct Consent {
     mode: String,
     available: bool,
     active: BTreeSet<String>,
+    blocked: BTreeSet<String>,
     error: bool,
     pub(super) captures: super::observer::Sessions,
 }
@@ -46,7 +48,9 @@ impl Consent {
         }
         #[cfg(windows)]
         {
-            self.available = crate::windows::recording_available();
+            // Advertise build support, not a transient startup foreground window.
+            // Validate the live console for each consented start after indexing.
+            self.available = cfg!(feature = "windows-session-recording");
         }
         #[cfg(not(any(target_os = "macos", windows)))]
         {
@@ -83,9 +87,13 @@ impl Consent {
         Status {
             live: self.captures.summaries(detail),
             local_trial: self.available
-                && cfg!(all(target_os = "macos", feature = "mac-session-recording")),
+                && cfg!(any(
+                    all(target_os = "macos", feature = "mac-session-recording"),
+                    all(windows, feature = "windows-session-recording")
+                )),
             mode: self.mode.clone(),
             available: self.available,
+            blocked: self.blocked.iter().cloned().collect(),
             active: self.active.iter().cloned().collect(),
             error: self.error,
         }
@@ -99,6 +107,20 @@ impl Consent {
         Ok(())
     }
     pub fn start(&mut self, id: &str, choice: Option<Choice>, restore: bool) {
+        #[cfg(all(windows, not(test)))]
+        let ready = crate::windows::recording_available;
+        #[cfg(not(all(windows, not(test))))]
+        let ready = || true;
+        self.start_checked(id, choice, restore, ready);
+    }
+    fn start_checked(
+        &mut self,
+        id: &str,
+        choice: Option<Choice>,
+        restore: bool,
+        ready: impl FnOnce() -> bool,
+    ) {
+        self.blocked.remove(id);
         let enabled = if restore {
             self.mode == "always"
         } else {
@@ -110,29 +132,30 @@ impl Consent {
         {
             self.error = true;
         }
-        #[cfg(all(windows, not(test)))]
-        if self.available && enabled && !crate::windows::recording_available() {
-            self.error = true;
-            return;
-        }
         if self.available && enabled {
+            if !ready() {
+                self.blocked.insert(id.into());
+                return;
+            }
             let Ok(_) = self.storage() else {
                 self.error = true;
                 return;
             };
             let catalog = super::catalog::Catalog::bundled();
             if !cfg!(test) && self.captures.start(id, catalog).is_err() {
-                self.error = true;
+                self.blocked.insert(id.into());
                 return;
             }
             self.active.insert(id.into());
         }
     }
     pub fn stop(&mut self, id: &str) {
+        self.blocked.remove(id);
         self.active.remove(id);
         self.captures.stop(id);
     }
     pub fn shutdown(&mut self) -> Result<()> {
+        self.blocked.clear();
         self.active.clear();
         if let Some(store) = self.store.as_mut() {
             self.captures.shutdown(store)?;
@@ -140,6 +163,7 @@ impl Consent {
         Ok(())
     }
     pub fn retain(&mut self, tracking: impl Fn(&str) -> bool) {
+        self.blocked.retain(|id| tracking(id));
         self.active.retain(|id| tracking(id));
         if let Some(store) = self.store.as_mut()
             && self.captures.service(store, tracking).is_err()
@@ -153,6 +177,64 @@ impl Consent {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn saved_preferences_survive_reopen_without_enabling_an_unavailable_recorder() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("prefs.sqlite");
+        let mut c = Consent::default();
+        for mode in ["always", "never", "ask"] {
+            c.store = Some(Store::open(&path, [7; 32]).unwrap());
+            c.set(mode).unwrap();
+            c.store = None;
+            assert_eq!(
+                Store::open(&path, [7; 32]).unwrap().preference().unwrap(),
+                mode
+            );
+            c.start_checked("p", None, true, || panic!("unavailable"));
+            assert!(c.active.is_empty());
+        }
+    }
+    #[test]
+    fn a_blocked_start_does_not_disable_the_next_session() {
+        let mut c = Consent {
+            available: true,
+            ..Default::default()
+        };
+        c.test_storage();
+        c.start_checked("p", None, false, || panic!("no consent"));
+        let choice = Some(Choice {
+            enabled: true,
+            remember: false,
+        });
+        c.start_checked("p", choice, false, || false);
+        assert_eq!(c.status().blocked, ["p"]);
+        assert!(!c.status().error && c.active.is_empty());
+        c.stop("p");
+        assert!(c.status().blocked.is_empty());
+        c.start_checked("p", choice, false, || true);
+        assert_eq!(c.status().active, ["p"]);
+    }
+    #[cfg(windows)]
+    #[test]
+    fn windows_build_support_is_independent_of_startup_focus() {
+        let mut c = Consent::default();
+        let dir = tempfile::tempdir().unwrap();
+        c.init(dir.path().join("absent.sqlite"));
+        let supported = cfg!(feature = "windows-session-recording");
+        if !supported {
+            assert!(!crate::windows::recording_available());
+        }
+        assert_eq!(c.status().available, supported);
+        assert_eq!(c.status().local_trial, supported);
+        assert!(c.active.is_empty() && c.store.is_none());
+    }
+    #[cfg(all(windows, feature = "windows-session-recording"))]
+    #[test]
+    #[ignore = "requires an unlocked interactive Windows console"]
+    fn interactive_windows_preflight() {
+        // Verify the real start gate without enumerating or recording apps.
+        assert!(crate::windows::recording_available());
+    }
     #[test]
     fn grant_is_project_bound() {
         let mut c = Consent {

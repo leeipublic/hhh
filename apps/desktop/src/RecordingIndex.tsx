@@ -4,6 +4,7 @@ import type { Project, Session, Snapshot } from "./log";
 import { tr } from "./i18n.js";
 import "./recordingIndex.css";
 
+import { TrialNotice } from "./RecordingSettings";
 import { decideStart } from "./recordingChoice";
 import { unionMs } from "./log";
 type Kind = "start" | "resume" | "pause" | "stop";
@@ -206,6 +207,7 @@ export function useBatch(
                   "Record running apps for these projects?",
                 )}
               </p>
+              {apps?.localTrial && <TrialNotice />}
               <button
                 disabled={busy}
                 onClick={() =>
