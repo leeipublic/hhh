@@ -187,6 +187,7 @@ impl State {
         let mut retired = BTreeSet::new();
         let mut periodic = false;
         let mut tracked = BTreeSet::new();
+        let mut removals = BTreeMap::<PathBuf, Instant>::new();
         let mut warmed = BTreeMap::new();
         for p in cat.candidates(scope)? {
             if self.cancel.load(Ordering::Acquire) {
@@ -225,6 +226,17 @@ impl State {
                         if cat.policy.enabled
                             && !(cat.policy.skip && suggested(scope.approved(&p)?))
                         {
+                            if action == Action::Remove {
+                                self.pending.store(true, Ordering::Release);
+                                self.incoming.fetch_sub(1, Ordering::AcqRel);
+                                if removals.len() >= 4096 {
+                                    self.tx.send(Err("overflow")).map_err(|_| "cancelled")?;
+                                    return Ok(());
+                                }
+                                removals.insert(p, Instant::now() + Duration::from_millis(1450));
+                                continue;
+                            }
+                            removals.remove(&p);
                             let result = cat.promote_skipped(
                                 scope,
                                 &p,
@@ -237,6 +249,11 @@ impl State {
                                     tracked.insert(p);
                                 }
                                 Ok(false) => {
+                                    tracked.remove(&p);
+                                }
+                                Err("unstable" | "locked")
+                                    if !cat.quiet || action == Action::Detailed =>
+                                {
                                     tracked.remove(&p);
                                 }
                                 Err("locked" | "unstable") => {
@@ -341,8 +358,26 @@ impl State {
                     }
                 }
             }
+            if !removals.is_empty() {
+                let now = Instant::now();
+                let expired: Vec<_> = removals
+                    .iter()
+                    .filter(|(_, due)| **due <= now)
+                    .take(8)
+                    .map(|(p, _)| p.clone())
+                    .collect();
+                for p in expired {
+                    removals.remove(&p);
+                    cat.promote_skipped(scope, &p, None, Action::Remove, self.session.as_deref())?;
+                    tracked.remove(&p);
+                }
+                self.tracked.store(tracked.len(), Ordering::Release);
+            }
             self.pending.store(
-                !queue.is_empty() || !directories.is_empty() || pass.is_some() && periodic,
+                !removals.is_empty()
+                    || !queue.is_empty()
+                    || !directories.is_empty()
+                    || pass.is_some() && periodic,
                 Ordering::Release,
             );
             if pass.is_none() && !directories.is_empty() {
@@ -367,11 +402,17 @@ impl State {
                 let mut extra = vec![];
                 if let Some(paths) = &mut page.extra {
                     for p in paths.drain(..) {
-                        if queue.contains_key(&p)
-                            || retired.contains(&p)
-                            || cat.policy.skip && suggested(scope.approved(&p)?)
-                        {
+                        if queue.contains_key(&p) || retired.contains(&p) {
                             continue;
+                        }
+                        if suggested(scope.approved(&p)?) {
+                            if let Ok(file) = scope.open_other(&p) {
+                                cat.suggested += 1;
+                                cat.bytes += u128::from(file.size)
+                            }
+                            if cat.policy.skip {
+                                continue;
+                            }
                         }
                         if periodic && !cat.missing(scope, &p)? {
                             cat.recheck(scope, &p)?;

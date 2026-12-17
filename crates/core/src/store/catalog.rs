@@ -361,7 +361,10 @@ impl Catalog {
                     .is_ok())
         {
             let _permit = if file.size >= crate::watch::hashing::THRESHOLD {
-                Some(crate::watch::hashing::Permit::reserve(true).map_err(|_| "locked")?)
+                match crate::watch::hashing::Permit::reserve(true) {
+                    Ok(p) => Some(p),
+                    Err(_) => return self.entry(scope, path, file, live, false),
+                }
             } else {
                 None
             };
@@ -548,7 +551,7 @@ impl Catalog {
                 )
             })?;
         }
-        Ok(action != Action::Detailed)
+        Ok(!matches!(action, Action::Detailed | Action::Recover))
     }
     pub fn observe(
         &mut self,

@@ -84,8 +84,16 @@ impl Projects {
             .save_work(&s.id, s)
             .inspect_err(|_| self.journal.error = true)
     }
-    fn capture(&mut self, id: &str, apps: Option<Choice>) {
+    pub(super) fn capture(&mut self, id: &str, apps: Option<Choice>) {
         self.sessions.start(id, apps, false);
+        if let Some(choice) = apps
+            && choice.remember
+        {
+            let mode = if choice.enabled { "always" } else { "never" };
+            if self.sessions.mode() == mode {
+                self.update_queued_choices(mode)
+            }
+        }
         if let Some(s) = self.journal.active.get_mut(id) {
             s.apps = false;
             if let Some(cid) = self.sessions.capture(id) {
@@ -96,6 +104,10 @@ impl Projects {
     }
     pub(crate) fn set_preference(&mut self, mode: &str) -> Result<()> {
         self.sessions.set(mode)?;
+        self.update_queued_choices(mode);
+        Ok(())
+    }
+    fn update_queued_choices(&mut self, mode: &str) {
         for p in &mut self.items {
             if let Some(r) = p.index.request.as_mut()
                 && r.session.is_none()
@@ -104,13 +116,18 @@ impl Projects {
                     p.index.request = None;
                     p.view.error = Some("consent_changed");
                 } else {
-                    r.apps = None;
+                    r.apps = (mode == "always").then_some(Choice {
+                        enabled: true,
+                        remember: false,
+                    });
                 }
             }
         }
-        Ok(())
     }
     pub fn begin(&mut self, id: &str, exclusions: &[PathBuf], apps: Option<Choice>) -> Result<()> {
+        if self.sessions.mode() == "never" && apps.is_some_and(|c| c.enabled) {
+            return Err("consent_changed");
+        }
         if self.splitting.as_deref() == Some(id) {
             return Err("busy");
         }

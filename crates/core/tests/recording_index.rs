@@ -299,6 +299,7 @@ fn skipped_repair_once() {
     assert_eq!(t.inventory().unwrap()["skipped"], 1);
     assert!(t.rows().unwrap().is_empty());
     t.activate_recording().unwrap();
+    t.bind_session("one").unwrap();
     let rows = t.rows().unwrap();
     assert_eq!(rows.len(), 1);
     assert_eq!(rows[0]["relative"], "story.tscn");
@@ -307,7 +308,7 @@ fn skipped_repair_once() {
     pump(std::slice::from_mut(&mut t), 2500);
     assert!(t.issues().is_empty());
     assert_eq!(t.inventory().unwrap()["skipped"], 0);
-    assert_eq!(catalog::report(&db,&Scope::new(&root,&[]).unwrap(),KEY,Query::default()).unwrap()["rows"].as_array().unwrap().len(),0);
+    assert_eq!(catalog::report(&db,&Scope::new(&root,&[]).unwrap(),KEY,Query::default()).unwrap()["rows"].as_array().unwrap().len(),1);
     let store = hhh_core::store::Store::open(&db, &root, KEY).unwrap();
     assert!(store.head("first.tscn").unwrap().is_some());
     assert!(
@@ -614,4 +615,61 @@ fn recording_resource_matrix() {
             }
         }
     }
+}
+
+#[test]
+fn skipped_rename_and_suggestions() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("art");
+    fs::create_dir_all(root.join("node_modules")).unwrap();
+    let db = tmp.path().join("r.sqlite");
+    enable(&root, &db);
+    fs::write(root.join("bad.tscn"), b"junk").unwrap();
+    fs::write(root.join("node_modules/code.bin"), b"012345").unwrap();
+    fs::write(root.join("node_modules/bad.tscn"), b"junk").unwrap();
+    let mut t = start(&root, &db);
+    t.prepare_recording().unwrap();
+    let end = Instant::now() + Duration::from_secs(20);
+    while !t.prepared() && Instant::now() < end {
+        t.tick(Duration::from_millis(10)).unwrap()
+    }
+    t.activate_recording().unwrap();
+    t.bind_session("one").unwrap();
+    assert_eq!(t.inventory().unwrap()["byteTrackedSkipped"], 1);
+    fs::rename(root.join("bad.tscn"), root.join("other.tscn")).unwrap();
+    pump(std::slice::from_mut(&mut t), 3000);
+    let v = catalog::report(&db, &Scope::new(&root, &[]).unwrap(), KEY, Query::default()).unwrap();
+    assert_eq!(v["plus"], "0", "{v}");
+    assert_eq!(v["minus"], "0");
+    assert_eq!(v["totals"]["moved"], 1);
+    assert_eq!(v["summary"]["suggested"], 1);
+    assert_eq!(v["summary"]["bytes"], "6");
+}
+
+#[test]
+fn skipped_restore_same_bytes() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("story");
+    fs::create_dir(&root).unwrap();
+    let db = tmp.path().join("data.sqlite");
+    enable(&root, &db);
+    let file = root.join("a.tscn");
+    let original = b"[gd_scene format=3]\n[node name=\"ok\" type=\"Node\"]\n";
+    fs::write(&file, original).unwrap();
+    let mut t = start(&root, &db);
+    t.prepare_recording().unwrap();
+    let at = Instant::now();
+    while !t.prepared() {
+        t.tick(Duration::from_millis(8)).unwrap();
+        assert!(at.elapsed() < Duration::from_secs(20))
+    }
+    t.activate_recording().unwrap();
+    t.bind_session("one").unwrap();
+    for data in [b"junk".as_slice(), original.as_slice()] {
+        fs::write(&file, data).unwrap();
+        pump(std::slice::from_mut(&mut t), 2100);
+    }
+    let r = catalog::report(&db, &Scope::new(&root, &[]).unwrap(), KEY, Query::default()).unwrap();
+    assert_eq!(r["net"], "0", "{r}");
+    assert_eq!(r["totals"]["changed"], 2);
 }

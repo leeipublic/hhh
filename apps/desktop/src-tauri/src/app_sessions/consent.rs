@@ -90,6 +90,9 @@ impl Consent {
             error: self.error,
         }
     }
+    pub(crate) fn mode(&self) -> &str {
+        &self.mode
+    }
     pub fn set(&mut self, mode: &str) -> Result<()> {
         self.storage()?.set_preference(mode)?;
         self.mode = mode.into();

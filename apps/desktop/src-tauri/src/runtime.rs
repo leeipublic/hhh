@@ -1588,6 +1588,33 @@ mod tests {
                 enabled: true,
                 remember: true,
             });
+        projects.capture(
+            "other",
+            Some(crate::app_sessions::consent::Choice {
+                enabled: false,
+                remember: true,
+            }),
+        );
+        assert!(
+            projects.items[0]
+                .index
+                .request
+                .as_ref()
+                .unwrap()
+                .apps
+                .is_none()
+        );
+        projects.set_preference("always").unwrap();
+        assert!(
+            projects.items[0]
+                .index
+                .request
+                .as_ref()
+                .unwrap()
+                .apps
+                .unwrap()
+                .enabled
+        );
         projects.set_preference("never").unwrap();
         assert!(
             projects.items[0]

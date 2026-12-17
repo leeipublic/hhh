@@ -103,6 +103,7 @@ impl Source {
 }
 
 struct Job {
+    detailed_change: bool,
     sample: Option<crate::scope::Stamp>,
     #[cfg(windows)]
     move_from: Option<(PathBuf, crate::scope::Stamp)>,
@@ -703,6 +704,7 @@ impl Tracker {
                 #[cfg(target_os = "macos")]
                 early,
                 sample: None,
+                detailed_change: false,
                 first: None,
                 worker: None,
                 due: queued + quiet,
@@ -1442,7 +1444,16 @@ impl Tracker {
                 if (recovered || job.source == Source::Live)
                     && let Some(stamp) = self.present.get(&path).and_then(Option::as_ref)
                 {
-                    self.fallback(&path, Action::Detailed, Some(stamp.clone()));
+                    let action = if recovered
+                        && self.staged.is_none()
+                        && job.source == Source::Live
+                        && !job.detailed_change
+                    {
+                        Action::Recover
+                    } else {
+                        Action::Detailed
+                    };
+                    self.fallback(&path, action, Some(stamp.clone()));
                 }
                 self.recovery.remove(&path);
                 self.cancel(job.intent)?
@@ -1766,6 +1777,9 @@ impl Tracker {
             write.local_changes.as_ref(),
         )?;
         if !write.record.is_null() {
+            job.detailed_change = inserted.is_some()
+                && write.previous.is_some()
+                && write.record["observation"]["source"] == "local_snapshot";
             self.last_insert = inserted;
             if let (Some(id), Some((token, picture, rescan))) = (inserted, write.scene) {
                 self.store

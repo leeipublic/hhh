@@ -8,6 +8,7 @@ pub(crate) enum Action {
     Add,
     Remove,
     Detailed,
+    Recover,
 }
 impl Tracker {
     pub(super) fn fallback(&self, path: &Path, action: Action, stamp: Option<crate::scope::Stamp>) {
