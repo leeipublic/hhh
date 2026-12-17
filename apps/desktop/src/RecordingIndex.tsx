@@ -5,7 +5,7 @@ import { tr } from "./i18n.js";
 import "./recordingIndex.css";
 
 import { TrialNotice } from "./RecordingSettings";
-import { decideStart } from "./recordingChoice";
+import { decideStart, unavailableReason } from "./recordingChoice";
 import { unionMs } from "./log";
 type Kind = "start" | "resume" | "pause" | "stop";
 export function occupiedPeer(p: Project, projects: Project[]) {
@@ -236,14 +236,15 @@ export function useBatch(
               )}
             </small>
           )}
-          {apps && !apps.available && targets("start").length > 0 && (
-            <small>
-              {tr(
-                "이 환경에서는 파일만 기록해요.",
-                "Only files can be recorded here.",
-              )}
-            </small>
-          )}
+          {apps &&
+            !apps.available &&
+            apps.mode !== "never" &&
+            targets("start").length > 0 && (
+              <small role="status">
+                {tr("파일만 기록해요. ", "Only files will be recorded. ")}
+                {unavailableReason(apps)}
+              </small>
+            )}
           {(["start", "pause", "resume", "stop"] as Kind[]).map((k) => {
             const list = targets(k);
             if (!list.length) return null;

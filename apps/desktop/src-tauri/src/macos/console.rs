@@ -1,5 +1,6 @@
 //! Local device trial for the separate, explicitly consented app timeline.
 //! Never grants estimated activity time. No screen, title or input queries.
+use crate::app_sessions::consent::Unavailable;
 use core_foundation::{
     base::{CFType, TCFType},
     boolean::CFBoolean,
@@ -20,46 +21,76 @@ unsafe extern "C" {
     fn clock_gettime_nsec_np(clock: libc::clockid_t) -> u64;
 }
 
-fn allows(local: bool, compiled: &str, current: &str) -> bool {
-    local && !compiled.is_empty() && current == compiled
-}
-pub(super) fn eligible() -> bool {
-    static ELIGIBLE: OnceLock<bool> = OnceLock::new();
-    *ELIGIBLE.get_or_init(|| {
-        if !cfg!(all(
-            feature = "mac-session-recording",
-            target_arch = "aarch64"
-        )) {
-            return false;
-        }
-        let mut buffer = [0u8; 128];
-        let mut len = buffer.len();
-        // SAFETY: read-only sysctl, bounded output and actual length checked below.
-        if unsafe {
-            libc::sysctlbyname(
-                c"kern.osversion".as_ptr(),
-                buffer.as_mut_ptr().cast(),
-                &mut len,
-                std::ptr::null_mut(),
-                0,
-            )
-        } != 0
-        {
-            return false;
-        }
-        let Some(current) = buffer
-            .get(..len)
-            .and_then(|x| std::ffi::CStr::from_bytes_with_nul(x).ok())
-            .and_then(|s| s.to_str().ok())
-        else {
-            return false;
-        };
-        allows(
-            true,
-            option_env!("HHH_CHECKED_MAC_BUILD").unwrap_or(""),
+/// Decides whether this build may record apps on the running system.
+/// `current` is read only when the build and architecture allow recording.
+fn check(
+    enabled: bool,
+    arm: bool,
+    compiled: &str,
+    current: impl FnOnce() -> Option<String>,
+) -> Result<(), Unavailable> {
+    // Intel Macs cannot record apps with any build, so name that first.
+    if !arm {
+        return Err(Unavailable::UnsupportedArch);
+    }
+    if !enabled {
+        return Err(Unavailable::BuildDisabled);
+    }
+    let Some(current) = current() else {
+        return Err(Unavailable::OsUnknown);
+    };
+    if compiled.is_empty() {
+        return Err(Unavailable::OsUnknown);
+    }
+    if current == compiled {
+        Ok(())
+    } else {
+        Err(Unavailable::OsChanged {
+            built: compiled.into(),
             current,
+        })
+    }
+}
+// Only short alphanumeric build identifiers (for example 26B123) leave here.
+fn os_build() -> Option<String> {
+    let mut buffer = [0u8; 128];
+    let mut len = buffer.len();
+    // SAFETY: read-only sysctl, bounded output and actual length checked below.
+    if unsafe {
+        libc::sysctlbyname(
+            c"kern.osversion".as_ptr(),
+            buffer.as_mut_ptr().cast(),
+            &mut len,
+            std::ptr::null_mut(),
+            0,
         )
-    })
+    } != 0
+    {
+        return None;
+    }
+    let value = buffer
+        .get(..len)
+        .and_then(|x| std::ffi::CStr::from_bytes_with_nul(x).ok())
+        .and_then(|s| s.to_str().ok())?;
+    (!value.is_empty() && value.len() <= 32 && value.bytes().all(|b| b.is_ascii_alphanumeric()))
+        .then(|| value.to_owned())
+}
+pub(super) fn eligibility() -> Result<(), Unavailable> {
+    static ELIGIBLE: OnceLock<Result<(), Unavailable>> = OnceLock::new();
+    ELIGIBLE
+        .get_or_init(|| {
+            check(
+                cfg!(feature = "mac-session-recording"),
+                cfg!(target_arch = "aarch64"),
+                option_env!("HHH_CHECKED_MAC_BUILD").unwrap_or(""),
+                os_build,
+            )
+        })
+        .clone()
+}
+#[cfg(test)]
+pub(super) fn eligible() -> bool {
+    eligibility().is_ok()
 }
 
 #[derive(Clone, Copy)]
@@ -134,11 +165,39 @@ mod tests {
     use super::*;
     #[test]
     fn only_the_local_build_can_record_on_its_checked_system() {
-        assert!(!allows(false, "26B123", "26B123"));
-        assert!(!allows(true, "26B123", "26B124"));
-        assert!(!allows(true, "", ""));
-        assert!(allows(true, "26B123", "26B123"));
+        use Unavailable::*;
+        let os = |v: &str| {
+            let v = v.to_owned();
+            move || Some(v)
+        };
+        let unread = || -> Option<String> { panic!("read the OS build") };
+        assert_eq!(check(false, true, "26B123", unread), Err(BuildDisabled));
+        assert_eq!(check(true, false, "26B123", unread), Err(UnsupportedArch));
+        assert_eq!(check(false, false, "", unread), Err(UnsupportedArch));
+        assert_eq!(check(true, true, "26B123", || None), Err(OsUnknown));
+        assert_eq!(check(true, true, "", os("26B123")), Err(OsUnknown));
+        assert_eq!(
+            check(true, true, "26B123", os("26B124")),
+            Err(OsChanged {
+                built: "26B123".into(),
+                current: "26B124".into()
+            })
+        );
+        assert_eq!(check(true, true, "26B123", os("26B123")), Ok(()));
         assert!(crate::activity_reason().is_some());
+    }
+    #[test]
+    fn this_build_reports_why_it_cannot_record() {
+        let expected = if !cfg!(target_arch = "aarch64") {
+            Some(Unavailable::UnsupportedArch)
+        } else if !cfg!(feature = "mac-session-recording") {
+            Some(Unavailable::BuildDisabled)
+        } else {
+            None
+        };
+        if let Some(reason) = expected {
+            assert_eq!(eligibility(), Err(reason));
+        }
     }
     #[test]
     fn reject_incomplete_console_and_explicit_lock() {
@@ -174,6 +233,7 @@ mod tests {
     #[test]
     #[ignore = "interactive local Mac only, no identifiers or app lists written"]
     fn live_mac_console() {
+        assert_eq!(eligibility(), Ok(()));
         assert!(eligible());
         assert_eq!(console(), Ok(()));
         let before = continuous_ms();

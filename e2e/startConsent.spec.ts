@@ -1,29 +1,59 @@
 import { test, expect } from "@playwright/test";
-for (const mode of ["ask", "always", "never", "unsupported"])
+// "unsupported" is an older host without a reason. The others name one.
+const unsupported: Record<string, { mode: string; unavailable?: object }> = {
+  unsupported: { mode: "ask" },
+  "build ask": { mode: "ask", unavailable: { code: "build_disabled" } },
+  "build always": { mode: "always", unavailable: { code: "build_disabled" } },
+  "os changed always": {
+    mode: "always",
+    unavailable: { code: "os_changed", built: "26B123", current: "26C5" },
+  },
+};
+const reasons: Record<string, RegExp> = {
+  unsupported: /파일만 기록 · 이 환경에서는 앱 기록을 지원하지 않아요/,
+  "build ask": /파일만 기록 · 이 빌드에는 앱 기록 기능이 포함되지 않았어요/,
+  "build always": /파일만 기록 · 이 빌드에는 앱 기록 기능이 포함되지 않았어요/,
+  "os changed always": /빌드 26B123 → 현재 26C5/,
+};
+for (const mode of ["ask", "always", "never", ...Object.keys(unsupported)])
   test("start choice " + mode, async ({ page }) => {
     await page.addInitScript({ path: "e2e/fixtures/local.js" });
-    await page.addInitScript((mode) => {
-      const api = Reflect.get(window, "__TAURI_INTERNALS__"),
-        orig = api.invoke;
-      api.invoke = async (cmd: string, args: any = {}) => {
-        if (cmd === "start_tracking") {
-          document.body.dataset.start = String(!!args.apps?.enabled);
-          return;
-        }
-        const v = await orig(cmd, args);
-        if (cmd === "state") {
-          v.appRecording.mode = mode === "unsupported" ? "ask" : mode;
-          v.appRecording.available = mode !== "unsupported";
-        }
-        return v;
-      };
-    }, mode);
+    await page.addInitScript(
+      ([mode, gate]) => {
+        const api = Reflect.get(window, "__TAURI_INTERNALS__"),
+          orig = api.invoke;
+        api.invoke = async (cmd: string, args: any = {}) => {
+          if (cmd === "start_tracking") {
+            document.body.dataset.start = String(!!args.apps?.enabled);
+            return;
+          }
+          const v = await orig(cmd, args);
+          if (cmd === "state") {
+            v.appRecording.mode = gate ? gate.mode : mode;
+            v.appRecording.available = !gate;
+            if (gate?.unavailable)
+              v.appRecording.unavailable = gate.unavailable;
+          }
+          return v;
+        };
+      },
+      [mode, unsupported[mode]] as const,
+    );
     await page.goto("/");
     const start = page.getByRole("button", { name: "기록 시작", exact: true });
-    if (mode === "unsupported")
+    if (unsupported[mode]) {
       await expect(
-        page.getByText(/현재 이 환경에서는 파일만/).first(),
+        page.getByText(reasons[mode]).filter({ visible: true }).first(),
       ).toBeVisible();
+      // The saved choice is named where Start is announced.
+      await expect(start).toHaveAccessibleDescription(
+        new RegExp(
+          (unsupported[mode].mode === "always"
+            ? "항상 함께 기록하기"
+            : "매번 물어보기") + "'를 적용할 수 없어 파일만 기록해요",
+        ),
+      );
+    }
     await start.click();
     if (mode === "ask") {
       await expect(page.locator("#ask-apps")).toBeVisible();
@@ -56,7 +86,11 @@ for (const available of [false, true]) {
           }
           const v = await orig(cmd, args);
           if (cmd === "state")
-            Object.assign(v.appRecording, { available, localTrial: available });
+            Object.assign(v.appRecording, {
+              available,
+              localTrial: available,
+              unavailable: available ? null : { code: "build_disabled" },
+            });
           return v;
         };
       }, available);
@@ -76,13 +110,17 @@ for (const available of [false, true]) {
         "항상 함께 기록하기",
       ]) {
         await expect(radio(name)).toBeEnabled({ timeout: 2500 });
+        if (!available)
+          await expect(radio(name)).toHaveAccessibleDescription(
+            /이 빌드에는 앱 기록 기능이 포함되지 않았어요/,
+          );
         await radio(name).click();
         await expect(radio(name)).toBeChecked();
       }
       await expect(
         page
           .getByRole("dialog")
-          .getByText(available ? /시험 기능/ : /선택은 저장/),
+          .getByText(available ? /시험 기능/ : /선택은 저장해 두었다가/),
       ).toBeVisible();
       await click("설정 닫기");
       await open();

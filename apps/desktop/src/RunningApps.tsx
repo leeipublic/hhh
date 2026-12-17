@@ -191,11 +191,14 @@ export function RunningApps({
   collapsible,
   apps,
   recording,
+  unsupported,
   offline,
 }: {
   collapsible: boolean;
   apps: (string | { name: string; iconKey?: string | null })[];
   recording: boolean;
+  // Why this build cannot record apps at all, if it cannot.
+  unsupported?: string;
   offline: boolean;
 }) {
   const [expanded, setExpanded] = useState(true);
@@ -241,10 +244,11 @@ export function RunningApps({
                     "이번 작업에서 앱 이름과 열려 있던 시간을 함께 기록해요.",
                     "App names and runtime are recorded for this session.",
                   )
-                : tr(
+                : (unsupported ??
+                  tr(
                     "지금 이 프로젝트의 앱 기록은 꺼져 있어요.",
                     "App recording is off for this project.",
-                  )}
+                  ))}
           </p>
           <p>
             {tr(

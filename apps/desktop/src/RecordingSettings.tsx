@@ -1,8 +1,9 @@
 import { tr } from "./i18n.js";
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useId, useRef, useState } from "react";
 import s from "./work.module.css";
 import { Icon } from "./Icons";
 import type { Mode, Status, Choice } from "./log";
+import { modeLabel, unavailableReason } from "./recordingChoice";
 export type { Choice } from "./log";
 export function TrialNotice() {
   return (
@@ -21,25 +22,31 @@ export function RecordingSettings({
   status: Status;
   set: (mode: Mode) => void;
 }) {
+  const note = useId();
+  const reason = unavailableReason(status);
   return (
     <fieldset className={s.recordModes}>
       <legend>{tr("실행 중인 앱 함께 기록하기", "Record running apps")}</legend>
-      {(["ask", "always", "never"] as const).map((mode, i) => (
+      {reason && (
+        <small role="status" id={note}>
+          {reason}{" "}
+          {tr(
+            "지금은 어떤 선택이든 파일만 기록해요. 선택은 저장해 두었다가 앱 기록을 쓸 수 있는 빌드에서 적용해요.",
+            "Only files are recorded for now, whatever you choose. Your choice is kept for a build that can record apps.",
+          )}
+        </small>
+      )}
+      {(["ask", "always", "never"] as const).map((mode) => (
         <label key={mode}>
           <input
             type="radio"
             value={mode}
             name="appMode"
             checked={status.mode === mode}
+            aria-describedby={reason ? note : undefined}
             onChange={() => set(mode)}
           />
-          {
-            [
-              tr("매번 물어보기", "Ask every time"),
-              tr("항상 함께 기록하기", "Always include apps"),
-              tr("기록하지 않기", "Never record apps"),
-            ][i]
-          }
+          {modeLabel(mode)}
         </label>
       ))}
       <small>
@@ -49,14 +56,6 @@ export function RecordingSettings({
         )}
       </small>
       {status.localTrial && <TrialNotice />}
-      {!status.available && (
-        <small>
-          {tr(
-            "현재는 파일만 기록해요. 선택은 저장되며 앱 기록을 지원하는 환경에서 적용돼요.",
-            "Only files are recorded here. Your choice is saved for sessions where app recording is supported.",
-          )}
-        </small>
-      )}
     </fieldset>
   );
 }

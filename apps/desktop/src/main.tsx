@@ -18,7 +18,11 @@ import {
   merge,
   type Snapshot,
 } from "./log";
-import { decideStart } from "./recordingChoice";
+import {
+  decideStart,
+  filesOnlyNotice,
+  unavailableReason,
+} from "./recordingChoice";
 import { AskApps, RecordingSettings, type Choice } from "./RecordingSettings";
 import { SessionApps } from "./SessionApps";
 import { Icon, FolderArt } from "./Icons";
@@ -493,7 +497,12 @@ function App() {
     <button
       ref={trackingButton}
       className="solid"
-      aria-describedby="project-recording-scope"
+      aria-describedby={
+        "project-recording-scope" +
+        (!current.tracking && filesOnlyNotice(recording)
+          ? " project-app-recording"
+          : "")
+      }
       aria-disabled={
         busy ||
         batch.busy ||
@@ -720,6 +729,7 @@ function App() {
                 collapsible={!!journal}
                 apps={data.apps}
                 recording={apps}
+                unsupported={unavailableReason(recording)}
                 offline={stale}
               />
               {journal && (
@@ -769,6 +779,9 @@ function App() {
                         "선택한 파일과 관계없이 프로젝트 전체의 저장을 기록합니다. 제외한 경로는 기록하지 않습니다.",
                         "Records saves across the project regardless of selected file. Excluded paths are skipped.",
                       )}
+                    </span>
+                    <span id="project-app-recording" hidden>
+                      {filesOnlyNotice(recording)}
                     </span>
                   </>
                 ) : (
@@ -935,10 +948,14 @@ function App() {
                           : tr("꺼짐", "Off")
                       : startMode === "wait"
                         ? tr("설정 확인 중", "Checking settings")
-                        : tr(
-                            "현재 이 환경에서는 파일만 기록해요. 앱 사용 시간 측정은 지원되지 않아요.",
-                            "Files only. App time tracking is unavailable in this environment.",
-                          )
+                        : recording?.mode === "never"
+                          ? tr("꺼짐", "Off")
+                          : tr("파일만 기록 · ", "Files only · ") +
+                            (unavailableReason(recording) ??
+                              tr(
+                                "이 환경에서는 앱 기록을 지원하지 않아요.",
+                                "App recording is not supported in this environment.",
+                              ))
                   }
                   scenes={
                     data.scenes

@@ -60,12 +60,24 @@ export type Live = {
     channel: string;
   }[];
 };
+// Why app session recording cannot run. Only build identifiers are included.
+export type Unavailable =
+  | {
+      code:
+        | "build_disabled"
+        | "unsupported_arch"
+        | "os_unknown"
+        | "unsupported_platform";
+    }
+  | { code: "os_changed"; built: string; current: string };
 export type Status = {
   live?: Record<string, Live>;
   localTrial?: boolean;
   blocked?: string[];
   mode: Mode;
   available: boolean;
+  // Absent from hosts older than the field. Null while available.
+  unavailable?: Unavailable | null;
   active: string[];
   error?: boolean;
 };

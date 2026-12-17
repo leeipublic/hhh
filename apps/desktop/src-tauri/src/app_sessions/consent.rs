@@ -8,6 +8,21 @@ pub struct Choice {
     pub enabled: bool,
     pub remember: bool,
 }
+/// Why app session recording cannot run. Only build identifiers are exposed.
+#[derive(Serialize, Clone, Debug, PartialEq, Eq)]
+#[serde(tag = "code", rename_all = "snake_case")]
+pub enum Unavailable {
+    /// Compiled without the platform's session recording feature.
+    BuildDisabled,
+    /// Intel Macs are not validated.
+    UnsupportedArch,
+    /// The system build could not be read or was not recorded at build time.
+    OsUnknown,
+    /// The system changed after the checked build was compiled.
+    OsChanged { built: String, current: String },
+    /// No session recording on this operating system.
+    UnsupportedPlatform,
+}
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Status {
@@ -15,6 +30,7 @@ pub struct Status {
     local_trial: bool,
     mode: String,
     available: bool,
+    unavailable: Option<Unavailable>,
     active: Vec<String>,
     blocked: Vec<String>,
     error: bool,
@@ -25,6 +41,7 @@ pub struct Consent {
     pub(super) store: Option<Store>,
     mode: String,
     available: bool,
+    unavailable: Option<Unavailable>,
     active: BTreeSet<String>,
     blocked: BTreeSet<String>,
     error: bool,
@@ -42,20 +59,24 @@ impl Consent {
     }
     pub fn init(&mut self, path: PathBuf) {
         self.path = path;
+        let unavailable: Option<Unavailable>;
         #[cfg(target_os = "macos")]
         {
-            self.available = crate::macos::recording_available();
+            unavailable = crate::macos::recording_unavailable();
         }
         #[cfg(windows)]
         {
             // Advertise build support, not a transient startup foreground window.
             // Validate the live console for each consented start after indexing.
-            self.available = cfg!(feature = "windows-session-recording");
+            unavailable = (!cfg!(feature = "windows-session-recording"))
+                .then_some(Unavailable::BuildDisabled);
         }
         #[cfg(not(any(target_os = "macos", windows)))]
         {
-            self.available = false;
+            unavailable = Some(Unavailable::UnsupportedPlatform);
         }
+        self.available = unavailable.is_none();
+        self.unavailable = unavailable;
         self.mode = "ask".into();
         if self.path.exists() {
             let loaded = self.storage().and_then(|s| {
@@ -93,6 +114,7 @@ impl Consent {
                 )),
             mode: self.mode.clone(),
             available: self.available,
+            unavailable: self.unavailable.clone(),
             blocked: self.blocked.iter().cloned().collect(),
             active: self.active.iter().cloned().collect(),
             error: self.error,
@@ -193,6 +215,42 @@ mod tests {
             c.start_checked("p", None, true, || panic!("unavailable"));
             assert!(c.active.is_empty());
         }
+    }
+    #[test]
+    fn status_explains_why_apps_cannot_be_recorded() {
+        let mut c = Consent::default();
+        let dir = tempfile::tempdir().unwrap();
+        c.init(dir.path().join("absent.sqlite"));
+        let status = c.status();
+        assert_eq!(status.available, status.unavailable.is_none());
+        let built = cfg!(any(
+            all(target_os = "macos", feature = "mac-session-recording"),
+            all(windows, feature = "windows-session-recording")
+        ));
+        if !built {
+            let expected = if cfg!(all(target_os = "macos", not(target_arch = "aarch64"))) {
+                Unavailable::UnsupportedArch
+            } else if cfg!(any(target_os = "macos", windows)) {
+                Unavailable::BuildDisabled
+            } else {
+                Unavailable::UnsupportedPlatform
+            };
+            assert_eq!(status.unavailable, Some(expected));
+        }
+        let json = serde_json::to_value(&status).unwrap();
+        assert_eq!(json["available"], status.available);
+        assert_eq!(
+            serde_json::to_value(Unavailable::OsChanged {
+                built: "26B123".into(),
+                current: "26C5".into()
+            })
+            .unwrap(),
+            serde_json::json!({"code": "os_changed", "built": "26B123", "current": "26C5"})
+        );
+        assert_eq!(
+            serde_json::to_value(Unavailable::BuildDisabled).unwrap(),
+            serde_json::json!({"code": "build_disabled"})
+        );
     }
     #[test]
     fn a_blocked_start_does_not_disable_the_next_session() {

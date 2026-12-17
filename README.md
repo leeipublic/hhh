@@ -64,6 +64,16 @@ cargo build --locked -p hhh-cli -p hhh-desktop --features custom-protocol
 cargo run --locked -p hhh-desktop --features custom-protocol
 ```
 
+### Try app recording (Apple Silicon)
+
+Standard builds record files only. On **Record running apps**, Settings shows why. To record app names and open time for the sessions you choose, build the local trial on an Apple Silicon Mac:
+
+```sh
+scripts/build-mac-app-recording.sh
+```
+
+The script builds with the `mac-session-recording` feature and signs the app ad hoc. App recording works only on the macOS build the app was made on. After a macOS update, app recording turns off, the app shows the old and new build numbers, and you need to run the script again. Because the signature changes with each build, macOS may ask again for access to the app's keychain item.
+
 ## Verify an exported record
 
 Use the included command-line tool to check a record. If you have both drafts, supply them to check the comparison against the files. Replace the example filenames with your own.

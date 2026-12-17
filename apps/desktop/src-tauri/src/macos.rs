@@ -3,9 +3,18 @@
 //! lock, session, wake and permission-loss transitions. No event taps.
 pub(crate) mod app_observer;
 pub(crate) mod console;
-pub(crate) fn recording_available() -> bool {
-    console::eligible() && console::continuous_ms() > 0
+/// Why the consented app timeline cannot run in this build on this system.
+pub(crate) fn recording_unavailable() -> Option<crate::app_sessions::consent::Unavailable> {
+    console::eligibility().err().or_else(|| {
+        (console::continuous_ms() == 0)
+            .then_some(crate::app_sessions::consent::Unavailable::OsUnknown)
+    })
 }
+pub(crate) fn recording_available() -> bool {
+    recording_unavailable().is_none()
+}
+/// Estimated activity time only. App session recording reports
+/// [`recording_unavailable`] instead.
 pub fn unavailable_reason() -> Option<&'static str> {
     Some("session_unverified")
 }
