@@ -7,7 +7,7 @@ use std::collections::BTreeSet;
 enum Command {
     Fallback(PathBuf, Action, Option<Stamp>),
     Prepare,
-    Bind(String),
+    Bind(String, std::time::SystemTime),
     Scan,
     Touch(PathBuf, bool, bool, u64),
 }
@@ -45,6 +45,7 @@ impl Worker {
         path: &Path,
         key: [u8; 32],
         session: Option<String>,
+        started: std::time::SystemTime,
     ) -> Result<Self> {
         let (send, rx) = mpsc::sync_channel(4096);
         let (tx, recv) = mpsc::sync_channel(8);
@@ -66,6 +67,7 @@ impl Worker {
             incoming: incoming.clone(),
             enabled: enabled.clone(),
             session,
+            started,
         };
         let id = scope.root_identity()?;
         let (root, excluded, path) = (scope.root().to_owned(), scope.exclusions(), path.to_owned());
@@ -186,6 +188,7 @@ struct State {
     tracked: Arc<std::sync::atomic::AtomicUsize>,
     untracked: Arc<std::sync::atomic::AtomicUsize>,
     session: Option<String>,
+    started: std::time::SystemTime,
 }
 struct Change {
     due: Instant,
@@ -297,7 +300,10 @@ impl State {
                         cat.quiet = true;
                         self.session = None;
                     }
-                    Ok(Command::Bind(s)) => {
+                    Ok(Command::Bind(s, bound)) => {
+                        if cat.quiet {
+                            self.started = bound;
+                        }
                         cat.quiet = false;
                         self.session = Some(s)
                     }
@@ -367,7 +373,21 @@ impl State {
                     continue;
                 }
                 scope.verified_selection()?;
-                let sample = cat.sample(scope, &p, true);
+                let (sample, creation) = cat.sample_hint(scope, &p, e.create, self.started);
+                // An undirected rename can deliver the missing source first.
+                // Give the destination the same head start as a paired rename.
+                // observe() still verifies identity and absence before logging.
+                if !e.remove
+                    && sample.is_err()
+                    && scope
+                        .parent_identity(&p)
+                        .is_ok_and(|parent| scope.confirmed_absent(&p, &parent) == Ok(true))
+                {
+                    e.remove = true;
+                    e.due = Instant::now() + Duration::from_millis(230);
+                    queue.insert(p, e);
+                    continue;
+                }
                 let denied = matches!(sample, Err("outside_scope"));
                 let readable = sample.is_ok();
                 let observed = cat.transaction(|cat| {
@@ -375,7 +395,7 @@ impl State {
                         scope,
                         &p,
                         self.session.as_deref(),
-                        e.create,
+                        creation,
                         e.at,
                         (e.attempt >= 4, sample),
                     );
@@ -485,7 +505,12 @@ impl State {
                         if self.cancel.load(Ordering::Acquire) {
                             return Ok(());
                         }
-                        if queue.contains_key(&p) || retired.contains(&p) {
+                        // FSEvents may deliver an old create while the first
+                        // page is pending. Keep its baseline for comparison.
+                        let queued = queue.get(&p).is_some_and(|e| {
+                            !cfg!(target_os = "macos") || periodic || !e.create || e.remove
+                        });
+                        if queued || retired.contains(&p) {
                             continue;
                         }
                         // Suggested directories still report readable sizes. Reuse
@@ -608,7 +633,7 @@ impl Tracker {
     pub fn bind_session(&mut self, s: &str) -> Result<()> {
         if let Some(w) = &self.index {
             w.send
-                .try_send(Command::Bind(s.to_owned()))
+                .try_send(Command::Bind(s.to_owned(), std::time::SystemTime::now()))
                 .map_err(|_| "index")?;
         }
         self.session = Some(s.to_owned());
@@ -718,7 +743,7 @@ fn initial_inventory_coalesces_progress_without_losing_a_baseline() {
             },
         )
         .unwrap();
-        let mut w = Worker::start(&scope, &db, key, None).unwrap();
+        let mut w = Worker::start(&scope, &db, key, None, std::time::SystemTime::now()).unwrap();
         // The report needs fewer than one channel's worth of pages, and
         // completion must include the trailing entry of the partial batch.
         let mut messages = 0;
@@ -792,4 +817,156 @@ fn new_directory_scan_only_visits_its_subtree_once() {
         page.step(&scope, |_, _| {}).unwrap();
     }
     assert_eq!(page.counts.checked, 1);
+}
+
+#[cfg(all(test, any(windows, target_os = "macos")))]
+mod delayed_hints {
+    use super::*;
+    use crate::store::catalog::{Policy, Query, report};
+    use notify::event::CreateKind;
+    use std::fs;
+
+    const KEY: [u8; 32] = [37; 32];
+
+    fn project() -> (tempfile::TempDir, Scope, PathBuf) {
+        let temp = tempfile::tempdir().unwrap();
+        let base = temp.path().canonicalize().unwrap();
+        let root = base.join("music");
+        fs::create_dir(&root).unwrap();
+        let scope = Scope::new(&root, &[]).unwrap();
+        let db = base.join("records.sqlite");
+        report(
+            &db,
+            &scope,
+            KEY,
+            Query {
+                policy: Some(Policy {
+                    enabled: true,
+                    skip: true,
+                }),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        (temp, scope, db)
+    }
+
+    fn finish_scan(worker: &mut Worker) {
+        loop {
+            if worker
+                .recv
+                .recv_timeout(Duration::from_secs(10))
+                .unwrap()
+                .unwrap()
+                .done
+            {
+                worker.scanning = false;
+                return;
+            }
+        }
+    }
+
+    fn settle(worker: &Worker) {
+        let deadline = Instant::now() + Duration::from_secs(6);
+        while worker.busy() {
+            assert!(Instant::now() < deadline);
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    #[test]
+    fn rename_any_preserves_identity_even_when_the_source_arrives_first() {
+        let (_temp, scope, db) = project();
+        let src = scope.root().join("source.wav");
+        let dst = scope.root().join("target.wav");
+        fs::write(&src, b"123").unwrap();
+        let mut worker = Worker::start(
+            &scope,
+            &db,
+            KEY,
+            Some("session".into()),
+            std::time::SystemTime::now(),
+        )
+        .unwrap();
+        finish_scan(&mut worker);
+        fs::rename(&src, &dst).unwrap();
+        let lost = AtomicBool::new(false);
+        let rename = EventKind::Modify(ModifyKind::Name(RenameMode::Any));
+        worker.hint(&src, rename, Instant::now(), &lost);
+        std::thread::sleep(Duration::from_millis(40));
+        worker.hint(&dst, rename, Instant::now(), &lost);
+        settle(&worker);
+        let r = report(&db, &scope, KEY, Query::default()).unwrap();
+        assert_eq!(r["totals"], json!({"moved":1}), "{r}");
+        assert_eq!(r["net"], "0");
+    }
+
+    #[test]
+    fn delayed_creation_distinguishes_a_new_file_from_an_old_large_file() {
+        let (_temp, scope, db) = project();
+        let old = scope.root().join("old.bin");
+        let fresh = scope.root().join("live.bin");
+        fs::write(&old, vec![1; 1024 * 1024 + 1]).unwrap();
+        std::thread::sleep(Duration::from_millis(30));
+        // Hold the enumeration lock until the new file exists, then deliver
+        // both notifications after their samples have been stored.
+        let guard = IO.lock().unwrap();
+        let mut worker = Worker::start(
+            &scope,
+            &db,
+            KEY,
+            Some("session".into()),
+            std::time::SystemTime::now(),
+        )
+        .unwrap();
+        std::thread::sleep(Duration::from_millis(30));
+        fs::write(&fresh, b"123").unwrap();
+        drop(guard);
+        finish_scan(&mut worker);
+        std::thread::sleep(Duration::from_millis(20));
+        let lost = AtomicBool::new(false);
+        for path in [&old, &fresh] {
+            worker.hint(
+                path,
+                EventKind::Create(CreateKind::File),
+                Instant::now(),
+                &lost,
+            );
+        }
+        settle(&worker);
+        let r = report(&db, &scope, KEY, Query::default()).unwrap();
+        assert_eq!(r["totals"], json!({"added":1}), "{r}");
+        assert_eq!(r["net"], "3");
+        fs::write(&old, vec![2; 1024 * 1024 + 1]).unwrap();
+        worker.hint(
+            &old,
+            EventKind::Modify(ModifyKind::Any),
+            Instant::now(),
+            &lost,
+        );
+        settle(&worker);
+        let r = report(&db, &scope, KEY, Query::default()).unwrap();
+        assert_eq!(r["totals"]["unknown"], 1, "{r}");
+    }
+
+    #[test]
+    fn missing_document_rename_does_not_block_preparation() {
+        let (_temp, scope, db) = project();
+        let mut t = Tracker::start_selected_using(
+            scope.root(),
+            &db,
+            &[],
+            &scope.root_identity().unwrap(),
+            |_| Ok(KEY),
+        )
+        .unwrap();
+        t.prepare_recording().unwrap();
+        let src = scope.root().join("gone.tscn");
+        let rename = EventKind::Modify(ModifyKind::Name(RenameMode::Any));
+        t.event((Instant::now(), Event::new(rename).add_path(src.clone())))
+            .unwrap();
+        assert!(!t.pending.jobs.contains_key(&src));
+        assert!(t.issues().is_empty());
+        t.release_inventory();
+    }
 }

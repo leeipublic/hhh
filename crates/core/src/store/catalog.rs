@@ -33,6 +33,14 @@ pub(crate) struct Entry {
     modified: std::time::SystemTime,
     hash: Option<[u8; 32]>,
 }
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Creation {
+    None,
+    Hint,
+    DuringWatch,
+    BeforeWatch,
+}
+
 pub(crate) struct Catalog {
     pub quiet: bool,
     db: Connection,
@@ -551,6 +559,33 @@ impl Catalog {
         let f = Self::open_byte(scope, path)?;
         Self::entry(&self.budget, scope, path, f, live, true, None)
     }
+    // A create notification may be delivered after enumeration, or refer
+    // to a file that already existed when the observer was installed. Use
+    // only the checked handle, never re-open a notification path directly.
+    pub(crate) fn sample_hint(
+        &mut self,
+        scope: &Scope,
+        path: &Path,
+        create: bool,
+        started: std::time::SystemTime,
+    ) -> (Result<Entry>, Creation) {
+        if !create {
+            return (self.sample(scope, path, true), Creation::None);
+        }
+        let file = match scope.open_other(path) {
+            Ok(file) => file,
+            Err(err) => return (Err(err), Creation::Hint),
+        };
+        let birth = file.file.metadata().and_then(|m| m.created());
+        let creation = match birth {
+            Ok(t) if t >= started => Creation::DuringWatch,
+            Ok(_) if file.modified < started => Creation::BeforeWatch,
+            _ => Creation::Hint,
+        };
+        let sample = Self::entry(&self.budget, scope, path, file, true, true, None);
+        (sample, creation)
+    }
+
     /// Sample only detached paths here. No SQLite connection, write
     /// transaction or enumeration lock crosses a helper boundary.
     pub(crate) fn sample_page(
@@ -728,7 +763,11 @@ impl Catalog {
                     scope,
                     path,
                     session,
-                    action == Action::Add,
+                    if action == Action::Add {
+                        Creation::Hint
+                    } else {
+                        Creation::None
+                    },
                     now(),
                     (true, Ok(e)),
                 )
@@ -741,7 +780,7 @@ impl Catalog {
         scope: &Scope,
         path: &Path,
         session: Option<&str>,
-        create: bool,
+        creation: Creation,
         at: u64,
         (last, sample): (bool, Result<Entry>),
     ) -> Result<()> {
@@ -751,15 +790,7 @@ impl Catalog {
         }
         let k = self.token(rel)?;
         let mut old = self.lookup(&k)?; // Current watch generation only.
-        // An enumeration result observed after a creation hint is not the previous state.
-        if create
-            && old
-                .as_ref()
-                .and_then(|e| e.baseline_at)
-                .is_some_and(|t| t >= at)
-        {
-            old = None;
-        }
+        let create = creation != Creation::None;
         let new = match sample {
             Ok(f) => f,
             Err(_) if scope.folder_id(path).is_ok() => return Ok(()),
@@ -797,6 +828,27 @@ impl Catalog {
                 );
             }
         };
+        if create
+            && let Some(previous) = &old
+            && let Some(cut) = previous.baseline_at
+        {
+            // Keep the original baseline (including a missing large-file
+            // digest) on a delayed notification for an unchanged old file.
+            // Windows creation times can round down before watcher startup.
+            // Its ordered create notification still wins over a later scan.
+            if !(cfg!(windows) && cut >= at)
+                && creation == Creation::BeforeWatch
+                && previous.id == new.id
+                && previous.modified == new.modified
+                && previous.size == new.size
+                && previous.hash.zip(new.hash).is_none_or(|(a, b)| a == b)
+            {
+                return Ok(());
+            }
+            if cut >= at || creation == Creation::DuringWatch && previous.id == new.id {
+                old = None;
+            }
+        }
         let mut moved = false;
         if old.is_none() {
             let found = self
@@ -921,7 +973,9 @@ impl Catalog {
             && (e.modified != f.modified || e.size != f.size || e.id != f.identity)
         {
             let sample = self.sample(scope, p, true);
-            self.transaction(|cat| cat.observe(scope, p, None, false, now(), (true, sample)))?;
+            self.transaction(|cat| {
+                cat.observe(scope, p, None, Creation::None, now(), (true, sample))
+            })?;
         }
         Ok(())
     }
@@ -1347,7 +1401,16 @@ fn restart_preserves_unknown_content_without_retaining_a_stale_digest() {
     std::fs::write(&p, b"bbbb").unwrap();
     let sample = third.sample(&scope, &p, true);
     third
-        .transaction(|c| c.observe(&scope, &p, Some("run"), false, now(), (true, sample)))
+        .transaction(|c| {
+            c.observe(
+                &scope,
+                &p,
+                Some("run"),
+                Creation::None,
+                now(),
+                (true, sample),
+            )
+        })
         .unwrap();
     let report = report(&db, &scope, key, Query::default()).unwrap();
     assert_eq!(report["totals"]["unknown"], 1, "{report}");

@@ -234,6 +234,7 @@ pub struct Tracker {
     store: Store,
     key: [u8; 32],
     epoch: u64,
+    watch_started: std::time::SystemTime,
     _watcher: RecommendedWatcher,
     rx: Receiver<(Instant, Event)>,
     shadow: Option<(crate::hints::Hints, u64, u64)>,
@@ -435,6 +436,7 @@ impl Tracker {
                 .with_windows_path_separator_style(notify::WindowsPathSeparatorStyle::Backslash),
         )
         .map_err(|_| "watch")?;
+        let watch_started = std::time::SystemTime::now();
         watcher
             .watch(scope.root(), RecursiveMode::Recursive)
             .map_err(|_| "watch")?;
@@ -458,6 +460,7 @@ impl Tracker {
             store,
             key,
             epoch,
+            watch_started,
             _watcher: watcher,
             rx,
             #[cfg(debug_assertions)]
@@ -764,12 +767,15 @@ impl Tracker {
             {
                 return w.restart();
             }
-            self.index.take();
+            if self.index.take().is_some() {
+                self.watch_started = std::time::SystemTime::now();
+            }
             self.index = Some(index::Worker::start(
                 &self.scope,
                 db,
                 self.key,
                 self.session.clone(),
+                self.watch_started,
             )?);
             if let Some(staged) = &mut self.staged {
                 staged.clear();
@@ -951,10 +957,23 @@ impl Tracker {
             if !eligible(&path) || self.scope.approved(&path).is_err() {
                 continue;
             }
-            if matches!(
+            // FSEvents can report both endpoints as Rename(Any), followed by
+            // stale metadata for the old name. Never schedule a missing source
+            // as a new document. A failed open alone is not proof of absence.
+            let vanished = (matches!(
                 event.kind,
-                EventKind::Remove(_) | EventKind::Modify(ModifyKind::Name(RenameMode::From))
-            ) {
+                EventKind::Modify(ModifyKind::Name(RenameMode::Any))
+            ) || self.staged.is_some() && self.scope.open(&path).is_err())
+                && self
+                    .scope
+                    .parent_identity(&path)
+                    .is_ok_and(|parent| self.scope.confirmed_absent(&path, &parent) == Ok(true));
+            if vanished
+                || matches!(
+                    event.kind,
+                    EventKind::Remove(_) | EventKind::Modify(ModifyKind::Name(RenameMode::From))
+                )
+            {
                 self.recovery.remove(&path);
                 // A Windows replace-save can queue a removal after the new
                 // file already occupies the same slot. Preserve only this
