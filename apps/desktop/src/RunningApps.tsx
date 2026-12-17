@@ -78,8 +78,8 @@ export function Help({
   useLayoutEffect(() => () => clearTimeout(timer.current), []);
   return (
     <>
-      {" "}
       <button
+        type="button"
         className="question"
         ref={trigger}
         aria-label={label + tr(" 도움말", " help")}
@@ -103,7 +103,7 @@ export function Help({
           }
         }}
       >
-        <span>?</span>
+        <span aria-hidden="true">?</span>
       </button>
       {open &&
         createPortal(
@@ -127,7 +127,15 @@ function picture(key: string) {
   let pending = images.get(key);
   if (!pending) {
     if (images.size >= 128) images.delete(images.keys().next().value!);
-    pending = invoke<string | null>("app_icon", { key }).catch(() => null);
+    pending = invoke<string | null>("app_icon", { key })
+      .then(async (url) => {
+        if (!url?.startsWith("data:image/png;base64,")) return null;
+        const image = new Image();
+        image.src = url;
+        await image.decode();
+        return url;
+      })
+      .catch(() => null);
     images.set(key, pending);
     void pending.then((value) => {
       if (!value && images.get(key) === pending) images.delete(key);
@@ -146,12 +154,25 @@ export function AppTile({
   useEffect(() => {
     if (!iconKey) return;
     let active = true;
-    void picture(iconKey).then((url) => {
-      if (active && url?.startsWith("data:image/png;base64,"))
-        show({ key: iconKey, url });
-    });
+    const key = iconKey;
+    let timer: number | undefined;
+    // A transient shell failure must not leave a mounted tile blank forever.
+    // Bound the retries independently of the frequent running-app snapshots.
+    const delays = [350, 1500, 5000];
+    async function load(attempt: number) {
+      const url = await picture(key);
+      if (!active) return;
+      if (url) show({ key, url });
+      else if (attempt < delays.length)
+        timer = window.setTimeout(
+          () => void load(attempt + 1),
+          delays[attempt],
+        );
+    }
+    void load(0);
     return () => {
       active = false;
+      window.clearTimeout(timer);
     };
   }, [iconKey]);
   return (
@@ -177,13 +198,30 @@ export function RunningApps({
   recording: boolean;
   offline: boolean;
 }) {
-  const Group = collapsible ? "details" : "section";
+  const [expanded, setExpanded] = useState(true);
+  const list = useId();
+  const open = !collapsible || expanded;
+  const label = tr("실행 중인 앱", "Running apps");
   return (
-    <Group className="group" open={collapsible || undefined}>
-      {collapsible && <summary>{tr("실행 중인 앱", "Running apps")}</summary>}
-      <div className="row">
-        {!collapsible && <h2>{tr("실행 중인 앱", "Running apps")}</h2>}
-        <Help label={tr("실행 중인 앱", "Running apps")}>
+    <section className="group" data-collapsed={!open}>
+      <div className="helpLine">
+        <h2>
+          {collapsible ? (
+            <button
+              type="button"
+              className="appsToggle"
+              aria-controls={list}
+              aria-expanded={open}
+              onClick={() => setExpanded(!expanded)}
+            >
+              <Icon name={open ? "down" : "arrow"} />
+              {label}
+            </button>
+          ) : (
+            label
+          )}
+        </h2>
+        <Help label={label}>
           {" "}
           <b>{tr("지금 열려 있는 앱이에요.", "Apps currently open.")}</b>
           <p>
@@ -215,8 +253,8 @@ export function RunningApps({
             )}
           </p>
         </Help>
-      </div>{" "}
-      <div className="openApps">
+      </div>
+      <div className="openApps" id={list} hidden={!open}>
         {offline ? (
           <small>
             {tr("앱 목록을 확인할 수 없어요.", "App list unavailable.")}
@@ -238,7 +276,7 @@ export function RunningApps({
           <small>{tr("현재 확인한 앱이 없어요.", "No apps detected.")}</small>
         )}
       </div>
-    </Group>
+    </section>
   );
 }
 

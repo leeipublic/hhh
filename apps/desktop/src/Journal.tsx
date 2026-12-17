@@ -133,7 +133,7 @@ export function SessionControl({
     <>
       <section className="nowCard" data-phase={s?.state}>
         <div className="spread">
-          <div className="row">
+          <div className="helpLine">
             <h2 aria-live="polite">
               {stale ? (
                 tr("연결 확인 중", "Connecting")

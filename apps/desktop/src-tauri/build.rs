@@ -11,6 +11,7 @@ fn main() {
             println!("cargo:rerun-if-changed=src/icon.c");
             cc::Build::new().file("src/icon.c").compile("hhh_icons");
             println!("cargo:rustc-link-lib=shell32");
+            println!("cargo:rustc-link-lib=ole32");
             println!("cargo:rustc-link-lib=gdi32");
         }
         _ => {}

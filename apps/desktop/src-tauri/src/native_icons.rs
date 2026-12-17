@@ -138,6 +138,20 @@ fn png(_: &str) -> Option<Vec<u8>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(windows)]
+    #[test]
+    fn windows_worker_loads_local_executable_icon() {
+        let path = std::env::current_exe().unwrap();
+        let key = register(path.to_str().unwrap()).unwrap();
+        let cached = key.clone();
+        let icon = std::thread::spawn(move || read(&key))
+            .join()
+            .unwrap()
+            .unwrap();
+        assert!(icon.starts_with("data:image/png;base64,iVBOR"));
+        assert_eq!(read(&cached).as_deref(), Some(icon.as_str()));
+    }
+
     #[test]
     fn windows_icon_keeps_alpha_and_unpremultiplies_rgb() {
         let mut bytes = [1, 2, 3, 255, 32, 64, 128, 128, 0, 0, 0, 0, 200, 90, 0, 90];

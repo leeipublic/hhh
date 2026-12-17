@@ -50,9 +50,6 @@
     min-height: 86px;
     flex: 1 1 150px;
   }
-  .rail .openApps {
-    overflow: auto;
-  }
   .pinned {
     display: grid;
     gap: 3px;

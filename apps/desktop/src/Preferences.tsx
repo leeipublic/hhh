@@ -127,7 +127,7 @@ export function Preferences({
           )}
           {page === 1 && (
             <>
-              <div className="spread">
+              <div className="helpLine">
                 <label>
                   <input
                     type="checkbox"
