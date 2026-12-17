@@ -1,5 +1,7 @@
 mod indexing;
+mod overlap;
 use indexing::Preparation;
+pub(crate) use overlap::ChooseResult;
 mod work;
 use hhh_core::{
     contract::validate_record,
@@ -821,7 +823,7 @@ impl Projects {
         Ok(())
     }
 
-    pub(crate) fn choose(&mut self, root: PathBuf) -> Result<String> {
+    pub(crate) fn choose(&mut self, root: PathBuf) -> Result<ChooseResult> {
         self.withdraw_lost(true);
         let mut project = Project::new(root)?;
         let id = project.view.id.clone();
@@ -830,16 +832,19 @@ impl Projects {
             .iter()
             .find(|p| p.canonical == project.canonical && p.identity == project.identity)
         {
-            return Ok(existing.view.id.clone());
+            return Ok(ChooseResult::Id(existing.view.id.clone()));
         }
         if let Some(existing) = self.items.iter().find(|p| p.view.id == id) {
             return if project.identity == existing.identity {
-                Ok(id)
+                Ok(ChooseResult::Id(id))
             } else {
                 Err("root_changed")
             };
         }
-        self.check(&project)?;
+        if let Some(conflict) = overlap::classify_overlap(&project, &self.items)? {
+            self.check_unavailable(&project, existing_project_key)?;
+            return Ok(ChooseResult::Conflict(conflict));
+        }
         self.check_unavailable(&project, existing_project_key)?;
         let key = if project.db.try_exists().map_err(|_| "storage")? {
             existing_project_key(&project.db)?
@@ -848,7 +853,7 @@ impl Projects {
         };
         project.register(key)?;
         self.items.push(project);
-        Ok(id)
+        Ok(ChooseResult::Id(id))
     }
 
     pub(crate) fn tracking(&mut self, id: &str, enabled: bool) -> Result<()> {

@@ -225,7 +225,7 @@ async fn reconnect_folder(app: AppHandle) -> Result<Option<String>> {
     .await
 }
 #[tauri::command]
-async fn choose_folder(app: AppHandle) -> Result<Option<String>> {
+async fn choose_folder(app: AppHandle) -> Result<Option<runtime::ChooseResult>> {
     background(move || {
         let Some(selection) = app.dialog().file().blocking_pick_folder() else {
             return Ok(None);

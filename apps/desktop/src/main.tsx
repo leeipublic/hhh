@@ -1,4 +1,5 @@
 import "./shell";
+import { FolderConflict, type Conflict } from "./FolderConflict";
 import { useBatch, OtherFiles } from "./RecordingIndex";
 import { tr } from "./i18n.js";
 import { useAppLanguage, Language } from "./Language";
@@ -397,6 +398,8 @@ function App() {
         show(false);
       }
       if (name === "choose_folder" || name === "reconnect_folder") {
+        if (selected && typeof selected === "object" && "kind" in selected)
+          setConflict(selected as Conflict);
         if (typeof selected === "string") {
           select(selected);
           flow.move({ screen: "record" }, true, selected);
@@ -450,6 +453,7 @@ function App() {
       {tr("과거 작업 가져오기", "Import past work")}
     </button>
   );
+  const [conflict, setConflict] = useState<Conflict>();
   const [asking, ask] = useState<{ id: string; revision?: number }>();
   const startMode = data.journal
     ? decideStart(recording)
@@ -934,6 +938,21 @@ function App() {
                         "Recording monitors the entire project.",
                       )}
                 </small>
+              )}
+              {conflict && (
+                <FolderConflict
+                  value={conflict}
+                  close={() => setConflict(undefined)}
+                  open={(id) => {
+                    setConflict(undefined);
+                    select(id);
+                    flow.move({ screen: "record" }, true, id);
+                  }}
+                  pick={() => {
+                    setConflict(undefined);
+                    void act("choose_folder");
+                  }}
+                />
               )}
               {asking && (
                 <AskApps
