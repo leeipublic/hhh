@@ -33,6 +33,53 @@ fn crash_before_seal() {
     assert_eq!(r.summary.gaps[0].to_ms, None);
 }
 #[test]
+fn recovery_moves_a_damaged_session_aside_and_continues() {
+    let mut s = db();
+    s.append("x", 1, &sample()).unwrap();
+    s.append("y", 1, &sample()).unwrap();
+    let payload = |s: &Store| -> Vec<u8> {
+        s.conn
+            .query_row("SELECT payload FROM sessions WHERE id='x'", [], |r| {
+                r.get(0)
+            })
+            .unwrap()
+    };
+    let before = payload(&s);
+    s.conn
+        .execute("DELETE FROM batches WHERE id='x'", [])
+        .unwrap();
+    s.recover().unwrap();
+    assert_eq!(s.ids("damaged").unwrap(), ["x"]);
+    assert_eq!(payload(&s), before);
+    assert!(s.ids("recording").unwrap().is_empty());
+    assert!(s.verified("y").unwrap().interrupted);
+    assert!(s.verified("x").is_err());
+    // A record that is really damaged is tried again and moved aside again.
+    s.recover().unwrap();
+    assert_eq!(s.ids("damaged").unwrap(), ["x"]);
+    assert_eq!(payload(&s), before);
+}
+#[test]
+fn recovery_retries_sessions_moved_aside_under_a_wrong_key() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("app-sessions.sqlite");
+    let mut s = Store::open(&path, [1; 32]).unwrap();
+    s.append("x", 1, &sample()).unwrap();
+    s.append("y", 1, &sample()).unwrap();
+    drop(s);
+    let mut wrong = Store::open(&path, [2; 32]).unwrap();
+    wrong.recover().unwrap();
+    assert_eq!(wrong.ids("damaged").unwrap().len(), 2);
+    drop(wrong);
+    let mut s = Store::open(&path, [1; 32]).unwrap();
+    s.recover().unwrap();
+    assert!(s.ids("damaged").unwrap().is_empty());
+    assert!(s.ids("recording").unwrap().is_empty());
+    for id in ["x", "y"] {
+        assert!(s.verified(id).unwrap().interrupted);
+    }
+}
+#[test]
 fn wrong_key() {
     let mut s = db();
     s.append("x", 1, &sample()).unwrap();

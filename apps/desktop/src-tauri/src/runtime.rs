@@ -503,8 +503,28 @@ pub(crate) struct Projects {
 }
 
 impl Projects {
+    /// Reads the journal saved in the app session store once the store opens,
+    /// at launch or later, for example after a declined keychain prompt.
+    pub(crate) fn load_journal(&mut self) {
+        if self.sessions.take_opened()
+            && let Some(store) = self.sessions.existing()
+        {
+            if self.journal.load(store).is_err() {
+                self.journal.error = true
+            }
+            self.journal.revision += 1;
+        }
+    }
+    /// Opens the app session store, reading its saved journal before anything
+    /// new is written so earlier sessions and settings are kept.
+    pub(crate) fn store(&mut self) -> Result<&crate::app_sessions::store::Store> {
+        self.sessions.storage()?;
+        self.load_journal();
+        self.sessions.existing().ok_or("storage")
+    }
     // Rotate the first chance to claim a shared slot without changing display order.
     fn service_round(&mut self) {
+        self.load_journal();
         self.withdraw_lost(false);
         self.journal_tick();
         self.prepare_round();
@@ -1188,11 +1208,7 @@ impl Host {
                     .sessions
                     .init(directory.with_file_name("app-sessions.sqlite"));
                 projects.journal.supported = cfg!(any(target_os = "macos", windows));
-                if let Some(store) = projects.sessions.existing()
-                    && projects.journal.load(store).is_err()
-                {
-                    projects.journal.error = true
-                }
+                projects.load_journal();
                 for p in &mut projects.items {
                     if p.view.tracking {
                         let _ = p.pause();
@@ -1669,6 +1685,47 @@ mod tests {
             .action(&other, "rebuild_index", None, None, None)
             .unwrap();
         assert!(projects.items[1].index.queued);
+    }
+    #[test]
+    fn a_store_opened_after_launch_keeps_the_saved_journal() {
+        use crate::journal::{Phase, Session, Settings};
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("app-sessions.sqlite");
+        let store = crate::app_sessions::store::Store::open(&path, [9; 32]).unwrap();
+        let saved = Settings {
+            enabled: false,
+            minutes: 30,
+            resume: false,
+        };
+        store.save_work("settings", &saved).unwrap();
+        let mut old = Session::new("p", 1);
+        old.transition(Phase::Ended, 2).unwrap();
+        store.save_work(&old.id, &old).unwrap();
+        drop(store);
+        let mut projects = Projects::default();
+        // The keychain refuses the key at launch.
+        projects.sessions.init(path.clone());
+        projects.load_journal();
+        assert!(projects.journal.history.is_empty());
+        assert_eq!(projects.journal.settings.minutes, 5);
+        projects.sessions.test_keys(Some(|_| Ok([9; 32])));
+        let changed = Settings {
+            minutes: 10,
+            ..saved
+        };
+        projects
+            .action("p", "settings", None, None, Some(changed))
+            .unwrap();
+        assert_eq!(projects.journal.history.len(), 1);
+        assert_eq!(projects.journal.history[0].id, old.id);
+        assert!(!projects.journal.error);
+        let store = projects.sessions.existing().unwrap();
+        let stored = store.work_records().unwrap();
+        assert_eq!(stored.len(), 2);
+        let settings: Settings =
+            serde_json::from_slice(&stored.iter().find(|(k, _)| k == "settings").unwrap().1)
+                .unwrap();
+        assert_eq!((settings.minutes, settings.resume), (10, false));
     }
     #[test]
     fn failed_auto_resume_requires_manual_retry() {

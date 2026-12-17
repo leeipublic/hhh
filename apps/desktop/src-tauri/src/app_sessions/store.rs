@@ -253,10 +253,42 @@ CREATE TABLE IF NOT EXISTS preferences(key TEXT PRIMARY KEY,ciphertext BLOB NOT 
             .collect::<rusqlite::Result<_>>()
             .map_err(db)
     }
+    /// Seals every session left recording by a crash as interrupted. A record
+    /// that fails verification is moved aside as `damaged`, unchanged, so it
+    /// cannot block the others. Other failures are reported after the rest
+    /// have been tried.
+    ///
+    /// A wrong key fails verification the same way as real damage, so records
+    /// moved aside earlier are tried again first. Their payload still carries
+    /// the `recording` binding and seals normally once the right key is back.
     pub fn recover(&mut self) -> Result<()> {
+        self.conn
+            .execute(
+                "UPDATE sessions SET state='recording' WHERE state='damaged'",
+                [],
+            )
+            .map_err(db)?;
+        let mut result = Ok(());
         for id in self.ids("recording")? {
-            self.close(&id, true)?
+            match self.close(&id, true) {
+                Ok(()) => {}
+                Err("damaged") => {
+                    if let Err(e) = self.quarantine(&id) {
+                        result = Err(e);
+                    }
+                }
+                Err(e) => result = Err(e),
+            }
         }
+        result
+    }
+    fn quarantine(&self, id: &str) -> Result<()> {
+        self.conn
+            .execute(
+                "UPDATE sessions SET state='damaged' WHERE id=? AND state='recording'",
+                [id],
+            )
+            .map_err(db)?;
         Ok(())
     }
     pub fn erase(&mut self, id: &str) -> Result<()> {

@@ -78,6 +78,8 @@ impl Projects {
         Ok(())
     }
     fn save(&mut self, id: &str) -> Result<()> {
+        self.journal.active.get(id).ok_or("stale")?;
+        self.store()?;
         let s = self.journal.active.get(id).ok_or("stale")?;
         self.sessions
             .storage()?
@@ -126,6 +128,8 @@ impl Projects {
     }
     pub fn begin(&mut self, id: &str, exclusions: &[PathBuf], apps: Option<Choice>) -> Result<()> {
         self.check_recording_peers(id)?;
+        // Opening the store may load a saved mode that launch could not read.
+        self.store()?;
         if self.sessions.mode() == "never" && apps.is_some_and(|c| c.enabled) {
             return Err("consent_changed");
         }
@@ -135,7 +139,6 @@ impl Projects {
         if self.journal.active.contains_key(id) {
             return Err("stale");
         }
-        self.sessions.storage()?;
         let p = self
             .items
             .iter_mut()
@@ -291,7 +294,7 @@ impl Projects {
             if !(1..=1440).contains(&cfg.minutes) || cfg.enabled && !self.journal.supported {
                 return Err("invalid");
             }
-            self.sessions.storage()?.save_work("settings", &cfg)?;
+            self.store()?.save_work("settings", &cfg)?;
             self.journal.settings = cfg;
             return Ok(());
         }
@@ -300,6 +303,7 @@ impl Projects {
             if title.chars().count() > 64 || title.chars().any(char::is_control) {
                 return Err("invalid");
             }
+            self.store()?;
             let s = self
                 .journal
                 .active

@@ -46,7 +46,14 @@ pub struct Consent {
     blocked: BTreeSet<String>,
     error: bool,
     pub(super) captures: super::observer::Sessions,
+    /// The store opened and its saved journal has not been read yet.
+    opened: bool,
+    /// Replaces the keychain lookup so tests never touch real credentials.
+    #[cfg(test)]
+    keys: Option<Keys>,
 }
+#[cfg(test)]
+pub(crate) type Keys = fn(&std::path::Path) -> Result<[u8; 32]>;
 impl Consent {
     pub(crate) fn capture(&self, id: &str) -> Option<String> {
         self.captures.capture(id)
@@ -78,23 +85,40 @@ impl Consent {
         self.available = unavailable.is_none();
         self.unavailable = unavailable;
         self.mode = "ask".into();
-        if self.path.exists() {
-            let loaded = self.storage().and_then(|s| {
-                s.recover()?;
-                s.preference()
-            });
-            match loaded {
-                Ok(mode) => self.mode = mode,
-                Err(_) => self.error = true,
-            }
+        if self.path.exists() && self.storage().is_err() {
+            self.error = true;
         }
     }
+    /// Opens the store on first use. A store that could not be opened at
+    /// launch, for example because the keychain prompt was declined, loads the
+    /// saved mode and recovers interrupted sessions when it opens later.
     pub(crate) fn storage(&mut self) -> Result<&mut Store> {
         if self.store.is_none() {
+            #[cfg(test)]
+            let key = self.keys.ok_or("key_unavailable")?(&self.path)?;
+            #[cfg(not(test))]
             let key = crate::service_key(&self.path)?;
-            self.store = Some(Store::open(&self.path, key)?);
+            let mut store = Store::open(&self.path, key)?;
+            // Read the mode first so a damaged session record cannot hide it.
+            let mode = store.preference();
+            let recovered = store.recover();
+            if let Ok(mode) = &mode {
+                self.mode.clone_from(mode);
+            }
+            self.error = mode.is_err() || recovered.is_err();
+            self.store = Some(store);
+            self.opened = true;
         }
         self.store.as_mut().ok_or("storage")
+    }
+    /// Reports once that the store has opened, so its saved journal can be
+    /// read before anything new is written to it.
+    pub(crate) fn take_opened(&mut self) -> bool {
+        std::mem::take(&mut self.opened)
+    }
+    #[cfg(test)]
+    pub(crate) fn test_keys(&mut self, keys: Option<Keys>) {
+        self.keys = keys;
     }
     #[cfg(test)]
     pub(crate) fn test_storage(&mut self) {
@@ -126,6 +150,7 @@ impl Consent {
     pub fn set(&mut self, mode: &str) -> Result<()> {
         self.storage()?.set_preference(mode)?;
         self.mode = mode.into();
+        self.error = false;
         Ok(())
     }
     pub fn start(&mut self, id: &str, choice: Option<Choice>, restore: bool) {
@@ -148,10 +173,8 @@ impl Consent {
         } else {
             choice.is_some_and(|v| v.enabled)
         };
-        if !restore
-            && choice.is_some_and(|v| v.remember)
-            && self.set(if enabled { "always" } else { "never" }).is_err()
-        {
+        let saved = !restore && choice.is_some_and(|v| v.remember);
+        if saved && self.set(if enabled { "always" } else { "never" }).is_err() {
             self.error = true;
         }
         if self.available && enabled {
@@ -169,6 +192,11 @@ impl Consent {
                 return;
             }
             self.active.insert(id.into());
+            // The store accepted this session. A remembered choice already
+            // reported its own save result above.
+            if !saved {
+                self.error = false;
+            }
         }
     }
     pub fn stop(&mut self, id: &str) {
@@ -215,6 +243,126 @@ mod tests {
             c.start_checked("p", None, true, || panic!("unavailable"));
             assert!(c.active.is_empty());
         }
+    }
+    const KEY: [u8; 32] = [9; 32];
+    fn unlocked(_: &std::path::Path) -> Result<[u8; 32]> {
+        Ok(KEY)
+    }
+    fn locked(_: &std::path::Path) -> Result<[u8; 32]> {
+        Err("key_unavailable")
+    }
+    fn saved(path: &std::path::Path, mode: &str) -> Store {
+        let store = Store::open(path, KEY).unwrap();
+        store.set_preference(mode).unwrap();
+        store
+    }
+    fn record(project: &str) -> super::super::store::Record {
+        super::super::store::Record {
+            project: project.into(),
+            ..Default::default()
+        }
+    }
+    #[test]
+    fn a_damaged_unfinished_session_keeps_the_saved_mode() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("app-sessions.sqlite");
+        let mut store = saved(&path, "always");
+        store.append("bad", 1, &record("p")).unwrap();
+        store.append("good", 1, &record("p")).unwrap();
+        drop(store);
+        rusqlite::Connection::open(&path)
+            .unwrap()
+            .execute("DELETE FROM batches WHERE id='bad'", [])
+            .unwrap();
+        let mut c = Consent {
+            keys: Some(unlocked),
+            ..Default::default()
+        };
+        c.init(path);
+        assert_eq!((c.mode(), c.status().error), ("always", false));
+        let store = c.existing().unwrap();
+        assert_eq!(store.ids("damaged").unwrap(), ["bad"]);
+        assert!(store.ids("recording").unwrap().is_empty());
+        assert!(store.verified("good").unwrap().interrupted);
+    }
+    #[test]
+    fn a_store_locked_at_launch_loads_the_saved_mode_when_it_opens() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("app-sessions.sqlite");
+        drop(saved(&path, "always"));
+        let mut c = Consent {
+            keys: Some(locked),
+            ..Default::default()
+        };
+        c.init(path);
+        assert_eq!((c.mode(), c.status().error), ("ask", true));
+        assert!(c.existing().is_none());
+        assert!(c.storage().is_err() && c.status().error);
+        assert!(!c.take_opened());
+        c.keys = Some(unlocked);
+        c.storage().unwrap();
+        assert_eq!((c.mode(), c.status().error), ("always", false));
+        assert!(c.take_opened() && !c.take_opened());
+    }
+    #[test]
+    fn a_later_save_or_start_clears_the_storage_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("app-sessions.sqlite");
+        // A mode written under another key cannot be read with this one.
+        Store::open(&path, [1; 32])
+            .unwrap()
+            .set_preference("always")
+            .unwrap();
+        let open = |path: &std::path::Path| {
+            let mut c = Consent {
+                keys: Some(unlocked),
+                ..Default::default()
+            };
+            c.init(path.into());
+            // Exercise a recorder this build may lack.
+            c.available = true;
+            assert!(c.existing().is_some());
+            assert_eq!((c.mode(), c.status().error), ("ask", true));
+            c
+        };
+        let mut c = open(&path);
+        c.set("always").unwrap();
+        assert_eq!((c.mode(), c.status().error), ("always", false));
+        Store::open(&path, [1; 32])
+            .unwrap()
+            .set_preference("never")
+            .unwrap();
+        let mut c = open(&path);
+        let choice = Some(Choice {
+            enabled: true,
+            remember: false,
+        });
+        c.start_checked("p", choice, false, || true);
+        assert_eq!(c.status().active, ["p"]);
+        assert!(!c.status().error);
+    }
+    #[test]
+    fn a_failed_recovery_keeps_the_saved_mode() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("app-sessions.sqlite");
+        let mut store = saved(&path, "always");
+        store.append("s", 1, &record("p")).unwrap();
+        drop(store);
+        // Sealing needs an update, so recovery fails with a storage error
+        // rather than moving the record aside.
+        rusqlite::Connection::open(&path)
+            .unwrap()
+            .execute_batch(
+                "CREATE TRIGGER block BEFORE UPDATE ON sessions BEGIN SELECT RAISE(ABORT,'x'); END;",
+            )
+            .unwrap();
+        let mut c = Consent {
+            keys: Some(unlocked),
+            ..Default::default()
+        };
+        c.init(path);
+        assert_eq!((c.mode(), c.status().error), ("always", true));
+        assert_eq!(c.existing().unwrap().ids("recording").unwrap(), ["s"]);
     }
     #[test]
     fn status_explains_why_apps_cannot_be_recorded() {
