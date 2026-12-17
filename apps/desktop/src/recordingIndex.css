@@ -95,3 +95,80 @@
 .studio .changeLine span:last-child {
   margin-left: auto;
 }
+
+.studio .rail .tree .selectTools button {
+  font-size: 12px;
+  min-height: 30px;
+  padding: 4px 7px;
+  justify-content: center;
+}
+.studio .selectTools > div:first-child {
+  justify-content: space-between;
+}
+.studio .selectTools .batchActions {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+}
+.studio .batchActions [data-action="start"]:enabled,
+.studio .batchActions [data-action="resume"]:enabled {
+  background: var(--ink);
+  color: var(--paper);
+}
+.studio .selectTools button:disabled {
+  opacity: 0.55;
+}
+@media (min-height: 780px) {
+  .studio .rail .tree:has(.projectTick) {
+    scroll-padding-block-start: 146px;
+  }
+  .studio .selectTools[data-selecting="true"]:not(:has(.confirmList)) {
+    position: sticky;
+    top: 0;
+    z-index: 2;
+    padding-block: 4px 8px;
+    background: var(--mist);
+    border-bottom: 1px solid var(--line);
+  }
+}
+.studio .otherFiles details[open] {
+  border: 1px solid var(--line);
+  border-radius: 14px;
+  padding: clamp(12px, 2vw, 20px);
+}
+.studio .otherFiles summary {
+  font-size: 14px;
+}
+.studio .otherFiles details p {
+  margin: 8px 0;
+  color: var(--sub);
+  max-width: 75ch;
+}
+.studio .otherFiles details label {
+  margin: 5px 0;
+}
+.studio .otherFiles .indexTools {
+  display: flex;
+  gap: 8px;
+  align-items: center;
+  flex-wrap: wrap;
+  margin: 10px 0;
+}
+.studio .otherFiles .indexTools .clearIndex {
+  color: var(--sub);
+}
+.studio .otherFiles .indexFilters {
+  padding-top: 14px;
+  border-top: 1px solid var(--line);
+  gap: 8px;
+}
+.studio .otherFiles details strong {
+  font-size: 15px;
+  font-variant-numeric: tabular-nums;
+}
+.studio .otherFiles .changeLine {
+  margin-top: 10px;
+  padding: 12px 0 0;
+}
+.studio .changeLine + .changeLine {
+  margin-top: 6px;
+}

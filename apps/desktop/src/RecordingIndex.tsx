@@ -119,7 +119,7 @@ export function useBatch(
   const busy = !!running || disabled;
   const toggle = () => (selection ? close() : choose([]));
   const tools = data.journal && data.projects.length > 0 && (
-    <div className="selectTools">
+    <div className="selectTools" data-selecting={!!selection}>
       <div>
         <button aria-pressed={!!selection} onClick={toggle}>
           {selection
@@ -189,12 +189,13 @@ export function useBatch(
               </button>
             </div>
           ) : (
-            <div>
+            <div className="batchActions">
               {(["start", "pause", "resume", "stop"] as Kind[]).map((k) => {
                 const list = targets(k);
                 return (
                   <button
                     key={k}
+                    data-action={k}
                     disabled={busy || !list.length}
                     onClick={() => begin(k, list)}
                     aria-label={tr(
@@ -471,8 +472,12 @@ export function OtherFiles({
           </small>
         )}
         {!p.tracking && (
-          <div>
-            <button disabled={busy} onClick={() => update({ reset: true })}>
+          <div className="indexTools">
+            <button
+              className="clearIndex"
+              disabled={busy}
+              onClick={() => update({ reset: true })}
+            >
               {tr("색인만 삭제", "Clear index only")}
             </button>
             <button onClick={refresh}>
