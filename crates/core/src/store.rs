@@ -13,6 +13,7 @@ use std::path::{Path, PathBuf};
 pub mod activity_store;
 pub mod catalog;
 mod corrections;
+pub mod delegation;
 mod folders;
 pub mod scenes;
 pub use corrections::Correction;
@@ -93,6 +94,12 @@ struct Grant {
     path: PathBuf,
     identity: Option<String>,
     exclusions: Vec<PathBuf>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    children: Vec<delegation::Delegation>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    preparing: Option<delegation::Delegation>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    manual: Option<Vec<PathBuf>>,
 }
 
 fn read_grant(db: &Connection, cipher: &Aes256Gcm) -> Result<Grant> {
@@ -109,6 +116,9 @@ fn read_grant(db: &Connection, cipher: &Aes256Gcm) -> Result<Grant> {
         path: PathBuf::from(String::from_utf8(bytes).map_err(|_| "decrypt")?),
         identity: None,
         exclusions: vec![],
+        children: vec![],
+        manual: None,
+        preparing: None,
     })
 }
 
@@ -389,6 +399,11 @@ impl Store {
         }
         grant.identity = Some(identity);
         for path in additions {
+            if let Some(manual) = &mut grant.manual
+                && !manual.contains(path)
+            {
+                manual.push(path.clone());
+            }
             if !grant.exclusions.contains(path) {
                 grant.exclusions.push(path.clone());
             }
@@ -604,7 +619,7 @@ fn read_rows(db: &Connection, cipher: &Aes256Gcm) -> Result<Vec<Value>> {
     corrections::project(db, cipher, &mut rows)?;
     // Reapply today's exclusions to the local projection only. Historical
     // location records stay immutable, including during offline recovery.
-    let exclusions = read_grant(db, cipher)?.exclusions;
+    let exclusions = delegation::manual(&read_grant(db, cipher)?);
     if !exclusions.is_empty() {
         let excluded = exclusions
             .iter()
