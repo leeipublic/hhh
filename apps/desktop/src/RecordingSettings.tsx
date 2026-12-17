@@ -18,6 +18,7 @@ export function RecordingSettings({
         <label key={mode}>
           <input
             type="radio"
+            disabled={!status.available}
             name="appMode"
             checked={status.mode === mode}
             onChange={() => set(mode)}

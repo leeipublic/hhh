@@ -4,6 +4,7 @@ import type { Project, Session, Snapshot } from "./log";
 import { tr } from "./i18n.js";
 import "./recordingIndex.css";
 
+import { decideStart } from "./recordingChoice";
 import { unionMs } from "./log";
 type Kind = "start" | "resume" | "pause" | "stop";
 export function useBatch(
@@ -55,13 +56,15 @@ export function useBatch(
     return () => window.removeEventListener("keydown", escape, true);
   }, [selection]);
   const apps = data.appRecording;
+  const startMode = decideStart(apps);
   async function run(
     kind: Kind,
     list: Project[],
     snapshot: Record<string, Session>,
     capture = false,
   ) {
-    if (lock.current || disabled) return;
+    if (lock.current || disabled || (kind === "start" && startMode === "wait"))
+      return;
     lock.current = true;
     ask(undefined);
     const request = crypto.randomUUID();
@@ -97,18 +100,9 @@ export function useBatch(
     }
   }
   function begin(kind: Kind, list: Project[]) {
-    if (
-      kind === "stop" ||
-      (kind === "start" && apps?.available && apps.mode === "ask")
-    )
+    if (kind === "stop" || (kind === "start" && startMode === "ask"))
       ask({ kind, targets: list, sessions });
-    else
-      void run(
-        kind,
-        list,
-        sessions,
-        !!apps?.available && apps.mode === "always",
-      );
+    else void run(kind, list, sessions, startMode === "include");
   }
   const count = all.filter((s) => s.state === "running").length;
   const names = {
@@ -213,6 +207,14 @@ export function useBatch(
         </div>
       ) : (
         <div className="batchActions">
+          {apps && !apps.available && targets("start").length > 0 && (
+            <small>
+              {tr(
+                "이 환경에서는 파일만 기록해요.",
+                "Only files can be recorded here.",
+              )}
+            </small>
+          )}
           {(["start", "pause", "resume", "stop"] as Kind[]).map((k) => {
             const list = targets(k);
             if (!list.length) return null;
@@ -220,7 +222,11 @@ export function useBatch(
               <button
                 key={k}
                 data-action={k}
-                disabled={busy || !list.length}
+                disabled={
+                  busy ||
+                  !list.length ||
+                  (k === "start" && startMode === "wait")
+                }
                 onClick={() => begin(k, list)}
                 aria-label={tr(
                   "선택한 " + list.length + "개 " + names[k],

@@ -17,6 +17,7 @@ import {
   merge,
   type Snapshot,
 } from "./log";
+import { decideStart } from "./recordingChoice";
 import { AskApps, RecordingSettings, type Choice } from "./RecordingSettings";
 import { SessionApps } from "./SessionApps";
 import { Icon, FolderArt } from "./Icons";
@@ -119,6 +120,10 @@ const messages: () => Record<string, string> = () => ({
   autostart: tr(
     "로그인할 때 실행 설정을 저장하지 못했습니다. 시스템 권한을 확인하세요.",
     "Could not save launch preference. Check system permissions.",
+  ),
+  consent_changed: tr(
+    "앱 기록 설정이 바뀌었습니다. 다시 시작해 주세요.",
+    "App recording settings changed. Start again to confirm.",
   ),
   nested_root: tr(
     "이미 선택한 폴더와 겹칩니다. 다른 폴더를 선택하세요.",
@@ -445,7 +450,12 @@ function App() {
       {tr("과거 작업 가져오기", "Import past work")}
     </button>
   );
-  const [asking, ask] = useState("");
+  const [asking, ask] = useState<{ id: string; revision?: number }>();
+  const startMode = data.journal
+    ? decideStart(recording)
+    : recording
+      ? decideStart(recording)
+      : "filesOnly";
 
   const start = (apps?: Choice) =>
     current &&
@@ -459,14 +469,22 @@ function App() {
       ref={trackingButton}
       className="solid"
       aria-describedby="project-recording-scope"
-      aria-disabled={busy || batch.busy}
+      aria-disabled={
+        busy || batch.busy || (!current.tracking && startMode === "wait")
+      }
       onClick={() => {
         if (busy || batch.busy) return;
         if (current.tracking) void act("pause_tracking", { id: current.id });
-        else if (!recording?.available) void start();
-        else if (recording.mode === "ask") ask(current.id);
-        else
-          void start({ enabled: recording.mode === "always", remember: false });
+        else if (startMode === "ask")
+          ask({ id: current.id, revision: current.scopeRevision });
+        else if (startMode === "include")
+          void start({ enabled: true, remember: false });
+        else if (startMode === "filesOnly")
+          void start(
+            recording?.available
+              ? { enabled: false, remember: false }
+              : undefined,
+          );
       }}
     >
       <Icon name={current.tracking ? "pause" : "play"} />
@@ -847,7 +865,12 @@ function App() {
                         : recording.mode === "always"
                           ? tr("켜짐", "On")
                           : tr("꺼짐", "Off")
-                      : tr("사용 불가", "Unavailable")
+                      : startMode === "wait"
+                        ? tr("설정 확인 중", "Checking settings")
+                        : tr(
+                            "현재 이 환경에서는 파일만 기록해요. 앱 사용 시간 측정은 지원되지 않아요.",
+                            "Files only. App time tracking is unavailable in this environment.",
+                          )
                   }
                   scenes={
                     data.scenes
@@ -915,9 +938,15 @@ function App() {
               {asking && (
                 <AskApps
                   choose={(choice) => {
-                    ask("");
+                    ask(undefined);
                     trackingButton.current?.focus();
-                    if (choice && asking === current?.id) void start(choice);
+                    if (
+                      choice &&
+                      asking.id === current?.id &&
+                      asking.revision === current.scopeRevision &&
+                      startMode === "ask"
+                    )
+                      void start(choice);
                   }}
                 />
               )}

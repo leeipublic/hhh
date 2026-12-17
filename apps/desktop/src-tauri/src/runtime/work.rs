@@ -100,7 +100,12 @@ impl Projects {
             if let Some(r) = p.index.request.as_mut()
                 && r.session.is_none()
             {
-                r.apps = None;
+                if mode == "ask" {
+                    p.index.request = None;
+                    p.view.error = Some("consent_changed");
+                } else {
+                    r.apps = None;
+                }
             }
         }
         Ok(())
