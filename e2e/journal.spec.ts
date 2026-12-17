@@ -22,6 +22,9 @@ test("local session, pause, resume, stop, inspect and export", async ({
     page.getByRole("status").filter({ hasText: "이 기기에 저장됨" }),
   ).toBeVisible();
   await expect(page.locator(".resultPage")).toContainText("파일 저장 0건");
+  await expect(page.locator(".resultPage")).toContainText(
+    "이 프로젝트의 지원 형식 파일(AI, BLEND",
+  );
   await button("타임라인").click();
   await expect(page.locator(".trace")).toContainText("일시정지");
   await expect(page.getByRole("button", { name: /게시|공유/ })).toHaveCount(0);

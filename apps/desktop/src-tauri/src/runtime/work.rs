@@ -314,6 +314,17 @@ impl Projects {
             self.journal.revision += 1;
             return Ok(());
         }
+        // Saves made just before the user stops or pauses belong to this span.
+        // Automatic pauses, gaps and app exit do not wait.
+        if matches!(kind, "stop" | "pause")
+            && self
+                .journal
+                .active
+                .get(id)
+                .is_some_and(|s| s.state == Running && Some(s.id.as_str()) == session)
+        {
+            self.settle(id);
+        }
         if self.journal.active.get(id).map(|s| s.id.as_str()) != session {
             return Err("stale");
         }

@@ -25,6 +25,9 @@ import type { Counts } from "./log";
 import type { Part, Session, Journal } from "./log";
 export type { Journal } from "./log";
 type Action = (name: string, args?: Record<string, unknown>) => void;
+// Must match hhh_core::registry::supported_formats.
+export const FORMATS =
+  "AI, BLEND, CLIP, DOCX, DWG, HWPX, KRA, PPTX, PRPROJ, PSD, RPP, TSCN, XLSX";
 const began = (s: Session) => s.parts[0].at;
 const end = (s: Session) => s.parts.at(-1)!.to;
 const stamp = (t: number) =>
@@ -202,12 +205,7 @@ export function SessionControl({
                 "선택한 프로젝트와 하위 폴더 전체에서 저장을 확인해요. 제외한 경로는 건너뛰어요.",
                 "Records saves in this project and its subfolders, skipping excluded paths.",
               )}
-              <p>
-                {tr(
-                  "지원 형식 · AI, BLEND, CLIP, DOCX, DWG, HWPX, KRA, PPTX, PRPROJ, PSD, RPP, TSCN, XLSX",
-                  "Formats · AI, BLEND, CLIP, DOCX, DWG, HWPX, KRA, PPTX, PRPROJ, PSD, RPP, TSCN, XLSX",
-                )}
-              </p>
+              <p>{tr("지원 형식 · " + FORMATS, "Formats · " + FORMATS)}</p>
               {!!counts?.formats.length && (
                 <p>
                   {tr("이 폴더 ·", "This folder ·")} {counts.formats.join(", ")}
@@ -890,8 +888,12 @@ function Detail({
           {!pending && !s.rows.length && (
             <p>
               {tr(
-                "이번 세션에서 확인한 파일 저장은 없어요. 작업 시간은 기록됐어요.",
-                "No files were saved during this session. Your work time was recorded.",
+                "이번 세션에서 확인한 파일 저장은 없어요. 작업 시간은 기록됐어요. 기록 중에 이 프로젝트의 지원 형식 파일(" +
+                  FORMATS +
+                  ")을 저장하면 저장 기록이 남아요.",
+                "No saves were recorded in this session. Your work time was recorded. Saves are recorded when you save a supported file (" +
+                  FORMATS +
+                  ") in this project while recording.",
               )}
             </p>
           )}{" "}

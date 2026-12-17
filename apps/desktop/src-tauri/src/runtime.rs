@@ -1,5 +1,6 @@
 mod indexing;
 mod overlap;
+mod settle;
 mod split;
 use indexing::Preparation;
 pub(crate) use overlap::ChooseResult;
@@ -519,29 +520,11 @@ impl Projects {
         let start = self.cursor % n;
         self.cursor = (start + 1) % n;
         for offset in 0..n {
-            let p = &mut self.items[(start + offset) % n];
+            let index = (start + offset) % n;
+            let p = &mut self.items[index];
             match p.tick() {
                 Err(error) => p.stop(Some(error)),
-                Ok(Some(row)) => {
-                    self.sessions.link(&p.view.id, row);
-                    if let Some(s) = self.journal.active.get_mut(&p.view.id)
-                        && s.state == crate::journal::Phase::Running
-                        && p.view.rows.iter().any(|v| {
-                            v["id"].as_i64() == Some(row)
-                                && v["record"]["observation"]["source"] == "local_snapshot"
-                        })
-                    {
-                        s.rows.push(row);
-                        if self
-                            .sessions
-                            .storage()
-                            .and_then(|store| store.save_work(&s.id, s))
-                            .is_err()
-                        {
-                            self.journal.error = true
-                        }
-                    }
-                }
+                Ok(Some(row)) => self.link_row(index, row),
                 Ok(None) => {}
             }
         }

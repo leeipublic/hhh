@@ -374,7 +374,9 @@ function App() {
       if (!stopped) timer = window.setTimeout(poll, 650);
     }
     const monitor = window.setInterval(() => {
-      if (Date.now() - lastUpdate.current > 3000) heartbeat(false);
+      // A stop can finish the saves still being analysed first.
+      if (!commanding.current && Date.now() - lastUpdate.current > 3000)
+        heartbeat(false);
     }, 500);
     void poll();
     return () => {
