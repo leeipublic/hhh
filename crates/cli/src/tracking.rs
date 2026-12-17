@@ -45,7 +45,7 @@ pub fn run(
     let mut t = Tracker::start(&root, &database_path(&root)?, &exclusions)?;
     eprintln!("Tracking supported local files. Ctrl+C to stop.");
     let mut last = None;
-    let mut issues = vec![];
+    let mut reported = Coverage::default();
     loop {
         t.tick(Duration::from_millis(250))?;
         if t.last_insert != last {
@@ -55,12 +55,81 @@ pub fn run(
                 output.flush().map_err(|_| "output")?;
             }
         }
-        let current = t.issues();
-        if current != issues {
-            if let Some(reason) = current.first() {
-                eprintln!("Skipped {} file(s): {reason}", current.len());
+        let current = Coverage::of(&t);
+        if current != reported {
+            for line in current.lines() {
+                eprintln!("{line}");
             }
-            issues = current;
+            reported = current;
         }
     }
+}
+
+/// Files that were skipped and problems with the folder check, reported apart
+/// so a folder problem is not counted as a file.
+#[derive(Default, PartialEq, Debug)]
+struct Coverage {
+    files: Vec<&'static str>,
+    unreadable: usize,
+    examples: Vec<std::path::PathBuf>,
+    pass: Vec<&'static str>,
+}
+impl Coverage {
+    fn of(t: &Tracker) -> Self {
+        let unreadable = t.unreadable();
+        Self {
+            files: t.file_issues(),
+            unreadable: unreadable.total,
+            examples: unreadable.files,
+            pass: t.pass_issues(),
+        }
+    }
+    fn lines(&self) -> Vec<String> {
+        let mut lines = vec![];
+        let skipped = self.files.len() + self.unreadable;
+        if let Some(reason) = self.files.first().copied().or(
+            // Only unreadable documents remain.
+            (self.unreadable > 0).then_some("unreadable"),
+        ) {
+            lines.push(format!("Skipped {skipped} file(s): {reason}"));
+        }
+        for path in &self.examples {
+            lines.push(format!("  Couldn't open {}", path.display()));
+        }
+        if let Some(reason) = self.pass.first() {
+            lines.push(format!("Folder check incomplete: {reason}"));
+        }
+        lines
+    }
+}
+#[cfg(test)]
+#[test]
+fn skipped_count_includes_only_files() {
+    let folder = Coverage {
+        pass: vec!["unavailable"],
+        ..Default::default()
+    };
+    assert_eq!(folder.lines(), ["Folder check incomplete: unavailable"]);
+    let mixed = Coverage {
+        files: vec!["damaged"],
+        unreadable: 4,
+        examples: vec!["a.docx".into()],
+        pass: vec![],
+    };
+    assert_eq!(
+        mixed.lines(),
+        ["Skipped 5 file(s): damaged", "  Couldn't open a.docx"]
+    );
+    let only = Coverage {
+        unreadable: 2,
+        pass: vec!["unopenable"],
+        ..Default::default()
+    };
+    assert_eq!(
+        only.lines(),
+        [
+            "Skipped 2 file(s): unreadable",
+            "Folder check incomplete: unopenable"
+        ]
+    );
 }

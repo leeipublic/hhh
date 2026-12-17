@@ -957,3 +957,309 @@ fn pre_epoch_other_file_with_byte_tracking_does_not_fail_tick() {
     assert_eq!(r["totals"]["changed"], 1, "{r}");
     assert_eq!(r["net"], "768", "{r}");
 }
+
+fn summary(root: &Path, db: &Path) -> serde_json::Value {
+    let q = Query {
+        summary_only: Some(true),
+        ..Default::default()
+    };
+    catalog::report(db, &Scope::new(root, &[]).unwrap(), KEY, q).unwrap()["summary"].clone()
+}
+fn pump_until(t: &mut Tracker, ms: u64, done: impl Fn(&Tracker) -> bool) {
+    let end = Instant::now() + Duration::from_millis(ms);
+    while !done(t) {
+        assert!(Instant::now() < end, "{:?} {:?}", t.issues(), t.inventory());
+        t.tick(Duration::from_millis(6)).unwrap();
+    }
+}
+
+#[test]
+fn hard_linked_document_does_not_block_preparation_or_claim_coverage() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("book");
+    fs::create_dir(&root).unwrap();
+    let db = tmp.path().join("record.sqlite");
+    enable(&root, &db);
+    let draft = root.join("draft.docx");
+    let linked = root.join("linked.docx");
+    let elsewhere = tmp.path().join("elsewhere.docx");
+    docx::write_docx(&draft, "Draft", "Draft");
+    docx::write_docx(&linked, "Shared", "Shared");
+    fs::hard_link(&linked, &elsewhere).unwrap();
+    let mut t = prepare_inventory(&root, &db);
+    assert!(t.issues().is_empty(), "{:?}", t.issues());
+    let inventory = t.inventory().unwrap();
+    assert_eq!(inventory["unreadable"], 1, "{inventory}");
+    assert_eq!(
+        inventory["unreadablePaths"],
+        serde_json::json!(["linked.docx"])
+    );
+    assert_eq!(inventory["incomplete"], false);
+    // Coverage is not claimed while a document was skipped.
+    let s = summary(&root, &db);
+    assert_eq!(s["complete"], false, "{s}");
+    assert_eq!(s["untracked"], 1, "{s}");
+    t.activate_recording().unwrap();
+    t.bind_session("one").unwrap();
+    // A save through the link still cannot be opened. It adds no new block.
+    docx::write_docx(&linked, "Shared edit", "Shared");
+    docx::write_docx(&draft, "Draft edit", "Draft");
+    pump(std::slice::from_mut(&mut t), 1500);
+    assert!(t.issues().is_empty(), "{:?}", t.issues());
+    assert_eq!(t.unreadable().total, 1);
+    let rows = t.rows().unwrap();
+    assert!(rows.iter().any(|r| r["relative"] == "draft.docx"));
+    assert!(rows.iter().all(|r| r["relative"] != "linked.docx"));
+    // As a regular file again, its next save is recorded and the gap closes.
+    fs::remove_file(&elsewhere).unwrap();
+    docx::write_docx(&linked, "Own copy", "Shared");
+    pump_until(&mut t, 8000, |t| t.unreadable().total == 0);
+    assert!(t.issues().is_empty(), "{:?}", t.issues());
+    pump_until(&mut t, 8000, |t| {
+        t.rows()
+            .unwrap()
+            .iter()
+            .any(|r| r["relative"] == "linked.docx")
+    });
+}
+
+#[cfg(unix)]
+#[test]
+fn unreadable_document_is_reported_and_recovers_after_permission_change() {
+    use std::os::unix::fs::PermissionsExt;
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("book");
+    fs::create_dir(&root).unwrap();
+    let db = tmp.path().join("record.sqlite");
+    let draft = root.join("draft.docx");
+    let closed = root.join("closed.docx");
+    docx::write_docx(&draft, "Draft", "Draft");
+    docx::write_docx(&closed, "Closed", "Closed");
+    fs::set_permissions(&closed, fs::Permissions::from_mode(0o000)).unwrap();
+    if fs::File::open(&closed).is_ok() {
+        // Permission bits do not apply to this user (for example root).
+        return;
+    }
+    let mut t = prepare_inventory(&root, &db);
+    assert!(t.issues().is_empty(), "{:?}", t.issues());
+    let unreadable = t.unreadable();
+    assert_eq!(unreadable.total, 1);
+    assert_eq!(unreadable.files, [Path::new("closed.docx")]);
+    assert_eq!(t.inventory().unwrap()["unreadable"], 1);
+    // A notice for a file that still cannot be opened is not retried for
+    // half a minute. It must not hold up readiness.
+    fs::set_permissions(&closed, fs::Permissions::from_mode(0o200)).unwrap();
+    let noticed = Instant::now() + Duration::from_secs(3);
+    while t.pending() == 0 && Instant::now() < noticed {
+        t.tick(Duration::from_millis(6)).unwrap();
+    }
+    pump_until(&mut t, 4000, Tracker::prepared);
+    assert!(t.issues().is_empty(), "{:?}", t.issues());
+    assert_eq!(t.unreadable().total, 1);
+    t.activate_recording().unwrap();
+    t.bind_session("one").unwrap();
+    // The permission change itself is a change notice for the file.
+    fs::set_permissions(&closed, fs::Permissions::from_mode(0o644)).unwrap();
+    pump_until(&mut t, 8000, |t| t.unreadable().total == 0);
+    assert!(t.issues().is_empty(), "{:?}", t.issues());
+    assert_eq!(
+        t.inventory().unwrap()["unreadablePaths"],
+        serde_json::json!([])
+    );
+    t.release_inventory();
+    drop(t);
+    // A restart checks the whole folder again and claims coverage.
+    let t = prepare_inventory(&root, &db);
+    assert_eq!(t.unreadable().total, 0);
+    assert_eq!(summary(&root, &db)["complete"], true);
+}
+
+#[test]
+fn only_unreadable_documents_keep_the_pass_incomplete() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("book");
+    fs::create_dir(&root).unwrap();
+    let db = tmp.path().join("record.sqlite");
+    let mut outside = vec![];
+    for name in ["one.docx", "two.docx"] {
+        let doc = root.join(name);
+        docx::write_docx(&doc, name, name);
+        let copy = tmp.path().join(format!("outside-{name}"));
+        fs::hard_link(&doc, &copy).unwrap();
+        outside.push(copy);
+    }
+    // Ordinary files do not make the documents readable.
+    fs::write(root.join("notes.bin"), b"notes").unwrap();
+    let scope = Scope::new(&root, &[]).unwrap();
+    let mut t =
+        Tracker::start_selected_using(&root, &db, &[], &scope.root_identity().unwrap(), |_| {
+            Ok(KEY)
+        })
+        .unwrap();
+    t.prepare_recording().unwrap();
+    // Nothing could be opened. Report the folder, not two separate files.
+    pump_until(&mut t, 8000, |t| !t.pass_issues().is_empty());
+    assert_eq!(t.issues(), ["unopenable"]);
+    assert!(t.file_issues().is_empty());
+    assert_eq!(t.unreadable().total, 2);
+    pump(std::slice::from_mut(&mut t), 300);
+    assert!(!t.prepared());
+    assert_eq!(t.issues(), ["unopenable"]);
+    // One readable document is enough to record the project.
+    fs::remove_file(&outside[0]).unwrap();
+    docx::write_docx(&root.join("one.docx"), "Readable", "one");
+    pump_until(&mut t, 8000, Tracker::prepared);
+    assert!(t.issues().is_empty(), "{:?}", t.issues());
+    assert_eq!(t.unreadable().total, 1);
+}
+
+#[test]
+fn vanished_document_during_enumeration_is_not_incomplete() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("book");
+    fs::create_dir(&root).unwrap();
+    let db = tmp.path().join("record.sqlite");
+    let kept = root.join("kept.tscn");
+    fs::write(&kept, "[gd_scene format=3]\n").unwrap();
+    let names: Vec<_> = (0..400)
+        .map(|i| root.join(format!("scene-{i:03}.tscn")))
+        .collect();
+    for p in &names {
+        fs::write(p, "[gd_scene format=3]\n").unwrap();
+    }
+    let scope = Scope::new(&root, &[]).unwrap();
+    let mut t =
+        Tracker::start_selected_using(&root, &db, &[], &scope.root_identity().unwrap(), |_| {
+            Ok(KEY)
+        })
+        .unwrap();
+    // Delete while the first pass enumerates and opens the documents.
+    let deleter = std::thread::spawn(move || {
+        for p in names.iter().rev() {
+            // Windows refuses while a reader holds the file without delete sharing.
+            let end = Instant::now() + Duration::from_secs(5);
+            while let Err(e) = fs::remove_file(p) {
+                assert!(Instant::now() < end, "{e}");
+                std::thread::sleep(Duration::from_millis(2));
+            }
+        }
+    });
+    t.prepare_recording().unwrap();
+    let end = Instant::now() + Duration::from_secs(20);
+    while !t.prepared() {
+        assert!(Instant::now() < end, "{:?} {:?}", t.issues(), t.inventory());
+        t.tick(Duration::from_millis(6)).unwrap();
+        assert!(!t.issues().contains(&"unavailable"), "{:?}", t.issues());
+    }
+    deleter.join().unwrap();
+    pump(std::slice::from_mut(&mut t), 300);
+    assert!(t.issues().is_empty(), "{:?}", t.issues());
+    assert_eq!(t.inventory().unwrap()["incomplete"], false);
+    // Windows can keep a deleted name listed while another handle is open,
+    // so only macOS can tell a deleted file from an unreadable one here.
+    #[cfg(target_os = "macos")]
+    assert_eq!(t.unreadable().total, 0);
+    t.release_inventory();
+    drop(t);
+    let t = prepare_inventory(&root, &db);
+    assert!(t.issues().is_empty(), "{:?}", t.issues());
+    assert_eq!(t.unreadable().total, 0);
+    assert_eq!(t.inventory().unwrap()["counts"]["candidates"], 1);
+}
+
+#[test]
+fn pre_epoch_files_never_stop_inventory_or_recording() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("archive");
+    fs::create_dir(&root).unwrap();
+    let db = tmp.path().join("record.sqlite");
+    let scope = Scope::new(&root, &[]).unwrap();
+    enable(&root, &db);
+    let doc = root.join("letter.docx");
+    docx::write_docx(&doc, "Dear", "Letter");
+    set_time(&doc, before_1970(86_400));
+    let scan = root.join("scan.bin");
+    fs::write(&scan, b"scan").unwrap();
+    set_time(&scan, before_1970(32_400));
+    let mut t = prepare_inventory(&root, &db);
+    assert!(t.issues().is_empty(), "{:?}", t.issues());
+    assert_eq!(t.unreadable().total, 0);
+    assert_eq!(summary(&root, &db)["complete"], true);
+    t.activate_recording().unwrap();
+    t.bind_session("one").unwrap();
+    // Saves keep the old time, as archive tools and some editors do.
+    docx::write_docx(&doc, "Dear reader", "Letter");
+    set_time(&doc, before_1970(86_400));
+    fs::write(&scan, b"scanned").unwrap();
+    set_time(&scan, before_1970(32_400));
+    fs::rename(&scan, root.join("scan-1969.bin")).unwrap();
+    pump_until(&mut t, 8000, |t| {
+        t.rows()
+            .unwrap()
+            .iter()
+            .any(|r| r["relative"] == "letter.docx")
+    });
+    pump(std::slice::from_mut(&mut t), 1200);
+    assert!(t.issues().is_empty(), "{:?}", t.issues());
+    assert_eq!(t.unreadable().total, 0);
+    let r = catalog::report(&db, &scope, KEY, Query::default()).unwrap();
+    assert_eq!(r["net"], "3", "{r}");
+    t.release_inventory();
+    drop(t);
+    // Restart verifies the pre-1970 entries instead of failing on them.
+    let t = prepare_inventory(&root, &db);
+    assert!(t.issues().is_empty(), "{:?}", t.issues());
+    assert_eq!(t.unreadable().total, 0);
+    assert_eq!(summary(&root, &db)["complete"], true);
+}
+
+#[test]
+fn late_unreadable_document_does_not_block() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("book");
+    fs::create_dir(&root).unwrap();
+    let db = tmp.path().join("record.sqlite");
+    let draft = root.join("draft.docx");
+    let notes = root.join("notes.docx");
+    docx::write_docx(&draft, "Draft", "Draft");
+    docx::write_docx(&notes, "Notes", "Notes");
+    let mut t = prepare_inventory(&root, &db);
+    assert_eq!(t.unreadable().total, 0);
+    // A document linked into the folder after the first pass.
+    let outside = tmp.path().join("outside.docx");
+    docx::write_docx(&outside, "Outside", "Outside");
+    fs::hard_link(&outside, root.join("linked.docx")).unwrap();
+    pump_until(&mut t, 8000, |t| t.unreadable().total == 1);
+    pump_until(&mut t, 8000, Tracker::prepared);
+    assert!(t.issues().is_empty(), "{:?}", t.issues());
+    assert_eq!(
+        t.inventory().unwrap()["unreadablePaths"],
+        serde_json::json!(["linked.docx"])
+    );
+    // A full pass lists it as a gap too and keeps the project open.
+    t.reconcile().unwrap();
+    pump_until(&mut t, 8000, Tracker::prepared);
+    assert!(t.issues().is_empty(), "{:?}", t.issues());
+    assert_eq!(t.unreadable().total, 1);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        // An indexed document that loses its read permission.
+        fs::set_permissions(&notes, fs::Permissions::from_mode(0o000)).unwrap();
+        if fs::File::open(&notes).is_err() {
+            t.reconcile().unwrap();
+            pump_until(&mut t, 8000, |t| t.prepared() && t.unreadable().total == 2);
+            assert!(t.issues().is_empty(), "{:?}", t.issues());
+            fs::set_permissions(&notes, fs::Permissions::from_mode(0o644)).unwrap();
+            pump_until(&mut t, 8000, |t| t.unreadable().total == 1);
+        } else {
+            fs::set_permissions(&notes, fs::Permissions::from_mode(0o644)).unwrap();
+        }
+    }
+    // Deleting the linked copy removes the gap.
+    fs::remove_file(root.join("linked.docx")).unwrap();
+    pump_until(&mut t, 8000, |t| t.unreadable().total == 0);
+    pump_until(&mut t, 8000, Tracker::prepared);
+    assert!(t.issues().is_empty(), "{:?}", t.issues());
+    t.activate_recording().unwrap();
+}

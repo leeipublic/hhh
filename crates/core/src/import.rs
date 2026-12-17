@@ -160,8 +160,9 @@ impl ImportBatch {
         page.step(&self.scope, |p, _| paths.push(p))?;
         self.report.counts = Some(page.counts.clone());
         // An inaccessible directory must not replace a suspended manifest
-        // with a partial listing and misleadingly report success.
-        if page.incomplete {
+        // with a partial listing and misleadingly report success. A listed
+        // document that cannot be opened is missing from it just the same.
+        if page.incomplete || !page.unreadable.is_empty() {
             return Err("incomplete");
         }
         if page.more() {

@@ -563,6 +563,46 @@ fn inaccessible_subfolder_cannot_erase_import_progress() {
     assert_eq!((restored.report.processed, restored.report.total), (2, 4));
 }
 
+#[cfg(target_os = "macos")]
+#[test]
+fn unreadable_document_cannot_erase_import_progress() {
+    use std::os::unix::fs::PermissionsExt;
+    let (_dir, root, db) = project();
+    let closed = root.join("private-3.docx");
+    let mut batch = start(&root, &db);
+    through(&mut batch, 2);
+    drop(batch);
+    fs::set_permissions(&closed, fs::Permissions::from_mode(0o000)).unwrap();
+    if fs::File::open(&closed).is_ok() {
+        // Permission bits do not apply to this user (for example root).
+        return;
+    }
+    let selected = Scope::new(&root, &[]).unwrap().root_identity().unwrap();
+    let blocked = ImportBatch::open(&root, &db, KEY, &[], &selected);
+    fs::set_permissions(&closed, fs::Permissions::from_mode(0o600)).unwrap();
+    // A shorter manifest would replace the saved progress.
+    assert!(matches!(blocked, Err("incomplete")));
+    let restored = start(&root, &db);
+    assert_eq!((restored.report.processed, restored.report.total), (2, 3));
+}
+
+#[cfg(any(windows, target_os = "macos"))]
+#[test]
+fn hard_linked_document_cannot_erase_import_progress() {
+    let (dir, root, db) = project();
+    let mut batch = start(&root, &db);
+    through(&mut batch, 2);
+    drop(batch);
+    let outside = dir.path().join("outside.docx");
+    fs::hard_link(root.join("private-3.docx"), &outside).unwrap();
+    let selected = Scope::new(&root, &[]).unwrap().root_identity().unwrap();
+    let blocked = ImportBatch::open(&root, &db, KEY, &[], &selected);
+    fs::remove_file(&outside).unwrap();
+    assert!(matches!(blocked, Err("incomplete")));
+    let restored = start(&root, &db);
+    assert_eq!((restored.report.processed, restored.report.total), (2, 3));
+}
+
 #[test]
 fn completed_empty_folder_has_an_authenticated_result_but_is_not_resumable() {
     let dir = tempfile::tempdir().unwrap();

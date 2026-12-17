@@ -170,7 +170,14 @@ pub(crate) struct InventoryPage {
     pub(crate) suggested: Option<(u64, u128)>,
     todo: Vec<PathBuf>,
     current: Option<(PathBuf, File, Listing)>,
+    /// A folder could not be listed. The pass did not see everything.
     pub(crate) incomplete: bool,
+    /// Supported documents that were listed but could not be opened, such as
+    /// hard links, files without read permission or cloud placeholders. Each
+    /// is a gap in one file, not in the folder. Consumers may drain it.
+    pub(crate) unreadable: Vec<PathBuf>,
+    // Failed opens in the folder being listed. Settled when its listing ends.
+    suspects: Vec<PathBuf>,
 }
 #[cfg(target_os = "macos")]
 use platform::Listing;
@@ -219,6 +226,8 @@ impl InventoryPage {
             suggested: None,
             current: None,
             incomplete: false,
+            unreadable: Vec::new(),
+            suspects: Vec::new(),
         }
     }
     pub(crate) fn subtrees(scope: &Scope, roots: std::collections::BTreeSet<PathBuf>) -> Self {
@@ -253,8 +262,7 @@ impl InventoryPage {
         if let Some((path, dir, _)) = &self.current {
             scope.verified_selection()?;
             if platform::verify(dir, path, true).is_err() {
-                self.incomplete = true;
-                self.current = None
+                self.abandon();
             }
         }
         let mut candidates = 0;
@@ -312,7 +320,11 @@ impl InventoryPage {
                             match scope.open(&child) {
                                 Ok(file) => check(child, Some(file)),
                                 Err("locked") => check(child, None),
-                                Err(_) => self.incomplete = true,
+                                // A replaced or vanished folder is still a folder gap.
+                                Err(_) if scope.verified_selection().is_err() => {
+                                    self.incomplete = true
+                                }
+                                Err(_) => self.suspects.push(child),
                             }
                         } else {
                             self.counts.unsupported += 1;
@@ -333,11 +345,8 @@ impl InventoryPage {
                         }
                     }
                 }
-                Ok(None) => self.current = None,
-                Err(_) => {
-                    self.incomplete = true;
-                    self.current = None;
-                }
+                Ok(None) => self.settle(scope),
+                Err(_) => self.abandon(),
             }
             if candidates >= 64
                 || path_bytes >= 512 * 1024
@@ -350,7 +359,67 @@ impl InventoryPage {
     }
 }
 
+impl InventoryPage {
+    /// Close the folder whose listing ended. A document that failed to open
+    /// and is no longer listed was deleted meanwhile, which is not a gap. Only
+    /// folders with failed opens are listed again.
+    fn settle(&mut self, scope: &Scope) {
+        let Some((path, _, _)) = self.current.take() else {
+            return;
+        };
+        if self.suspects.is_empty() {
+            return;
+        }
+        match scope.names(&path) {
+            Ok(names) => {
+                for child in std::mem::take(&mut self.suspects) {
+                    let listed = child
+                        .file_name()
+                        .and_then(OsStr::to_str)
+                        .is_none_or(|name| names.contains(name));
+                    if listed {
+                        self.unreadable.push(child);
+                    } else {
+                        self.counts.candidates -= 1;
+                    }
+                }
+            }
+            // The folder itself was moved, deleted or replaced meanwhile.
+            Err(_) => self.abandon(),
+        }
+    }
+    /// The folder being listed could not be read to its end. That is a gap
+    /// in the folder, so its failed opens are not reported as single files.
+    fn abandon(&mut self) {
+        self.incomplete = true;
+        self.current = None;
+        self.suspects.clear();
+    }
+}
+
 impl Scope {
+    /// Names in one folder below the root, from a fresh handle so an
+    /// earlier listing of the same folder does not affect it.
+    fn names(&self, path: &Path) -> Checked<std::collections::BTreeSet<String>> {
+        let relative = path.strip_prefix(&self.root).map_err(|_| DENIED)?;
+        let dir = descend(self.directory()?, relative)?;
+        platform::verify(&dir, path, true)?;
+        Ok(platform::entries(&dir, false)?
+            .into_iter()
+            .map(|(name, _)| name)
+            .collect())
+    }
+    /// The file's folder still lists its name. An open can fail for a name
+    /// that was renamed or deleted, which is not an unreadable file.
+    pub(crate) fn listed(&self, path: &Path) -> Checked<bool> {
+        let key = relative_key(Path::new(path.file_name().ok_or(DENIED)?))?;
+        for name in self.names(path.parent().ok_or(DENIED)?)? {
+            if relative_key(Path::new(&name))? == key {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
     /// Local browser. Resolve only below the original handle and never follow links.
     pub fn children(&self, relative: &Path, offset: usize) -> Checked<serde_json::Value> {
         let mut path = self.root.clone();
@@ -1491,6 +1560,144 @@ mod tests {
         assert!(Scope::new(&root.join("nested"), &[]).is_err());
         assert!(scope.open(&root.join("nested/x.docx")).is_err());
         assert!(scope.files().unwrap().is_empty());
+    }
+
+    #[test]
+    fn unopenable_documents_are_file_gaps_and_deleted_ones_are_not() {
+        let tmp = workspace();
+        let root = tmp.path().join("chosen");
+        fs::create_dir(&root).unwrap();
+        fs::write(tmp.path().join("outside.docx"), b"outside").unwrap();
+        fs::hard_link(tmp.path().join("outside.docx"), root.join("alias.docx")).unwrap();
+        // Short names fit the first directory read, so the listing still
+        // returns them after they are deleted below.
+        for i in 0..8 {
+            fs::write(root.join(format!("{i}.tscn")), b"x").unwrap();
+        }
+        let scope = Scope::new(&root, &[]).unwrap();
+        let mut page = InventoryPage::start(&scope);
+        let mut opened = vec![];
+        while page.more() {
+            page.step(&scope, |p, _| {
+                if opened.is_empty() {
+                    for i in 0..8 {
+                        let other = root.join(format!("{i}.tscn"));
+                        if other != p {
+                            let _ = fs::remove_file(other);
+                        }
+                    }
+                }
+                opened.push(p);
+            })
+            .unwrap();
+        }
+        assert!(!page.incomplete);
+        assert_eq!(opened.len(), 1, "{opened:?}");
+        // Only the hard link is a gap. Deleted documents are not counted.
+        assert_eq!(page.unreadable, [root.join("alias.docx")]);
+        assert_eq!(page.counts.candidates, 2);
+    }
+
+    // Windows may refuse to move a folder while a handle to it is open.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn settling_a_folder_lists_it_again_only_after_failed_opens() {
+        let tmp = workspace();
+        let root = tmp.path().join("chosen");
+        let sub = root.join("sub");
+        fs::create_dir_all(&sub).unwrap();
+        fs::write(tmp.path().join("outside.docx"), b"outside").unwrap();
+        fs::hard_link(tmp.path().join("outside.docx"), sub.join("alias.docx")).unwrap();
+        let scope = Scope::new(&root, &[]).unwrap();
+        // The listing of `sub` ended with the given failed opens.
+        let ended = |suspects: &[&str]| {
+            let mut page = InventoryPage::start(&scope);
+            let dir = descend(scope.directory().unwrap(), Path::new("sub")).unwrap();
+            let list = Listing::new(&dir).unwrap();
+            page.current = Some((sub.clone(), dir, list));
+            for name in suspects {
+                page.suspects.push(sub.join(name));
+                page.counts.candidates += 1;
+            }
+            page
+        };
+        // A listed name is a gap in one file. A name that is gone is not.
+        let mut page = ended(&["alias.docx", "deleted.docx"]);
+        page.settle(&scope);
+        assert!(!page.incomplete && page.current.is_none());
+        assert_eq!(page.unreadable, [sub.join("alias.docx")]);
+        assert_eq!(page.counts.candidates, 1);
+        let mut clean = ended(&[]);
+        let mut failed = ended(&["alias.docx"]);
+        // Move the folder away. Only a folder with failed opens is listed
+        // again, so only that one notices the move.
+        let moved = tmp.path().join("moved");
+        fs::rename(&sub, &moved).unwrap();
+        clean.settle(&scope);
+        assert!(!clean.incomplete && clean.current.is_none());
+        failed.settle(&scope);
+        // The move is a gap in the folder, not in its files.
+        assert!(failed.incomplete && failed.current.is_none());
+        assert!(failed.unreadable.is_empty() && failed.suspects.is_empty());
+    }
+
+    // Windows may refuse to move a folder while its listing handle is open.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn moved_or_replaced_folders_are_folder_gaps_not_unreadable_files() {
+        // A subfolder moved away while it is listed.
+        let tmp = workspace();
+        let root = tmp.path().join("chosen");
+        let sub = root.join("sub");
+        fs::create_dir_all(&sub).unwrap();
+        fs::write(tmp.path().join("outside.docx"), b"outside").unwrap();
+        fs::hard_link(tmp.path().join("outside.docx"), sub.join("alias.docx")).unwrap();
+        for i in 0..8 {
+            fs::write(sub.join(format!("{i}.tscn")), b"x").unwrap();
+        }
+        let scope = Scope::new(&root, &[]).unwrap();
+        let mut page = InventoryPage::start(&scope);
+        let mut moved = false;
+        while page.more() {
+            page.step(&scope, |_, _| {
+                if !moved {
+                    fs::rename(&sub, tmp.path().join("moved")).unwrap();
+                    moved = true;
+                }
+            })
+            .unwrap();
+        }
+        assert!(moved);
+        assert!(page.incomplete);
+        assert!(page.unreadable.is_empty(), "{:?}", page.unreadable);
+
+        // The selected folder replaced while it is listed.
+        let root = tmp.path().join("replaced");
+        fs::create_dir(&root).unwrap();
+        fs::hard_link(tmp.path().join("outside.docx"), root.join("alias.docx")).unwrap();
+        for i in 0..8 {
+            fs::write(root.join(format!("{i}.tscn")), b"x").unwrap();
+        }
+        let scope = Scope::new(&root, &[]).unwrap();
+        let mut page = InventoryPage::start(&scope);
+        let mut replaced = false;
+        let mut failed = None;
+        while page.more() {
+            let step = page.step(&scope, |_, _| {
+                if !replaced {
+                    fs::rename(&root, tmp.path().join("old")).unwrap();
+                    fs::create_dir(&root).unwrap();
+                    replaced = true;
+                }
+            });
+            if let Err(e) = step {
+                failed = Some(e);
+                break;
+            }
+        }
+        assert!(replaced);
+        assert!(page.incomplete || failed == Some(DENIED), "{failed:?}");
+        assert!(page.unreadable.is_empty(), "{:?}", page.unreadable);
     }
 }
 

@@ -17,6 +17,8 @@ struct Page {
     partial: bool,
     done: bool,
     incomplete: bool,
+    // Supported documents in this page that could not be opened or indexed.
+    unreadable: Vec<PathBuf>,
 }
 pub(super) struct Worker {
     task: Option<std::thread::JoinHandle<()>>,
@@ -210,6 +212,9 @@ impl State {
         use std::hash::BuildHasher;
         let codes = std::collections::hash_map::RandomState::new();
         let mut unavailable = std::collections::HashSet::<u64>::new();
+        // Files this pass could not open or save. Any of them keeps the pass
+        // from claiming coverage, so its summary is not marked complete.
+        let mut missed = std::collections::HashSet::<u64>::new();
         let mut periodic = false;
         let mut partial = false;
         let mut tracked = BTreeSet::new();
@@ -234,6 +239,7 @@ impl State {
                     partial: false,
                     done: false,
                     incomplete: false,
+                    unreadable: vec![],
                 }))
                 .map_err(|_| "cancelled")?;
         }
@@ -250,11 +256,12 @@ impl State {
                     .recv_timeout(if i == 0 { delay } else { Duration::ZERO })
                 {
                     Ok(Command::Fallback(p, action, stamp)) => {
+                        // Stay busy until the counts below are published.
+                        self.pending.store(true, Ordering::Release);
                         if cat.policy.enabled
                             && !(cat.policy.skip && suggested(scope.approved(&p)?))
                         {
                             if action == Action::Remove {
-                                self.pending.store(true, Ordering::Release);
                                 self.incoming.fetch_sub(1, Ordering::AcqRel);
                                 if removals.len() >= 4096 {
                                     self.tx.send(Err("overflow")).map_err(|_| "cancelled")?;
@@ -276,9 +283,11 @@ impl State {
                             );
                             match result {
                                 Ok(true) => {
+                                    unavailable.remove(&codes.hash_one(&p));
                                     tracked.insert(p);
                                 }
                                 Ok(false) => {
+                                    unavailable.remove(&codes.hash_one(&p));
                                     tracked.remove(&p);
                                 }
                                 Err("unstable" | "locked")
@@ -289,6 +298,12 @@ impl State {
                                 Err("locked" | "unstable") => {
                                     self.tx.send(Err("overflow")).map_err(|_| "cancelled")?;
                                     return Ok(());
+                                }
+                                Err(e) if Tracker::per_file(e) => {
+                                    // Only this file's bytes go untracked.
+                                    scope.verified_selection()?;
+                                    tracked.remove(&p);
+                                    unavailable.insert(codes.hash_one(&p));
                                 }
                                 Err(e) => return Err(e),
                             }
@@ -310,6 +325,7 @@ impl State {
                     Ok(Command::Scan) => {
                         periodic = true;
                         partial = false;
+                        missed.clear();
                         pass = Some(InventoryPage::start(scope));
                         retired.clear();
                         cat.suggested = 0;
@@ -416,11 +432,23 @@ impl State {
                         cat.forget(scope, &p)?;
                         unavailable.insert(codes.hash_one(&p));
                     } else {
-                        observed?;
-                        if readable || e.remove {
-                            unavailable.remove(&codes.hash_one(&p));
-                        } else {
-                            unavailable.insert(codes.hash_one(&p));
+                        match observed {
+                            Err(err) if Tracker::per_file(err) => {
+                                // The change could not be stored. Keep the worker
+                                // and report this file as untracked.
+                                scope.verified_selection()?;
+                                unavailable.insert(codes.hash_one(&p));
+                                missed.insert(codes.hash_one(&p));
+                            }
+                            observed => {
+                                observed?;
+                                if readable || e.remove {
+                                    unavailable.remove(&codes.hash_one(&p));
+                                    missed.remove(&codes.hash_one(&p));
+                                } else {
+                                    unavailable.insert(codes.hash_one(&p));
+                                }
+                            }
                         }
                     }
                     if pass.is_some() {
@@ -455,6 +483,7 @@ impl State {
                 periodic = true;
                 // A new directory is not a reason to revisit the whole project.
                 partial = true;
+                missed.clear();
                 pass = Some(InventoryPage::subtrees(
                     scope,
                     std::mem::take(&mut directories),
@@ -525,7 +554,15 @@ impl State {
                             }
                         }
                         if periodic && !cat.missing(scope, &p)? {
-                            cat.recheck(scope, &p)?;
+                            match cat.recheck(scope, &p) {
+                                Ok(()) => {}
+                                Err(e) if Tracker::per_file(e) => {
+                                    scope.verified_selection()?;
+                                    unavailable.insert(codes.hash_one(&p));
+                                    missed.insert(codes.hash_one(&p));
+                                }
+                                Err(e) => return Err(e),
+                            }
                             continue;
                         }
                         batch.push(p);
@@ -539,12 +576,14 @@ impl State {
                                     cat.bytes += u128::from(entry.size);
                                 }
                                 unavailable.remove(&codes.hash_one(&p));
+                                missed.remove(&codes.hash_one(&p));
                                 extra.push((p, entry));
                             }
                             Err(reason) => {
                                 // Do not retry forbidden aliases. Give temporary sharing
                                 // failures a bounded retry without stalling other pages.
                                 unavailable.insert(codes.hash_one(&p));
+                                missed.insert(codes.hash_one(&p));
                                 if reason != "outside_scope" && queue.len() < 256 {
                                     self.pending.store(true, Ordering::Release);
                                     queue.insert(
@@ -567,16 +606,31 @@ impl State {
                         for (p, f) in files {
                             let stamp = f.as_ref().map(crate::scope::Opened::stamp);
                             if let Some(file) = f
-                                && cat.baseline(scope, &p, file, true, false).is_err()
+                                && let Err(e) = cat.baseline(scope, &p, file, true, false)
                             {
-                                page.incomplete = true;
+                                // One document that cannot be indexed is a gap in
+                                // that file. Storage, key and damage errors stop.
+                                if !Tracker::per_file(e) {
+                                    return Err(e);
+                                }
+                                scope.verified_selection()?;
+                                page.unreadable.push(p);
+                                continue;
                             }
                             if stamp.is_none() || warmed.remove(&p).as_ref() != stamp.as_ref() {
                                 candidates.push((p, stamp));
                             }
                         }
                         for (p, e) in extra {
-                            cat.save_sample(scope, &p, e)?;
+                            match cat.save_sample(scope, &p, e) {
+                                Ok(()) => {}
+                                Err(e) if Tracker::per_file(e) => {
+                                    scope.verified_selection()?;
+                                    unavailable.insert(codes.hash_one(&p));
+                                    missed.insert(codes.hash_one(&p));
+                                }
+                                Err(e) => return Err(e),
+                            }
                         }
                         if self.cancel.load(Ordering::Acquire) {
                             return Err("cancelled");
@@ -587,12 +641,16 @@ impl State {
                 }
             }
             self.untracked.store(unavailable.len(), Ordering::Release);
+            let unreadable = std::mem::take(&mut page.unreadable);
+            for p in &unreadable {
+                missed.insert(codes.hash_one(p));
+            }
             let done = !page.more();
             if done {
                 scope.verified_selection()?;
             }
             if done && !partial && !self.cancel.load(Ordering::Acquire) {
-                cat.summary(&page.counts, !page.incomplete)?;
+                cat.summary(&page.counts, !page.incomplete, missed.len())?;
             }
             self.tx
                 .send(Ok(Page {
@@ -601,6 +659,7 @@ impl State {
                     partial,
                     done,
                     incomplete: page.incomplete,
+                    unreadable,
                 }))
                 .map_err(|_| "cancelled")?;
             if done {
@@ -641,12 +700,15 @@ impl Tracker {
     }
     pub fn inventory(&self) -> Option<Value> {
         self.index.as_ref().map(|w| {
+            let unreadable = self.unreadable();
             json!({
                 "scanning": w.scanning,
                 "counts": w.counts,
                 "incomplete": self.incomplete,
                 "pending": w.busy(),
                 "untrackedOther":w.untracked.load(Ordering::Acquire),
+                "unreadable": unreadable.total,
+                "unreadablePaths": unreadable.files,
                 "skipped": self.skipped.len(), "byteTrackedSkipped":w.tracked.load(Ordering::Acquire).min(self.skipped.len()),
             })
         })
@@ -672,6 +734,7 @@ impl Tracker {
             if !page.partial {
                 w.counts = page.counts;
             }
+            self.scan_unreadable.extend(page.unreadable);
             let source = w.source;
             let mut add = vec![];
             for (p, stamp) in page.files {
@@ -701,12 +764,14 @@ impl Tracker {
             if page.done {
                 w.scanning = false;
                 w.touched.clear();
+                let candidates = w.counts.candidates;
                 if page.partial {
                     self.incomplete |= page.incomplete;
                 } else {
                     self.incomplete = page.incomplete;
                     self.next_scan = Instant::now() + INTERVAL;
                 }
+                self.finish_pass(candidates, page.partial);
             }
             for p in add {
                 self.queue(p, source, None);
@@ -968,5 +1033,304 @@ mod delayed_hints {
         assert!(!t.pending.jobs.contains_key(&src));
         assert!(t.issues().is_empty());
         t.release_inventory();
+    }
+}
+
+#[cfg(all(test, any(windows, target_os = "macos")))]
+mod per_file_failures {
+    use super::*;
+    use crate::store::catalog::{Policy, Query, inject, report};
+    use notify::event::CreateKind;
+    use std::fs;
+
+    const KEY: [u8; 32] = [71; 32];
+
+    // Every test uses its own file names: injected failures are process-wide.
+    fn project() -> (tempfile::TempDir, Scope, PathBuf) {
+        let temp = tempfile::tempdir().unwrap();
+        let base = temp.path().canonicalize().unwrap();
+        let root = base.join("work");
+        fs::create_dir(&root).unwrap();
+        let scope = Scope::new(&root, &[]).unwrap();
+        let db = base.join("records.sqlite");
+        report(
+            &db,
+            &scope,
+            KEY,
+            Query {
+                policy: Some(Policy {
+                    enabled: true,
+                    skip: true,
+                }),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        (temp, scope, db)
+    }
+    fn start(scope: &Scope, db: &Path) -> Worker {
+        Worker::start(
+            scope,
+            db,
+            KEY,
+            Some("session".into()),
+            std::time::SystemTime::now(),
+        )
+        .unwrap()
+    }
+    /// Read one pass to its end. Returns the files offered to the tracker,
+    /// the documents reported unreadable, and the last page.
+    fn finish(worker: &mut Worker) -> (Vec<PathBuf>, Vec<PathBuf>, Page) {
+        let (mut files, mut unreadable) = (vec![], vec![]);
+        loop {
+            let page = worker
+                .recv
+                .recv_timeout(Duration::from_secs(10))
+                .unwrap()
+                .unwrap();
+            files.extend(page.files.iter().map(|(p, _)| p.clone()));
+            unreadable.extend(page.unreadable.iter().cloned());
+            if page.done {
+                worker.scanning = false;
+                return (files, unreadable, page);
+            }
+        }
+    }
+    fn settle(worker: &Worker) {
+        let deadline = Instant::now() + Duration::from_secs(6);
+        while worker.busy() {
+            assert!(Instant::now() < deadline);
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+    fn summary(scope: &Scope, db: &Path) -> Value {
+        let q = Query {
+            summary_only: Some(true),
+            ..Default::default()
+        };
+        report(db, scope, KEY, q).unwrap()["summary"].clone()
+    }
+    fn alive(worker: &Worker) {
+        assert!(!worker.task.as_ref().unwrap().is_finished());
+        assert!(matches!(
+            worker.recv.try_recv(),
+            Err(mpsc::TryRecvError::Empty)
+        ));
+    }
+
+    #[test]
+    fn encode_failure_for_one_file_keeps_the_pass_complete() {
+        let (_temp, scope, db) = project();
+        let bad = scope.root().join("encode-pass-bad.tscn");
+        let good = scope.root().join("encode-pass-good.tscn");
+        for p in [&bad, &good] {
+            fs::write(p, b"[gd_scene format=3]\n").unwrap();
+        }
+        let failure = inject::fail_save("encode-pass-bad.tscn", "encode");
+        let mut worker = start(&scope, &db);
+        let (files, unreadable, page) = finish(&mut worker);
+        // The pass finishes and lists every folder. Only the one file is a gap.
+        assert!(!page.incomplete);
+        assert_eq!(page.counts.candidates, 2);
+        assert_eq!(unreadable, [bad]);
+        assert_eq!(files, [good]);
+        let s = summary(&scope, &db);
+        assert_eq!(s["complete"], false, "{s}");
+        assert_eq!(s["untracked"], 1, "{s}");
+        // Saved normally once the value can be written again.
+        drop(failure);
+        worker.restart().unwrap();
+        let (_, unreadable, page) = finish(&mut worker);
+        assert!(!page.incomplete && unreadable.is_empty());
+        let s = summary(&scope, &db);
+        assert_eq!(s["complete"], true, "{s}");
+        assert_eq!(s["untracked"], 0, "{s}");
+        alive(&worker);
+    }
+
+    #[test]
+    fn sample_save_failure_marks_only_that_file_untracked() {
+        let (_temp, scope, db) = project();
+        let bad = scope.root().join("sample-save-bad.bin");
+        let good = scope.root().join("sample-save-good.bin");
+        let doc = scope.root().join("sample-save.tscn");
+        fs::write(&bad, b"1234").unwrap();
+        fs::write(&good, b"123").unwrap();
+        fs::write(&doc, b"[gd_scene format=3]\n").unwrap();
+        let failure = inject::fail_save("sample-save-bad.bin", "encode");
+        let mut worker = start(&scope, &db);
+        let (files, unreadable, page) = finish(&mut worker);
+        // The ordinary file's size is not tracked. Documents are unaffected.
+        assert!(!page.incomplete);
+        assert!(unreadable.is_empty(), "{unreadable:?}");
+        assert_eq!(files, [doc]);
+        assert_eq!(worker.untracked.load(Ordering::Acquire), 1);
+        let s = summary(&scope, &db);
+        assert_eq!(s["complete"], false, "{s}");
+        assert_eq!(s["untracked"], 1, "{s}");
+        alive(&worker);
+        drop(failure);
+        worker.restart().unwrap();
+        let (_, unreadable, page) = finish(&mut worker);
+        assert!(!page.incomplete && unreadable.is_empty());
+        settle(&worker);
+        assert_eq!(worker.untracked.load(Ordering::Acquire), 0);
+        let s = summary(&scope, &db);
+        assert_eq!(s["complete"], true, "{s}");
+        assert_eq!(s["untracked"], 0, "{s}");
+        alive(&worker);
+    }
+
+    // Windows may refuse to move a folder while the inventory holds it open.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn replaced_folder_is_never_demoted_to_a_file_gap() {
+        // A document fails in the baseline, an ordinary file in save_sample.
+        for name in ["swap-baseline.tscn", "swap-sample.bin"] {
+            let (temp, scope, db) = project();
+            let root = scope.root().to_owned();
+            let sub = root.join("sub");
+            fs::create_dir(&sub).unwrap();
+            // More documents than one page holds, so the first page is sent
+            // before the pass ends and its own check of the folder.
+            for i in 0..100 {
+                fs::write(sub.join(format!("{i:03}.tscn")), b"[gd_scene format=3]\n").unwrap();
+            }
+            fs::write(root.join(name), b"[gd_scene format=3]\n").unwrap();
+            let old = temp.path().join("old");
+            let _failure = inject::fail_save_after(name, "encode", move || {
+                if fs::rename(&root, &old).is_ok() {
+                    fs::create_dir(&root).unwrap();
+                }
+            });
+            let worker = start(&scope, &db);
+            let err = loop {
+                match worker.recv.recv_timeout(Duration::from_secs(10)).unwrap() {
+                    Ok(page) => {
+                        assert!(page.unreadable.is_empty(), "{name}");
+                        assert!(!page.done, "{name}");
+                    }
+                    Err(e) => break e,
+                }
+            };
+            // The folder error is reported as it is, not as one file. Both
+            // the demotion and the end of the transaction check the folder.
+            assert_eq!(err, "outside_scope", "{name}");
+            assert_eq!(worker.untracked.load(Ordering::Acquire), 0, "{name}");
+        }
+    }
+
+    #[test]
+    fn storage_failure_during_baseline_is_not_reported_as_unavailable() {
+        let (_temp, scope, db) = project();
+        fs::write(scope.root().join("storage-baseline.tscn"), b"x").unwrap();
+        let _failure = inject::fail_save("storage-baseline.tscn", "storage");
+        let mut t = Tracker::start_selected_using(
+            scope.root(),
+            &db,
+            &[],
+            &scope.root_identity().unwrap(),
+            |_| Ok(KEY),
+        )
+        .unwrap();
+        t.prepare_recording().unwrap();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let err = loop {
+            assert!(Instant::now() < deadline, "{:?}", t.issues());
+            if let Err(e) = t.tick(Duration::from_millis(5)) {
+                break e;
+            }
+        };
+        // Storage errors stop the index. They are never a file or folder gap.
+        assert_eq!(err, "storage");
+        assert!(!t.issues().contains(&"unavailable"), "{:?}", t.issues());
+        assert_eq!(t.unreadable().total, 0);
+        assert!(!t.prepared());
+        t.release_inventory();
+    }
+
+    #[test]
+    fn live_hint_with_unencodable_entry_does_not_stop_the_worker() {
+        let (_temp, scope, db) = project();
+        let mut worker = start(&scope, &db);
+        finish(&mut worker);
+        let _failure = inject::fail_save("live-unencodable.bin", "encode");
+        let bad = scope.root().join("live-unencodable.bin");
+        let good = scope.root().join("live-encodable.bin");
+        let lost = AtomicBool::new(false);
+        let create = EventKind::Create(CreateKind::File);
+        fs::write(&bad, b"12345").unwrap();
+        worker.hint(&bad, create, Instant::now(), &lost);
+        settle(&worker);
+        assert_eq!(worker.untracked.load(Ordering::Acquire), 1);
+        alive(&worker);
+        // The next live change is still recorded.
+        fs::write(&good, b"123").unwrap();
+        worker.hint(&good, create, Instant::now(), &lost);
+        settle(&worker);
+        let r = report(&db, &scope, KEY, Query::default()).unwrap();
+        assert_eq!(r["totals"], json!({"added":1}), "{r}");
+        assert_eq!(r["net"], "3", "{r}");
+        assert_eq!(worker.untracked.load(Ordering::Acquire), 1);
+        assert!(!lost.load(Ordering::Acquire));
+        alive(&worker);
+    }
+
+    #[test]
+    fn detailed_fallback_failure_marks_only_that_file_untracked() {
+        let (_temp, scope, db) = project();
+        let bad = scope.root().join("fallback-bad.tscn");
+        let good = scope.root().join("fallback-good.tscn");
+        for p in [&bad, &good] {
+            fs::write(p, b"not a scene").unwrap();
+        }
+        let mut worker = start(&scope, &db);
+        finish(&mut worker);
+        let failure = inject::fail_save("fallback-bad.tscn", "encode");
+        let lost = AtomicBool::new(false);
+        let stamp = |p: &Path| Some(scope.open(p).unwrap().into_stamp());
+        worker.fallback(&bad, Action::Detailed, stamp(&bad), &lost);
+        worker.fallback(&good, Action::Baseline, stamp(&good), &lost);
+        settle(&worker);
+        assert_eq!(worker.untracked.load(Ordering::Acquire), 1);
+        assert_eq!(worker.tracked.load(Ordering::Acquire), 1);
+        assert!(!lost.load(Ordering::Acquire));
+        alive(&worker);
+        // The next successful save clears the count.
+        drop(failure);
+        worker.fallback(&bad, Action::Detailed, stamp(&bad), &lost);
+        settle(&worker);
+        assert_eq!(worker.untracked.load(Ordering::Acquire), 0);
+        alive(&worker);
+    }
+
+    #[test]
+    fn periodic_recheck_failure_marks_only_that_file_untracked() {
+        let (_temp, scope, db) = project();
+        let bad = scope.root().join("recheck-bad.bin");
+        let good = scope.root().join("recheck-good.bin");
+        for p in [&bad, &good] {
+            fs::write(p, b"1234").unwrap();
+        }
+        let mut worker = start(&scope, &db);
+        finish(&mut worker);
+        assert_eq!(summary(&scope, &db)["complete"], true);
+        // Changed while no notification arrived. Only the periodic pass sees it.
+        for p in [&bad, &good] {
+            fs::write(p, b"123456").unwrap();
+        }
+        let _failure = inject::fail_save("recheck-bad.bin", "encode");
+        worker.restart().unwrap();
+        let (_, unreadable, page) = finish(&mut worker);
+        assert!(!page.incomplete && unreadable.is_empty());
+        settle(&worker);
+        assert_eq!(worker.untracked.load(Ordering::Acquire), 1);
+        let s = summary(&scope, &db);
+        assert_eq!(s["complete"], false, "{s}");
+        assert_eq!(s["untracked"], 1, "{s}");
+        let r = report(&db, &scope, KEY, Query::default()).unwrap();
+        // The readable file is still compared. A periodic find has no session.
+        assert_eq!(r["totals"], json!({"unknown":1}), "{r}");
+        alive(&worker);
     }
 }

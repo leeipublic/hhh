@@ -163,11 +163,13 @@ fn now() -> u64 {
         .unwrap_or_default()
         .as_millis() as u64
 }
+/// A value that cannot be written is a fault of that one value ("encode").
+/// Keep it apart from "index", which means stored data could not be read.
 fn encode(key: &[u8; 32], tag: &[u8], v: &impl Serialize) -> Result<Vec<u8>> {
     seal(
         &cipher(key),
         tag,
-        &serde_json::to_vec(v).map_err(|_| "index")?,
+        &serde_json::to_vec(v).map_err(|_| "encode")?,
     )
 }
 fn decode<T: serde::de::DeserializeOwned>(key: &[u8; 32], tag: &[u8], data: &[u8]) -> Result<T> {
@@ -414,7 +416,11 @@ impl Catalog {
             .filter(|p| scope.approved(p).is_ok() && crate::scope::eligible(p))
             .collect())
     }
-    pub fn summary(&self, counts: &FileCounts, complete: bool) -> Result<()> {
+    /// `listed` means every folder was enumerated. `untracked` counts the files
+    /// this pass could not open or save. Only a pass with both claims coverage:
+    /// it alone may drop older rows and reuse its first documents on restart.
+    pub fn summary(&self, counts: &FileCounts, listed: bool, untracked: usize) -> Result<()> {
+        let complete = listed && untracked == 0;
         if complete && self.policy.enabled {
             // Preserve the inactive policy on an OFF scan. Clean stale entries in bounded batches.
             self.db
@@ -437,7 +443,7 @@ impl Catalog {
             "summary",
             &(
                 self.scope_id,
-                json!({"counts":counts,"at":now(),"complete":complete,"suggested":self.suggested,"bytes":self.bytes.to_string()}),
+                json!({"counts":counts,"at":now(),"complete":complete,"untracked":untracked,"suggested":self.suggested,"bytes":self.bytes.to_string()}),
             ),
         )
     }
@@ -554,6 +560,10 @@ impl Catalog {
         })
     }
     fn save(&self, k: &[u8], e: &Entry) -> Result<()> {
+        #[cfg(test)]
+        if let Some(code) = inject::save_failure(&e.path) {
+            return Err(code);
+        }
         self.db
             .prepare_cached("INSERT OR REPLACE INTO idx.files VALUES(?,?,?,?)")
             .map_err(storage)?
@@ -1041,7 +1051,12 @@ pub fn survey(
     if cancelled(page.counts.checked) {
         return Err("cancelled");
     }
-    cat.summary(&page.counts, true)?;
+    // Keep the readable baselines, but a document that could not be opened
+    // was never checked. Do not report the survey as complete.
+    cat.summary(&page.counts, true, page.unreadable.len())?;
+    if !page.unreadable.is_empty() {
+        return Err("incomplete");
+    }
     Ok(page.counts)
 }
 
@@ -1076,6 +1091,88 @@ impl Catalog {
 
 #[cfg(test)]
 thread_local! {static DECRYPTED:std::cell::Cell<usize>=const{std::cell::Cell::new(0)};}
+/// Test-only failure injection for `Catalog::save`. Inventory runs on its own
+/// thread, so failures are keyed by file name instead of a thread local.
+/// Tests running in parallel must use names no other test uses.
+#[cfg(test)]
+pub(crate) mod inject {
+    use std::sync::{Arc, Mutex};
+    type Before = Option<Arc<dyn Fn() + Send + Sync>>;
+    static SAVE: Mutex<Vec<(String, &'static str, Before)>> = Mutex::new(Vec::new());
+    pub(crate) struct Failure(String);
+    impl Drop for Failure {
+        fn drop(&mut self) {
+            let mut list = SAVE.lock().unwrap_or_else(|p| p.into_inner());
+            list.retain(|(n, _, _)| *n != self.0);
+        }
+    }
+    /// Every save of an entry whose file name is `name` fails with `code`.
+    pub(crate) fn fail_save(name: &str, code: &'static str) -> Failure {
+        add(name, code, None)
+    }
+    /// Like `fail_save`, and runs `before` first, for example to replace the
+    /// selected folder at the moment the failure is handled.
+    pub(crate) fn fail_save_after(
+        name: &str,
+        code: &'static str,
+        before: impl Fn() + Send + Sync + 'static,
+    ) -> Failure {
+        add(name, code, Some(Arc::new(before)))
+    }
+    fn add(name: &str, code: &'static str, before: Before) -> Failure {
+        let mut list = SAVE.lock().unwrap_or_else(|p| p.into_inner());
+        list.push((name.to_owned(), code, before));
+        Failure(name.to_owned())
+    }
+    pub(super) fn save_failure(relative: &str) -> Option<&'static str> {
+        let name = std::path::Path::new(relative).file_name()?.to_str()?;
+        let (code, before) = {
+            let list = SAVE.lock().unwrap_or_else(|p| p.into_inner());
+            let (_, code, before) = list.iter().find(|(n, _, _)| n == name)?;
+            (*code, before.clone())
+        };
+        if let Some(before) = before {
+            before();
+        }
+        Some(code)
+    }
+}
+#[cfg(test)]
+#[test]
+fn encode_and_decode_errors_are_distinct() {
+    // JSON object keys must be strings, so this value cannot be written.
+    let unwritable = std::collections::BTreeMap::from([(vec![1u8], 1u8)]);
+    let key = [3; 32];
+    assert_eq!(encode(&key, b"t", &unwritable), Err("encode"));
+    let sealed = encode(&key, b"t", &json!({"a": 1})).unwrap();
+    assert_eq!(decode::<Value>(&key, b"t", &sealed), Ok(json!({"a": 1})));
+    // Sealed bytes that are not the expected JSON are a damaged index.
+    let damaged = seal(&cipher(&key), b"t", b"not json").unwrap();
+    assert_eq!(decode::<Value>(&key, b"t", &damaged), Err("index"));
+    assert_eq!(
+        decode::<Entry>(&key, b"t", &sealed).map(|_| ()),
+        Err("index")
+    );
+    // put() and the change log share encode(); the code reaches the caller.
+    let tmp = tempfile::tempdir().unwrap();
+    let db = connection(&tmp.path().join("a.activity-index")).unwrap();
+    assert_eq!(put(&db, &key, "x", &unwritable), Err("encode"));
+    put(&db, &key, "x", &1).unwrap();
+    assert_eq!(get::<u8>(&db, &key, "x"), Ok(Some(1)));
+    // The test hook reports its code through Catalog::save unchanged.
+    let root = tmp.path().join("root");
+    std::fs::create_dir(&root).unwrap();
+    let scope = Scope::new(&root, &[]).unwrap();
+    let p = root.join("encode-distinct.bin");
+    std::fs::write(&p, b"x").unwrap();
+    let mut cat = Catalog::open(&tmp.path().join("c.sqlite"), &scope, key).unwrap();
+    let _fail = inject::fail_save("encode-distinct.bin", "encode");
+    let entry = cat.sample(&scope, &p, false).unwrap();
+    assert_eq!(
+        cat.transaction(|c| c.save_sample(&scope, &p, entry)),
+        Err("encode")
+    );
+}
 #[cfg(test)]
 fn check_refresh(n: usize) {
     let tmp = tempfile::tempdir().unwrap();
@@ -1402,7 +1499,7 @@ fn verified_restart_keeps_ciphertext_but_rejects_stale_baselines() {
     );
     assert!(second.lookup(&k).unwrap().is_some());
     assert!(second.lookup(&gone).unwrap().is_none());
-    second.summary(&FileCounts::default(), true).unwrap();
+    second.summary(&FileCounts::default(), true, 0).unwrap();
     assert!(second.lookup(&k).unwrap().is_some());
     drop(second);
     std::fs::write(&path, b"efgh").unwrap();
@@ -1507,6 +1604,49 @@ fn restart_preserves_unknown_content_without_retaining_a_stale_digest() {
         .unwrap();
     let report = report(&db, &scope, key, Query::default()).unwrap();
     assert_eq!(report["totals"]["unknown"], 1, "{report}");
+}
+
+#[cfg(all(test, any(windows, target_os = "macos")))]
+#[test]
+fn survey_treats_unopened_documents_as_incomplete() {
+    let tmp = tempfile::tempdir().unwrap();
+    let base = tmp.path().canonicalize().unwrap();
+    let root = base.join("root");
+    std::fs::create_dir(&root).unwrap();
+    let db = base.join("store.sqlite");
+    let scope = Scope::new(&root, &[]).unwrap();
+    let key = [23; 32];
+    std::fs::write(root.join("draft.tscn"), b"x").unwrap();
+    let outside = base.join("outside.tscn");
+    std::fs::write(&outside, b"shared").unwrap();
+    // A hard link is listed but never opened.
+    std::fs::hard_link(&outside, root.join("linked.tscn")).unwrap();
+    let summary = || {
+        report(
+            &db,
+            &scope,
+            key,
+            Query {
+                summary_only: Some(true),
+                ..Default::default()
+            },
+        )
+        .unwrap()["summary"]
+            .clone()
+    };
+    assert_eq!(
+        survey(&scope, &db, key, |_| false).err(),
+        Some("incomplete")
+    );
+    let s = summary();
+    assert_eq!(s["complete"], false, "{s}");
+    assert_eq!(s["untracked"], 1, "{s}");
+    assert_eq!(s["counts"]["candidates"], 2, "{s}");
+    std::fs::remove_file(&outside).unwrap();
+    assert_eq!(survey(&scope, &db, key, |_| false).unwrap().candidates, 2);
+    let s = summary();
+    assert_eq!(s["complete"], true, "{s}");
+    assert_eq!(s["untracked"], 0, "{s}");
 }
 
 #[cfg(test)]

@@ -13,7 +13,7 @@ use notify::{
 };
 use serde_json::{Value, json};
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     path::{Path, PathBuf},
     sync::{
         Arc,
@@ -258,6 +258,15 @@ pub struct Tracker {
     _lock: Option<std::fs::File>,
     skipped: BTreeMap<PathBuf, u64>,
     failed: BTreeMap<PathBuf, &'static str>,
+    // Supported documents that are listed but could not be opened or
+    // indexed, found by a pass or by a job. Reported with a count, they do not
+    // block the project. A later save or a deletion of the file removes it,
+    // and every complete pass replaces the set.
+    unreadable: BTreeSet<PathBuf>,
+    // Collected by the pass in progress.
+    scan_unreadable: BTreeSet<PathBuf>,
+    // The last complete pass could open none of its supported documents.
+    unopenable: bool,
 }
 
 pub(crate) fn observer_lock(db: &Path, exclusive: bool) -> Result<std::fs::File> {
@@ -484,6 +493,9 @@ impl Tracker {
             _lock: None,
             skipped: Default::default(),
             failed: BTreeMap::new(),
+            unreadable: BTreeSet::new(),
+            scan_unreadable: BTreeSet::new(),
+            unopenable: false,
         };
         t.recover()?;
         Ok(t)
@@ -510,6 +522,7 @@ impl Tracker {
             && self.pending.jobs.is_empty()
             && self.failed.is_empty()
             && !self.incomplete
+            && !self.unopenable
             && !self.lost.load(Ordering::Acquire)
             && self.index.as_ref().is_some_and(|w| !w.busy())
     }
@@ -641,12 +654,93 @@ impl Tracker {
         let next = paths.next().and_then(|_| files.last().cloned());
         PendingPage { total, files, next }
     }
+    /// File failures first, then problems with the pass as a whole.
     pub fn issues(&self) -> Vec<&'static str> {
-        self.failed
-            .values()
-            .copied()
-            .chain(self.incomplete.then_some("unavailable"))
+        let mut issues = self.file_issues();
+        issues.extend(self.pass_issues());
+        issues
+    }
+    /// One code per file that blocks recording.
+    pub fn file_issues(&self) -> Vec<&'static str> {
+        self.failed.values().copied().collect()
+    }
+    /// Problems with the pass, not with any one file: a folder could not be
+    /// listed, or none of the supported documents could be opened.
+    pub fn pass_issues(&self) -> Vec<&'static str> {
+        self.incomplete
+            .then_some("unavailable")
+            .into_iter()
+            .chain(self.unopenable.then_some("unopenable"))
             .collect()
+    }
+    /// Supported documents that could not be opened or indexed, with at most
+    /// three relative paths. They do not block recording unless all are.
+    pub fn unreadable(&self) -> PendingPage {
+        // A file that blocks recording is reported once, with its own code.
+        let gaps = || {
+            self.unreadable
+                .iter()
+                .filter(|p| !self.failed.contains_key(*p))
+        };
+        let mut paths = gaps().filter_map(|p| self.scope.approved(p).ok());
+        let files: Vec<_> = paths.by_ref().take(3).map(Path::to_owned).collect();
+        let next = paths.next().and_then(|_| files.last().cloned());
+        PendingPage {
+            total: gaps().count(),
+            files,
+            next,
+        }
+    }
+    /// Close a pass. A partial pass only covered new folders, so it can add
+    /// gaps but not clear them, and cannot judge the project as a whole.
+    fn finish_pass(&mut self, candidates: usize, partial: bool) {
+        let found = std::mem::take(&mut self.scan_unreadable);
+        if partial {
+            self.unreadable.extend(found);
+        } else {
+            self.unreadable = found;
+            // Every document failing points at the folder (permission, cloud
+            // or network storage), not at single files. Block and report it.
+            self.unopenable = candidates > 0 && self.unreadable.len() >= candidates;
+        }
+        // A job may have failed on a document that became unreadable after
+        // the last pass. Now that the pass lists it as a gap, it no longer blocks.
+        let unreadable = &self.unreadable;
+        self.failed
+            .retain(|p, e| !(Self::per_file(e) && unreadable.contains(p)));
+    }
+    fn known_unreadable(&self, path: &Path) -> bool {
+        self.unreadable.contains(path) || self.scan_unreadable.contains(path)
+    }
+    /// A job could not open or index a supported document. If the selected
+    /// folder is unchanged and the document is still listed, count it as a
+    /// gap in that file instead of blocking the project. Returns false for a
+    /// name that is gone, which keeps the earlier handling.
+    fn unreadable_document(&mut self, path: &Path) -> Result<bool> {
+        self.scope.verified_selection()?;
+        if self.known_unreadable(path) {
+            return Ok(true);
+        }
+        if crate::registry::format(path).is_none()
+            || !crate::scope::eligible(path)
+            || self.scope.listed(path) != Ok(true)
+        {
+            return Ok(false);
+        }
+        self.unreadable.insert(path.to_owned());
+        // A pass in progress may already have opened this file. Keep the gap
+        // when that pass replaces the set.
+        self.scan_unreadable.insert(path.to_owned());
+        Ok(true)
+    }
+    fn readable_again(&mut self, path: &Path) {
+        self.scan_unreadable.remove(path);
+        self.unreadable.remove(path);
+        // A readable document exists, so the folder as a whole is not the
+        // problem. Checked only while blocked, to keep saves cheap.
+        if self.unopenable && self.scope.open(path).is_ok() {
+            self.unopenable = false;
+        }
     }
     fn queue(&mut self, path: PathBuf, source: Source, intent: Option<i64>) {
         self.schedule(path, source, intent, None);
@@ -761,6 +855,7 @@ impl Tracker {
         self.checkpoint_open = true;
         self.next_scan = Instant::now() + INTERVAL;
         self.periodic = None;
+        self.scan_unreadable.clear();
         if let Some(db) = &self.streaming {
             if let Some(w) = &mut self.index
                 && source == Source::Periodic
@@ -806,6 +901,9 @@ impl Tracker {
             })?;
         }
         self.incomplete = inventory.incomplete;
+        self.scan_unreadable
+            .extend(std::mem::take(&mut inventory.unreadable));
+        self.finish_pass(inventory.counts.candidates, false);
         if !self.incomplete {
             // All present failures are being retried. Confirmed missing
             // paths cannot leave the root dirty forever.
@@ -838,10 +936,13 @@ impl Tracker {
                 changed.push(path);
             }
         })?;
+        self.scan_unreadable
+            .extend(std::mem::take(&mut page.unreadable));
         if page.more() {
             self.periodic = Some(page);
         } else {
             self.incomplete = page.incomplete;
+            self.finish_pass(page.counts.candidates, false);
             if !self.incomplete {
                 self.failed.retain(|path, _| {
                     let absent = self
@@ -861,6 +962,7 @@ impl Tracker {
         if self.checkpoint_open
             && self.index.as_ref().is_none_or(|w| !w.busy())
             && !self.incomplete
+            && !self.unopenable
             && self.periodic.is_none()
             && self.failed.is_empty()
             && !self.backlog
@@ -1010,6 +1112,12 @@ impl Tracker {
                     self.fallback(&path, Action::Remove, None)
                 }
                 self.failed.remove(&path);
+                // A deleted document is no longer a gap. If none is left,
+                // nothing unreadable can block the project either.
+                self.scan_unreadable.remove(&path);
+                if self.unreadable.remove(&path) && self.unreadable.is_empty() {
+                    self.unopenable = false;
+                }
                 continue;
             }
             // Require a distinct post-inventory state, not just a delayed
@@ -1319,6 +1427,14 @@ impl Tracker {
             .0
             .saturating_duration_since(now)
     }
+    /// Errors that may be demoted to a gap in one file once the selected
+    /// folder is verified again: a value that could not be encoded, and a file
+    /// that could not be opened or left the scope. Everything else stays fatal,
+    /// like the lists in `tick` below: storage, decryption, a damaged index
+    /// ("index"), key and integrity errors are never hidden.
+    pub(crate) fn per_file(e: &str) -> bool {
+        matches!(e, "encode" | "outside_scope" | "unavailable")
+    }
     /// Runs on the background owner, never on a UI thread. Dropping it stops observation.
     pub fn tick(&mut self, wait: Duration) -> Result<()> {
         self.drain(None)?;
@@ -1412,7 +1528,9 @@ impl Tracker {
                     };
                 self.pending.insert_if_absent(path, job);
             }
-            Err("unstable" | "read" | "locked" | "unavailable") if job.retry < 5 => {
+            Err(e @ ("unstable" | "read" | "locked" | "unavailable"))
+                if job.retry < 5 && !(Self::per_file(e) && self.known_unreadable(&path)) =>
+            {
                 // A lock can prevent even the very first scan sample.
                 if !job.claimed {
                     match self.claim(&path, &mut job) {
@@ -1468,11 +1586,15 @@ impl Tracker {
                     self.fallback(&path, action, job.sample);
                     self.present.remove(&path);
                     self.skipped.insert(path, size);
+                } else if Self::per_file(e) && self.unreadable_document(&path)? {
+                    // Counted as a document that cannot be opened. A change
+                    // notice that still cannot open it adds no new block.
                 } else {
                     self.failed.insert(path, e);
                 }
             }
             Ok(()) => {
+                self.readable_again(&path);
                 let recovered = self.skipped.remove(&path).is_some();
                 if (recovered || job.source == Source::Live)
                     && let Some(stamp) = self.present.get(&path).and_then(Option::as_ref)
@@ -2019,5 +2141,141 @@ mod callback_tests {
         enqueue(&tx, &lost, now, Ok(normal));
         assert!(lost.load(Ordering::Acquire));
         assert_eq!(rx.try_recv().unwrap().0, now);
+    }
+}
+
+/// Hosts that inject keys scan without the streaming index. Unreadable
+/// documents must be reported the same way there.
+#[cfg(all(test, any(windows, target_os = "macos")))]
+mod unreadable_tests {
+    use super::*;
+    use std::fs;
+
+    const SCENE: &[u8] = b"[gd_scene format=3]\n[node name=\"A\" type=\"Node\"]\n";
+
+    fn folder() -> (tempfile::TempDir, PathBuf, PathBuf) {
+        let temp = tempfile::tempdir().unwrap();
+        let base = temp.path().canonicalize().unwrap();
+        let root = base.join("root");
+        fs::create_dir(&root).unwrap();
+        (temp, base, root)
+    }
+    fn pump_until(t: &mut Tracker, done: impl Fn(&Tracker) -> bool) {
+        let end = Instant::now() + Duration::from_secs(8);
+        while !done(t) {
+            assert!(Instant::now() < end, "{:?} {:?}", t.issues(), t.failed);
+            t.tick(Duration::from_millis(6)).unwrap();
+        }
+    }
+
+    #[test]
+    fn hard_linked_document_is_a_gap_without_the_streaming_index() {
+        let (_temp, base, root) = folder();
+        fs::write(root.join("draft.tscn"), SCENE).unwrap();
+        fs::write(base.join("outside.tscn"), SCENE).unwrap();
+        fs::hard_link(base.join("outside.tscn"), root.join("linked.tscn")).unwrap();
+        let mut t = Tracker::with_key(&root, &base.join("log"), &[], [5; 32]).unwrap();
+        t.reconcile().unwrap();
+        assert!(t.issues().is_empty(), "{:?}", t.issues());
+        let unreadable = t.unreadable();
+        assert_eq!(unreadable.total, 1);
+        assert_eq!(unreadable.files, [Path::new("linked.tscn")]);
+        assert!(!t.checkpoint_open);
+        // Linked after the pass: the job counts it instead of blocking.
+        fs::hard_link(base.join("outside.tscn"), root.join("late.tscn")).unwrap();
+        pump_until(&mut t, |t| t.unreadable().total == 2);
+        pump_until(&mut t, |t| t.pending.jobs.is_empty() && !t.checkpoint_open);
+        assert!(t.issues().is_empty(), "{:?}", t.issues());
+        // The periodic pass lists both as gaps and keeps the project open.
+        t.next_scan = Instant::now();
+        t.tick(Duration::ZERO).unwrap();
+        pump_until(&mut t, |t| {
+            t.periodic.is_none() && t.pending.jobs.is_empty() && !t.checkpoint_open
+        });
+        assert!(t.issues().is_empty(), "{:?}", t.issues());
+        assert_eq!(t.unreadable().total, 2);
+    }
+
+    #[test]
+    fn only_unreadable_documents_block_without_the_streaming_index() {
+        let (_temp, base, root) = folder();
+        for name in ["one.tscn", "two.tscn"] {
+            fs::write(base.join(name), SCENE).unwrap();
+            fs::hard_link(base.join(name), root.join(name)).unwrap();
+        }
+        let mut t = Tracker::with_key(&root, &base.join("log"), &[], [5; 32]).unwrap();
+        t.reconcile().unwrap();
+        assert_eq!(t.issues(), ["unopenable"]);
+        assert_eq!(t.unreadable().total, 2);
+        assert!(t.checkpoint_open);
+        t.close_checkpoint().unwrap();
+        assert!(t.checkpoint_open);
+        // Deleting them leaves nothing that could block the project.
+        fs::remove_file(root.join("one.tscn")).unwrap();
+        fs::remove_file(root.join("two.tscn")).unwrap();
+        pump_until(&mut t, |t| t.unreadable().total == 0);
+        assert!(t.issues().is_empty(), "{:?}", t.issues());
+        // A new readable document is recorded and the checkpoint closes.
+        fs::write(root.join("three.tscn"), SCENE).unwrap();
+        pump_until(&mut t, |t| t.pending.jobs.is_empty() && !t.checkpoint_open);
+        assert!(t.issues().is_empty(), "{:?}", t.issues());
+    }
+
+    #[test]
+    fn readable_document_clears_the_all_unreadable_block() {
+        let (_temp, base, root) = folder();
+        for name in ["one.tscn", "two.tscn"] {
+            fs::write(base.join(name), SCENE).unwrap();
+            fs::hard_link(base.join(name), root.join(name)).unwrap();
+        }
+        let mut t = Tracker::with_key(&root, &base.join("log"), &[], [5; 32]).unwrap();
+        t.reconcile().unwrap();
+        assert_eq!(t.issues(), ["unopenable"]);
+        // A readable copy appears. The folder as a whole is readable.
+        fs::write(root.join("three.tscn"), SCENE).unwrap();
+        pump_until(&mut t, |t| t.issues().is_empty());
+        pump_until(&mut t, |t| t.pending.jobs.is_empty() && !t.checkpoint_open);
+        assert_eq!(t.unreadable().total, 2);
+    }
+
+    #[test]
+    fn failed_and_unreadable_never_count_the_same_file() {
+        let (_temp, base, root) = folder();
+        fs::write(root.join("draft.tscn"), SCENE).unwrap();
+        let mut t = Tracker::with_key(&root, &base.join("log"), &[], [5; 32]).unwrap();
+        t.reconcile().unwrap();
+        let late = root.join("late.tscn");
+        let damaged = root.join("damaged.tscn");
+        // A job failed on a file before a pass listed it as unreadable.
+        t.failed.insert(late.clone(), "outside_scope");
+        t.failed.insert(damaged.clone(), "read");
+        t.scan_unreadable.extend([late.clone(), damaged.clone()]);
+        t.finish_pass(3, false);
+        // The pass gap replaces the file block. Other failures still block
+        // and are reported once, with their own code.
+        assert_eq!(t.file_issues(), ["read"]);
+        let unreadable = t.unreadable();
+        assert_eq!(unreadable.total, 1);
+        assert_eq!(unreadable.files, [Path::new("late.tscn")]);
+        assert!(!t.unopenable);
+    }
+
+    // Windows may refuse to move a folder while the tracker holds it open.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn replaced_folder_is_never_demoted_to_a_file_gap() {
+        let (_temp, base, root) = folder();
+        fs::write(root.join("draft.tscn"), SCENE).unwrap();
+        let mut t = Tracker::with_key(&root, &base.join("log"), &[], [5; 32]).unwrap();
+        t.reconcile().unwrap();
+        fs::rename(&root, base.join("old")).unwrap();
+        fs::create_dir(&root).unwrap();
+        fs::write(root.join("draft.tscn"), SCENE).unwrap();
+        // The folder error is reported as it is, not as one file.
+        assert_eq!(
+            t.unreadable_document(&root.join("draft.tscn")),
+            Err("outside_scope")
+        );
+        assert_eq!(t.unreadable().total, 0);
     }
 }
