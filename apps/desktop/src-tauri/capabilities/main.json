@@ -22,6 +22,8 @@
     "allow-scene-action",
     "allow-import-history",
     "allow-choose-folder",
+    "allow-split-project",
+    "allow-cancel-split",
     "allow-reconnect-folder",
     "allow-set-app-recording-preference",
     "allow-stop-session-apps",

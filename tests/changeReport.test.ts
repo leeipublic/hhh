@@ -1,5 +1,5 @@
 import { expect, it } from "vitest";
-import { mergeReport, type Report } from "../apps/desktop/src/changeReport";
+import { mergeReport, type Report } from "../apps/desktop/src/changeReport.js";
 it("adds exact totals and caps the latest page", () => {
   const report = (seq: number): Report => ({
     through: seq,

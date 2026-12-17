@@ -27,7 +27,7 @@ fn split_keeps_manual_exclusions() {
     assert_eq!(s.exclusions().unwrap().len(), 2);
     drop(s);
     let mut s = Store::open(&db, &root, key).unwrap();
-    assert_eq!(s.delegations().unwrap(), [d.clone()]);
+    assert_eq!(s.delegations().unwrap(), std::slice::from_ref(&d));
     s.bind_scope(id, &["extra".into()]).unwrap();
     s.retire_split(&d, true).unwrap();
     assert_eq!(

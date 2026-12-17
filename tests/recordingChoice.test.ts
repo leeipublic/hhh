@@ -1,5 +1,5 @@
 import { expect, it } from "vitest";
-import { decideStart } from "../apps/desktop/src/recordingChoice";
+import { decideStart } from "../apps/desktop/src/recordingChoice.js";
 it("waits for status, honors capability before preferences", () => {
   expect(decideStart(undefined)).toBe("wait");
   for (const mode of ["ask", "always", "never"] as const) {

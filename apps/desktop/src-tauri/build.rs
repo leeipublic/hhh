@@ -47,6 +47,8 @@ fn main() {
         "scene_action",
         "import_history",
         "choose_folder",
+        "split_project",
+        "cancel_split",
         "reconnect_folder",
         "set_app_recording_preference",
         "stop_session_apps",
