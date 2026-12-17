@@ -14,6 +14,7 @@ enum Command {
 struct Page {
     files: Vec<(PathBuf, Option<Stamp>)>,
     counts: FileCounts,
+    partial: bool,
     done: bool,
     incomplete: bool,
 }
@@ -27,6 +28,7 @@ pub(super) struct Worker {
     enabled: Arc<AtomicBool>,
     skip: Arc<AtomicBool>,
     tracked: Arc<std::sync::atomic::AtomicUsize>,
+    untracked: Arc<std::sync::atomic::AtomicUsize>,
     pub scanning: bool,
     source: Source,
     touched: BTreeSet<PathBuf>,
@@ -50,11 +52,13 @@ impl Worker {
         let pending = Arc::new(AtomicBool::new(false));
         let incoming = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let enabled = Arc::new(AtomicBool::new(true));
+        let untracked = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let tracked = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let skip = Arc::new(AtomicBool::new(true));
         let mut state = State {
             skip: skip.clone(),
             tracked: tracked.clone(),
+            untracked: untracked.clone(),
             rx,
             tx: tx.clone(),
             cancel: cancel.clone(),
@@ -90,6 +94,7 @@ impl Worker {
             enabled,
             skip,
             tracked,
+            untracked,
             scanning: true,
             source: Source::Recovery,
             touched: Default::default(),
@@ -165,6 +170,7 @@ impl Worker {
             ))
             .is_err()
         {
+            self.incoming.fetch_sub(1, Ordering::AcqRel);
             lost.store(true, Ordering::Release);
         }
     }
@@ -178,6 +184,7 @@ struct State {
     enabled: Arc<AtomicBool>,
     skip: Arc<AtomicBool>,
     tracked: Arc<std::sync::atomic::AtomicUsize>,
+    untracked: Arc<std::sync::atomic::AtomicUsize>,
     session: Option<String>,
 }
 struct Change {
@@ -196,7 +203,12 @@ impl State {
         let mut pass = Some(InventoryPage::start(scope));
         let mut queue = BTreeMap::<PathBuf, Change>::new();
         let mut retired = BTreeSet::new();
+        // Local diagnostics only. Never use these compact keys to decide eligibility.
+        use std::hash::BuildHasher;
+        let codes = std::collections::hash_map::RandomState::new();
+        let mut unavailable = std::collections::HashSet::<u64>::new();
         let mut periodic = false;
+        let mut partial = false;
         let mut tracked = BTreeSet::new();
         let mut removals = BTreeMap::<PathBuf, Instant>::new();
         let mut warmed = BTreeMap::new();
@@ -216,6 +228,7 @@ impl State {
                         .map(|(p, s)| (p.clone(), Some(s.clone())))
                         .collect(),
                     counts: FileCounts::default(),
+                    partial: false,
                     done: false,
                     incomplete: false,
                 }))
@@ -280,13 +293,17 @@ impl State {
                         }
                         self.incoming.fetch_sub(1, Ordering::AcqRel);
                     }
-                    Ok(Command::Prepare) => cat.quiet = true,
+                    Ok(Command::Prepare) => {
+                        cat.quiet = true;
+                        self.session = None;
+                    }
                     Ok(Command::Bind(s)) => {
                         cat.quiet = false;
                         self.session = Some(s)
                     }
                     Ok(Command::Scan) => {
                         periodic = true;
+                        partial = false;
                         pass = Some(InventoryPage::start(scope));
                         retired.clear();
                         cat.suggested = 0;
@@ -335,17 +352,24 @@ impl State {
                     return Ok(());
                 }
                 if !e.remove && scope.folder_id(&p).is_ok() {
-                    if directories.len() < 256 && e.create {
+                    if e.create {
                         directories.insert(p);
+                        if directories.len() > 256 {
+                            self.tx.send(Err("overflow")).map_err(|_| "cancelled")?;
+                            return Ok(());
+                        }
                     }
                     continue;
                 }
                 // A verified rename retires the source. Do not count the trailing remove twice.
                 if e.remove && cat.missing(scope, &p)? {
+                    unavailable.remove(&codes.hash_one(&p));
                     continue;
                 }
                 scope.verified_selection()?;
                 let sample = cat.sample(scope, &p, true);
+                let denied = matches!(sample, Err("outside_scope"));
+                let readable = sample.is_ok();
                 let observed = cat.transaction(|cat| {
                     let result = cat.observe(
                         scope,
@@ -361,12 +385,24 @@ impl State {
                     scope.verified_selection()?;
                     result
                 });
-                if observed == Err("locked") && e.attempt < 4 {
+                if observed == Err("locked") && !denied && e.attempt < 4 {
                     e.attempt += 1;
                     e.due = Instant::now() + Duration::from_millis(250);
                     queue.insert(p, e);
                 } else {
-                    observed?;
+                    if observed == Err("locked") && !readable {
+                        // Scope was rechecked in the transaction. A single inaccessible
+                        // leaf must not kill the worker or reuse its old size.
+                        cat.forget(scope, &p)?;
+                        unavailable.insert(codes.hash_one(&p));
+                    } else {
+                        observed?;
+                        if readable || e.remove {
+                            unavailable.remove(&codes.hash_one(&p));
+                        } else {
+                            unavailable.insert(codes.hash_one(&p));
+                        }
+                    }
                     if pass.is_some() {
                         retired.insert(p);
                     }
@@ -387,6 +423,7 @@ impl State {
                 }
                 self.tracked.store(tracked.len(), Ordering::Release);
             }
+            self.untracked.store(unavailable.len(), Ordering::Release);
             self.pending.store(
                 !removals.is_empty()
                     || !queue.is_empty()
@@ -396,26 +433,49 @@ impl State {
             );
             if pass.is_none() && !directories.is_empty() {
                 periodic = true;
-                let mut page = InventoryPage::start(scope);
-                for dir in std::mem::take(&mut directories) {
-                    page.prioritize(dir);
-                }
-                pass = Some(page);
+                // A new directory is not a reason to revisit the whole project.
+                partial = true;
+                pass = Some(InventoryPage::subtrees(
+                    scope,
+                    std::mem::take(&mut directories),
+                ));
             }
             let Some(page) = &mut pass else { continue };
+            #[cfg(windows)]
+            if cat.policy.enabled && cat.policy.skip {
+                page.suggested = Some((0, 0));
+            }
             if cat.policy.enabled {
                 page.extra = Some(vec![])
             }
             let mut files = vec![];
             let mut candidates = vec![];
             {
-                {
-                    let _guard = IO.lock().map_err(|_| "index")?;
-                    page.step_bounded(
-                        scope,
-                        !periodic && queue.is_empty() && removals.is_empty(),
-                        |p, f| files.push((p, f)),
-                    )?;
+                // Batch small directory slices into one catalog transaction.
+                // Release the cross-project enumeration lock after each slice,
+                // and never accumulate multiple batches of open documents.
+                let bulk = !periodic && queue.is_empty() && removals.is_empty();
+                let start = Instant::now();
+                loop {
+                    {
+                        let _guard = IO.lock().map_err(|_| "index")?;
+                        page.step_bounded(scope, bulk, |p, f| files.push((p, f)))?;
+                    }
+                    if !bulk
+                        || !files.is_empty()
+                        || !page.more()
+                        || page.extra.as_ref().is_none_or(|v| v.len() >= 512)
+                        || start.elapsed() >= Duration::from_millis(40)
+                        || self.incoming.load(Ordering::Acquire) != 0
+                        || self.cancel.load(Ordering::Acquire)
+                    {
+                        break;
+                    }
+                }
+                #[cfg(windows)]
+                if let Some((count, bytes)) = page.suggested.take() {
+                    cat.suggested += count;
+                    cat.bytes += bytes;
                 }
                 let mut extra = vec![];
                 let mut batch = vec![];
@@ -453,9 +513,27 @@ impl State {
                                     cat.suggested += 1;
                                     cat.bytes += u128::from(entry.size);
                                 }
+                                unavailable.remove(&codes.hash_one(&p));
                                 extra.push((p, entry));
                             }
-                            Err(_) => page.incomplete = true,
+                            Err(reason) => {
+                                // Do not retry forbidden aliases. Give temporary sharing
+                                // failures a bounded retry without stalling other pages.
+                                unavailable.insert(codes.hash_one(&p));
+                                if reason != "outside_scope" && queue.len() < 256 {
+                                    self.pending.store(true, Ordering::Release);
+                                    queue.insert(
+                                        p,
+                                        Change {
+                                            due: Instant::now() + Duration::from_millis(250),
+                                            create: false,
+                                            remove: false,
+                                            at: 0,
+                                            attempt: 1,
+                                        },
+                                    );
+                                }
+                            }
                         }
                     }
                 }
@@ -483,14 +561,19 @@ impl State {
                     })?;
                 }
             }
+            self.untracked.store(unavailable.len(), Ordering::Release);
             let done = !page.more();
-            if done && !self.cancel.load(Ordering::Acquire) {
+            if done {
+                scope.verified_selection()?;
+            }
+            if done && !partial && !self.cancel.load(Ordering::Acquire) {
                 cat.summary(&page.counts, !page.incomplete)?;
             }
             self.tx
                 .send(Ok(Page {
                     files: candidates,
                     counts: page.counts.clone(),
+                    partial,
                     done,
                     incomplete: page.incomplete,
                 }))
@@ -538,6 +621,7 @@ impl Tracker {
                 "counts": w.counts,
                 "incomplete": self.incomplete,
                 "pending": w.busy(),
+                "untrackedOther":w.untracked.load(Ordering::Acquire),
                 "skipped": self.skipped.len(), "byteTrackedSkipped":w.tracked.load(Ordering::Acquire).min(self.skipped.len()),
             })
         })
@@ -560,7 +644,9 @@ impl Tracker {
                 w.scanning = true;
                 w.source = Source::Periodic;
             }
-            w.counts = page.counts;
+            if !page.partial {
+                w.counts = page.counts;
+            }
             let source = w.source;
             let mut add = vec![];
             for (p, stamp) in page.files {
@@ -590,8 +676,12 @@ impl Tracker {
             if page.done {
                 w.scanning = false;
                 w.touched.clear();
-                self.incomplete = page.incomplete;
-                self.next_scan = Instant::now() + INTERVAL;
+                if page.partial {
+                    self.incomplete |= page.incomplete;
+                } else {
+                    self.incomplete = page.incomplete;
+                    self.next_scan = Instant::now() + INTERVAL;
+                }
             }
             for p in add {
                 self.queue(p, source, None);
@@ -653,4 +743,53 @@ fn initial_inventory_coalesces_progress_without_losing_a_baseline() {
         w.cancel.store(true, Ordering::Release);
         w.task.take().unwrap().join().unwrap();
     }
+}
+
+#[cfg(all(test, any(windows, target_os = "macos")))]
+#[test]
+fn parked_watcher_gap_requires_a_new_verified_pass() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("project");
+    std::fs::create_dir(&root).unwrap();
+    let db = tmp.path().join("isolated.sqlite");
+    let id = Scope::new(&root, &[]).unwrap().root_identity().unwrap();
+    let mut t = Tracker::start_selected_using(&root, &db, &[], &id, |_| Ok([13; 32])).unwrap();
+    let activate = |t: &mut Tracker| {
+        let deadline = Instant::now() + Duration::from_secs(6);
+        while !t.prepared() {
+            assert!(Instant::now() < deadline);
+            t.tick(Duration::from_millis(5)).unwrap();
+        }
+        t.activate_recording().unwrap();
+    };
+    t.prepare_recording().unwrap();
+    activate(&mut t);
+    t.park_recording().unwrap();
+    t.lost.store(true, Ordering::Release);
+    assert!(!t.prepared());
+    activate(&mut t);
+    t.release_inventory();
+    let n: i64 = rusqlite::Connection::open(db.with_extension("inventory"))
+        .unwrap()
+        .query_row("SELECT max(n) FROM pass", [], |r| r.get(0))
+        .unwrap();
+    assert!(n > 1);
+}
+
+#[cfg(all(test, any(windows, target_os = "macos")))]
+#[test]
+fn new_directory_scan_only_visits_its_subtree_once() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    let new = root.join("added");
+    let nested = new.join("nested");
+    std::fs::create_dir_all(&nested).unwrap();
+    std::fs::write(root.join("unrelated.bin"), []).unwrap();
+    std::fs::write(nested.join("item.bin"), []).unwrap();
+    let scope = Scope::new(root, &[]).unwrap();
+    let mut page = InventoryPage::subtrees(&scope, BTreeSet::from([new, nested]));
+    while page.more() {
+        page.step(&scope, |_, _| {}).unwrap();
+    }
+    assert_eq!(page.counts.checked, 1);
 }

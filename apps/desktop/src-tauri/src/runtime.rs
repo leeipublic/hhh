@@ -422,11 +422,17 @@ impl Project {
     }
 
     fn pause(&mut self) -> Result<()> {
+        let parked = self
+            .tracker
+            .take()
+            .and_then(|mut t| t.park_recording().ok().map(|_| t));
         self.stop(None);
         self.set_mode("tracking", "paused").map_err(|_| {
             self.view.error = Some("pause_storage");
             "pause_storage"
-        })
+        })?;
+        self.index.warm = parked;
+        Ok(())
     }
 
     fn set_mode(&self, old: &str, new: &str) -> Result<()> {
@@ -1664,6 +1670,12 @@ mod tests {
             .change(&id, crate::journal::Phase::Manual, crate::now_ms(), false)
             .unwrap();
         assert!(!projects.items[0].view.tracking);
+        assert!(projects.items[0].index.ready());
+        projects
+            .change(&id, crate::journal::Phase::Running, crate::now_ms(), false)
+            .unwrap();
+        projects.prepare_round();
+        assert!(projects.items[0].view.tracking);
         projects.reset_preparation(&other, true).unwrap();
         projects.prepare_round();
         assert_eq!(

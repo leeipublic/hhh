@@ -110,6 +110,18 @@ const messages: () => Record<string, string> = () => ({
     "폴더가 다른 폴더로 바뀌어 기록을 중지했습니다. 원래 폴더를 복원하세요.",
     "The folder was replaced. Recording stopped. Restore the original folder.",
   ),
+  locked: tr(
+    "사용 중인 파일을 확인하지 못했습니다. 해당 파일을 닫고 다시 시도하세요.",
+    "A file is locked. Close it and try again.",
+  ),
+  unavailable: tr(
+    "일부 경로를 확인하지 못했습니다. 폴더가 이동했거나 삭제됐는지 확인하고 다시 시도하세요.",
+    "Some paths couldn’t be checked. Check for moved or deleted folders and retry.",
+  ),
+  index: tr(
+    "색인이 중단됐습니다. 프로젝트의 색인을 다시 만들어 주세요.",
+    "Indexing stopped. Rebuild this project’s index.",
+  ),
   pause_storage: tr(
     "기록을 중지했지만 설정을 저장하지 못했습니다. 앱을 다시 열면 기록이 시작될 수 있습니다. 저장 권한을 확인하세요.",
     "Recording stopped but the setting could not be saved. Recording may resume when you reopen the app. Check write permissions.",

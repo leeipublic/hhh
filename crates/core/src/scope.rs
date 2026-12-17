@@ -166,15 +166,39 @@ pub(crate) struct InventoryPage {
     pub(crate) counts: FileCounts,
     pub(crate) names_only: bool,
     pub(crate) extra: Option<Vec<PathBuf>>,
+    #[cfg(windows)]
+    pub(crate) suggested: Option<(u64, u128)>,
     todo: Vec<PathBuf>,
     current: Option<(PathBuf, File, Listing)>,
     pub(crate) incomplete: bool,
 }
 #[cfg(target_os = "macos")]
 use platform::Listing;
-#[cfg(not(target_os = "macos"))]
+#[cfg(windows)]
+struct Listing {
+    entries: std::vec::IntoIter<(String, bool, u64)>,
+    size: u64,
+    skip_other: bool,
+}
+#[cfg(windows)]
+impl Listing {
+    fn new(dir: &File) -> Checked<Self> {
+        Ok(Self {
+            entries: platform::sized_entries(dir, false)?.into_iter(),
+            size: 0,
+            skip_other: false,
+        })
+    }
+    fn next(&mut self, _strict: bool) -> Checked<Option<(String, bool)>> {
+        Ok(self.entries.next().map(|(name, dir, size)| {
+            self.size = size;
+            (name, dir)
+        }))
+    }
+}
+#[cfg(not(any(windows, target_os = "macos")))]
 struct Listing(std::vec::IntoIter<(String, bool)>);
-#[cfg(not(target_os = "macos"))]
+#[cfg(not(any(windows, target_os = "macos")))]
 impl Listing {
     fn new(dir: &File) -> Checked<Self> {
         Ok(Self(platform::entries(dir, false)?.into_iter()))
@@ -191,14 +215,20 @@ impl InventoryPage {
             counts: Default::default(),
             names_only: false,
             extra: None,
+            #[cfg(windows)]
+            suggested: None,
             current: None,
             incomplete: false,
         }
     }
-    pub(crate) fn prioritize(&mut self, path: PathBuf) {
-        if !self.todo.contains(&path) {
-            self.todo.push(path);
-        }
+    pub(crate) fn subtrees(scope: &Scope, roots: std::collections::BTreeSet<PathBuf>) -> Self {
+        let mut page = Self::start(scope);
+        page.todo = roots
+            .iter()
+            .filter(|p| !p.ancestors().skip(1).any(|a| roots.contains(a)))
+            .cloned()
+            .collect();
+        page
     }
     pub(crate) fn more(&self) -> bool {
         self.current.is_some() || !self.todo.is_empty()
@@ -242,6 +272,15 @@ impl InventoryPage {
                     self.incomplete = true;
                     continue;
                 };
+                // Keep discovering supported documents in recommended folders,
+                // but never open their excluded siblings just to compute sizes.
+                #[cfg(windows)]
+                let list = {
+                    let mut list = list;
+                    list.skip_other =
+                        self.suggested.is_some() && crate::store::catalog::suggested(relative);
+                    list
+                };
                 self.current = Some((path, dir, list));
             }
             let (path, _, list) = self.current.as_mut().unwrap();
@@ -280,6 +319,14 @@ impl InventoryPage {
                             if let Some(extra) = &mut self.extra
                                 && other(&child)
                             {
+                                #[cfg(windows)]
+                                if list.skip_other
+                                    && let Some((count, bytes)) = &mut self.suggested
+                                {
+                                    *count += 1;
+                                    *bytes += u128::from(list.size);
+                                    continue;
+                                }
                                 path_bytes += child.as_os_str().len();
                                 extra.push(child)
                             }
@@ -593,6 +640,9 @@ impl Scope {
     }
     fn open_child(&self, path: &Path, relative: &Path, parent: &File) -> Checked<Opened> {
         let file = platform::child(parent, relative.file_name().ok_or(DENIED)?, false)?;
+        Self::checked_file(path, relative, file)
+    }
+    fn checked_file(path: &Path, relative: &Path, file: File) -> Checked<Opened> {
         platform::verify(&file, path, false)?;
         let metadata = file.metadata().map_err(|_| UNAVAILABLE)?;
         Ok(Opened {
@@ -717,6 +767,14 @@ mod platform {
     }
 
     pub(super) fn child(dir: &File, name: &OsStr, directory: bool) -> Checked<File> {
+        child_access(dir, name, directory, FILE_GENERIC_READ)
+    }
+
+    pub(super) fn attributes(dir: &File, name: &OsStr) -> Checked<File> {
+        child_access(dir, name, false, FILE_READ_ATTRIBUTES | SYNCHRONIZE)
+    }
+
+    fn child_access(dir: &File, name: &OsStr, directory: bool, access: u32) -> Checked<File> {
         if name
             .to_str()
             .is_none_or(|s| s.contains([':', '/', '\\', '\0']) || s.ends_with(['.', ' ']))
@@ -748,7 +806,7 @@ mod platform {
         let result = unsafe {
             NtOpenFile(
                 &mut handle,
-                FILE_GENERIC_READ,
+                access,
                 &attributes,
                 &mut status,
                 FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
@@ -866,6 +924,15 @@ mod platform {
 
     // Enumerate the checked handle, never a second path lookup through a replaceable junction.
     pub(super) fn entries(dir: &File, require_complete: bool) -> Checked<Vec<(String, bool)>> {
+        Ok(sized_entries(dir, require_complete)?
+            .into_iter()
+            .map(|(n, d, _)| (n, d))
+            .collect())
+    }
+    pub(super) fn sized_entries(
+        dir: &File,
+        require_complete: bool,
+    ) -> Checked<Vec<(String, bool, u64)>> {
         let mut entries = Vec::new();
         let mut buf = vec![0u8; 65536];
         loop {
@@ -912,7 +979,11 @@ mod platform {
                     && name != "."
                     && name != ".."
                 {
-                    entries.push((name, info.FileAttributes & FILE_ATTRIBUTE_DIRECTORY != 0));
+                    entries.push((
+                        name,
+                        info.FileAttributes & FILE_ATTRIBUTE_DIRECTORY != 0,
+                        info.EndOfFile.max(0) as u64,
+                    ));
                 }
                 if info.NextEntryOffset == 0 {
                     break;
@@ -1140,6 +1211,14 @@ mod platform {
 pub(crate) struct PageDirectory(Option<(PathBuf, File, String)>);
 impl PageDirectory {
     pub(crate) fn open(&mut self, scope: &Scope, path: &Path) -> Checked<Opened> {
+        self.open_sample(scope, path, None)
+    }
+    pub(crate) fn open_sample(
+        &mut self,
+        scope: &Scope,
+        path: &Path,
+        _hash_limit: Option<u64>,
+    ) -> Checked<Opened> {
         if !other(path) {
             return Err(DENIED);
         }
@@ -1152,6 +1231,17 @@ impl PageDirectory {
             self.0 = Some((parent.to_owned(), dir, id));
         }
         let (_, dir, _) = self.0.as_ref().ok_or(DENIED)?;
+        // Metadata-only rows never claim content verification. Reopen through
+        // the pinned parent with data access whenever a digest is possible.
+        #[cfg(windows)]
+        if let Some(limit) = _hash_limit {
+            let file = platform::attributes(dir, relative.file_name().ok_or(DENIED)?)?;
+            let opened = Scope::checked_file(path, relative, file)?;
+            if opened.size > limit {
+                platform::verify_attached(&opened.file)?;
+                return Ok(opened);
+            }
+        }
         scope.open_child(path, relative, dir)
     }
     pub(crate) fn identity(&self) -> Checked<String> {

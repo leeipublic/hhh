@@ -428,7 +428,11 @@ impl Tracker {
                     counts.calls.fetch_add(1, Ordering::Release);
                 }
             },
-            Config::default().with_follow_symlinks(false),
+            // Match PathBuf::push and the intent store's strict relative names,
+            // even if a Windows folder was selected using forward slashes.
+            Config::default()
+                .with_follow_symlinks(false)
+                .with_windows_path_separator_style(notify::WindowsPathSeparatorStyle::Backslash),
         )
         .map_err(|_| "watch")?;
         watcher
@@ -485,6 +489,15 @@ impl Tracker {
         self.quiet()?;
         self.staged = Some(BTreeMap::new());
         self.automatic_replacement = false;
+        Ok(())
+    }
+    /// Preserve the bounded event receiver and authenticated catalog. No inbox
+    /// drain while parked: resume reconciles under the same quiet baseline gate
+    /// as a new project. A lost notification still forces recovery in drain().
+    pub fn park_recording(&mut self) -> Result<()> {
+        self.session = None;
+        self.prepare_recording()?;
+        self.last_insert = None;
         Ok(())
     }
     pub fn prepared(&self) -> bool {

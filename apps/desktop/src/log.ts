@@ -145,6 +145,7 @@ export type Project = Log & {
   inventory?: {
     skipped?: number;
     byteTrackedSkipped?: number;
+    untrackedOther?: number;
     scanning: boolean;
     counts: Counts;
     incomplete: boolean;

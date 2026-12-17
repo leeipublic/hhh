@@ -135,7 +135,8 @@ pub fn report(path: &Path, scope: &Scope, key: [u8; 32], q: Query) -> Result<Val
     let db = connection(&path.with_extension("activity-index"))?;
     if q.writes() {
         let cache = path.with_extension("inventory");
-        if cache.try_exists().map_err(|_| "index")? {
+        // Policy keys partition the cache. Only an explicit reset discards it.
+        if q.reset == Some(true) && cache.try_exists().map_err(|_| "index")? {
             std::fs::remove_file(cache).map_err(|_| "busy")?;
         }
         db.execute("DELETE FROM config WHERE k IN ('summary','warm')", [])
@@ -269,6 +270,10 @@ impl Catalog {
         )
         .map_err(storage)?;
         db.execute_batch("CREATE TABLE IF NOT EXISTS idx.files(k BLOB PRIMARY KEY,identity BLOB,g INTEGER,v BLOB); CREATE INDEX IF NOT EXISTS idx.by_file ON files(identity,g); CREATE TABLE IF NOT EXISTS idx.pass(n INTEGER PRIMARY KEY AUTOINCREMENT);").map_err(storage)?;
+        // A bounded page cache keeps random key inserts from repeatedly spilling
+        // mid-batch. Keep rollback journals and synchronous commits on both DBs.
+        db.execute_batch("PRAGMA idx.cache_size=-8192")
+            .map_err(storage)?;
         // Only this connection can promote old rows to the current scan.
         // Keep the new observation time separate from the authenticated snapshot.
         // No paths or file contents go into the transient membership table.
@@ -309,8 +314,8 @@ impl Catalog {
             .collect())
     }
     pub fn summary(&self, counts: &FileCounts, complete: bool) -> Result<()> {
-        if complete {
-            // Clean stale entries in bounded batches.
+        if complete && self.policy.enabled {
+            // Preserve the inactive policy on an OFF scan. Clean stale entries in bounded batches.
             self.db
                 .execute(
                     "DELETE FROM idx.files WHERE rowid IN (
@@ -321,6 +326,8 @@ impl Catalog {
                     [self.generation],
                 )
                 .map_err(storage)?;
+        }
+        if complete {
             put(&self.db, &self.key, "warm", &(self.scope_id, &self.warm))?;
         }
         put(
@@ -563,9 +570,17 @@ impl Catalog {
                 if cancel.load(std::sync::atomic::Ordering::Acquire) {
                     return Err("cancelled");
                 }
-                rows.push(directory.open(scope, path).and_then(|f| {
-                    Self::entry(budget, scope, path, f, false, true, Some(&mut directory))
-                }));
+                // The shared budget only decreases within this pass.
+                let limit = budget
+                    .load(std::sync::atomic::Ordering::Relaxed)
+                    .min(1024 * 1024);
+                rows.push(
+                    directory
+                        .open_sample(scope, path, Some(limit))
+                        .and_then(|f| {
+                            Self::entry(budget, scope, path, f, false, true, Some(&mut directory))
+                        }),
+                );
             }
             Ok(rows)
         };
@@ -771,6 +786,7 @@ impl Catalog {
                 if !last {
                     return Err("locked");
                 }
+                self.forget(scope, path)?;
                 return self.log(
                     session,
                     rel,
@@ -885,6 +901,15 @@ pub fn survey(
 }
 
 impl Catalog {
+    // A rejected file cannot keep a live baseline. Previous generations
+    // still require revalidation before lookup and are never authoritative.
+    pub(crate) fn forget(&self, scope: &Scope, path: &Path) -> Result<()> {
+        let k = self.token(scope.approved(path)?)?;
+        self.db
+            .execute("DELETE FROM idx.files WHERE k=?", [k])
+            .map_err(storage)?;
+        Ok(())
+    }
     pub fn missing(&self, scope: &Scope, p: &Path) -> Result<bool> {
         Ok(self.lookup(&self.token(scope.approved(p)?)?)?.is_none())
     }

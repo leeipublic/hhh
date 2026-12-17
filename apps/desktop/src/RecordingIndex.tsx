@@ -491,6 +491,7 @@ export function OtherFiles({
   const policy = report?.policy ?? { enabled: false, skip: true };
   const summary = report?.summary;
   const locked = !!p.index?.ticket || p.tracking;
+  const unavailable = p.inventory?.untrackedOther ?? 0;
   const skipped = p.inventory?.skipped ?? 0,
     tracked = p.inventory?.byteTrackedSkipped;
   const title = tr("다른 파일의 변경도 기록", "Track changes to other files");
@@ -544,6 +545,14 @@ export function OtherFiles({
           {tr(
             "현재는 상세 분석이 가능한 파일만 기록해요.",
             "Only supported files are being analyzed.",
+          )}
+        </small>
+      )}
+      {policy.enabled && unavailable > 0 && (
+        <small role="status">
+          {tr(
+            `기타 파일 ${unavailable.toLocaleString()}개는 추적하지 못했어요. 잠긴 파일이나 하드 링크일 수 있어요. 나머지 파일은 계속 확인해요.`,
+            `Couldn’t track ${unavailable.toLocaleString()} other ${unavailable === 1 ? "file" : "files"}. Check for locks or hard links. Checking continues for the remaining files.`,
           )}
         </small>
       )}

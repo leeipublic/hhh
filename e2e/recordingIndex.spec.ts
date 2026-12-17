@@ -60,6 +60,18 @@ test("independent recording, failure retry, selection and local byte report", as
           id,
           name: "Folder " + id,
           tracking: sessions[id]?.state === "running",
+          inventory: {
+            untrackedOther: 2,
+            counts: {
+              checked: 60,
+              excluded: 0,
+              excludedFolders: 0,
+              unsupported: 59,
+              candidates: 1,
+              formats: ["DOCX"],
+            },
+            scanning: false,
+          },
         }));
         v.journal.active = structuredClone(sessions);
       }
@@ -69,6 +81,9 @@ test("independent recording, failure retry, selection and local byte report", as
   await page.goto("/");
   const button = (name: string) =>
     page.getByRole("button", { name, exact: true });
+  await expect(
+    page.getByText(/기타 파일 2개는 추적하지 못했어요/),
+  ).toBeVisible();
   const history = page.locator(".tree .folderHistory").first();
   await history.evaluate((e) => {
     (e as HTMLDetailsElement).open = true;

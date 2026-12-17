@@ -400,7 +400,7 @@ fn prepared_first_save_compares_only_the_last_idle_state() {
 
 #[cfg(windows)]
 #[test]
-fn locked_extra_file_cannot_be_declared_ready() {
+fn locked_extra_file_is_retried_before_reporting_partial_coverage() {
     check_locked_inventory(false);
 }
 
@@ -437,7 +437,19 @@ fn check_locked_inventory(reopen: bool) {
     t.prepare_recording().unwrap();
     pump(std::slice::from_mut(&mut t), 600);
     assert!(!t.prepared());
-    assert!(!t.issues().is_empty());
+    assert_eq!(t.inventory().unwrap()["untrackedOther"], 1);
+    pump(std::slice::from_mut(&mut t), 1150);
+    assert!(t.prepared());
+    assert_eq!(t.inventory().unwrap()["untrackedOther"], 1);
+    t.activate_recording().unwrap();
+    t.bind_session("after_unlock").unwrap();
+    drop(_hold);
+    fs::write(&f, b"recovered").unwrap();
+    pump(std::slice::from_mut(&mut t), 750);
+    assert_eq!(t.inventory().unwrap()["untrackedOther"], 0);
+    let report = catalog::report(&db, &scope, KEY, Query::default()).unwrap();
+    assert_eq!(report["totals"]["unknown"], 1);
+    assert_eq!(report["net"], "0");
 }
 #[test]
 fn skipped_live_deltas() {
@@ -756,4 +768,126 @@ fn reopened_inventory_tracks_only_first_live_changes() {
         assert_eq!(r["totals"][kind], 1, "{r}");
     }
     assert_eq!(r["net"], "2");
+}
+
+#[cfg(windows)]
+#[test]
+fn isolation_link_does_not_block_live_sibling_or_claim_coverage() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("art");
+    fs::create_dir(&root).unwrap();
+    let db = tmp.path().join("db.sqlite");
+    enable(&root, &db);
+    let link = root.join("alias.rmeta");
+    fs::write(&link, b"shared").unwrap();
+    fs::hard_link(&link, tmp.path().join("external")).unwrap();
+    let normal = root.join("plain.bin");
+    fs::write(&normal, b"x").unwrap();
+    let mut t = prepare_inventory(&root, &db);
+    assert_eq!(t.inventory().unwrap()["untrackedOther"], 1);
+    fs::write(&link, b"shared!").unwrap();
+    pump(std::slice::from_mut(&mut t), 1600);
+    assert!(t.prepared());
+    t.activate_recording().unwrap();
+    t.bind_session("test").unwrap();
+    fs::write(normal, b"abc").unwrap();
+    pump(std::slice::from_mut(&mut t), 850);
+    let v = catalog::report(&db, &Scope::new(&root, &[]).unwrap(), KEY, Query::default()).unwrap();
+    assert_eq!(v["net"], "2");
+    assert_eq!(v["rows"].as_array().unwrap().len(), 1);
+}
+#[test]
+fn isolation_policy_change_preserves_cache_but_reset_discards_it() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("art");
+    fs::create_dir(&root).unwrap();
+    let db = tmp.path().join("db.sqlite");
+    enable(&root, &db);
+    fs::write(root.join("plain.bin"), b"abc").unwrap();
+    prepare_inventory(&root, &db).release_inventory();
+    let scope = Scope::new(&root, &[]).unwrap();
+    catalog::report(
+        &db,
+        &scope,
+        KEY,
+        Query {
+            policy: Some(Policy::default()),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert!(db.with_extension("inventory").exists());
+    prepare_inventory(&root, &db).release_inventory();
+    let cached = rusqlite::Connection::open(db.with_extension("inventory"))
+        .unwrap()
+        .query_row("SELECT count(*) FROM files", [], |r| r.get::<_, i64>(0))
+        .unwrap();
+    assert_eq!(cached, 1);
+    catalog::report(
+        &db,
+        &scope,
+        KEY,
+        Query {
+            reset: Some(true),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert!(!db.with_extension("inventory").exists());
+}
+
+#[test]
+fn isolation_park_reuses_pass_and_rebaselines_only_paused_edits() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("work");
+    fs::create_dir(&root).unwrap();
+    let db = tmp.path().join("db.sqlite");
+    enable(&root, &db);
+    #[cfg(windows)]
+    let root = std::path::PathBuf::from(root.to_str().unwrap().replace('\\', "/"));
+    let child = root.join("nested");
+    fs::create_dir(&child).unwrap();
+    let extra = child.join("song.wav");
+    fs::write(&extra, b"123").unwrap();
+    let scene = child.join("story.tscn");
+    let save = |name: &str| {
+        fs::write(
+            &scene,
+            format!("[gd_scene format=3]\n[node name=\"{name}\" type=\"Node\"]\n"),
+        )
+        .unwrap()
+    };
+    save("initial");
+    let mut t = prepare_inventory(&root, &db);
+    let pass = || {
+        rusqlite::Connection::open(db.with_extension("inventory"))
+            .unwrap()
+            .query_row("SELECT max(n) FROM pass", [], |r| r.get::<_, i64>(0))
+            .unwrap()
+    };
+    let generation = pass();
+    t.activate_recording().unwrap();
+    t.bind_session("session").unwrap();
+    t.park_recording().unwrap();
+    save("paused");
+    fs::write(&extra, b"123456789").unwrap();
+    std::thread::sleep(Duration::from_millis(100));
+    pump(std::slice::from_mut(&mut t), 1600);
+    assert!(t.prepared(), "{:?}", t.issues());
+    t.activate_recording().unwrap();
+    t.bind_session("session").unwrap();
+    assert_eq!(generation, pass());
+    save("resumed");
+    fs::write(&extra, b"1234567890").unwrap();
+    pump(std::slice::from_mut(&mut t), 2700);
+    let rows = t.rows().unwrap();
+    assert_eq!(
+        rows.iter()
+            .filter(|r| r["record"]["observation"]["source"] == "local_snapshot")
+            .count(),
+        1
+    );
+    let v = catalog::report(&db, &Scope::new(&root, &[]).unwrap(), KEY, Query::default()).unwrap();
+    assert_eq!(v["net"], "1", "{v}");
+    assert_eq!(v["rows"].as_array().unwrap().len(), 1);
 }
