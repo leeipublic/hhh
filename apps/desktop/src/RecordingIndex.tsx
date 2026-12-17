@@ -304,33 +304,7 @@ export function useBatch(
   }
   return { tools, footer, checkbox, status, signal, busy: !!running };
 }
-type Policy = { enabled: boolean; skip: boolean };
-type EventRow = {
-  seq: number;
-  path: string;
-  from?: string;
-  kind: string;
-  at: number;
-  before: string | null;
-  after: string | null;
-  delta: string | null;
-  session?: string;
-};
-type Report = {
-  policy: Policy;
-  summary?: {
-    at: number;
-    complete: boolean;
-    bytes: string;
-    suggested: number;
-    counts: { checked: number };
-  };
-  rows: EventRow[];
-  totals: Record<string, number>;
-  net: string;
-  plus: string;
-  minus: string;
-};
+import { mergeReport, type Report, type Policy } from "./changeReport";
 export function OtherFiles({
   p,
   active,
@@ -342,6 +316,14 @@ export function OtherFiles({
   checked?: number;
   refresh: () => void;
 }) {
+  const latest = useRef<{ key: string; data: Report } | undefined>(undefined);
+  const queue = useRef(Promise.resolve());
+  const [visible, visibility] = useState(!document.hidden);
+  useEffect(() => {
+    const change = () => visibility(!document.hidden);
+    document.addEventListener("visibilitychange", change);
+    return () => document.removeEventListener("visibilitychange", change);
+  }, []);
   const [report, set] = useState<Report>(),
     [open, expand] = useState(false),
     [error, fail] = useState(false),
@@ -367,7 +349,7 @@ export function OtherFiles({
       ? undefined
       : checked;
   useEffect(() => {
-    if (!open) return;
+    if (!open || !visible) return;
     let disposed = false;
     void invoke<Session[]>("work_history", { id: p.id })
       .then((h) => {
@@ -378,35 +360,62 @@ export function OtherFiles({
     return () => {
       disposed = true;
     };
-  }, [p.id, open, active?.id]);
+  }, [p.id, open, active?.id, visible]);
   useEffect(() => {
+    if (!visible || busy) return;
+    const key = JSON.stringify([
+      p.id,
+      p.scopeRevision,
+      day,
+      kind,
+      sid,
+      revision,
+    ]);
     let disposed = false,
       timer: number;
-    const load = async () => {
-      const start = new Date(day + "T00:00:00");
-      try {
-        const v = await invoke<Report>("index_report", {
-          ...args,
-          query: {
-            summaryOnly: !open,
-            kind: kind || null,
-            session: sid || null,
-            before: pages.at(-1),
-            ...(day && {
-              from: start.getTime(),
-              until: start.setDate(start.getDate() + 1),
-            }),
-          },
-        });
-        if (!disposed && v?.policy) {
-          set(v);
-          fail(false);
+    const load = () => {
+      queue.current = queue.current.then(async () => {
+        if (disposed || document.hidden) return;
+        const base =
+          latest.current?.key === key ? latest.current.data : undefined;
+        const cursor = base?.through;
+        const past = pages.length > 0;
+        const start = new Date(day + "T00:00:00");
+        try {
+          const v = await invoke<Report>("index_report", {
+            ...args,
+            query: {
+              summaryOnly: !open,
+              ...(open && cursor !== undefined
+                ? past
+                  ? { pageOnly: true, through: cursor }
+                  : { after: cursor }
+                : {}),
+              kind: kind || null,
+              session: sid || null,
+              before: pages.at(-1),
+              ...(day && {
+                from: start.getTime(),
+                until: start.setDate(start.getDate() + 1),
+              }),
+            },
+          });
+          if (!disposed && v?.policy) {
+            const result = open && base ? mergeReport(base, v) : v;
+            if (open && !past) latest.current = { key, data: result };
+            if (past && cursor !== undefined && v.mode === "full") {
+              latest.current = undefined;
+              page([]);
+            }
+            set(result);
+            fail(false);
+          }
+        } catch {
+          if (!disposed) fail(true);
         }
-      } catch {
-        if (!disposed) fail(true);
-      }
-      if (!disposed && p.tracking && open)
-        timer = window.setTimeout(load, 3000);
+        if (!disposed && !document.hidden && p.tracking && open && !past)
+          timer = window.setTimeout(load, 3000);
+      });
     };
     void load();
     return () => {
@@ -415,6 +424,8 @@ export function OtherFiles({
     };
   }, [
     open,
+    visible,
+    busy,
     p.id,
     p.scopeRevision,
     p.tracking,
@@ -429,7 +440,13 @@ export function OtherFiles({
   const update = async (query: { reset?: boolean; policy?: Policy }) => {
     block(true);
     try {
-      const v = await invoke<Report>("index_report", { ...args, query });
+      await queue.current;
+      const v = await invoke<Report>("index_report", {
+        ...args,
+        query: { ...query, summaryOnly: true },
+      });
+      latest.current = undefined;
+      page([]);
       set(v);
       reload((n) => n + 1);
       if (!query.reset) refresh();
@@ -441,6 +458,10 @@ export function OtherFiles({
   };
   const policy = report?.policy ?? { enabled: false, skip: true };
   const summary = report?.summary;
+  const locked = !!p.index?.ticket || p.tracking;
+  const skipped = p.inventory?.skipped ?? 0,
+    tracked = p.inventory?.byteTrackedSkipped;
+  const title = tr("다른 파일의 변경도 기록", "Track changes to other files");
   return (
     <div className="otherFiles">
       {!p.tracking && progress != null && summary && (
@@ -461,31 +482,72 @@ export function OtherFiles({
           · {progress.toLocaleString()}
         </small>
       )}
-      <details onToggle={(e) => expand(e.currentTarget.open)}>
-        <summary>
-          {tr("기타 파일", "Other files")} ·{" "}
-          {policy.enabled ? tr("켜짐", "On") : tr("꺼짐", "Off")}
-        </summary>
-        <p>
-          {tr(
-            "이 기기에 파일 이름과 크기 등을 암호화해 색인합니다. 기타 파일을 켜면 기록 중 내용 지문과 크기 변화를 확인합니다. 원본은 보관하지 않습니다.",
-            "File names and sizes are indexed locally with encryption. Turn on other files to compare fingerprints and sizes while recording. File contents are not retained.",
-          )}
-        </p>
-        <label>
-          <input
-            type="checkbox"
-            checked={policy.enabled}
-            disabled={busy || !!p.index?.ticket || p.tracking || !report}
-            onChange={() =>
+      <div className="byteChoice">
+        <strong>{title}</strong>
+        {report ? (
+          <button
+            type="button"
+            role="switch"
+            aria-checked={policy.enabled}
+            aria-label={title}
+            disabled={busy || locked}
+            onClick={() =>
               update({ policy: { ...policy, enabled: !policy.enabled } })
             }
-          />
+          >
+            <span />
+          </button>
+        ) : (
+          !error && <span>{tr("확인 중", "Loading")}</span>
+        )}
+      </div>
+      <small>
+        {tr(
+          "녹음 파일(.wav)이나 상세 분석을 건너뛴 파일도 추가·삭제·수정과 크기 변화를 기록해요. 원본은 저장하지 않아요.",
+          "Track additions, deletions, edits and size changes for files such as .wav recordings and files skipped during analysis. Originals aren’t stored.",
+        )}
+      </small>
+      {report && !policy.enabled && (
+        <small>
           {tr(
-            "이 프로젝트의 기타 파일 추적",
-            "Track other files in this project",
+            "현재는 상세 분석이 가능한 파일만 기록해요.",
+            "Only supported files are being analyzed.",
           )}
-        </label>
+        </small>
+      )}
+      {policy.enabled && skipped > 0 && tracked !== undefined && (
+        <small>
+          {p.tracking
+            ? tr(
+                `상세 분석을 건너뛴 ${skipped}개 중 ${tracked}개 추적 중`,
+                `Tracking ${tracked} of ${skipped} files skipped during analysis`,
+              )
+            : tr(
+                `상세 분석을 건너뛴 ${skipped}개 중 ${tracked}개 추적 예정`,
+                `Will track ${tracked} of ${skipped} skipped files`,
+              )}
+        </small>
+      )}
+      {locked && (
+        <small>
+          {tr(
+            "기록을 멈추거나 시작 예약을 취소하면 변경할 수 있어요.",
+            "Pause recording or cancel the pending start to change this setting.",
+          )}
+        </small>
+      )}
+      {error && (
+        <div role="alert">
+          {tr("설정을 확인하지 못했어요.", "Couldn’t verify settings.")}{" "}
+          <button onClick={() => reload((n) => n + 1)}>
+            {tr("다시 시도", "Retry")}
+          </button>
+        </div>
+      )}
+      <details onToggle={(e) => expand(e.currentTarget.open)}>
+        <summary>
+          {tr("변경 내역과 제외 폴더", "Changes and excluded folders")}
+        </summary>
         {policy.enabled && (
           <label>
             <input
@@ -501,14 +563,6 @@ export function OtherFiles({
             {summary && "(" + summary.suggested + " · " + summary.bytes + " B)"}
           </label>
         )}
-        {p.tracking && (
-          <small>
-            {tr(
-              "일시정지 후 범위를 변경할 수 있습니다.",
-              "Pause to change this setting.",
-            )}
-          </small>
-        )}
         {summary && (
           <small>
             {tr("최근 검사", "Last scan")} ·{" "}
@@ -521,7 +575,7 @@ export function OtherFiles({
           <div className="indexTools">
             <button
               className="clearIndex"
-              disabled={busy || !!p.index?.ticket}
+              disabled={!report || busy || !!p.index?.ticket}
               onClick={() => update({ reset: true })}
             >
               {tr("색인만 삭제", "Clear index only")}
@@ -547,14 +601,6 @@ export function OtherFiles({
               {tr("다시 확인", "Rebuild index")}
             </button>
           </div>
-        )}
-        {error && (
-          <p role="alert">
-            {tr(
-              "색인을 확인할 수 없습니다. 다시 시도해 주세요.",
-              "Index unavailable. Try again.",
-            )}
-          </p>
         )}
         {open && report && (
           <>

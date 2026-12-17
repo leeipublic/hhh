@@ -252,7 +252,7 @@ export function SessionControl({
             </small>
           )}
         </div>
-        {skipped > 0 && (
+        {skipped > 0 && p.inventory?.byteTrackedSkipped === undefined && (
           <small className="indexNotice" role="status">
             {tr(
               `파일 ${skipped.toLocaleString(locale())}개를 분석하지 못했어요. 다시 저장하면 자동으로 확인해요.`,

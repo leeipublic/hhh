@@ -117,6 +117,10 @@ pub struct Query {
     pub policy: Option<Policy>,
     pub reset: Option<bool>,
     pub before: Option<i64>,
+    pub after: Option<i64>,
+    pub through: Option<i64>,
+    #[serde(rename = "pageOnly")]
+    pub page_only: Option<bool>,
     pub from: Option<u64>,
     pub until: Option<u64>,
     pub session: Option<String>,
@@ -153,12 +157,43 @@ pub fn report(path: &Path, scope: &Scope, key: [u8; 32], q: Query) -> Result<Val
             json!({"policy":policy,"summary":summary,"rows":[],"totals":{},"net":"0","plus":"0","minus":"0"}),
         );
     }
-    let mut stmt = db
-        .prepare("SELECT id,v FROM changes ORDER BY id DESC")
+    let tx = db.unchecked_transaction().map_err(storage)?;
+    let latest: i64 = tx
+        .query_row("SELECT coalesce(max(id),0) FROM changes", [], |r| r.get(0))
         .map_err(storage)?;
-    let mut it = stmt.query([]).map_err(storage)?;
+    let page = q.page_only == Some(true)
+        && q.before.is_some()
+        && q.through.is_some_and(|n| (0..=latest).contains(&n));
+    let after = q.after.filter(|n| !page && (0..=latest).contains(n));
+    let mode = if page {
+        "page"
+    } else if after.is_some() {
+        "delta"
+    } else {
+        "full"
+    };
+    let through = if page {
+        q.through.unwrap_or(latest)
+    } else {
+        latest
+    };
+    let limit = if page {
+        through.min(q.before.unwrap_or_default().saturating_sub(1))
+    } else {
+        through
+    };
+    let mut stmt = tx
+        .prepare("SELECT id,v FROM changes WHERE id>? AND id<=? ORDER BY id DESC")
+        .map_err(storage)?;
+    let mut it = stmt
+        .query(params![after.unwrap_or_default(), limit])
+        .map_err(storage)?;
+    #[cfg(test)]
+    DECRYPTED.set(0);
     while let Some(row) = it.next().map_err(storage)? {
         let seq: i64 = row.get(0).map_err(storage)?;
+        #[cfg(test)]
+        DECRYPTED.set(DECRYPTED.get() + 1);
         let mut v: Value = decode(
             &key,
             &seq.to_le_bytes(),
@@ -183,10 +218,13 @@ pub fn report(path: &Path, scope: &Scope, key: [u8; 32], q: Query) -> Result<Val
         if rows.len() < 51 && seq < q.before.unwrap_or(i64::MAX) {
             v["seq"] = json!(seq);
             rows.push(v);
+            if page && rows.len() == 51 {
+                break;
+            }
         }
     }
     Ok(
-        json!({"policy":policy,"summary":summary,"rows":rows,"totals":totals,"plus":plus.to_string(),"minus":minus.to_string(),"net":(plus-minus).to_string()}),
+        json!({"through":through,"mode":mode,"policy":policy,"summary":summary,"rows":rows,"totals":totals,"plus":plus.to_string(),"minus":minus.to_string(),"net":(plus-minus).to_string()}),
     )
 }
 pub(crate) fn suggested(path: &Path) -> bool {
@@ -690,4 +728,84 @@ impl Catalog {
         }
         Ok(())
     }
+}
+
+#[cfg(test)]
+thread_local! {static DECRYPTED:std::cell::Cell<usize>=const{std::cell::Cell::new(0)};}
+#[cfg(test)]
+fn check_refresh(n: usize) {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("test");
+    std::fs::create_dir(&root).unwrap();
+    let s = Scope::new(&root, &[]).unwrap();
+    let db = tmp.path().join("test.sqlite");
+    let k = [19; 32];
+    let mut cat = Catalog::open(&db, &s, k).unwrap();
+    let add = |cat: &mut Catalog, count| {
+        cat.transaction(|c| {
+            for i in 0..count {
+                c.log(
+                    Some("s"),
+                    Path::new("x.bin"),
+                    "added",
+                    (Some(0), Some(1)),
+                    None,
+                    i as u64,
+                )?;
+            }
+            Ok(())
+        })
+        .unwrap()
+    };
+    add(&mut cat, n);
+    let read = |q| report(&db, &s, k, q).unwrap();
+    let now = std::time::Instant::now();
+    let full = read(Query::default());
+    let t = now.elapsed();
+    assert_eq!(DECRYPTED.get(), n);
+    let after = full["through"].as_i64();
+    let start = std::time::Instant::now();
+    for _ in 0..20 {
+        let d = read(Query {
+            after,
+            ..Default::default()
+        });
+        assert_eq!(d["mode"], "delta");
+        assert_eq!(DECRYPTED.get(), 0);
+    }
+    let elapsed = start.elapsed();
+    add(&mut cat, 3);
+    let delta = read(Query {
+        after,
+        ..Default::default()
+    });
+    assert_eq!(DECRYPTED.get(), 3);
+    assert_eq!(delta["plus"], "3");
+    let all = read(Query::default());
+    assert_eq!(all["plus"], (n + 3).to_string());
+    let page = read(Query {
+        through: after,
+        before: Some(n as i64),
+        page_only: Some(true),
+        ..Default::default()
+    });
+    assert_eq!(page["rows"][0]["seq"], n - 1);
+    assert_eq!(DECRYPTED.get(), 51);
+    let filtered = read(Query {
+        after,
+        kind: Some("deleted".into()),
+        ..Default::default()
+    });
+    assert_eq!(filtered["through"], all["through"]);
+    assert_eq!(filtered["rows"], json!([]));
+    println!("history={n} full={t:?} unchanged20={elapsed:?} decrypted=0/3/51");
+}
+#[test]
+fn report_incremental_matches_full() {
+    check_refresh(110)
+}
+#[test]
+#[ignore = "encrypted report benchmark"]
+fn report_large() {
+    check_refresh(100_000)
 }

@@ -893,7 +893,7 @@ function App() {
                 current &&
                 (recordingScreen || screen === "files") && (
                   <OtherFiles
-                    key={"other-" + current.id}
+                    key={"other-" + current.id + "-" + current.scopeRevision}
                     p={current}
                     active={activeSession}
                     checked={checked}
