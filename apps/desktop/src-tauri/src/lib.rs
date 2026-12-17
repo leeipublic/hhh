@@ -86,6 +86,14 @@ async fn index_report(
         let host = app.state::<Host>();
         let target = id.clone();
         let change = query.writes();
+        if change {
+            return host.call(move |p| {
+                let (scope, _) = p.folder(&target, revision, vec![])?;
+                let (path, key, _) = p.index_access(&target, revision, true)?;
+                p.reset_preparation(&target, query.reset == Some(true) && query.policy.is_none())?;
+                hhh_core::store::catalog::report(&path, &scope, key, query)
+            });
+        }
         let ((scope, _), (path, key, _)) = host.call(move |p| {
             Ok((
                 p.folder(&target, revision, vec![])?,
@@ -118,9 +126,10 @@ async fn project_files(
         } else {
             use std::sync::atomic::Ordering::Relaxed;
             let target = id.clone();
-            let (path, key, token) = host.call(move |p| p.index_access(&target, revision, true))?;
+            let (_, _, token) = host.call(move |p| p.index_access(&target, revision, true))?;
             let mut sent = std::time::Instant::now();
-            let counts = hhh_core::store::catalog::survey(&scope, &path, key, |n| {
+            // An exclusions preview must never replace an active catalog generation.
+            let counts = scope.survey(|n| {
                 if scan.load(Relaxed) != token {
                     return true;
                 }
@@ -273,7 +282,7 @@ async fn preview_session_apps(
 }
 #[tauri::command]
 async fn set_app_recording_preference(app: AppHandle, mode: String) -> Result<()> {
-    background(move || app.state::<Host>().call(move |p| p.sessions.set(&mode))).await
+    background(move || app.state::<Host>().call(move |p| p.set_preference(&mode))).await
 }
 #[tauri::command]
 async fn stop_session_apps(app: AppHandle, project_id: String) -> Result<()> {

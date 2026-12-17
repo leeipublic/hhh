@@ -27,6 +27,7 @@ export function useBatch(
   const selected = data.projects.filter((p) => selection?.includes(p.id));
   const targets = (kind: Kind) =>
     selected.filter((p) => {
+      if (p.index?.ticket) return false;
       const a = sessions[p.id];
       return kind === "start"
         ? !a && !p.tracking
@@ -118,15 +119,17 @@ export function useBatch(
   };
   const busy = !!running || disabled;
   const toggle = () => (selection ? close() : choose([]));
+  const label = selection
+    ? tr("선택 닫기", "Done")
+    : tr("여러 폴더 선택", "Select projects");
   const tools = data.journal && data.projects.length > 0 && (
-    <div className="selectTools" data-selecting={!!selection}>
-      <div>
-        <button aria-pressed={!!selection} onClick={toggle}>
-          {selection
-            ? tr("선택 닫기", "Done")
-            : tr("여러 폴더 선택", "Select projects")}
-        </button>
-        {all.length > 0 && (
+    <div className="selectTools">
+      {selection ? (
+        <small role="status">
+          {selected.length} {tr("선택", "selected")}
+        </small>
+      ) : (
+        all.length > 0 && (
           <small
             title={tr(
               "현재 세션의 기록 구간을 합친 시간",
@@ -136,80 +139,99 @@ export function useBatch(
             {count} {tr("기록 중", "live")} · {Math.floor(unionMs(all) / 60000)}
             {tr("분", " min")}
           </small>
-        )}
-      </div>
-      {selection && (
-        <>
-          <small role="status">
-            {selected.length} {tr("선택", "selected")} ·{" "}
-            {targets("pause").length} {tr("기록 중", "recording")}
-            {Object.keys(failures).length > 0 &&
-              " · " +
-                Object.keys(failures).length +
-                tr("개 확인 필요", " need attention")}
-          </small>
-          {confirm ? (
-            <div className="confirmList">
-              <strong>{confirm.targets.map((p) => p.name).join(", ")}</strong>
-              {confirm.kind === "stop" ? (
-                <button
-                  disabled={busy}
-                  onClick={() => run("stop", confirm.targets, confirm.sessions)}
-                >
-                  {tr("위 세션 종료", "End these sessions")}
-                </button>
-              ) : (
-                <>
-                  <p>
-                    {tr(
-                      "선택한 프로젝트에 실행 앱 활동도 기록할까요?",
-                      "Record running apps for these projects?",
-                    )}
-                  </p>
-                  <button
-                    disabled={busy}
-                    onClick={() =>
-                      run("start", confirm.targets, confirm.sessions, true)
-                    }
-                  >
-                    {tr("앱 포함", "Include apps")}
-                  </button>
-                  <button
-                    disabled={busy}
-                    onClick={() =>
-                      run("start", confirm.targets, confirm.sessions)
-                    }
-                  >
-                    {tr("파일만", "Files only")}
-                  </button>
-                </>
-              )}
-              <button onClick={() => ask(undefined)}>
-                {tr("취소", "Cancel")}
-              </button>
-            </div>
+        )
+      )}
+      <button
+        aria-label={label}
+        title={label}
+        aria-pressed={!!selection}
+        onClick={toggle}
+      >
+        <svg
+          aria-hidden="true"
+          width="17"
+          height="17"
+          viewBox="0 0 20 20"
+          fill="none"
+          stroke="currentColor"
+          strokeWidth="1.6"
+          strokeLinecap="round"
+          strokeLinejoin="round"
+        >
+          {selection ? (
+            <path d="m5 5 10 10M15 5 5 15" />
           ) : (
-            <div className="batchActions">
-              {(["start", "pause", "resume", "stop"] as Kind[]).map((k) => {
-                const list = targets(k);
-                return (
-                  <button
-                    key={k}
-                    data-action={k}
-                    disabled={busy || !list.length}
-                    onClick={() => begin(k, list)}
-                    aria-label={tr(
-                      "선택한 " + list.length + "개 " + names[k],
-                      names[k] + " " + list.length + " projects",
-                    )}
-                  >
-                    {names[k]} {list.length}
-                  </button>
-                );
-              })}
-            </div>
+            <path d="m2 6 2 2 3-4M10 6h8M2 14l2 2 3-4M10 14h8" />
           )}
-        </>
+        </svg>
+      </button>
+    </div>
+  );
+  const footer = selection && selected.length > 0 && (
+    <div className="projectActions">
+      {selected.some((p) => p.index?.ticket) && (
+        <small role="status">
+          {tr("색인 후 자동 시작", "Starting after indexing")} ·{" "}
+          {selected.filter((p) => p.index?.ticket).length}
+        </small>
+      )}
+      {confirm ? (
+        <div className="confirmList">
+          <strong>{confirm.targets.map((p) => p.name).join(", ")}</strong>
+          {confirm.kind === "stop" ? (
+            <button
+              disabled={busy}
+              onClick={() => run("stop", confirm.targets, confirm.sessions)}
+            >
+              {tr("위 세션 종료", "End these sessions")}
+            </button>
+          ) : (
+            <>
+              <p>
+                {tr(
+                  "선택한 프로젝트에 실행 앱 활동도 기록할까요?",
+                  "Record running apps for these projects?",
+                )}
+              </p>
+              <button
+                disabled={busy}
+                onClick={() =>
+                  run("start", confirm.targets, confirm.sessions, true)
+                }
+              >
+                {tr("앱 포함", "Include apps")}
+              </button>
+              <button
+                disabled={busy}
+                onClick={() => run("start", confirm.targets, confirm.sessions)}
+              >
+                {tr("파일만", "Files only")}
+              </button>
+            </>
+          )}
+          <button onClick={() => ask(undefined)}>{tr("취소", "Cancel")}</button>
+        </div>
+      ) : (
+        <div className="batchActions">
+          {(["start", "pause", "resume", "stop"] as Kind[]).map((k) => {
+            const list = targets(k);
+            if (!list.length) return null;
+            return (
+              <button
+                key={k}
+                data-action={k}
+                disabled={busy || !list.length}
+                onClick={() => begin(k, list)}
+                aria-label={tr(
+                  "선택한 " + list.length + "개 " + names[k],
+                  names[k] + " " + list.length + " projects",
+                )}
+              >
+                {names[k]} ({list.length})
+              </button>
+            );
+          })}
+        </div>
       )}
     </div>
   );
@@ -232,31 +254,49 @@ export function useBatch(
       />
     );
   }
+  function signal(p: Project) {
+    const state = p.index?.state;
+    const [kind, description] = p.tracking
+      ? ["live", tr("기록 중", "Recording")]
+      : state === "failed"
+        ? ["error", tr("색인 실패", "Indexing failed")]
+        : p.index?.ticket
+          ? ["spin", tr("색인 후 자동 시작", "Starting after indexing")]
+          : state === "queued" || state === "indexing"
+            ? [
+                "spin",
+                state === "queued"
+                  ? tr("색인 대기 중", "Waiting to index")
+                  : tr("색인 중", "Indexing"),
+              ]
+            : sessions[p.id]
+              ? ["paused", tr("일시정지", "Paused")]
+              : [];
+    return kind ? (
+      <span
+        role="img"
+        className={"projectSignal " + kind}
+        aria-label={description}
+        title={description}
+      >
+        {kind === "error" ? "!" : kind === "paused" ? "Ⅱ" : null}
+      </span>
+    ) : null;
+  }
   function status(p: Project) {
-    const fail = failures[p.id],
-      session = sessions[p.id];
+    const fail = failures[p.id];
     return (
-      selection && (
+      selection &&
+      fail && (
         <small className="batchState">
-          {running === p.id ? (
-            tr("준비 중…", "Preparing…")
-          ) : fail ? (
-            <button
-              disabled={busy || !!confirm}
-              onClick={() => begin(fail, [p])}
-            >
-              {tr("확인 필요 · 다시 시도", "Needs attention · Retry")}
-            </button>
-          ) : session && session.state !== "running" ? (
-            tr("일시정지", "Paused")
-          ) : p.tracking ? (
-            tr("기록 중", "Recording")
-          ) : null}
+          <button disabled={busy || !!confirm} onClick={() => begin(fail, [p])}>
+            {tr("확인 필요 · 다시 시도", "Needs attention · Retry")}
+          </button>
         </small>
       )
     );
   }
-  return { tools, checkbox, status, busy: !!running };
+  return { tools, footer, checkbox, status, signal, busy: !!running };
 }
 type Policy = { enabled: boolean; skip: boolean };
 type EventRow = {
@@ -430,7 +470,7 @@ export function OtherFiles({
           <input
             type="checkbox"
             checked={policy.enabled}
-            disabled={busy || p.tracking || !report}
+            disabled={busy || !!p.index?.ticket || p.tracking || !report}
             onChange={() =>
               update({ policy: { ...policy, enabled: !policy.enabled } })
             }
@@ -444,7 +484,7 @@ export function OtherFiles({
           <label>
             <input
               type="checkbox"
-              disabled={busy || p.tracking}
+              disabled={busy || !!p.index?.ticket || p.tracking}
               checked={policy.skip}
               onChange={() =>
                 update({ policy: { ...policy, skip: !policy.skip } })
@@ -475,12 +515,29 @@ export function OtherFiles({
           <div className="indexTools">
             <button
               className="clearIndex"
-              disabled={busy}
+              disabled={busy || !!p.index?.ticket}
               onClick={() => update({ reset: true })}
             >
               {tr("색인만 삭제", "Clear index only")}
             </button>
-            <button onClick={refresh}>
+            <button
+              disabled={busy || !!p.index?.ticket}
+              onClick={async () => {
+                if (!p.index) {
+                  refresh();
+                  return;
+                }
+                try {
+                  await invoke("work_action", {
+                    id: p.id,
+                    kind: "rebuild_index",
+                  });
+                  refresh();
+                } catch {
+                  fail(true);
+                }
+              }}
+            >
               {tr("다시 확인", "Rebuild index")}
             </button>
           </div>

@@ -1,17 +1,190 @@
-.studio .selectTools {
-  display: grid;
+.studio .rail .tree .projectHeading {
+  display: flex;
+  align-items: center;
   gap: 6px;
-  margin: 0 0 8px;
-  line-height: 1.5;
+  min-height: 30px;
+  margin: 8px 0 4px;
 }
-.studio .selectTools > div,
+.studio .projectHeading h2 {
+  margin: 0;
+  flex: 1;
+  min-width: 0;
+}
+.studio .selectTools {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  font-size: 12px;
+}
+.studio .selectTools small {
+  color: var(--sub);
+  font-size: 11px;
+  font-variant-numeric: tabular-nums;
+}
+.studio .rail .tree .selectTools button {
+  display: grid;
+  place-items: center;
+  justify-content: center;
+  width: 30px;
+  min-height: 30px;
+  padding: 0;
+  border-radius: 7px;
+  color: var(--sub);
+}
+.studio .rail .tree .selectTools button:is(:hover, [aria-pressed="true"]) {
+  background: var(--line);
+  color: var(--ink);
+}
+.studio .projectSignal {
+  flex: none;
+  display: grid;
+  place-items: center;
+  width: 14px;
+  height: 14px;
+  font-size: 13px;
+  margin-inline: 4px 10px;
+  box-sizing: border-box;
+}
+.studio .projectSignal.spin {
+  border: 1.5px solid currentColor;
+  border-right-color: transparent;
+  opacity: 0.7;
+  border-radius: 50%;
+  animation: indexRoll 1s linear infinite;
+}
+.studio .projectSignal.live::before {
+  content: "";
+  width: 7px;
+  height: 7px;
+  background: #ef4545;
+  border-radius: 50%;
+  animation: recordBeat 2s ease-in-out infinite;
+}
+.studio .projectSignal.error {
+  color: #e45446;
+  font-weight: 700;
+}
+@keyframes indexRoll {
+  to {
+    transform: rotate(360deg);
+  }
+}
+@keyframes recordBeat {
+  50% {
+    opacity: 0.4;
+  }
+}
+@media (prefers-reduced-motion: reduce) {
+  .studio .projectSignal.spin,
+  .studio .projectSignal.live::before {
+    animation: none;
+  }
+}
+.studio .rail .tree .selectRow {
+  display: flex;
+  gap: 7px;
+  min-width: 0;
+  align-items: center;
+  flex: 1;
+  cursor: pointer;
+  padding: 6px 4px;
+  font-size: 14px;
+  min-height: 36px;
+  box-sizing: border-box;
+}
+.studio .selectRow span {
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.studio .selectRow svg {
+  flex: none;
+  width: 16px;
+}
+.studio .rail .tree .folder:has(.selectRow) {
+  margin-top: 2px;
+  background: transparent;
+  color: var(--ink);
+}
+.studio .rail .tree .folder:has(.selectRow:hover, .projectTick:checked) {
+  background: var(--line);
+}
+.studio .rail .tree .folder:has(.projectTick:focus-visible) {
+  outline: 2px solid currentColor;
+  outline-offset: -2px;
+}
+.studio .projectActions {
+  margin-top: 8px;
+  padding: 6px 0;
+  background: var(--mist);
+  font-size: 12px;
+}
+.studio .projectActions .batchActions,
+.studio .projectActions .confirmList {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  flex-wrap: wrap;
+  overflow-wrap: anywhere;
+}
+.studio .projectActions .confirmList strong {
+  display: block;
+  width: 100%;
+  max-height: 64px;
+  overflow: auto;
+}
+.studio .rail .tree .projectActions button,
+.studio .rail .tree .batchState button {
+  flex: auto;
+  font-size: 12px;
+  min-height: 30px;
+  border: 1px solid var(--line);
+  border-radius: 7px;
+  padding: 4px 7px;
+  justify-content: center;
+  white-space: normal;
+}
+.studio .projectActions .batchActions button:first-child {
+  background: var(--ink);
+  color: var(--paper);
+}
+.studio .indexWait {
+  display: grid;
+  gap: 8px;
+  min-width: 0;
+}
+.studio .indexWait progress {
+  width: 100%;
+  height: 6px;
+  accent-color: var(--ink);
+}
+.studio .indexWait button {
+  justify-self: start;
+}
+@media (min-height: 660px) {
+  .studio .rail .tree:has(.selectRow) {
+    scroll-padding-block: 44px 86px;
+  }
+  .studio .rail .tree:has(.selectRow) .projectHeading,
+  .studio .projectActions:not(:has(.confirmList)) {
+    position: sticky;
+    z-index: 2;
+    background: var(--mist);
+  }
+  .studio .rail .tree:has(.selectRow) .projectHeading {
+    top: 0;
+  }
+  .studio .projectActions {
+    bottom: 0;
+  }
+}
+
 .studio .indexFilters {
   display: flex;
   align-items: center;
   flex-wrap: wrap;
   gap: 5px;
 }
-.studio .selectTools button,
 .studio .batchState button,
 .studio .otherFiles button {
   border: 1px solid var(--line);
@@ -25,14 +198,6 @@
 .studio .batchState {
   font-size: 12px;
   opacity: 0.85;
-}
-.studio .selectTools button[aria-pressed="true"] {
-  background: var(--ink);
-  color: var(--paper);
-}
-.studio .selectTools .confirmList {
-  overflow-wrap: anywhere;
-  font-size: 13px;
 }
 .studio .folder input.projectTick,
 .studio .otherFiles input[type="checkbox"] {
@@ -96,40 +261,6 @@
   margin-left: auto;
 }
 
-.studio .rail .tree .selectTools button {
-  font-size: 12px;
-  min-height: 30px;
-  padding: 4px 7px;
-  justify-content: center;
-}
-.studio .selectTools > div:first-child {
-  justify-content: space-between;
-}
-.studio .selectTools .batchActions {
-  display: grid;
-  grid-template-columns: repeat(2, minmax(0, 1fr));
-}
-.studio .batchActions [data-action="start"]:enabled,
-.studio .batchActions [data-action="resume"]:enabled {
-  background: var(--ink);
-  color: var(--paper);
-}
-.studio .selectTools button:disabled {
-  opacity: 0.55;
-}
-@media (min-height: 780px) {
-  .studio .rail .tree:has(.projectTick) {
-    scroll-padding-block-start: 146px;
-  }
-  .studio .selectTools[data-selecting="true"]:not(:has(.confirmList)) {
-    position: sticky;
-    top: 0;
-    z-index: 2;
-    padding-block: 4px 8px;
-    background: var(--mist);
-    border-bottom: 1px solid var(--line);
-  }
-}
 .studio .otherFiles details[open] {
   border: 1px solid var(--line);
   border-radius: 14px;

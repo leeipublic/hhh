@@ -69,9 +69,15 @@ test("independent recording, failure retry, selection and local byte report", as
   await page.goto("/");
   const button = (name: string) =>
     page.getByRole("button", { name, exact: true });
+  const history = page.locator(".tree .folderHistory").first();
+  await history.evaluate((e) => {
+    (e as HTMLDetailsElement).open = true;
+  });
   await button("여러 폴더 선택").click();
   const tick = (id: string) =>
     page.getByRole("checkbox", { name: "기록 대상으로 선택 Folder " + id });
+  await expect(history).toHaveCount(1);
+  await expect(history).toBeHidden();
   await tick("a").focus();
   await page.keyboard.press("Space");
   await tick("b").check();
@@ -86,6 +92,8 @@ test("independent recording, failure retry, selection and local byte report", as
   await expect(button("선택한 1개 기록 시작")).toBeEnabled();
   await page.keyboard.press("Escape");
   await expect(tick("a")).toHaveCount(0);
+  await expect(history).toHaveJSProperty("open", true);
+  await expect(page.locator(".projectSignal.live")).toHaveCount(1);
   await expect(page.locator(".selectTools")).toContainText("1 기록 중");
   await page.locator(".otherFiles summary").click();
   await expect(page.locator(".otherFiles")).toContainText("순증감 +256 B");
@@ -96,4 +104,50 @@ test("independent recording, failure retry, selection and local byte report", as
       .locator(".deskBody")
       .evaluate((e) => e.scrollWidth - e.clientWidth),
   ).toBeLessThanOrEqual(1);
+});
+
+test("indexing is distinct from recording and cancellation is scoped", async ({
+  page,
+}) => {
+  await page.emulateMedia({ reducedMotion: "reduce" });
+  await page.addInitScript({ path: "e2e/fixtures/local.js" });
+  await page.addInitScript(() => {
+    const ipc = Reflect.get(window, "__TAURI_INTERNALS__"),
+      orig = ipc.invoke;
+    let ticket: string | null = "current";
+    ipc.invoke = async (cmd: string, args: any = {}) => {
+      if (
+        cmd === "work_action" &&
+        args.kind === "cancel_index" &&
+        args.session === "current"
+      ) {
+        ticket = null;
+        return;
+      }
+      const v = await orig(cmd, args);
+      if (cmd === "state") {
+        v.projects = [
+          {
+            ...v.projects[0],
+            tracking: false,
+            index: { state: "indexing", ticket, remaining: 3 },
+            inventory: { counts: { checked: 456 }, scanning: true },
+          },
+        ];
+        v.journal.active = {};
+      }
+      return v;
+    };
+  });
+  await page.goto("/");
+  await expect(page.getByRole("progressbar")).toBeVisible();
+  await expect(page.locator(".indexWait")).toContainText("456");
+  await expect(page.locator(".projectSignal.spin")).toHaveCSS(
+    "animation-name",
+    "none",
+  );
+  await expect(page.locator(".projectSignal.live")).toHaveCount(0);
+  await page.getByRole("button", { name: "시작 대기 취소" }).click();
+  await expect(page.locator(".indexWait")).toHaveCount(0);
+  await expect(page.locator(".projectSignal.spin")).toBeVisible();
 });

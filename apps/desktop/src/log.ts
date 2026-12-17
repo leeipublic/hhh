@@ -136,6 +136,11 @@ export type Row = {
 };
 type Log = { rows: Row[]; pending: number };
 export type Project = Log & {
+  index?: {
+    state: "queued" | "indexing" | "ready" | "failed" | "cleared";
+    ticket: string | null;
+    remaining: number;
+  } | null;
   inventory?: {
     scanning: boolean;
     counts: Counts;

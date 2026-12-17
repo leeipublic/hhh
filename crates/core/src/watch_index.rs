@@ -5,6 +5,7 @@ use crate::{
 };
 use std::collections::BTreeSet;
 enum Command {
+    Prepare,
     Bind(String),
     Scan,
     Touch(PathBuf, bool, bool, u64),
@@ -16,10 +17,12 @@ struct Page {
     incomplete: bool,
 }
 pub(super) struct Worker {
+    task: Option<std::thread::JoinHandle<()>>,
     send: mpsc::SyncSender<Command>,
     recv: Receiver<Result<Page>>,
     cancel: Arc<AtomicBool>,
     pending: Arc<AtomicBool>,
+    incoming: Arc<std::sync::atomic::AtomicUsize>,
     enabled: Arc<AtomicBool>,
     pub scanning: bool,
     source: Source,
@@ -42,18 +45,20 @@ impl Worker {
         let (tx, recv) = mpsc::sync_channel(8);
         let cancel = Arc::new(AtomicBool::new(false));
         let pending = Arc::new(AtomicBool::new(false));
+        let incoming = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let enabled = Arc::new(AtomicBool::new(true));
         let mut state = State {
             rx,
             tx: tx.clone(),
             cancel: cancel.clone(),
             pending: pending.clone(),
+            incoming: incoming.clone(),
             enabled: enabled.clone(),
             session,
         };
         let id = scope.root_identity()?;
         let (root, excluded, path) = (scope.root().to_owned(), scope.exclusions(), path.to_owned());
-        std::thread::Builder::new()
+        let task = std::thread::Builder::new()
             .name("inventory".into())
             .spawn(move || {
                 let result = (|| {
@@ -69,10 +74,12 @@ impl Worker {
             })
             .map_err(|_| "index")?;
         Ok(Self {
+            task: Some(task),
             send,
             recv,
             cancel,
             pending,
+            incoming,
             enabled,
             scanning: true,
             source: Source::Recovery,
@@ -81,7 +88,9 @@ impl Worker {
         })
     }
     pub fn busy(&self) -> bool {
-        self.scanning || self.pending.load(Ordering::Acquire)
+        self.scanning
+            || self.incoming.load(Ordering::Acquire) != 0
+            || self.pending.load(Ordering::Acquire)
     }
     pub fn restart(&mut self) -> Result<()> {
         self.source = Source::Periodic;
@@ -108,7 +117,7 @@ impl Worker {
             kind,
             EventKind::Remove(_) | EventKind::Modify(ModifyKind::Name(RenameMode::From))
         );
-        self.pending.store(true, Ordering::Release);
+        self.incoming.fetch_add(1, Ordering::AcqRel);
         if self
             .send
             .try_send(Command::Touch(
@@ -132,6 +141,7 @@ struct State {
     tx: mpsc::SyncSender<Result<Page>>,
     cancel: Arc<AtomicBool>,
     pending: Arc<AtomicBool>,
+    incoming: Arc<std::sync::atomic::AtomicUsize>,
     enabled: Arc<AtomicBool>,
     session: Option<String>,
 }
@@ -184,7 +194,11 @@ impl State {
                     .rx
                     .recv_timeout(if i == 0 { delay } else { Duration::ZERO })
                 {
-                    Ok(Command::Bind(s)) => self.session = Some(s),
+                    Ok(Command::Prepare) => cat.quiet = true,
+                    Ok(Command::Bind(s)) => {
+                        cat.quiet = false;
+                        self.session = Some(s)
+                    }
                     Ok(Command::Scan) => {
                         periodic = true;
                         pass = Some(InventoryPage::start(scope));
@@ -193,6 +207,8 @@ impl State {
                         cat.bytes = 0;
                     }
                     Ok(Command::Touch(p, create, remove, at)) => {
+                        self.pending.store(true, Ordering::Release);
+                        self.incoming.fetch_sub(1, Ordering::AcqRel);
                         if !cat.policy.enabled || cat.policy.skip && suggested(scope.approved(&p)?)
                         {
                             continue;
@@ -269,7 +285,10 @@ impl State {
                     }
                 }
             }
-            self.pending.store(!queue.is_empty(), Ordering::Release);
+            self.pending.store(
+                !queue.is_empty() || !directories.is_empty() || pass.is_some() && periodic,
+                Ordering::Release,
+            );
             if pass.is_none() && !directories.is_empty() {
                 periodic = true;
                 let mut page = InventoryPage::start(scope);
@@ -309,8 +328,13 @@ impl State {
                                     cat.recheck(scope, &p)?;
                                     continue;
                                 }
-                                if let Ok(f) = scope.open_other(&p)
-                                    && cat.baseline(scope, &p, f, true, true).is_err()
+                                if cat.policy.skip && suggested(scope.approved(&p)?) {
+                                    continue;
+                                }
+                                if scope
+                                    .open_other(&p)
+                                    .and_then(|f| cat.baseline(scope, &p, f, true, true))
+                                    .is_err()
                                 {
                                     page.incomplete = true;
                                 }
@@ -345,6 +369,24 @@ impl State {
     }
 }
 impl Tracker {
+    /// Release the attached catalog before the desktop changes its policy.
+    pub fn release_inventory(&mut self) {
+        if let Some(mut worker) = self.index.take() {
+            let task = worker.task.take();
+            drop(worker); // disconnect both channels before joining a blocked sender
+            if let Some(task) = task {
+                let _ = task.join();
+            }
+        }
+    }
+    pub(super) fn quiet(&self) -> Result<()> {
+        self.index
+            .as_ref()
+            .ok_or("index")?
+            .send
+            .try_send(Command::Prepare)
+            .map_err(|_| "index")
+    }
     pub fn bind_session(&mut self, s: &str) -> Result<()> {
         if let Some(w) = &self.index {
             w.send

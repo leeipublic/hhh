@@ -383,6 +383,7 @@ function Directory(props: BrowserProps) {
 }
 export function Tree({
   tick,
+  signal,
   state,
   refresh,
   project,
@@ -392,6 +393,7 @@ export function Tree({
   onSelect,
 }: {
   tick?: React.ReactNode;
+  signal?: React.ReactNode;
   state?: React.ReactNode;
   project: Project;
   refresh: number;
@@ -415,40 +417,47 @@ export function Tree({
   return (
     <div>
       <div className="folder row" data-selected={active}>
-        {tick}
-        <button
-          aria-expanded={open}
-          aria-label={
-            project.name +
-            (open ? tr(" 접기", " collapse") : tr(" 펼치기", " expand"))
-          }
-          onClick={() => expand(!open)}
-        >
-          <Icon name={open ? "down" : "arrow"} />
-        </button>
-        <button
-          className="name"
-          aria-label={project.name}
-          aria-description={
-            project.tracking ? tr("기록 중", "Recording") : undefined
-          }
-          title={project.name}
-          aria-current={active && !selected ? "true" : undefined}
-          onClick={() => {
-            expand(true);
-            onSelect("");
-          }}
-        >
-          <Icon name="folder" />
-          <span>{project.name}</span>
-          {project.tracking && !active && (
-            <span className="pill">{tr("기록 중", "Recording")}</span>
-          )}
-        </button>
+        {tick ? (
+          <label className="selectRow" title={project.name}>
+            {tick}
+            <Icon name="folder" />
+            <span>{project.name}</span>
+          </label>
+        ) : (
+          <>
+            <button
+              aria-expanded={open}
+              aria-label={
+                project.name +
+                (open ? tr(" 접기", " collapse") : tr(" 펼치기", " expand"))
+              }
+              onClick={() => expand(!open)}
+            >
+              <Icon name={open ? "down" : "arrow"} />
+            </button>
+            <button
+              className="name"
+              aria-label={project.name}
+              aria-description={
+                project.tracking ? tr("기록 중", "Recording") : undefined
+              }
+              title={project.name}
+              aria-current={active && !selected ? "true" : undefined}
+              onClick={() => {
+                expand(true);
+                onSelect("");
+              }}
+            >
+              <Icon name="folder" />
+              <span>{project.name}</span>
+            </button>
+          </>
+        )}
+        {signal}
       </div>
       {state}
       {open && (
-        <>
+        <div hidden={!!tick}>
           {disk && (
             <Directory
               key={project.scopeRevision}
@@ -485,7 +494,7 @@ export function Tree({
               </>
             )}
           </details>
-        </>
+        </div>
       )}
     </div>
   );

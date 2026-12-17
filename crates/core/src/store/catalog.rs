@@ -33,6 +33,7 @@ struct Entry {
     hash: Option<[u8; 32]>,
 }
 pub(crate) struct Catalog {
+    pub quiet: bool,
     db: Connection,
     key: [u8; 32],
     scope_id: [u8; 32],
@@ -226,6 +227,7 @@ impl Catalog {
         Ok(Self {
             db,
             generation,
+            quiet: false,
             warm: Vec::new(),
             key,
             scope_id,
@@ -388,6 +390,12 @@ impl Catalog {
         from: Option<&str>,
         at: u64,
     ) -> Result<()> {
+        if self.quiet {
+            if sizes.1.is_none() {
+                return Err("locked");
+            }
+            return Ok(());
+        }
         let (a, b) = sizes;
         let delta = a
             .zip(b)

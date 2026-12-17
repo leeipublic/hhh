@@ -1,3 +1,5 @@
+mod indexing;
+use indexing::Preparation;
 mod work;
 use hhh_core::{
     contract::validate_record,
@@ -96,6 +98,7 @@ pub(crate) struct View {
     #[serde(rename = "importState")]
     import_state: Option<Value>,
     inventory: Option<Value>,
+    index: Option<Value>,
     pending: usize,
     rows: Vec<Value>,
     error: Option<&'static str>,
@@ -107,6 +110,7 @@ struct Project {
     identity: String,
     db: PathBuf,
     tracker: Option<Tracker>,
+    index: Preparation,
     exclusions: Option<Vec<PathBuf>>,
     since: Option<std::time::Instant>,
     scan: std::sync::Arc<std::sync::atomic::AtomicU64>,
@@ -187,8 +191,7 @@ impl Project {
         Ok(())
     }
 
-    // Reopening a paused marker restores only the checkpoint. Reading files
-    // starts on a fresh, explicit action, after validating the selection.
+    // History can be displayed before background preparation completes.
     fn load_history(&mut self, store: &Store, reopened: bool) -> Result<()> {
         self.exclusions = Some(store.exclusions()?);
         self.view.rows = store.rows()?;
@@ -344,6 +347,7 @@ impl Project {
             identity,
             db,
             tracker: None,
+            index: Default::default(),
             exclusions: Some(vec![]),
             since: None,
             scan: Default::default(),
@@ -358,6 +362,7 @@ impl Project {
                 scope_revision: 0,
                 import_state: None,
                 inventory: None,
+                index: None,
                 pending: 0,
                 rows: vec![],
                 error: None,
@@ -365,37 +370,37 @@ impl Project {
         })
     }
 
-    fn start(&mut self, exclusions: &[PathBuf], restored: Option<[u8; 32]>) -> Result<()> {
-        if self.tracker.is_some() {
-            return Ok(());
-        }
-        if self.importing.batch.is_some() {
+    fn start(&mut self) -> Result<()> {
+        if self.tracker.is_some() || self.importing.batch.is_some() {
             return Err("busy");
         }
-        if !exclusions.is_empty() || restored.is_some() {
-            self.invalidate_scope();
-        }
+        self.startup = None;
+        self.verified_scope()?;
         self.scan.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        let tracker = if let Some(key) = restored {
-            self.check_folder_using(|_| Ok(key))?;
-            Tracker::start_selected_using(&self.root, &self.db, exclusions, &self.identity, |_| {
-                Ok(key)
-            })?
-        } else {
-            self.startup = None;
-            self.check_folder()?;
-            Tracker::start_selected(&self.root, &self.db, exclusions, &self.identity)?
-        };
-        let rows = tracker.rows()?;
         self.set_mode("paused", "tracking")?;
-        if !exclusions.is_empty() {
-            self.importing = ImportState::default();
-        }
+        // Use a single cutover timestamp before publishing the staged batch.
+        // New notifications while SQLite commits belong to this session.
+        let since = std::time::Instant::now();
+        let at = crate::now_ms();
+        let activation = (|| {
+            let t = self.index.warm.as_mut().ok_or("index")?;
+            t.activate_recording()?;
+            t.rows()
+        })();
+        let rows = match activation {
+            Ok(rows) => rows,
+            Err(e) => {
+                self.set_mode("tracking", "paused")
+                    .map_err(|_| "pause_storage")?;
+                return Err(e);
+            }
+        };
+        let tracker = self.index.warm.take().ok_or("index")?;
         self.view.pending = tracker.pending();
         self.view.rows = rows;
         self.exclusions = Some(tracker.exclusions());
-        self.since = Some(std::time::Instant::now());
-        self.view.started_at = Some(crate::now_ms());
+        self.since = Some(since);
+        self.view.started_at = Some(at);
         self.view.elapsed_ms = 0;
         self.view.tracking = true;
         self.view.error = None;
@@ -435,6 +440,7 @@ impl Project {
             self.view.elapsed_ms = start.elapsed().as_millis() as u64;
         }
         self.tracker = None;
+        self.index = Preparation::default();
         self.startup = None;
         self.view.error = error;
         self.view.pending = 0;
@@ -479,6 +485,7 @@ impl Projects {
     fn service_round(&mut self) {
         self.withdraw_lost(false);
         self.journal_tick();
+        self.prepare_round();
         self.sessions.retain(|id| {
             self.items
                 .iter()
@@ -532,7 +539,10 @@ impl Projects {
                 } else {
                     wait
                 };
-                p.tracker.as_ref().map_or(wait, |t| wait.min(t.next_wake()))
+                p.tracker
+                    .as_ref()
+                    .or_else(|| p.index.warm.as_ref().filter(|t| !t.prepared()))
+                    .map_or(wait, |t| wait.min(t.next_wake()))
             })
     }
 
@@ -573,7 +583,7 @@ impl Projects {
 
     fn restore(&mut self, directory: &Path) {
         // A crash can leave a tracking marker. Reopen the history without
-        // starting a file watcher until the user explicitly begins a new session.
+        // resuming the interrupted session.
         if let Ok(entries) = std::fs::read_dir(directory) {
             for entry in entries.flatten() {
                 if entry
@@ -672,20 +682,18 @@ impl Projects {
                 .to_owned();
         }
         self.check(&project)?;
-        let result = if active
-            && !db
-                .with_extension("paused")
-                .try_exists()
-                .map_err(|_| "storage")?
-        {
-            project.start(&[], Some(key))
-        } else {
-            Store::open(db, &project.root, key).and_then(|store| project.load_history(&store, true))
-        };
+        if active {
+            pause_registration(db)?;
+        }
+        let result = Store::open(db, &project.root, key)
+            .and_then(|store| project.load_history(&store, true));
         if let Err(error) = result {
             project.invalidate_scope();
             project.stop(Some(error));
         } else {
+            if !project.view.tracking {
+                project.index = Preparation::queued();
+            }
             project.startup = Some(StartupKey {
                 loaded: std::time::SystemTime::now(),
                 key: zeroize::Zeroizing::new(key),
@@ -778,6 +786,7 @@ impl Projects {
         project.db = db;
         project.view.id = id.clone();
         self.unavailable.remove(&id);
+        project.index = Preparation::queued();
         self.items.push(project);
         Ok(id)
     }
@@ -832,35 +841,23 @@ impl Projects {
         }
         self.check(&project)?;
         self.check_unavailable(&project, existing_project_key)?;
-        if project.db.try_exists().map_err(|_| "storage")? {
-            let store = Store::open(
-                &project.db,
-                &project.root,
-                existing_project_key(&project.db)?,
-            )?;
-            project.load_history(&store, true)?;
-        }
-        project.verified_scope()?;
+        let key = if project.db.try_exists().map_err(|_| "storage")? {
+            existing_project_key(&project.db)?
+        } else {
+            project_key(&project.db)?
+        };
+        project.register(key)?;
         self.items.push(project);
         Ok(id)
     }
 
-    pub(crate) fn tracking(
-        &mut self,
-        id: &str,
-        enabled: bool,
-        exclusions: &[PathBuf],
-    ) -> Result<()> {
+    pub(crate) fn tracking(&mut self, id: &str, enabled: bool) -> Result<()> {
         let p = self
             .items
             .iter_mut()
             .find(|p| p.view.id == id)
             .ok_or("unknown_project")?;
-        if enabled {
-            p.start(exclusions, None).inspect_err(|e| p.stop(Some(e)))
-        } else {
-            p.pause()
-        }
+        if enabled { p.start() } else { p.pause() }
     }
 
     pub(crate) fn import(&mut self, input: HistoryCommand) -> Result<Value> {
@@ -869,6 +866,9 @@ impl Projects {
             .iter_mut()
             .find(|p| p.view.id == input.project)
             .ok_or("unknown_project")?;
+        if !matches!(input.kind.as_str(), "status" | "stop") {
+            project.invalidate_index()?;
+        }
         match input.kind.as_str() {
             "start" => project.begin_import(&input.exclusions, None)?,
             "pick" => project.begin_import(
@@ -982,6 +982,24 @@ impl Projects {
             .unwrap_or_default())
     }
 
+    pub(crate) fn reset_preparation(&mut self, id: &str, clear: bool) -> Result<()> {
+        let p = self
+            .items
+            .iter_mut()
+            .find(|p| p.view.id == id)
+            .ok_or("unknown_project")?;
+        if p.tracker.is_some() || p.index.request.is_some() || p.importing.batch.is_some() {
+            return Err("busy");
+        }
+        if let Some(t) = p.index.warm.as_mut() {
+            t.release_inventory();
+        }
+        p.invalidate_index()?;
+        p.index.queued = !clear;
+        p.index.cleared = clear;
+        p.view.error = None;
+        Ok(())
+    }
     pub(crate) fn index_access(
         &self,
         id: &str,
@@ -1034,7 +1052,7 @@ impl Projects {
     pub(crate) fn views(&self) -> (Vec<View>, bool) {
         (
             self.items.iter().map(|p| {
-                let mut v = p.view.clone();v.inventory=p.tracker.as_ref().and_then(Tracker::inventory);
+                let mut v = p.view.clone();v.inventory=p.tracker.as_ref().or(p.index.warm.as_ref()).and_then(Tracker::inventory);v.index=p.index.status();
                 if let Some(start) = p.since {
                     v.elapsed_ms = start.elapsed().as_millis() as u64;
                 }
@@ -1277,6 +1295,7 @@ mod tests {
             identity: "sample".into(),
             db,
             tracker: None,
+            index: Default::default(),
             exclusions: Some(vec![]),
             since: None,
             scan: Default::default(),
@@ -1291,6 +1310,7 @@ mod tests {
                 scope_revision: 0,
                 import_state: None,
                 inventory: None,
+                index: None,
                 pending: 0,
                 rows: vec![
                     serde_json::json!({"id": 42, "relative": "private.docx", "record": fixture["record"]}),
@@ -1493,6 +1513,110 @@ mod tests {
         assert_eq!(database_root(&db, key).unwrap(), moved);
     }
 
+    #[test]
+    fn registered_projects_restore_prepare_and_cancel_independently() {
+        let tmp = tempfile::tempdir().unwrap();
+        let base = tmp.path().canonicalize().unwrap();
+        let key = [12; 32];
+        let mut projects = Projects::default();
+        for i in 1..=2 {
+            let root = base.join(format!("root{i}"));
+            std::fs::create_dir(&root).unwrap();
+            let id = format!("{i:064x}");
+            let db = base.join(format!("{id}.sqlite"));
+            let make = |path: PathBuf| {
+                let mut p = example_project(db.clone());
+                p.identity = Scope::new(&path, &[])?.root_identity()?;
+                p.canonical = path.clone();
+                p.root = path;
+                p.view.id = id.clone();
+                Ok(p)
+            };
+            make(root).unwrap().register(key).unwrap();
+            assert!(db.with_extension("paused").exists());
+            projects.reopen(&db, false, key, make).unwrap();
+        }
+        let [a, b] = projects.items.as_mut_slice() else {
+            panic!()
+        };
+        for p in [&mut *a, &mut *b] {
+            assert!(p.index.queued);
+            p.open_index(key).unwrap();
+            p.reserve(&[], None, None).unwrap();
+            assert!(!p.view.tracking && p.since.is_none());
+        }
+        let token = b.index.request.as_ref().unwrap().token.clone();
+        assert_eq!(b.cancel_start(Some("old")), Err("stale"));
+        b.cancel_start(Some(&token)).unwrap();
+        assert_eq!(b.cancel_start(Some(&token)), Err("stale"));
+        let until = std::time::Instant::now() + Duration::from_secs(8);
+        while !a.index.ready() && std::time::Instant::now() < until {
+            a.index
+                .warm
+                .as_mut()
+                .unwrap()
+                .tick(Duration::from_millis(10))
+                .unwrap();
+        }
+        assert!(a.index.ready() && !b.index.ready());
+        let id = a.view.id.clone();
+        let other = b.view.id.clone();
+        projects.sessions.test_storage();
+        assert!(projects.journal.active.is_empty());
+        projects.items[0].index.request.as_mut().unwrap().apps =
+            Some(crate::app_sessions::consent::Choice {
+                enabled: true,
+                remember: true,
+            });
+        projects.set_preference("never").unwrap();
+        assert!(
+            projects.items[0]
+                .index
+                .request
+                .as_ref()
+                .unwrap()
+                .apps
+                .is_none()
+        );
+        projects.prepare_round();
+        let a = &projects.items[0];
+        assert!(a.view.tracking && a.db.with_extension("tracking").exists());
+        assert_eq!(projects.journal.active.len(), 1);
+        assert!(projects.journal.active.contains_key(&id));
+        assert!(!projects.items[1].view.tracking);
+        projects
+            .change(&id, crate::journal::Phase::Manual, crate::now_ms(), false)
+            .unwrap();
+        assert!(!projects.items[0].view.tracking);
+        projects.reset_preparation(&other, true).unwrap();
+        projects.prepare_round();
+        assert_eq!(
+            projects.items[1].index.status().unwrap()["state"],
+            "cleared"
+        );
+        projects
+            .action(&other, "rebuild_index", None, None, None)
+            .unwrap();
+        assert!(projects.items[1].index.queued);
+    }
+    #[test]
+    fn failed_auto_resume_requires_manual_retry() {
+        use crate::journal::{Phase, Session};
+        let dir = tempfile::tempdir().unwrap();
+        let mut projects = Projects::default();
+        projects.sessions.test_storage();
+        let mut p = example_project(dir.path().join("missing.sqlite"));
+        p.root = dir.path().join("no_such_project");
+        let id = p.view.id.clone();
+        let mut session = Session::new(&id, crate::now_ms());
+        session.transition(Phase::Auto, crate::now_ms()).unwrap();
+        p.reserve(&[], Some(session.id.clone()), None).unwrap();
+        projects.items.push(p);
+        projects.journal.active.insert(id.clone(), session);
+        projects.prepare_round();
+        assert!(projects.items[0].index.request.is_none());
+        assert!(projects.journal.active[&id].state == Phase::Manual);
+    }
     #[test]
     fn pause_switches_only_the_empty_project_marker() {
         let dir = std::env::temp_dir().join(format!("hhh-mode-{}", std::process::id()));

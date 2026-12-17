@@ -125,6 +125,42 @@ export function SessionControl({
   apps: boolean;
 }) {
   const s = j.active[p.id];
+  const waiting = p.index?.ticket;
+  if (waiting)
+    return (
+      <section className="nowCard indexWait" aria-live="polite">
+        <h2>{tr("프로젝트 색인 중", "Indexing project")}</h2>
+        <p>
+          {tr(
+            "색인이 끝나면 자동으로 기록을 시작해요. 그때부터 저장한 변경 사항을 기록합니다.",
+            "Recording will start automatically when indexing finishes. Saves will count from then on.",
+          )}
+        </p>
+        <progress aria-label={tr("색인 진행 상황", "Indexing progress")} />
+        <small>
+          {p.inventory
+            ? tr("확인한 파일 ", "Files checked ") +
+              (p.inventory.counts.checked ?? 0).toLocaleString() +
+              (p.index?.remaining
+                ? tr(" · 비교 준비 중 ", " · Preparing ") + p.index.remaining
+                : "")
+            : tr("색인 대기 중", "Waiting to index")}
+        </small>
+        <button
+          className="border"
+          disabled={busy}
+          onClick={() =>
+            act("work_action", {
+              id: p.id,
+              kind: "cancel_index",
+              session: waiting,
+            })
+          }
+        >
+          {tr("시작 대기 취소", "Cancel pending start")}
+        </button>
+      </section>
+    );
   const recent = s?.rows
     .slice(-2)
     .reverse()
@@ -142,6 +178,14 @@ export function SessionControl({
                   <i className={p.tracking ? "dot live" : "dot rest"} />
                   {labels()[s.state]}
                 </>
+              ) : p.index?.state === "failed" ? (
+                tr(
+                  "색인 실패 · 시작을 눌러 재시도",
+                  "Indexing failed · Press Start to retry",
+                )
+              ) : p.index &&
+                (p.index.state === "queued" || p.index.state === "indexing") ? (
+                tr("프로젝트 색인 중", "Indexing project")
               ) : (
                 tr("기록 준비", "Ready to record")
               )}

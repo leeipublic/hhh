@@ -624,11 +624,14 @@ function App() {
                 />
               )}
               <nav className="tree" aria-label={tr("프로젝트", "Projects")}>
-                <h2>{tr("프로젝트", "Projects")}</h2>
-                {batch.tools}
+                <div className="projectHeading">
+                  <h2>{tr("프로젝트", "Projects")}</h2>
+                  {batch.tools}
+                </div>
                 {data.projects.map((p) => (
                   <Tree
                     tick={batch.checkbox(p)}
+                    signal={batch.signal(p)}
                     state={batch.status(p)}
                     key={p.id}
                     refresh={browsing}
@@ -658,6 +661,7 @@ function App() {
                     }}
                   />
                 ))}
+                {batch.footer}
                 {!current && (
                   <p className="appname">
                     {tr("아직 선택한 폴더가 없어요.", "No folder selected.")}
@@ -784,7 +788,7 @@ function App() {
                         id="exclude"
                         rows={2}
                         value={excluded[current.id] ?? ""}
-                        disabled={busy}
+                        disabled={busy || !!current.index?.ticket}
                         onChange={(e) =>
                           exclude({
                             ...excluded,
@@ -799,8 +803,8 @@ function App() {
                       />
                       <small id="scope-help">
                         {tr(
-                          "프로젝트 안의 경로를 한 줄에 하나씩 입력하세요. 기록을 시작하면 기존 제외 목록에 추가되며 해제할 수 없습니다.",
-                          "Enter one project path per line. Exclusions become permanent when recording starts.",
+                          "프로젝트 안의 경로를 한 줄에 하나씩 입력하세요. 시작을 누르면 제외 목록에 영구 추가됩니다. 시작 대기를 취소해도 유지됩니다.",
+                          "Enter one project path per line. Exclusions become permanent when you press Start, even if you cancel the pending start.",
                         )}
                       </small>
                     </div>

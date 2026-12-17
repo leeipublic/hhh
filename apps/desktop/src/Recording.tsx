@@ -22,11 +22,13 @@ export function useSurvey(
 ) {
   const id = project?.id,
     scope = project?.scopeRevision;
+  const nativeIndex =
+    !!project?.index && project.index.state !== "cleared" && !exclusions.trim();
   const [result, set] = useState<{ key: string; value: Counts | null }>();
   const [progress, update] = useState<{ key: string; checked: number }>();
   const key = JSON.stringify([id, scope, exclusions, revision]);
   useEffect(() => {
-    if (!id || scope === undefined || project?.tracking) return;
+    if (!id || scope === undefined || nativeIndex || project?.tracking) return;
     let disposed = false;
     const timer = setTimeout(
       () => {
@@ -61,8 +63,13 @@ export function useSurvey(
       disposed = true;
       clearTimeout(timer);
     };
-  }, [id, scope, key, exclusions, project?.tracking]);
-  if (project?.tracking && project.inventory)
+  }, [id, scope, key, exclusions, nativeIndex, project?.tracking]);
+  if (nativeIndex && !project?.inventory)
+    return {
+      counts: project?.index?.state === "failed" ? null : undefined,
+      checked: undefined,
+    };
+  if ((project?.tracking || nativeIndex) && project?.inventory)
     return {
       counts: project.inventory.scanning ? undefined : project.inventory.counts,
       checked: project.inventory.scanning

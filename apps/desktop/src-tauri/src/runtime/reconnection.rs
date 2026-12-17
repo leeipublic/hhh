@@ -242,7 +242,8 @@ fn startup_uses_one_project_credential_for_restore_and_initial_album() {
         let mut projects = Projects::default();
         projects.restore_with(db.parent().unwrap(), read, Project::new);
         assert_eq!(projects.items.len(), 1);
-        assert_eq!(projects.items[0].view.tracking, active);
+        assert!(!projects.items[0].view.tracking);
+        assert!(projects.items[0].index.queued);
         let id = projects.items[0].view.id.clone();
         for op in ["list", "image", "image"] {
             projects.album(&id, op, read).unwrap();
@@ -264,7 +265,7 @@ fn startup_uses_one_project_credential_for_restore_and_initial_album() {
             Err("denied")
         ));
         drop(projects);
-        fs::remove_file(marker).unwrap();
+        fs::remove_file(db.with_extension("paused")).unwrap();
     }
 }
 

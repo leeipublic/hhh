@@ -378,11 +378,7 @@ impl Store {
         Ok(read_grant(&self.db, &self.cipher)?.exclusions)
     }
     // A missing flag on a later invocation must never widen the original scope.
-    pub(crate) fn bind_scope(
-        &mut self,
-        identity: String,
-        additions: &[PathBuf],
-    ) -> Result<Vec<PathBuf>> {
+    pub fn bind_scope(&mut self, identity: String, additions: &[PathBuf]) -> Result<Vec<PathBuf>> {
         let tx = self
             .db
             .transaction_with_behavior(TransactionBehavior::Immediate)
@@ -459,20 +455,42 @@ impl Store {
         expected: Option<Revision>,
         local_changes: Option<&Value>,
     ) -> Result<Option<i64>> {
+        let tx = rusqlite::Transaction::new_unchecked(&self.db, TransactionBehavior::Immediate)
+            .map_err(storage)?;
+        let id = self.write_observed(&tx, input, moved_from, intent, expected, local_changes)?;
+        tx.commit().map_err(storage)?;
+        Ok(id)
+    }
+    pub(crate) fn commit_baselines<'a>(
+        &self,
+        entries: impl Iterator<Item = (Commit<'a>, Option<Revision>, Option<&'a Value>)>,
+    ) -> Result<()> {
+        let tx = rusqlite::Transaction::new_unchecked(&self.db, TransactionBehavior::Immediate)
+            .map_err(storage)?;
+        for (input, expected, changes) in entries {
+            self.write_observed(&tx, input, None, None, expected, changes)?;
+        }
+        tx.commit().map_err(storage)
+    }
+    fn write_observed(
+        &self,
+        tx: &rusqlite::Transaction<'_>,
+        input: Commit<'_>,
+        moved_from: Option<&str>,
+        intent: Option<i64>,
+        expected: Option<Revision>,
+        local_changes: Option<&Value>,
+    ) -> Result<Option<i64>> {
         let tag = self.path_key(input.relative);
         let source = moved_from.map(|name| self.path_key(name));
-        let tx = self
-            .db
-            .transaction_with_behavior(TransactionBehavior::Immediate)
-            .map_err(storage)?;
-        let epoch = current_epoch(&tx)?;
+        let epoch = current_epoch(tx)?;
         if input.epoch != epoch || epoch == 0 {
             return Err("stale");
         }
-        let mut current = current(&tx, &self.cipher, &tag)?;
+        let mut current = current(tx, &self.cipher, &tag)?;
         if let Some(seq) = intent {
             queue::finish_claimed(
-                &tx,
+                tx,
                 &self.cipher,
                 epoch,
                 seq,
@@ -485,12 +503,12 @@ impl Store {
             if current.is_some() || old_tag == tag {
                 return Err("stale");
             }
-            let (id, mut old) = self::current(&tx, &self.cipher, &old_tag)?.ok_or("stale")?;
+            let (id, mut old) = self::current(tx, &self.cipher, &old_tag)?.ok_or("stale")?;
             if old.relative != from || Some(id) != input.previous {
                 return Err("stale");
             }
             folders::relocate(
-                &tx,
+                tx,
                 &self.cipher,
                 (&old_tag, from),
                 (&tag, input.relative),
@@ -500,7 +518,7 @@ impl Store {
             current = Some((id, old));
         }
         let next = revisions::next(
-            &tx,
+            tx,
             &self.cipher,
             source.as_ref().unwrap_or(&tag),
             current.as_ref(),
@@ -526,8 +544,7 @@ impl Store {
                     params![id, binding],
                 )
                 .map_err(storage)?;
-                next.append(&tx, &self.cipher, *id, &tag, input.identity)?;
-                tx.commit().map_err(storage)?;
+                next.append(tx, &self.cipher, *id, &tag, input.identity)?;
                 return Ok(None);
             }
         }
@@ -536,11 +553,10 @@ impl Store {
                 .as_ref()
                 .is_some_and(|(_, v)| v.evidence.is_some() && v.hash == input.hash)
         {
-            tx.commit().map_err(storage)?;
             return Ok(None);
         }
         let id = insert_version(
-            &tx,
+            tx,
             &self.cipher,
             &tag,
             &input,
@@ -548,7 +564,7 @@ impl Store {
             Some(next),
             local_changes,
         )?;
-        next.append(&tx, &self.cipher, id, &tag, input.identity)?;
+        next.append(tx, &self.cipher, id, &tag, input.identity)?;
         if let Some((old, prior)) = current {
             tx.execute("DELETE FROM bindings WHERE version=?", [old])
                 .map_err(storage)?;
@@ -558,9 +574,8 @@ impl Store {
             }
         }
         if let Some(tokens) = input.tokens {
-            save_tokens(&tx, &self.cipher, id, tokens)?;
+            save_tokens(tx, &self.cipher, id, tokens)?;
         }
-        tx.commit().map_err(storage)?;
         Ok(Some(id))
     }
 

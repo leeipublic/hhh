@@ -269,3 +269,109 @@ fn large_tree() {
     assert_eq!(t.inventory().unwrap()["counts"]["checked"], 220000);
     println!("background verified {:?}", at.elapsed());
 }
+
+#[test]
+fn prepared_first_save_compares_only_the_last_idle_state() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("art");
+    fs::create_dir(&root).unwrap();
+    let db = tmp.path().join("test.sqlite");
+    let scope = Scope::new(&root, &[]).unwrap();
+    enable(&root, &db);
+    let scene = root.join("story.tscn");
+    let extra = root.join("draft.txt");
+    let save = |name: &str| {
+        fs::write(
+            &scene,
+            format!("[gd_scene format=3]\n[node name=\"{name}\" type=\"Node\"]\n"),
+        )
+        .unwrap()
+    };
+    save("One");
+    fs::write(&extra, b"1").unwrap();
+    let mut t =
+        Tracker::start_selected_using(&root, &db, &[], &scope.root_identity().unwrap(), |_| {
+            Ok(KEY)
+        })
+        .unwrap();
+    t.prepare_recording().unwrap();
+    assert!(!t.prepared());
+    let settle = |t: &mut Tracker| {
+        let end = Instant::now() + Duration::from_secs(12);
+        while !t.prepared() && Instant::now() < end {
+            t.tick(Duration::from_millis(10)).unwrap();
+        }
+        assert!(t.prepared(), "{:?} {:?}", t.inventory(), t.issues());
+    };
+    settle(&mut t);
+    save("Two");
+    fs::write(&extra, b"12345").unwrap();
+    pump(std::slice::from_mut(&mut t), 350);
+    settle(&mut t);
+    assert!(t.rows().unwrap().is_empty());
+    assert_eq!(
+        catalog::report(&db, &scope, KEY, Query::default()).unwrap()["rows"],
+        serde_json::json!([])
+    );
+    t.activate_recording().unwrap();
+    t.bind_session("actual").unwrap();
+    let head = || {
+        hhh_core::store::Store::open(&db, &root, KEY)
+            .unwrap()
+            .head("story.tscn")
+            .unwrap()
+            .unwrap()
+    };
+    assert_eq!(
+        head().hash,
+        hhh_core::export::digest(&fs::File::open(&scene).unwrap()).unwrap()
+    );
+    save("Three");
+    fs::write(&extra, b"12345678").unwrap();
+    pump(std::slice::from_mut(&mut t), 2600);
+    let rows = t.rows().unwrap();
+    assert_eq!(rows.len(), 2, "{rows:?}");
+    assert!(
+        rows.iter()
+            .any(|r| r["record"]["observation"]["source"] == "local_snapshot")
+    );
+    let report = catalog::report(
+        &db,
+        &scope,
+        KEY,
+        Query {
+            session: Some("actual".into()),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(report["net"], "3", "{report}");
+}
+
+#[cfg(windows)]
+#[test]
+fn locked_extra_file_cannot_be_declared_ready() {
+    use std::os::windows::fs::OpenOptionsExt;
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("art");
+    fs::create_dir(&root).unwrap();
+    let db = tmp.path().join("test.sqlite");
+    enable(&root, &db);
+    let f = root.join("private.txt");
+    fs::write(&f, b"abc").unwrap();
+    let _hold = fs::OpenOptions::new()
+        .read(true)
+        .share_mode(0)
+        .open(&f)
+        .unwrap();
+    let scope = Scope::new(&root, &[]).unwrap();
+    let mut t =
+        Tracker::start_selected_using(&root, &db, &[], &scope.root_identity().unwrap(), |_| {
+            Ok(KEY)
+        })
+        .unwrap();
+    t.prepare_recording().unwrap();
+    pump(std::slice::from_mut(&mut t), 600);
+    assert!(!t.prepared());
+    assert!(!t.issues().is_empty());
+}

@@ -94,13 +94,55 @@ impl Projects {
             }
         }
     }
+    pub(crate) fn set_preference(&mut self, mode: &str) -> Result<()> {
+        self.sessions.set(mode)?;
+        for p in &mut self.items {
+            if let Some(r) = p.index.request.as_mut()
+                && r.session.is_none()
+            {
+                r.apps = None;
+            }
+        }
+        Ok(())
+    }
     pub fn begin(&mut self, id: &str, exclusions: &[PathBuf], apps: Option<Choice>) -> Result<()> {
         if self.journal.active.contains_key(id) {
             return Err("stale");
         }
         self.sessions.storage()?;
-        self.tracking(id, true, exclusions)?;
-        let now = crate::now_ms();
+        let p = self
+            .items
+            .iter_mut()
+            .find(|p| p.view.id == id)
+            .ok_or("unknown_project")?;
+        p.check_folder()?;
+        p.reserve(exclusions, None, apps)
+    }
+    pub(super) fn activate_pending(&mut self, id: &str) -> Result<()> {
+        let p = self
+            .items
+            .iter()
+            .find(|p| p.view.id == id)
+            .ok_or("unknown_project")?;
+        let r = p.index.request.as_ref().ok_or("stale")?;
+        if self.journal.active.get(id).map(|s| &s.id) != r.session.as_ref() {
+            return Err("stale");
+        }
+        let resume = r.session.is_some();
+        let apps = r.apps;
+        self.tracking(id, true)?;
+        if let Some(p) = self.items.iter_mut().find(|p| p.view.id == id) {
+            p.index = Preparation::default();
+        }
+        if resume {
+            return self.change(id, Running, crate::now_ms(), false);
+        }
+        let now = self
+            .items
+            .iter()
+            .find(|p| p.view.id == id)
+            .and_then(|p| p.view.started_at)
+            .ok_or("stale")?;
         let s = Session::new(id, now);
         if self.journal.active.is_empty() {
             self.journal.last = None;
@@ -109,7 +151,7 @@ impl Projects {
         self.capture(id, apps);
         if self.bind(id).and_then(|_| self.save(id)).is_err() {
             self.sessions.stop(id);
-            let _ = self.tracking(id, false, &[]);
+            let _ = self.tracking(id, false);
             self.journal.active.remove(id);
             return Err("journal");
         }
@@ -125,6 +167,14 @@ impl Projects {
         } else {
             changed.transition(next, now)?;
         }
+        if let Some(p) = self.items.iter_mut().find(|p| p.view.id == id) {
+            if next == Running && !p.view.tracking {
+                return p.reserve(&[], Some(s.id.clone()), None);
+            }
+            if next != Running {
+                p.index.request = None;
+            }
+        }
         let mut result = Ok(());
         if running {
             self.sessions.stop(id);
@@ -133,12 +183,25 @@ impl Projects {
                 .iter()
                 .any(|p| p.view.id == id && p.view.tracking)
             {
-                result = self.tracking(id, false, &[]);
+                result = self.tracking(id, false);
             }
         } else if next == Running {
-            self.tracking(id, true, &[])?;
+            if !self
+                .items
+                .iter()
+                .any(|p| p.view.id == id && p.view.tracking)
+            {
+                return Err("stale");
+            }
             changed = self.journal.active[id].clone();
-            changed.transition(Running, crate::now_ms())?;
+            changed.transition(
+                Running,
+                self.items
+                    .iter()
+                    .find(|p| p.view.id == id)
+                    .and_then(|p| p.view.started_at)
+                    .ok_or("stale")?,
+            )?;
         }
         let apps = changed.apps;
         self.journal.active.insert(id.to_owned(), changed);
@@ -158,7 +221,7 @@ impl Projects {
         };
         if saved.is_err() && next == Running {
             self.sessions.stop(id);
-            let _ = self.tracking(id, false, &[]);
+            let _ = self.tracking(id, false);
             if let Some(s) = self.journal.active.get_mut(id) {
                 let _ = s.transition(Manual, crate::now_ms());
             }
@@ -179,6 +242,21 @@ impl Projects {
         title: Option<String>,
         settings: Option<Settings>,
     ) -> Result<()> {
+        if kind == "rebuild_index" {
+            return self.reset_preparation(id, false);
+        }
+        if kind == "cancel_index" {
+            let p = self
+                .items
+                .iter_mut()
+                .find(|p| p.view.id == id)
+                .ok_or("unknown_project")?;
+            p.cancel_start(session)?;
+            if self.journal.active.get(id).is_some_and(|s| s.state == Auto) {
+                return self.change(id, Manual, crate::now_ms(), false);
+            }
+            return Ok(());
+        }
         if kind == "settings" {
             let cfg = settings.ok_or("invalid")?;
             if !(1..=1440).contains(&cfg.minutes) || cfg.enabled && !self.journal.supported {
@@ -272,6 +350,9 @@ impl Projects {
         }
     }
     pub(super) fn finish_work(&mut self) {
+        for p in &mut self.items {
+            p.index.request = None;
+        }
         for id in self.journal.active.keys().cloned().collect::<Vec<_>>() {
             let _ = self.change(&id, Ended, crate::now_ms(), false);
         }

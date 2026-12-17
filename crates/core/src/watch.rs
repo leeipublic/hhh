@@ -207,6 +207,9 @@ struct CallbackStats {
 #[path = "watch_index.rs"]
 mod index;
 pub struct Tracker {
+    // Latest verified basis only. No open handles, scene captures or published
+    // history until the desktop explicitly activates this observer.
+    staged: Option<BTreeMap<PathBuf, (String, String, Write)>>,
     index: Option<index::Worker>,
     streaming: Option<PathBuf>,
     session: Option<String>,
@@ -427,6 +430,7 @@ impl Tracker {
             .map_err(|_| "watch")?;
         let epoch = store.begin_epoch()?;
         let mut t = Self {
+            staged: None,
             index: None,
             streaming: stream.then(|| db.to_owned()),
             session: None,
@@ -469,6 +473,51 @@ impl Tracker {
         };
         t.recover()?;
         Ok(t)
+    }
+    pub fn prepare_recording(&mut self) -> Result<()> {
+        self.quiet()?;
+        self.staged = Some(BTreeMap::new());
+        self.automatic_replacement = false;
+        Ok(())
+    }
+    pub fn prepared(&self) -> bool {
+        self.staged.is_some()
+            && !self.checkpoint_open
+            && !self.backlog
+            && self.pending.jobs.is_empty()
+            && self.failed.is_empty()
+            && !self.incomplete
+            && !self.lost.load(Ordering::Acquire)
+            && self.index.as_ref().is_some_and(|w| !w.busy())
+    }
+    pub fn activate_recording(&mut self) -> Result<()> {
+        self.drain(None)?;
+        if !self.prepared() {
+            return Err("busy");
+        }
+        self.scope.verified_selection()?;
+        let staged = self.staged.as_ref().ok_or("index")?;
+        self.store
+            .commit_baselines(staged.values().map(|(relative, identity, write)| {
+                (
+                    Commit {
+                        epoch: write.epoch,
+                        relative,
+                        identity,
+                        hash: &write.hash,
+                        previous: write.previous,
+                        record: &write.record,
+                        tokens: write.tokens.as_deref(),
+                    },
+                    write.expected,
+                    write.local_changes.as_ref(),
+                )
+            }))?;
+        self.staged = None;
+        self.automatic_replacement = true;
+        self.recovery.clear();
+        self.next_scan = Instant::now() + INTERVAL;
+        Ok(())
     }
     /// Compatibility with earlier benchmark callers. Overlap is now the default.
     pub fn overlap_checks(&mut self) {}
@@ -700,6 +749,10 @@ impl Tracker {
                 self.key,
                 self.session.clone(),
             )?);
+            if let Some(staged) = &mut self.staged {
+                staged.clear();
+                self.quiet()?;
+            }
             return Ok(());
         }
         if source == Source::Periodic {
@@ -858,6 +911,11 @@ impl Tracker {
                 && received.saturating_duration_since(*then) <= QUIET
         });
         for path in event.paths {
+            if let Some(staged) = &mut self.staged
+                && !matches!(event.kind, EventKind::Access(_))
+            {
+                staged.remove(&path);
+            }
             if let Some(worker) = &mut self.index
                 && self.scope.approved(&path).is_ok()
             {
@@ -1447,6 +1505,7 @@ impl Tracker {
         if job.early && source.is_some() {
             return Err("defer");
         }
+        let source = source.filter(|_| self.staged.is_none());
         let replacement = self.automatic_replacement
             && source.as_deref() == Some(path)
             && self.present.contains_key(path);
@@ -1497,7 +1556,11 @@ impl Tracker {
             .map(|(_, _, h)| h)
             .or(destination.as_ref());
         let expected = head.and_then(|h| h.revision);
-        if head.is_none() && job.source.rescan() && self.store.find_copy(&opened.relative, &hash)? {
+        if self.staged.is_none()
+            && head.is_none()
+            && job.source.rescan()
+            && self.store.find_copy(&opened.relative, &hash)?
+        {
             return Ok(());
         }
         let deleted = self.present.get(path).is_some_and(Option::is_none);
@@ -1548,8 +1611,12 @@ impl Tracker {
             None => (None, if linked { destination } else { None }),
         };
         let key = self.key;
-        let source = job.source;
-        let capture = match crate::registry::format(path) {
+        let source = if self.staged.is_some() {
+            Source::Recovery
+        } else {
+            job.source
+        };
+        let capture = match crate::registry::format(path).filter(|_| self.staged.is_none()) {
             Some(ext @ ("kra" | "psd")) => self.store.capture()?.map(|token| (ext, token)),
             _ => None,
         };
@@ -1629,6 +1696,14 @@ impl Tracker {
                 != Some(self.scope.root().join(name))
         {
             return Err("unstable");
+        }
+        if let Some(staged) = &mut self.staged {
+            staged.insert(
+                path.to_owned(),
+                (opened.relative.clone(), opened.identity.clone(), write),
+            );
+            self.remember(path, opened);
+            return Ok(());
         }
         let inserted = self.store.commit_observed(
             Commit {

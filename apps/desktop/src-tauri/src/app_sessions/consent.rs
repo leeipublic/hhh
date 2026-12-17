@@ -68,6 +68,10 @@ impl Consent {
         self.store.as_mut().ok_or("storage")
     }
     #[cfg(test)]
+    pub(crate) fn test_storage(&mut self) {
+        self.store = Some(Store::open(std::path::Path::new(":memory:"), [77; 32]).unwrap());
+    }
+    #[cfg(test)]
     pub fn status(&self) -> Status {
         self.snapshot(None)
     }
