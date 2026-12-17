@@ -48,6 +48,9 @@ pub struct Consent {
     pub(super) captures: super::observer::Sessions,
     /// The store opened and its saved journal has not been read yet.
     opened: bool,
+    /// "never" was chosen while the store could not be opened. It wins over
+    /// the saved mode and is saved when the store opens.
+    unsaved_never: bool,
     /// Replaces the keychain lookup so tests never touch real credentials.
     #[cfg(test)]
     keys: Option<Keys>,
@@ -102,9 +105,11 @@ impl Consent {
             // Read the mode first so a damaged session record cannot hide it.
             let mode = store.preference();
             let recovered = store.recover();
-            if let Ok(mode) = &mode {
-                self.mode.clone_from(mode);
-            }
+            let mode = if std::mem::take(&mut self.unsaved_never) {
+                store.set_preference("never")
+            } else {
+                mode.map(|mode| self.mode = mode)
+            };
             self.error = mode.is_err() || recovered.is_err();
             self.store = Some(store);
             self.opened = true;
@@ -120,9 +125,30 @@ impl Consent {
     pub(crate) fn test_keys(&mut self, keys: Option<Keys>) {
         self.keys = keys;
     }
+    /// Lets runtime tests exercise a recorder this build may lack.
+    #[cfg(test)]
+    pub(crate) fn test_available(&mut self) {
+        self.available = true;
+    }
     #[cfg(test)]
     pub(crate) fn test_storage(&mut self) {
-        self.store = Some(Store::open(std::path::Path::new(":memory:"), [77; 32]).unwrap());
+        self.test_storage_at(std::path::Path::new(":memory:"));
+    }
+    /// A store in a file, so a test can make its writes fail.
+    #[cfg(test)]
+    pub(crate) fn test_storage_at(&mut self, path: &std::path::Path) {
+        self.store = Some(Store::open(path, [77; 32]).unwrap());
+    }
+    /// Makes every later save of the mode in this file fail, as a full disk
+    /// would, while other records can still be written.
+    #[cfg(test)]
+    pub(crate) fn test_block_mode_writes(path: &std::path::Path) {
+        rusqlite::Connection::open(path)
+            .unwrap()
+            .execute_batch(
+                "CREATE TRIGGER block BEFORE INSERT ON preferences WHEN NEW.key='mode' BEGIN SELECT RAISE(ABORT,'x'); END;",
+            )
+            .unwrap();
     }
     #[cfg(test)]
     pub fn status(&self) -> Status {
@@ -147,10 +173,24 @@ impl Consent {
     pub(crate) fn mode(&self) -> &str {
         &self.mode
     }
+    /// Saves the mode. A storage failure is also reported in the status.
+    /// "never" applies even when it cannot be saved, so apps are not recorded
+    /// against the person's latest choice.
     pub fn set(&mut self, mode: &str) -> Result<()> {
-        self.storage()?.set_preference(mode)?;
+        if !matches!(mode, "ask" | "always" | "never") {
+            return Err("invalid");
+        }
+        if let Err(e) = self.storage().and_then(|s| s.set_preference(mode)) {
+            self.error = true;
+            if mode == "never" {
+                self.mode = mode.into();
+                self.unsaved_never = self.store.is_none();
+            }
+            return Err(e);
+        }
         self.mode = mode.into();
         self.error = false;
+        self.unsaved_never = false;
         Ok(())
     }
     pub fn start(&mut self, id: &str, choice: Option<Choice>, restore: bool) {
@@ -363,6 +403,37 @@ mod tests {
         c.init(path);
         assert_eq!((c.mode(), c.status().error), ("always", true));
         assert_eq!(c.existing().unwrap().ids("recording").unwrap(), ["s"]);
+    }
+    #[test]
+    fn never_applies_even_when_it_cannot_be_saved() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("app-sessions.sqlite");
+        drop(saved(&path, "always"));
+        // The store cannot be opened yet, for example after a declined
+        // keychain prompt.
+        let mut c = Consent {
+            keys: Some(locked),
+            ..Default::default()
+        };
+        c.init(path.clone());
+        assert_eq!(c.set("always"), Err("key_unavailable"));
+        assert_eq!((c.mode(), c.status().error), ("ask", true));
+        assert_eq!(c.set("never"), Err("key_unavailable"));
+        assert_eq!((c.mode(), c.status().error), ("never", true));
+        // The unsaved "never" wins over the saved mode once the store opens.
+        c.keys = Some(unlocked);
+        c.storage().unwrap();
+        assert_eq!((c.mode(), c.status().error), ("never", false));
+        assert_eq!(c.existing().unwrap().preference().unwrap(), "never");
+        // A write that fails keeps every mode but "never".
+        c.set("always").unwrap();
+        Consent::test_block_mode_writes(&path);
+        assert_eq!(c.set("ask"), Err("storage"));
+        assert_eq!((c.mode(), c.status().error), ("always", true));
+        assert_eq!(c.set("never"), Err("storage"));
+        assert_eq!((c.mode(), c.status().error), ("never", true));
+        assert_eq!(c.set("sometimes"), Err("invalid"));
+        assert_eq!(c.mode(), "never");
     }
     #[test]
     fn status_explains_why_apps_cannot_be_recorded() {

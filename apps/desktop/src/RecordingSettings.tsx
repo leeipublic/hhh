@@ -51,8 +51,8 @@ export function RecordingSettings({
       ))}
       <small>
         {tr(
-          "앱 기록에는 실행 시간과 최근 입력으로 추정한 조작 시간이 포함돼요. 다음 세션부터 적용돼요.",
-          "App records include runtime and estimated interaction time based on recent input. Applies from the next session.",
+          "앱 기록에는 실행 시간과 최근 입력으로 추정한 조작 시간이 포함돼요. 바꾼 선택은 대기 중인 시작과 다음 시작·재개에 적용돼요. 재개할 때 '매번 물어보기'는 그 세션의 이전 선택을 따라요. '기록하지 않기'는 진행 중인 앱 기록도 바로 멈춰요. 앱 기록은 색인이 끝난 뒤 시작돼요.",
+          "App records include runtime and estimated interaction time based on recent input. A new choice applies to pending starts and the next start or resume. On resume, 'Ask every time' keeps the session's earlier answer. 'Never record apps' also stops app recording in progress right away. App recording begins once indexing finishes.",
         )}
       </small>
       {status.localTrial && <TrialNotice />}

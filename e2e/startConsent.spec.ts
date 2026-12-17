@@ -134,3 +134,86 @@ for (const available of [false, true]) {
     },
   );
 }
+
+// A resume never asks again. "always" adds apps, "ask" keeps the session's
+// earlier answer and "never" (which also stops apps at once) records files only.
+const modeNames = {
+  always: "항상 함께 기록하기",
+  ask: "매번 물어보기",
+  never: "기록하지 않기",
+} as const;
+for (const mode of ["always", "ask", "never"] as const)
+  for (const previous of [true, false])
+    test(`resume follows ${mode} after ${previous ? "apps" : "files only"}`, async ({
+      page,
+    }) => {
+      await page.addInitScript({ path: "e2e/fixtures/local.js" });
+      await page.addInitScript(() => {
+        const api = Reflect.get(window, "__TAURI_INTERNALS__"),
+          orig = api.invoke;
+        api.invoke = async (cmd: string, args: any = {}) => {
+          if (cmd === "work_action" && args.kind === "resume")
+            document.body.dataset.resume = String(args.apps?.enabled);
+          return orig(cmd, args);
+        };
+      });
+      await page.goto("/");
+      const button = (name: string) =>
+        page.getByRole("button", { name, exact: true });
+      const card = page.locator(".nowCard");
+      const recorded = (apps: boolean) =>
+        expect(card).toContainText(apps ? "파일과 앱 기록" : "파일만 기록");
+      await button("기록 시작").click();
+      await button(previous ? "파일과 앱 기록" : "파일만 기록").click();
+      await recorded(previous);
+      await button("설정").click();
+      await button("앱 활동").click();
+      await page.getByRole("radio", { name: modeNames[mode] }).click();
+      await button("설정 닫기").click();
+      await recorded(previous && mode !== "never");
+      await button("일시정지").click();
+      await expect(card).toContainText("일시정지");
+      await button("재개").click();
+      const apps = mode === "always" || (mode === "ask" && previous);
+      await expect(page.locator("body")).toHaveAttribute(
+        "data-resume",
+        String(apps),
+      );
+      await expect(page.locator("#ask-apps")).toHaveCount(0);
+      await expect(button("일시정지")).toBeVisible();
+      await recorded(apps);
+    });
+
+// The notice shows only when a start would record apps: never with "never"
+// or when this build cannot record apps.
+for (const available of [true, false])
+  for (const mode of ["always", "ask", "never"] as const)
+    test(`failed indexing explains when apps start ${mode} ${available ? "available" : "unavailable"}`, async ({
+      page,
+    }) => {
+      await page.addInitScript({ path: "e2e/fixtures/local.js" });
+      await page.addInitScript(
+        ([mode, available]) => {
+          const api = Reflect.get(window, "__TAURI_INTERNALS__"),
+            orig = api.invoke;
+          api.invoke = async (cmd: string, args: any = {}) => {
+            const v = await orig(cmd, args);
+            if (cmd === "state") {
+              Object.assign(v.appRecording, { mode, available });
+              Object.assign(v.projects[0], {
+                index: { state: "failed", ticket: null, remaining: 0 },
+                error: "locked",
+              });
+            }
+            return v;
+          };
+        },
+        [mode, available] as const,
+      );
+      await page.goto("/");
+      // Wait on the failed state, not its wording, which may change.
+      await expect(page.locator('.nowCard[data-phase="failed"]')).toBeVisible();
+      const notice = page.getByText("색인이 끝나야 앱 기록이 시작돼요.");
+      if (available && mode !== "never") await expect(notice).toBeVisible();
+      else await expect(notice).toHaveCount(0);
+    });

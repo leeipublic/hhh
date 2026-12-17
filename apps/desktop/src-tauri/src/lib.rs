@@ -310,10 +310,7 @@ async fn set_app_recording_preference(app: AppHandle, mode: String) -> Result<()
 async fn stop_session_apps(app: AppHandle, project_id: String) -> Result<()> {
     background(move || {
         app.state::<Host>().call(move |p| {
-            if let Some(s) = p.journal.active.get_mut(&project_id) {
-                s.apps = false;
-            }
-            p.sessions.stop(&project_id);
+            p.stop_session_apps(&project_id);
             Ok(())
         })
     })
@@ -355,10 +352,16 @@ async fn work_action(
     session: Option<String>,
     title: Option<String>,
     settings: Option<journal::Settings>,
+    apps: Option<app_sessions::consent::Choice>,
 ) -> Result<()> {
     background(move || {
-        app.state::<Host>()
-            .call(move |p| p.action(&id, &kind, session.as_deref(), title, settings))
+        app.state::<Host>().call(move |p| {
+            if kind == "resume" {
+                p.resume(&id, session.as_deref(), apps)
+            } else {
+                p.action(&id, &kind, session.as_deref(), title, settings)
+            }
+        })
     })
     .await
 }

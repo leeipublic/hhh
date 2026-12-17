@@ -1,11 +1,26 @@
 import { tr } from "./i18n.js";
-import type { Mode, Status } from "./log.js";
+import type { Choice, Mode, Status } from "./log.js";
 export function decideStart(
   status: Pick<Status, "available" | "mode"> | undefined,
 ): "wait" | "filesOnly" | "ask" | "include" {
   if (!status) return "wait";
   if (!status.available || status.mode === "never") return "filesOnly";
   return status.mode === "always" ? "include" : "ask";
+}
+
+// A resume follows the current mode without asking again: "always" adds apps,
+// "ask" keeps the session's earlier answer and "never" records files only.
+// Undefined lets the host apply the same rule while the status is loading.
+export function resumeChoice(
+  status: Pick<Status, "available" | "mode"> | undefined,
+  previous: boolean,
+): Choice | undefined {
+  const mode = decideStart(status);
+  if (mode === "wait") return undefined;
+  return {
+    enabled: mode === "include" || (mode === "ask" && previous),
+    remember: false,
+  };
 }
 
 export const modeLabel = (mode: Mode) =>

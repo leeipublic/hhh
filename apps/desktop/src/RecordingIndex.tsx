@@ -5,7 +5,11 @@ import { tr } from "./i18n.js";
 import "./recordingIndex.css";
 
 import { TrialNotice } from "./RecordingSettings";
-import { decideStart, unavailableReason } from "./recordingChoice";
+import {
+  decideStart,
+  resumeChoice,
+  unavailableReason,
+} from "./recordingChoice";
 import { unionMs } from "./log";
 type Kind = "start" | "resume" | "pause" | "stop";
 export function occupiedPeer(p: Project, projects: Project[]) {
@@ -100,7 +104,10 @@ export function useBatch(
               session: snapshot[p.id]?.id ?? null,
               revision: p.scopeRevision ?? 0,
               exclusions: (excluded[p.id] ?? "").split("\n").filter(Boolean),
-              apps: { enabled: capture, remember: false },
+              apps:
+                kind === "resume"
+                  ? (resumeChoice(apps, !!snapshot[p.id]?.apps) ?? null)
+                  : { enabled: capture, remember: false },
             },
           });
           errors((prev) => {

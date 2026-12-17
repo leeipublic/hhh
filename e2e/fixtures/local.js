@@ -54,7 +54,21 @@
     settings = { enabled: false, resume: true, minutes: 5 },
     revision = 1,
     last = Date.now(),
-    login = false;
+    login = false,
+    // The person stopped apps for the open session; only a resume that asks
+    // for apps turns them back on.
+    stopped = false;
+  // Mirrors the host: "never" wins, then the screen's answer, then a stop
+  // for this session, then "always" adds apps and "ask" keeps the earlier one.
+  function resumeApps(answer) {
+    if (mode === "never" && answer?.enabled) throw "consent_changed";
+    active.apps =
+      mode !== "never" &&
+      (answer
+        ? !!answer.enabled
+        : !stopped && (mode === "always" || active.apps));
+    if (active.apps) stopped = false;
+  }
   function phase(next) {
     const t = Date.now();
     active.parts.at(-1).to = t;
@@ -68,7 +82,10 @@
   for (const name of ["keydown", "pointermove", "pointerdown"])
     document.addEventListener(name, () => {
       last = Date.now();
-      if (active?.state === "auto" && settings.resume) phase("running");
+      if (active?.state === "auto" && settings.resume) {
+        resumeApps();
+        phase("running");
+      }
     });
   const apps = [{ name: "Pages" }, { name: "Safari" }, { name: "Finder" }];
   window.__TAURI_INTERNALS__ = {
@@ -177,6 +194,7 @@
           captures: [],
           apps: !!v.apps?.enabled,
         };
+        stopped = false;
         revision++;
         if (v.apps?.remember) mode = active.apps ? "always" : "never";
         return;
@@ -187,11 +205,16 @@
         else if (v.kind === "rename") {
           [active, ...history].find((s) => s?.id === v.session).title = v.title;
           revision++;
-        } else phase(v.kind === "resume" ? "running" : "ended");
+        } else {
+          if (v.kind === "resume") resumeApps(v.apps);
+          phase(v.kind === "resume" ? "running" : "ended");
+        }
         return;
       }
       if (cmd === "set_app_recording_preference") {
         mode = v.mode;
+        // "never" also stops apps being recorded now.
+        if (mode === "never" && active) active.apps = false;
         return;
       }
       if (cmd === "set_autostart") {
@@ -200,6 +223,7 @@
       }
       if (cmd === "stop_session_apps") {
         active.apps = false;
+        stopped = true;
         return;
       }
       if (cmd === "export_record") return window.savedRow(v);

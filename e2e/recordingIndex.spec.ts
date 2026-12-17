@@ -256,3 +256,72 @@ test("recovered nested projects stay accessible but cannot start together", asyn
   await tick("c").check();
   await expect(button("선택한 2개 기록 시작")).toBeEnabled();
 });
+
+// The batch screen resumes with the same answer as a single resume: "always"
+// adds apps, "ask" keeps the session's earlier answer, "never" records files.
+for (const mode of ["always", "ask", "never"] as const)
+  for (const previous of [true, false])
+    test(`batch resume follows ${mode} after ${previous ? "apps" : "files only"}`, async ({
+      page,
+    }) => {
+      await page.addInitScript({ path: "e2e/fixtures/local.js" });
+      await page.addInitScript(
+        ([mode, previous]) => {
+          const ipc = Reflect.get(window, "__TAURI_INTERNALS__"),
+            orig = ipc.invoke;
+          const at = Date.now() - 60000;
+          const session = {
+            id: "sessiona",
+            project: "a",
+            state: "manual",
+            title: "",
+            rows: [],
+            captures: [],
+            apps: previous,
+            parts: [
+              { at, to: at + 1000, kind: "running" },
+              { at: at + 1000, to: at + 1000, kind: "manual" },
+            ],
+          };
+          ipc.invoke = async (cmd: string, args: any = {}) => {
+            if (cmd === "recording_item") {
+              const { kind, session: id, apps } = args.item;
+              if (kind !== "resume" || id !== session.id) throw Error("stale");
+              document.body.dataset.resume = JSON.stringify(apps);
+              session.state = "running";
+              return;
+            }
+            const v = await orig(cmd, args);
+            if (cmd === "state") {
+              Object.assign(v.appRecording, { mode, available: true });
+              v.projects = [
+                {
+                  ...v.projects[0],
+                  id: "a",
+                  name: "Folder a",
+                  tracking: session.state === "running",
+                },
+              ];
+              v.journal.active = { a: structuredClone(session) };
+            }
+            return v;
+          };
+        },
+        [mode, previous] as const,
+      );
+      await page.goto("/");
+      const button = (name: string) =>
+        page.getByRole("button", { name, exact: true });
+      await button("여러 폴더 선택").click();
+      await page
+        .getByRole("checkbox", { name: "기록 대상으로 선택 Folder a" })
+        .check();
+      await button("선택한 1개 재개").click();
+      await expect(page.locator("body")).toHaveAttribute(
+        "data-resume",
+        JSON.stringify({
+          enabled: mode === "always" || (mode === "ask" && previous),
+          remember: false,
+        }),
+      );
+    });

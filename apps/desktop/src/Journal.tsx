@@ -20,7 +20,7 @@ import {
 } from "./log";
 import { rowTime } from "./workSummary";
 import { importResult } from "./Import";
-import type { Counts } from "./log";
+import type { Choice, Counts } from "./log";
 
 import type { Part, Session, Journal } from "./log";
 export type { Journal } from "./log";
@@ -113,6 +113,8 @@ export function SessionControl({
   scenes,
   panel,
   apps,
+  resumeApps,
+  appsAfterIndex,
 }: {
   peerBusy?: boolean;
   p: Project;
@@ -128,6 +130,10 @@ export function SessionControl({
   scenes?: boolean | null;
   panel: Panel;
   apps: boolean;
+  /** The app answer for Resume, from resumeChoice. */
+  resumeApps?: Choice;
+  /** A start would record apps, which waits for the index. */
+  appsAfterIndex?: boolean;
 }) {
   const s = j.active[p.id];
   const skipped = p.inventory?.skipped ?? 0;
@@ -259,6 +265,14 @@ export function SessionControl({
             </small>
           )}
         </div>
+        {!s && appsAfterIndex && p.index?.state === "failed" && (
+          <small className="indexNotice" role="status">
+            {tr(
+              "색인이 끝나야 앱 기록이 시작돼요.",
+              "App recording starts once indexing finishes.",
+            )}
+          </small>
+        )}
         {skipped > 0 && p.inventory?.byteTrackedSkipped === undefined && (
           <small className="indexNotice" role="status">
             {tr(
@@ -314,6 +328,7 @@ export function SessionControl({
                       id: p.id,
                       kind: "resume",
                       session: s.id,
+                      ...(!p.tracking && resumeApps && { apps: resumeApps }),
                     })
                   }
                 >

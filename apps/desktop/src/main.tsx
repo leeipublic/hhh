@@ -21,6 +21,7 @@ import {
 import {
   decideStart,
   filesOnlyNotice,
+  resumeChoice,
   unavailableReason,
 } from "./recordingChoice";
 import { AskApps, RecordingSettings, type Choice } from "./RecordingSettings";
@@ -934,6 +935,12 @@ function App() {
               {journal && current && recordingScreen && (
                 <SessionControl
                   {...{ act, counts, busy, stale, apps }}
+                  resumeApps={
+                    activeSession && resumeChoice(recording, activeSession.apps)
+                  }
+                  appsAfterIndex={
+                    startMode === "include" || startMode === "ask"
+                  }
                   peerBusy={!!blockedBy}
                   p={current}
                   j={journal}

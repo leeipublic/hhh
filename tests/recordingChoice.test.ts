@@ -2,6 +2,7 @@ import { expect, it } from "vitest";
 import {
   decideStart,
   filesOnlyNotice,
+  resumeChoice,
   unavailableReason,
 } from "../apps/desktop/src/recordingChoice.js";
 import type { Unavailable } from "../apps/desktop/src/log.js";
@@ -49,4 +50,19 @@ it("explains a saved app choice that cannot apply, except never", () => {
   expect(
     filesOnlyNotice({ available: true, unavailable: null, mode: "always" }),
   ).toBeUndefined();
+});
+it("resumes without asking: always adds apps, ask keeps the earlier answer", () => {
+  expect(resumeChoice(undefined, true)).toBeUndefined();
+  for (const previous of [true, false]) {
+    for (const mode of ["ask", "always", "never"] as const) {
+      expect(resumeChoice({ mode, available: false }, previous)).toEqual({
+        enabled: false,
+        remember: false,
+      });
+      expect(resumeChoice({ mode, available: true }, previous)).toEqual({
+        enabled: mode === "always" || (mode === "ask" && previous),
+        remember: false,
+      });
+    }
+  }
 });

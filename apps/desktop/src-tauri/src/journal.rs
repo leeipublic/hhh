@@ -85,6 +85,11 @@ pub struct Session {
     pub rows: Vec<i64>,
     pub captures: Vec<String>,
     pub apps: bool,
+    /// The person stopped app recording for this session. A resume without
+    /// an answer from the screen, such as the automatic one after idle, keeps
+    /// it off. Not saved, because sessions do not stay open across a restart.
+    #[serde(skip)]
+    pub apps_stopped: bool,
 }
 impl Session {
     pub fn new(project: &str, at: u64) -> Self {
@@ -101,6 +106,7 @@ impl Session {
             rows: vec![],
             captures: vec![],
             apps: false,
+            apps_stopped: false,
         }
     }
     pub fn last(&self) -> u64 {

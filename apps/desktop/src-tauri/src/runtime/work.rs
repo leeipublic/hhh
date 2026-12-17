@@ -53,7 +53,9 @@ impl Projects {
                         a
                     }),
                 )
-            } else if session.is_some() && matches!(kind.as_str(), "resume" | "pause" | "stop") {
+            } else if session.is_some() && kind == "resume" {
+                self.resume(&id, session.as_deref(), apps)
+            } else if session.is_some() && matches!(kind.as_str(), "pause" | "stop") {
                 self.action(&id, &kind, session.as_deref(), None, None)
             } else {
                 Err("invalid")
@@ -86,16 +88,17 @@ impl Projects {
             .save_work(&s.id, s)
             .inspect_err(|_| self.journal.error = true)
     }
-    pub(super) fn capture(&mut self, id: &str, apps: Option<Choice>) {
-        self.sessions.start(id, apps, false);
-        if let Some(choice) = apps
-            && choice.remember
-        {
-            let mode = if choice.enabled { "always" } else { "never" };
-            if self.sessions.mode() == mode {
-                self.update_queued_choices(mode)
-            }
-        }
+    /// Starts app recording for a running session. A remembered answer was
+    /// already saved when the start was requested, so only `enabled` counts.
+    pub(super) fn capture(&mut self, id: &str, enabled: bool) {
+        self.sessions.start(
+            id,
+            Some(Choice {
+                enabled,
+                remember: false,
+            }),
+            false,
+        );
         if let Some(s) = self.journal.active.get_mut(id) {
             s.apps = false;
             if let Some(cid) = self.sessions.capture(id) {
@@ -104,17 +107,44 @@ impl Projects {
             }
         }
     }
+    /// Saves the app recording mode and applies it to queued starts and
+    /// resumes. "never" also stops apps that are being recorded right now and
+    /// applies in full even when it cannot be saved; the status then reports
+    /// the storage error.
     pub(crate) fn set_preference(&mut self, mode: &str) -> Result<()> {
-        self.sessions.set(mode)?;
+        let saved = self.sessions.set(mode);
+        if mode == "never" {
+            for id in self.journal.active.keys().cloned().collect::<Vec<_>>() {
+                self.stop_apps(&id);
+            }
+        } else {
+            saved?;
+        }
         self.update_queued_choices(mode);
-        Ok(())
+        saved
+    }
+    /// Stops app recording for a session and keeps its files recording.
+    fn stop_apps(&mut self, id: &str) {
+        if let Some(s) = self.journal.active.get_mut(id) {
+            s.apps = false;
+        }
+        self.sessions.stop(id);
+    }
+    /// The person stopped app recording for one session. Only a resume the
+    /// person asks for with apps turns it back on.
+    pub(crate) fn stop_session_apps(&mut self, id: &str) {
+        if let Some(s) = self.journal.active.get_mut(id) {
+            s.apps_stopped = true;
+        }
+        self.stop_apps(id);
     }
     fn update_queued_choices(&mut self, mode: &str) {
         for p in &mut self.items {
-            if let Some(r) = p.index.request.as_mut()
-                && r.session.is_none()
-            {
-                if mode == "ask" {
+            if let Some(r) = p.index.request.as_mut() {
+                if r.session.is_some() {
+                    // A queued resume follows the mode when it activates.
+                    r.apps = None;
+                } else if mode == "ask" {
                     p.index.request = None;
                     p.view.error = Some("consent_changed");
                 } else {
@@ -127,6 +157,17 @@ impl Projects {
         }
     }
     pub fn begin(&mut self, id: &str, exclusions: &[PathBuf], apps: Option<Choice>) -> Result<()> {
+        self.begin_checked(id, exclusions, apps, Project::check_folder)
+    }
+    /// Queues a start until the index is ready. A remembered answer is saved
+    /// now, so it holds even if indexing fails; the queue keeps only `enabled`.
+    fn begin_checked(
+        &mut self,
+        id: &str,
+        exclusions: &[PathBuf],
+        apps: Option<Choice>,
+        check_folder: impl FnOnce(&Project) -> Result<()>,
+    ) -> Result<()> {
         self.check_recording_peers(id)?;
         // Opening the store may load a saved mode that launch could not read.
         self.store()?;
@@ -144,8 +185,23 @@ impl Projects {
             .iter_mut()
             .find(|p| p.view.id == id)
             .ok_or("unknown_project")?;
-        p.check_folder()?;
-        p.reserve(exclusions, None, apps)
+        check_folder(p)?;
+        p.reserve(
+            exclusions,
+            None,
+            apps.map(|c| Choice {
+                remember: false,
+                ..c
+            }),
+        )?;
+        if let Some(c) = apps
+            && c.remember
+        {
+            // A failed save is reported in the app recording status; the
+            // start still uses this answer.
+            let _ = self.set_preference(if c.enabled { "always" } else { "never" });
+        }
+        Ok(())
     }
     pub(super) fn activate_pending(&mut self, id: &str) -> Result<()> {
         let p = self
@@ -164,7 +220,7 @@ impl Projects {
             p.index = Preparation::default();
         }
         if resume {
-            return self.change(id, Running, crate::now_ms(), false);
+            return self.shift(id, Running, crate::now_ms(), false, apps);
         }
         let now = self
             .items
@@ -177,7 +233,7 @@ impl Projects {
             self.journal.last = None;
         }
         self.journal.active.insert(id.to_owned(), s);
-        self.capture(id, apps);
+        self.capture(id, apps.is_some_and(|c| c.enabled));
         if self.bind(id).and_then(|_| self.save(id)).is_err() {
             self.sessions.stop(id);
             let _ = self.tracking(id, false);
@@ -188,6 +244,40 @@ impl Projects {
         Ok(())
     }
     pub fn change(&mut self, id: &str, next: Phase, now: u64, gap: bool) -> Result<()> {
+        self.shift(id, next, now, gap, None)
+    }
+    /// Resumes a paused session. `apps` is the screen's answer for this
+    /// resume; without one the current mode decides (see `resumed_apps`).
+    pub fn resume(&mut self, id: &str, session: Option<&str>, apps: Option<Choice>) -> Result<()> {
+        if self.journal.active.get(id).map(|s| s.id.as_str()) != session {
+            return Err("stale");
+        }
+        if self.sessions.mode() == "never" && apps.is_some_and(|c| c.enabled) {
+            return Err("consent_changed");
+        }
+        self.shift(id, Running, crate::now_ms(), false, apps)
+    }
+    /// Whether a resumed session records apps. "never" always wins, then the
+    /// screen's answer. Without one, apps the person stopped for this session
+    /// stay off; otherwise "always" adds apps and "ask" keeps the session's
+    /// earlier answer without asking again.
+    fn resumed_apps(&self, apps: Option<Choice>, s: &Session) -> bool {
+        match (self.sessions.mode(), apps) {
+            ("never", _) => false,
+            (_, Some(c)) => c.enabled,
+            _ if s.apps_stopped => false,
+            ("always", None) => true,
+            _ => s.apps,
+        }
+    }
+    fn shift(
+        &mut self,
+        id: &str,
+        next: Phase,
+        now: u64,
+        gap: bool,
+        apps: Option<Choice>,
+    ) -> Result<()> {
         let s = self.journal.active.get(id).ok_or("stale")?;
         if next == Running {
             self.check_recording_peers(id)?;
@@ -201,7 +291,11 @@ impl Projects {
         }
         if let Some(p) = self.items.iter_mut().find(|p| p.view.id == id) {
             if next == Running && !p.view.tracking {
-                return p.reserve(&[], Some(s.id.clone()), None);
+                let apps = apps.map(|c| Choice {
+                    remember: false,
+                    ..c
+                });
+                return p.reserve(&[], Some(s.id.clone()), apps);
             }
             if next != Running {
                 p.index.request = None;
@@ -235,16 +329,13 @@ impl Projects {
                     .ok_or("stale")?,
             )?;
         }
-        let apps = changed.apps;
+        let enabled = next == Running && self.resumed_apps(apps, &changed);
+        if enabled {
+            changed.apps_stopped = false;
+        }
         self.journal.active.insert(id.to_owned(), changed);
         if next == Running {
-            self.capture(
-                id,
-                Some(Choice {
-                    enabled: apps,
-                    remember: false,
-                }),
-            )
+            self.capture(id, enabled)
         }
         let saved = if next == Running {
             self.bind(id).and_then(|_| self.save(id))
@@ -332,11 +423,13 @@ impl Projects {
         if self.journal.active.get(id).map(|s| s.id.as_str()) != session {
             return Err("stale");
         }
+        if kind == "resume" {
+            return self.resume(id, session, None);
+        }
         self.change(
             id,
             match kind {
                 "stop" => Ended,
-                "resume" => Running,
                 "pause" => Manual,
                 _ => return Err("invalid"),
             },
@@ -402,3 +495,6 @@ impl Projects {
         }
     }
 }
+#[cfg(test)]
+#[path = "work_tests.rs"]
+mod tests;
