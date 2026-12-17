@@ -62,8 +62,14 @@ export function RecordingSettings({
 export function AskApps({
   choose,
   trial,
+  targets,
+  busy,
 }: {
   trial?: boolean;
+  // The answer buttons wait while another command runs.
+  busy?: boolean;
+  // Project names when one answer starts several projects.
+  targets?: string[];
   choose: (choice?: Choice) => void;
 }) {
   const dialog = useRef<HTMLDialogElement>(null);
@@ -79,6 +85,10 @@ export function AskApps({
       className="deskDialog"
       aria-labelledby="ask-apps"
       onCancel={() => choose()}
+      // Escape closes only this dialog, not the drawer or list around it.
+      onKeyDown={(e) => {
+        if (e.key === "Escape") e.stopPropagation();
+      }}
     >
       <div className="spread">
         <h2 id="ask-apps">
@@ -88,6 +98,11 @@ export function AskApps({
           <Icon name="close" />
         </button>
       </div>
+      {targets && (
+        <p>
+          <strong>{targets.join(", ")}</strong>
+        </p>
+      )}
       <p>
         {tr(
           "파일 기록과 함께 개인용 앱을 포함해 감지한 앱 이름과 열려 있던 시간, 화면 맨 앞에 있던 시간과 최근 입력으로 추정한 조작 시간을 이 기기에 저장해요.",
@@ -113,12 +128,14 @@ export function AskApps({
         <button onClick={() => choose()}>{tr("취소", "Cancel")}</button>
         <button
           className="border"
+          disabled={busy}
           onClick={() => choose({ enabled: false, remember })}
         >
           {tr("파일만 기록", "Record files only")}
         </button>
         <button
           className="solid"
+          disabled={busy}
           onClick={() => choose({ enabled: true, remember })}
         >
           {tr("파일과 앱 기록", "Record files and apps")}

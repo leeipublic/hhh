@@ -1,4 +1,4 @@
-import { test, expect } from "@playwright/test";
+import { test, expect, type Page } from "@playwright/test";
 test("independent recording, failure retry, selection and local byte report", async ({
   page,
 }) => {
@@ -325,3 +325,161 @@ for (const mode of ["always", "ask", "never"] as const)
         }),
       );
     });
+// Two folders, "Folder a" and "Folder b", with the app recording mode "ask".
+// Setting window.changedScope or window.changedMode changes what the next
+// state reports, and window.hang holds state answers back. Each start request
+// is listed in body[data-sent]. A narrow page opens the file drawer first.
+async function batchPage(page: Page, narrow = false) {
+  if (narrow) await page.setViewportSize({ width: 390, height: 800 });
+  await page.addInitScript({ path: "e2e/fixtures/local.js" });
+  await page.addInitScript(() => {
+    const ipc = Reflect.get(window, "__TAURI_INTERNALS__"),
+      orig = ipc.invoke;
+    const w = window as any;
+    const sent: unknown[] = [];
+    ipc.invoke = async (cmd: string, args: any = {}) => {
+      if (cmd === "recording_item") {
+        const { kind, id, apps } = args.item;
+        sent.push({ kind, id, apps });
+        document.body.dataset.sent = JSON.stringify(sent);
+        return;
+      }
+      if (cmd === "state")
+        while (w.hang) await new Promise((r) => setTimeout(r, 100));
+      const v = await orig(cmd, args);
+      if (cmd === "state") {
+        Object.assign(v.appRecording, {
+          mode: w.changedMode ?? "ask",
+          available: true,
+        });
+        v.journal.active = {};
+        v.projects = ["a", "b"].map((id) => ({
+          ...v.projects[0],
+          id,
+          name: "Folder " + id,
+          tracking: false,
+          scopeRevision: id === "b" ? (w.changedScope ?? 0) : 0,
+        }));
+        if (w.changedMode || w.changedScope) w.served = (w.served ?? 0) + 1;
+      }
+      return v;
+    };
+  });
+  await page.goto("/");
+  const button = (name: string) =>
+    page.getByRole("button", { name, exact: true });
+  if (narrow) await button("파일 목록").click();
+  await button("여러 폴더 선택").click();
+  for (const id of ["a", "b"])
+    await page
+      .getByRole("checkbox", { name: "기록 대상으로 선택 Folder " + id })
+      .check();
+  return {
+    button,
+    start: button("선택한 2개 기록 시작"),
+    dialog: page.getByRole("dialog", { name: "열려 있는 앱도 기록할까요?" }),
+    sent: page.locator("body"),
+    notice: page
+      .getByRole("alert")
+      .filter({ hasText: "앱 기록 설정이 바뀌었습니다" }),
+  };
+}
+
+// A batch start asks with the same dialog as a single start: the privacy
+// notice, the project names and "Remember my choice", and passes the answer on.
+for (const [answer, remember] of [
+  ["파일과 앱 기록", true],
+  ["파일만 기록", false],
+] as const)
+  test(`batch start asks like a single start: ${answer}${remember ? " remembered" : ""}`, async ({
+    page,
+  }) => {
+    const { start, dialog, sent } = await batchPage(page);
+    // Escape closes only the question; the selection stays open.
+    await start.click();
+    await expect(dialog).toBeVisible();
+    await page.keyboard.press("Escape");
+    await expect(dialog).toHaveCount(0);
+    await expect(start).toBeFocused();
+    await expect(sent).not.toHaveAttribute("data-sent", /.*/);
+    await start.click();
+    await expect(dialog).toContainText("Folder a, Folder b");
+    await expect(dialog).toContainText(
+      "화면과 창 제목, 입력한 내용은 수집하지 않아요.",
+    );
+    const keep = dialog.getByRole("checkbox", {
+      name: "다음에도 이 선택 사용하기",
+    });
+    await expect(keep).not.toBeChecked();
+    if (remember) await keep.check();
+    await dialog.getByRole("button", { name: answer, exact: true }).click();
+    await expect(dialog).toHaveCount(0);
+    const apps = { enabled: answer === "파일과 앱 기록", remember };
+    await expect(sent).toHaveAttribute(
+      "data-sent",
+      JSON.stringify(["a", "b"].map((id) => ({ kind: "start", id, apps }))),
+    );
+  });
+
+// In a narrow window the list sits in a drawer. Escape in the question must
+// not close the drawer too, and focus goes back to the start button.
+test("batch start question closes alone in the file drawer", async ({
+  page,
+}) => {
+  const { start, dialog, sent } = await batchPage(page, true);
+  const drawer = page.locator("aside.rail");
+  await expect(drawer).toHaveAttribute("data-open", "true");
+  await start.click();
+  await expect(dialog).toBeVisible();
+  await page.keyboard.press("Escape");
+  await expect(dialog).toHaveCount(0);
+  await expect(drawer).toHaveAttribute("data-open", "true");
+  await expect(start).toBeFocused();
+  await expect(sent).not.toHaveAttribute("data-sent", /.*/);
+});
+
+// While the screen cannot trust its state, the answer buttons wait instead of
+// taking an answer that would then be lost.
+test("batch start answers wait while the state is stale", async ({ page }) => {
+  const { start, dialog, sent } = await batchPage(page);
+  await start.click();
+  const answers = ["파일만 기록", "파일과 앱 기록"].map((name) =>
+    dialog.getByRole("button", { name, exact: true }),
+  );
+  for (const answer of answers) await expect(answer).toBeEnabled();
+  await page.evaluate(() => Reflect.set(window, "hang", true));
+  for (const answer of answers)
+    await expect(answer).toBeDisabled({ timeout: 10_000 });
+  await expect(dialog.getByRole("button", { name: "취소" })).toBeEnabled();
+  await page.evaluate(() => Reflect.set(window, "hang", false));
+  await expect(answers[1]).toBeEnabled();
+  await answers[1].click();
+  await expect(sent).toHaveAttribute("data-sent", /"enabled":true/);
+});
+
+// An answer given before the folders or the mode changed is not used. The
+// screen says so instead of doing nothing, and a new start clears the notice.
+for (const change of ["scope", "mode"] as const)
+  test(`batch start answer is dropped with a notice when the ${change} changes`, async ({
+    page,
+  }) => {
+    const { start, dialog, sent, notice } = await batchPage(page);
+    await start.click();
+    await expect(dialog).toBeVisible();
+    await page.evaluate((change) => {
+      if (change === "scope") Reflect.set(window, "changedScope", 1);
+      else Reflect.set(window, "changedMode", "always");
+    }, change);
+    // Two fresh states make sure the screen has drawn the change.
+    await page.waitForFunction(() => Reflect.get(window, "served") >= 2);
+    await dialog.getByRole("button", { name: "파일과 앱 기록" }).click();
+    await expect(dialog).toHaveCount(0);
+    await expect(notice).toBeVisible();
+    await expect(sent).not.toHaveAttribute("data-sent", /.*/);
+    // "always" starts without asking; a new scope asks again.
+    await start.click();
+    if (change === "scope")
+      await dialog.getByRole("button", { name: "파일과 앱 기록" }).click();
+    await expect(sent).toHaveAttribute("data-sent", /"id":"b"/);
+    await expect(notice).toHaveCount(0);
+  });

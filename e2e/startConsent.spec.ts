@@ -217,3 +217,53 @@ for (const available of [true, false])
       if (available && mode !== "never") await expect(notice).toBeVisible();
       else await expect(notice).toHaveCount(0);
     });
+
+// An answer given before the folder or the mode changed is not used. The
+// screen says so instead of doing nothing.
+for (const change of ["scope", "mode"] as const)
+  test(`start answer is dropped with a notice when the ${change} changes`, async ({
+    page,
+  }) => {
+    await page.addInitScript({ path: "e2e/fixtures/local.js" });
+    await page.addInitScript(() => {
+      const api = Reflect.get(window, "__TAURI_INTERNALS__"),
+        orig = api.invoke;
+      const w = window as any;
+      api.invoke = async (cmd: string, args: any = {}) => {
+        if (cmd === "start_tracking") {
+          document.body.dataset.start = "true";
+          return;
+        }
+        const v = await orig(cmd, args);
+        if (cmd === "state") {
+          Object.assign(v.appRecording, {
+            mode: w.changedMode ?? "ask",
+            available: true,
+          });
+          v.projects[0].scopeRevision = w.changedScope ?? 0;
+          if (w.changedMode || w.changedScope) w.served = (w.served ?? 0) + 1;
+        }
+        return v;
+      };
+    });
+    await page.goto("/");
+    await page.getByRole("button", { name: "기록 시작", exact: true }).click();
+    const dialog = page.getByRole("dialog", {
+      name: "열려 있는 앱도 기록할까요?",
+    });
+    await expect(dialog).toBeVisible();
+    await page.evaluate((change) => {
+      if (change === "scope") Reflect.set(window, "changedScope", 1);
+      else Reflect.set(window, "changedMode", "always");
+    }, change);
+    // Two fresh states make sure the screen has drawn the change.
+    await page.waitForFunction(() => Reflect.get(window, "served") >= 2);
+    await dialog.getByRole("button", { name: "파일과 앱 기록" }).click();
+    await expect(dialog).toHaveCount(0);
+    await expect(
+      page
+        .getByRole("alert")
+        .filter({ hasText: "앱 기록 설정이 바뀌었습니다" }),
+    ).toBeVisible();
+    await expect(page.locator("body")).not.toHaveAttribute("data-start", /.*/);
+  });

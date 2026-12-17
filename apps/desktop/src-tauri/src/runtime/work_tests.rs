@@ -322,3 +322,32 @@ fn a_batch_resume_follows_the_same_rules() {
         Err("consent_changed")
     );
 }
+
+#[test]
+fn a_batch_start_keeps_the_screens_answer_and_remembers_it() {
+    for (enabled, remember, mode) in [
+        (true, true, "always"),
+        (false, true, "never"),
+        (true, false, "ask"),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut projects, id) = ready(&dir.path().canonicalize().unwrap());
+        let item = Item {
+            request: uuid::Uuid::new_v4().to_string(),
+            id: id.clone(),
+            revision: projects.items[0].view.scope_revision,
+            session: None,
+            kind: "start".into(),
+            apps: choice(enabled, remember),
+            exclusions: vec![],
+        };
+        projects.batch_checked(item, |_| Ok(())).unwrap();
+        // A remembered answer is saved before the start activates.
+        assert_eq!(projects.sessions.mode(), mode);
+        let store = projects.sessions.existing().unwrap();
+        assert_eq!(store.preference().unwrap(), mode);
+        projects.prepare_round();
+        assert!(projects.items[0].view.tracking);
+        assert_eq!(recording_apps(&projects, &id), enabled);
+    }
+}

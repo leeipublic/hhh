@@ -270,11 +270,17 @@ function App() {
   detail.current = expanded || (data.journal && apps) ? current?.id : undefined;
   const [offline, disconnect] = useState(false);
   const stale = offline || !fresh;
-  const batch = useBatch(data, busy || stale, excluded, refresh, (ids) =>
-    exclude((prev) => ({
-      ...prev,
-      ...Object.fromEntries(ids.map((id) => [id, ""])),
-    })),
+  const batch = useBatch(
+    data,
+    busy || stale,
+    excluded,
+    refresh,
+    (ids) =>
+      exclude((prev) => ({
+        ...prev,
+        ...Object.fromEntries(ids.map((id) => [id, ""])),
+      })),
+    (code) => fail(code ? { command: "recording_item", code } : undefined),
   );
   const { counts, checked } = useSurvey(
     current,
@@ -1046,16 +1052,24 @@ function App() {
               {asking && (
                 <AskApps
                   trial={recording?.localTrial}
+                  busy={busy}
                   choose={(choice) => {
                     ask(undefined);
                     trackingButton.current?.focus();
+                    if (!choice) return;
+                    // The answer was given for the mode and folder shown
+                    // when asked. Say so instead of dropping it silently.
                     if (
-                      choice &&
                       asking.id === current?.id &&
                       asking.revision === current.scopeRevision &&
                       startMode === "ask"
                     )
                       void start(choice);
+                    else
+                      fail({
+                        command: "start_tracking",
+                        code: "consent_changed",
+                      });
                   }}
                 />
               )}

@@ -4,7 +4,7 @@ import type { Project, Session, Snapshot } from "./log";
 import { tr } from "./i18n.js";
 import "./recordingIndex.css";
 
-import { TrialNotice } from "./RecordingSettings";
+import { AskApps, type Choice } from "./RecordingSettings";
 import {
   decideStart,
   resumeChoice,
@@ -28,6 +28,7 @@ export function useBatch(
   excluded: Record<string, string>,
   refresh: () => Promise<void>,
   clear: (ids: string[]) => void,
+  notify: (code?: string) => void,
 ) {
   const [selection, choose] = useState<string[] | null>(null),
     [running, setRunning] = useState(""),
@@ -37,7 +38,8 @@ export function useBatch(
     targets: Project[];
     sessions: Record<string, Session>;
   }>();
-  const lock = useRef(false);
+  const lock = useRef(false),
+    opener = useRef<HTMLElement | null>(null);
   const sessions = data.journal?.active ?? {},
     all = Object.values(sessions);
   const selected = data.projects.filter((p) => selection?.includes(p.id));
@@ -68,7 +70,8 @@ export function useBatch(
     errors({});
   };
   useEffect(() => {
-    if (!selection) return;
+    // The start question is a dialog that closes on Escape by itself.
+    if (!selection || confirm?.kind === "start") return;
     const escape = (e: KeyboardEvent) => {
       if (e.key === "Escape") {
         e.preventDefault();
@@ -78,17 +81,19 @@ export function useBatch(
     };
     window.addEventListener("keydown", escape, true);
     return () => window.removeEventListener("keydown", escape, true);
-  }, [selection]);
+  }, [selection, confirm?.kind]);
   const apps = data.appRecording;
   const startMode = decideStart(apps);
   async function run(
     kind: Kind,
     list: Project[],
     snapshot: Record<string, Session>,
-    capture = false,
+    choice: Choice = { enabled: false, remember: false },
   ) {
     if (lock.current || disabled || (kind === "start" && startMode === "wait"))
       return;
+    // A run that begins clears an earlier notice, as other commands do.
+    notify();
     lock.current = true;
     ask(undefined);
     const request = crypto.randomUUID();
@@ -107,7 +112,7 @@ export function useBatch(
               apps:
                 kind === "resume"
                   ? (resumeChoice(apps, !!snapshot[p.id]?.apps) ?? null)
-                  : { enabled: capture, remember: false },
+                  : choice,
             },
           });
           errors((prev) => {
@@ -127,9 +132,14 @@ export function useBatch(
     }
   }
   function begin(kind: Kind, list: Project[]) {
-    if (kind === "stop" || (kind === "start" && startMode === "ask"))
+    if (kind === "stop" || (kind === "start" && startMode === "ask")) {
+      opener.current = document.activeElement as HTMLElement | null;
       ask({ kind, targets: list, sessions });
-    else void run(kind, list, sessions, startMode === "include");
+    } else
+      void run(kind, list, sessions, {
+        enabled: startMode === "include",
+        remember: false,
+      });
   }
   const count = all.filter((s) => s.state === "running").length;
   const names = {
@@ -196,41 +206,37 @@ export function useBatch(
           {selected.filter((p) => p.index?.ticket).length}
         </small>
       )}
-      {confirm ? (
+      {confirm?.kind === "start" && (
+        <AskApps
+          trial={apps?.localTrial}
+          busy={busy}
+          targets={confirm.targets.map((p) => p.name)}
+          choose={(choice) => {
+            ask(undefined);
+            requestAnimationFrame(() => opener.current?.focus());
+            if (!choice) return;
+            // The answer was given for the mode and folders shown when asked.
+            const changed =
+              startMode !== "ask" ||
+              confirm.targets.some(
+                (t) =>
+                  data.projects.find((p) => p.id === t.id)?.scopeRevision !==
+                  t.scopeRevision,
+              );
+            if (changed) notify("consent_changed");
+            else void run("start", confirm.targets, confirm.sessions, choice);
+          }}
+        />
+      )}
+      {confirm?.kind === "stop" ? (
         <div className="confirmList">
           <strong>{confirm.targets.map((p) => p.name).join(", ")}</strong>
-          {confirm.kind === "stop" ? (
-            <button
-              disabled={busy}
-              onClick={() => run("stop", confirm.targets, confirm.sessions)}
-            >
-              {tr("위 세션 종료", "End these sessions")}
-            </button>
-          ) : (
-            <>
-              <p>
-                {tr(
-                  "선택한 프로젝트에 실행 앱 활동도 기록할까요?",
-                  "Record running apps for these projects?",
-                )}
-              </p>
-              {apps?.localTrial && <TrialNotice />}
-              <button
-                disabled={busy}
-                onClick={() =>
-                  run("start", confirm.targets, confirm.sessions, true)
-                }
-              >
-                {tr("앱 포함", "Include apps")}
-              </button>
-              <button
-                disabled={busy}
-                onClick={() => run("start", confirm.targets, confirm.sessions)}
-              >
-                {tr("파일만", "Files only")}
-              </button>
-            </>
-          )}
+          <button
+            disabled={busy}
+            onClick={() => run("stop", confirm.targets, confirm.sessions)}
+          >
+            {tr("위 세션 종료", "End these sessions")}
+          </button>
           <button onClick={() => ask(undefined)}>{tr("취소", "Cancel")}</button>
         </div>
       ) : (

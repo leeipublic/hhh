@@ -13,6 +13,15 @@ pub(crate) struct Item {
 }
 impl Projects {
     pub(crate) fn batch(&mut self, item: Item) -> Result<()> {
+        self.batch_checked(item, Project::check_folder)
+    }
+    /// Runs one project of a batch. A start passes the screen's answer on as
+    /// is, so a remembered answer is saved the same way as a single start.
+    fn batch_checked(
+        &mut self,
+        item: Item,
+        check_folder: impl FnOnce(&Project) -> Result<()>,
+    ) -> Result<()> {
         let Item {
             request,
             id,
@@ -44,15 +53,7 @@ impl Projects {
                 return Err("stale");
             }
             if kind == "start" && session.is_none() {
-                project.check_folder()?;
-                self.begin(
-                    &id,
-                    &exclusions,
-                    apps.map(|mut a| {
-                        a.remember = false;
-                        a
-                    }),
-                )
+                self.begin_checked(&id, &exclusions, apps, check_folder)
             } else if session.is_some() && kind == "resume" {
                 self.resume(&id, session.as_deref(), apps)
             } else if session.is_some() && matches!(kind.as_str(), "pause" | "stop") {
