@@ -30,8 +30,101 @@ pub(crate) struct Entry {
     id: String,
     parent: String,
     pub(crate) size: u64,
+    #[serde(with = "file_time")]
     modified: std::time::SystemTime,
     hash: Option<[u8; 32]>,
+}
+/// File times before 1970 (old archives, FAT/ZIP defaults, time zone shifts)
+/// are valid on every supported file system. serde's own `SystemTime` format
+/// rejects them, which used to fail the whole index. Times from 1970 on keep
+/// serde's exact bytes so existing indexes are reused unchanged. Earlier times
+/// use separate field names that older builds reject as unknown, so they
+/// rebuild the index instead of misreading it.
+mod file_time {
+    use serde::de::{self, Deserializer, MapAccess, SeqAccess, Visitor};
+    use serde::ser::{SerializeStruct, Serializer};
+    use std::fmt;
+    use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+    const AFTER: [&str; 2] = ["secs_since_epoch", "nanos_since_epoch"];
+    const BEFORE: [&str; 2] = ["secs_before_epoch", "nanos_before_epoch"];
+    const FIELDS: &[&str] = &[AFTER[0], AFTER[1], BEFORE[0], BEFORE[1]];
+
+    pub(super) fn serialize<S: Serializer>(time: &SystemTime, s: S) -> Result<S::Ok, S::Error> {
+        let (names, offset) = match time.duration_since(UNIX_EPOCH) {
+            Ok(offset) => (AFTER, offset),
+            Err(before) => (BEFORE, before.duration()),
+        };
+        let mut out = s.serialize_struct("SystemTime", 2)?;
+        out.serialize_field(names[0], &offset.as_secs())?;
+        out.serialize_field(names[1], &offset.subsec_nanos())?;
+        out.end()
+    }
+
+    fn time<E: de::Error>(before: bool, secs: u64, nanos: u32) -> Result<SystemTime, E> {
+        if nanos >= 1_000_000_000 {
+            return Err(E::custom("file time nanoseconds out of range"));
+        }
+        let offset = Duration::new(secs, nanos);
+        if before {
+            UNIX_EPOCH.checked_sub(offset)
+        } else {
+            UNIX_EPOCH.checked_add(offset)
+        }
+        .ok_or_else(|| E::custom("file time out of range"))
+    }
+
+    struct Time;
+    impl<'de> Visitor<'de> for Time {
+        type Value = SystemTime;
+        fn expecting(&self, f: &mut fmt::Formatter) -> fmt::Result {
+            f.write_str("a file time")
+        }
+        // serde's compact form for times from 1970 on.
+        fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<SystemTime, A::Error> {
+            let secs = seq
+                .next_element()?
+                .ok_or_else(|| de::Error::invalid_length(0, &self))?;
+            let nanos = seq
+                .next_element()?
+                .ok_or_else(|| de::Error::invalid_length(1, &self))?;
+            if seq.next_element::<de::IgnoredAny>()?.is_some() {
+                return Err(de::Error::invalid_length(3, &self));
+            }
+            time(false, secs, nanos)
+        }
+        fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<SystemTime, A::Error> {
+            let (mut secs, mut nanos, mut before) = (None, None, None);
+            while let Some(name) = map.next_key::<String>()? {
+                let Some(i) = FIELDS.iter().position(|f| *f == name) else {
+                    return Err(de::Error::unknown_field(&name, FIELDS));
+                };
+                let side = i >= 2;
+                if before.is_some_and(|b| b != side) {
+                    return Err(de::Error::custom("mixed file time fields"));
+                }
+                before = Some(side);
+                if i % 2 == 0 {
+                    if secs.replace(map.next_value::<u64>()?).is_some() {
+                        return Err(de::Error::duplicate_field(FIELDS[i]));
+                    }
+                } else if nanos.replace(map.next_value::<u32>()?).is_some() {
+                    return Err(de::Error::duplicate_field(FIELDS[i]));
+                }
+            }
+            let before = before.unwrap_or(false);
+            let names = if before { BEFORE } else { AFTER };
+            time(
+                before,
+                secs.ok_or_else(|| de::Error::missing_field(names[0]))?,
+                nanos.ok_or_else(|| de::Error::missing_field(names[1]))?,
+            )
+        }
+    }
+
+    pub(super) fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<SystemTime, D::Error> {
+        d.deserialize_struct("SystemTime", FIELDS, Time)
+    }
 }
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Creation {
@@ -1414,4 +1507,207 @@ fn restart_preserves_unknown_content_without_retaining_a_stale_digest() {
         .unwrap();
     let report = report(&db, &scope, key, Query::default()).unwrap();
     assert_eq!(report["totals"]["unknown"], 1, "{report}");
+}
+
+#[cfg(test)]
+mod file_time_tests {
+    use super::*;
+    use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+    fn entry(modified: SystemTime) -> Entry {
+        Entry {
+            baseline_at: Some(7),
+            path: "a/b.docx".into(),
+            id: "id".into(),
+            parent: "a".into(),
+            size: 3,
+            modified,
+            hash: None,
+        }
+    }
+    fn round_trip(t: SystemTime) -> SystemTime {
+        let bytes = serde_json::to_vec(&entry(t)).unwrap();
+        serde_json::from_slice::<Entry>(&bytes).unwrap().modified
+    }
+    fn before(secs: u64, nanos: u32) -> SystemTime {
+        UNIX_EPOCH - Duration::new(secs, nanos)
+    }
+
+    #[test]
+    fn legacy_entry_bytes_still_decode_and_post_epoch_bytes_are_unchanged() {
+        // serde's own SystemTime encoding, as written by every earlier build.
+        // Nanoseconds are a multiple of 100, the step Windows file times keep.
+        #[derive(Serialize)]
+        struct Legacy {
+            baseline_at: Option<u64>,
+            path: String,
+            id: String,
+            parent: String,
+            size: u64,
+            modified: SystemTime,
+            hash: Option<[u8; 32]>,
+        }
+        const SAVED: &str = r#"{"baseline_at":7,"path":"a/b.docx","id":"id","parent":"a","size":3,"modified":{"secs_since_epoch":1700000000,"nanos_since_epoch":123456700},"hash":null}"#;
+        let t = UNIX_EPOCH + Duration::new(1_700_000_000, 123_456_700);
+        let legacy = Legacy {
+            baseline_at: Some(7),
+            path: "a/b.docx".into(),
+            id: "id".into(),
+            parent: "a".into(),
+            size: 3,
+            modified: t,
+            hash: None,
+        };
+        assert_eq!(serde_json::to_string(&legacy).unwrap(), SAVED);
+        assert_eq!(serde_json::to_string(&entry(t)).unwrap(), SAVED);
+        let read: Entry = serde_json::from_str(SAVED).unwrap();
+        assert_eq!(read.modified, t);
+        assert_eq!(serde_json::to_string(&read).unwrap(), SAVED);
+        for t in [UNIX_EPOCH, UNIX_EPOCH + Duration::new(0, 100)] {
+            assert_eq!(
+                serde_json::to_value(entry(t)).unwrap()["modified"],
+                serde_json::to_value(t).unwrap()
+            );
+        }
+        // serde also accepts its compact sequence form.
+        let seq = SAVED.replace(
+            r#"{"secs_since_epoch":1700000000,"nanos_since_epoch":123456700}"#,
+            "[1700000000,123456700]",
+        );
+        assert_eq!(serde_json::from_str::<Entry>(&seq).unwrap().modified, t);
+    }
+
+    #[test]
+    fn pre_epoch_times_round_trip_with_their_own_fields() {
+        for t in [
+            before(86_400, 250_000_000),
+            before(32_400, 0),
+            before(0, 100),
+        ] {
+            assert_eq!(round_trip(t), t);
+            let json = serde_json::to_value(entry(t)).unwrap();
+            assert!(
+                json["modified"].get("secs_before_epoch").is_some(),
+                "{json}"
+            );
+            assert!(json["modified"].get("secs_since_epoch").is_none());
+        }
+        assert_eq!(
+            serde_json::to_value(entry(before(86_400, 250_000_000))).unwrap()["modified"],
+            json!({"secs_before_epoch": 86400, "nanos_before_epoch": 250000000})
+        );
+        // An older build fails cleanly on the new fields instead of misreading them.
+        let new = serde_json::to_vec(&entry(before(1, 0))).unwrap();
+        #[derive(Deserialize)]
+        struct Older {
+            #[allow(dead_code)]
+            modified: SystemTime,
+        }
+        assert!(serde_json::from_slice::<Older>(&new).is_err());
+    }
+
+    #[test]
+    fn far_future_round_trip() {
+        // 9999-12-31T23:59:59Z and the latest time APFS can store (i64 ns).
+        for secs in [253_402_300_799, 9_223_372_036] {
+            let t = UNIX_EPOCH + Duration::new(secs, 854_775_807);
+            assert_eq!(round_trip(t), t);
+        }
+    }
+
+    #[test]
+    fn file_time_rejects_malformed_without_panic() {
+        let with = |modified: &str| {
+            format!(
+                r#"{{"baseline_at":null,"path":"p","id":"i","parent":"","size":0,"modified":{modified},"hash":null}}"#
+            )
+        };
+        for bad in [
+            r#"{"secs_since_epoch":1,"nanos_since_epoch":1000000000}"#,
+            r#"{"secs_before_epoch":1,"nanos_before_epoch":1000000000}"#,
+            r#"{"secs_since_epoch":1,"nanos_before_epoch":0}"#,
+            r#"{"secs_before_epoch":1,"nanos_since_epoch":0}"#,
+            r#"{"secs_since_epoch":1,"secs_since_epoch":2,"nanos_since_epoch":0}"#,
+            r#"{"secs_since_epoch":1}"#,
+            r#"{"nanos_before_epoch":0}"#,
+            r#"{}"#,
+            r#"{"secs_since_epoch":1,"nanos_since_epoch":0,"zone":1}"#,
+            r#"{"secs_since_epoch":-1,"nanos_since_epoch":0}"#,
+            r#"{"secs_since_epoch":18446744073709551615,"nanos_since_epoch":999999999}"#,
+            r#"{"secs_before_epoch":18446744073709551615,"nanos_before_epoch":999999999}"#,
+            r#"[1]"#,
+            r#"[1,2,3]"#,
+            r#"[1,1000000000]"#,
+            r#""1970-01-01""#,
+            r#"null"#,
+        ] {
+            let parsed = std::panic::catch_unwind(|| serde_json::from_str::<Entry>(&with(bad)));
+            assert!(matches!(parsed, Ok(Err(_))), "{bad}");
+        }
+    }
+
+    #[test]
+    fn pre_epoch_entries_round_trip_and_verify_across_restart() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("root");
+        std::fs::create_dir(&root).unwrap();
+        let db = tmp.path().join("store.sqlite");
+        let scope = Scope::new(&root, &[]).unwrap();
+        let key = [11; 32];
+        let times = [before(86_400, 250_000_000), before(32_400, 0)];
+        let paths: Vec<_> = ["old.docx", "kst.bin"]
+            .iter()
+            .zip(times)
+            .map(|(name, t)| {
+                let p = root.join(name);
+                std::fs::write(&p, b"archive").unwrap();
+                std::fs::File::options()
+                    .write(true)
+                    .open(&p)
+                    .unwrap()
+                    .set_modified(t)
+                    .unwrap();
+                p
+            })
+            .collect();
+        let sample = |cat: &mut Catalog, p: &Path| {
+            let entry = cat.sample(&scope, p, false).unwrap();
+            cat.transaction(|c| c.save_sample(&scope, p, entry))
+                .unwrap();
+        };
+        let saved = |cat: &Catalog, k: [u8; 32]| {
+            cat.db
+                .query_row("SELECT v FROM idx.files WHERE k=?", [k], |r| {
+                    r.get::<_, Vec<u8>>(0)
+                })
+                .unwrap()
+        };
+        let mut first = Catalog::open(&db, &scope, key).unwrap();
+        let keys: Vec<_> = ["old.docx", "kst.bin"]
+            .iter()
+            .map(|n| first.token(Path::new(n)).unwrap())
+            .collect();
+        for p in &paths {
+            sample(&mut first, p);
+        }
+        let bytes: Vec<_> = keys.iter().map(|k| saved(&first, *k)).collect();
+        for (k, t) in keys.iter().zip(times) {
+            let found = first.lookup(k).unwrap().unwrap();
+            assert_eq!(found.modified, t);
+            assert_eq!(found.hash, Some(Sha256::digest(b"archive").into()));
+        }
+        drop(first);
+        let mut second = Catalog::open(&db, &scope, key).unwrap();
+        for p in &paths {
+            sample(&mut second, p);
+        }
+        for ((k, t), b) in keys.iter().zip(times).zip(&bytes) {
+            assert_eq!(second.lookup(k).unwrap().unwrap().modified, t);
+            assert_eq!(
+                &saved(&second, *k),
+                b,
+                "unchanged pre-1970 entry was rewritten"
+            );
+        }
+    }
 }

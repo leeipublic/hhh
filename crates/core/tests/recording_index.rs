@@ -1,4 +1,7 @@
 #![cfg(any(windows, target_os = "macos"))]
+#[allow(dead_code)]
+#[path = "../../../fixtures/docx/mod.rs"]
+mod docx;
 use hhh_core::{
     scope::Scope,
     store::catalog::{self, Policy, Query},
@@ -890,4 +893,67 @@ fn isolation_park_reuses_pass_and_rebaselines_only_paused_edits() {
     let v = catalog::report(&db, &Scope::new(&root, &[]).unwrap(), KEY, Query::default()).unwrap();
     assert_eq!(v["net"], "1", "{v}");
     assert_eq!(v["rows"].as_array().unwrap().len(), 1);
+}
+
+fn set_time(path: &Path, time: std::time::SystemTime) {
+    fs::File::options()
+        .write(true)
+        .open(path)
+        .unwrap()
+        .set_modified(time)
+        .unwrap();
+}
+fn before_1970(secs: u64) -> std::time::SystemTime {
+    std::time::UNIX_EPOCH - Duration::from_secs(secs)
+}
+
+#[test]
+fn pre_epoch_file_does_not_mark_project_incomplete() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("archive");
+    fs::create_dir(&root).unwrap();
+    let db = tmp.path().join("record.sqlite");
+    // Byte tracking samples the ordinary file too.
+    enable(&root, &db);
+    // A supported document and an ordinary file, one day and nine hours before 1970.
+    let doc = root.join("old.docx");
+    docx::write_docx(&doc, "Archived draft", "Archive");
+    set_time(&doc, before_1970(86_400));
+    let other = root.join("scan.bin");
+    fs::write(&other, b"scan").unwrap();
+    set_time(&other, before_1970(32_400));
+    let mut t = prepare_inventory(&root, &db);
+    assert!(t.issues().is_empty(), "{:?}", t.issues());
+    let inventory = t.inventory().unwrap();
+    assert_eq!(inventory["untrackedOther"], 0, "{inventory}");
+    t.release_inventory();
+    drop(t);
+    // The reopened index verifies the same entries instead of failing on them.
+    let t = prepare_inventory(&root, &db);
+    assert!(t.issues().is_empty(), "{:?}", t.issues());
+}
+
+#[test]
+fn pre_epoch_other_file_with_byte_tracking_does_not_fail_tick() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("music");
+    fs::create_dir(&root).unwrap();
+    let db = tmp.path().join("record.sqlite");
+    let scope = Scope::new(&root, &[]).unwrap();
+    enable(&root, &db);
+    let old = root.join("take.wav");
+    fs::write(&old, vec![1; 512]).unwrap();
+    set_time(&old, before_1970(86_400));
+    let mut t = prepare_inventory(&root, &db);
+    t.activate_recording().unwrap();
+    t.bind_session("one").unwrap();
+    fs::write(root.join("new.wav"), vec![2; 256]).unwrap();
+    fs::write(&old, vec![3; 1024]).unwrap();
+    set_time(&old, before_1970(3_600));
+    pump(std::slice::from_mut(&mut t), 1500);
+    assert!(t.issues().is_empty(), "{:?}", t.issues());
+    let r = catalog::report(&db, &scope, KEY, Query::default()).unwrap();
+    assert_eq!(r["totals"]["added"], 1, "{r}");
+    assert_eq!(r["totals"]["changed"], 1, "{r}");
+    assert_eq!(r["net"], "768", "{r}");
 }
