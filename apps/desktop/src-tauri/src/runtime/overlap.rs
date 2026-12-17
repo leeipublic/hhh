@@ -10,6 +10,9 @@ pub(crate) enum ChooseResult {
 pub(crate) struct FolderConflict {
     pub(super) kind: &'static str,
     selected_name: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(super) split_token: Option<String>,
+    pub(super) revision: Option<u64>,
     pub(super) projects: Vec<Summary>,
 }
 #[derive(Serialize)]
@@ -43,6 +46,8 @@ pub(super) fn classify_overlap(
     Ok((!projects.is_empty()).then(|| FolderConflict {
         kind,
         selected_name: candidate.view.name.clone(),
+        split_token: None,
+        revision: None,
         projects,
     }))
 }

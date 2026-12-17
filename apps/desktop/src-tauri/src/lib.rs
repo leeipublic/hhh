@@ -225,6 +225,20 @@ async fn reconnect_folder(app: AppHandle) -> Result<Option<String>> {
     .await
 }
 #[tauri::command]
+async fn split_project(app: AppHandle, token: String, revision: u64) -> Result<String> {
+    background(move || {
+        let host = app.state::<Host>();
+        let plan = host.call(move |p| p.prepare_split(token, revision))?;
+        let probe = plan.probe();
+        host.call(move |p| p.finish_split(plan, probe))
+    })
+    .await
+}
+#[tauri::command]
+async fn cancel_split(app: AppHandle, token: String) -> Result<()> {
+    background(move || app.state::<Host>().call(move |p| p.cancel_split(token))).await
+}
+#[tauri::command]
 async fn choose_folder(app: AppHandle) -> Result<Option<runtime::ChooseResult>> {
     background(move || {
         let Some(selection) = app.dialog().file().blocking_pick_folder() else {
@@ -485,6 +499,8 @@ pub fn run() {
             activity_host::activity_delete,
             activity_host::activity_reset,
             choose_folder,
+            split_project,
+            cancel_split,
             reconnect_folder,
             set_app_recording_preference,
             stop_session_apps,

@@ -942,6 +942,7 @@ function App() {
               {conflict && (
                 <FolderConflict
                   value={conflict}
+                  refresh={refresh}
                   close={() => setConflict(undefined)}
                   open={(id) => {
                     setConflict(undefined);

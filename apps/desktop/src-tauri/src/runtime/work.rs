@@ -111,6 +111,9 @@ impl Projects {
         Ok(())
     }
     pub fn begin(&mut self, id: &str, exclusions: &[PathBuf], apps: Option<Choice>) -> Result<()> {
+        if self.splitting.as_deref() == Some(id) {
+            return Err("busy");
+        }
         if self.journal.active.contains_key(id) {
             return Err("stale");
         }

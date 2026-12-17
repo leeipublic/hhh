@@ -1,5 +1,6 @@
 mod indexing;
 mod overlap;
+mod split;
 use indexing::Preparation;
 pub(crate) use overlap::ChooseResult;
 mod work;
@@ -114,6 +115,7 @@ struct Project {
     tracker: Option<Tracker>,
     index: Preparation,
     exclusions: Option<Vec<PathBuf>>,
+    children: Vec<hhh_core::store::delegation::Delegation>,
     since: Option<std::time::Instant>,
     scan: std::sync::Arc<std::sync::atomic::AtomicU64>,
     // Only for automatic album reads following a successful restore. Never
@@ -196,6 +198,7 @@ impl Project {
     // History can be displayed before background preparation completes.
     fn load_history(&mut self, store: &Store, reopened: bool) -> Result<()> {
         self.exclusions = Some(store.exclusions()?);
+        self.children = store.delegations()?;
         self.view.rows = store.rows()?;
         self.importing.resume_report = store.import_progress()?;
         if reopened {
@@ -351,6 +354,7 @@ impl Project {
             tracker: None,
             index: Default::default(),
             exclusions: Some(vec![]),
+            children: vec![],
             since: None,
             scan: Default::default(),
             startup: None,
@@ -477,6 +481,8 @@ pub(crate) struct Projects {
     pub(crate) journal: crate::journal::Journal,
     pub(crate) sessions: crate::app_sessions::consent::Consent,
     items: Vec<Project>,
+    offer: Option<split::Offer>,
+    splitting: Option<String>,
     requests: std::collections::VecDeque<(String, String, Result<()>)>,
     cursor: usize,
     unavailable: std::collections::BTreeSet<String>,
@@ -645,6 +651,7 @@ impl Projects {
                 self.unavailable.insert(id.to_owned());
             }
         }
+        self.recover_children(directory, &key_for, &select);
     }
 
     fn reopen(
@@ -683,7 +690,6 @@ impl Projects {
                 .ok_or("storage")?
                 .to_owned();
         }
-        self.check(&project)?;
         if active {
             pause_registration(db)?;
         }
@@ -701,16 +707,16 @@ impl Projects {
                 key: zeroize::Zeroizing::new(key),
             });
         }
+        self.check(&project)?;
         self.items.push(project);
         Ok(())
     }
 
     fn check(&self, project: &Project) -> Result<()> {
-        if self
-            .items
-            .iter()
-            .any(|p| p.identity == project.identity || overlap(&p.canonical, &project.canonical))
-        {
+        if self.items.iter().any(|p| {
+            p.identity == project.identity
+                || overlap(&p.canonical, &project.canonical) && !p.owns(project) && !project.owns(p)
+        }) {
             return Err("nested_root");
         }
         Ok(())
@@ -824,6 +830,7 @@ impl Projects {
     }
 
     pub(crate) fn choose(&mut self, root: PathBuf) -> Result<ChooseResult> {
+        self.offer = None;
         self.withdraw_lost(true);
         let mut project = Project::new(root)?;
         let id = project.view.id.clone();
@@ -841,8 +848,9 @@ impl Projects {
                 Err("root_changed")
             };
         }
-        if let Some(conflict) = overlap::classify_overlap(&project, &self.items)? {
+        if let Some(mut conflict) = overlap::classify_overlap(&project, &self.items)? {
             self.check_unavailable(&project, existing_project_key)?;
+            self.offer_split(&project, &mut conflict)?;
             return Ok(ChooseResult::Conflict(conflict));
         }
         self.check_unavailable(&project, existing_project_key)?;
@@ -866,6 +874,9 @@ impl Projects {
     }
 
     pub(crate) fn import(&mut self, input: HistoryCommand) -> Result<Value> {
+        if self.splitting.as_ref() == Some(&input.project) {
+            return Err("busy");
+        }
         let project = self
             .items
             .iter_mut()
@@ -988,6 +999,9 @@ impl Projects {
     }
 
     pub(crate) fn reset_preparation(&mut self, id: &str, clear: bool) -> Result<()> {
+        if self.splitting.as_deref() == Some(id) {
+            return Err("busy");
+        }
         let p = self
             .items
             .iter_mut()
@@ -1302,6 +1316,7 @@ mod tests {
             tracker: None,
             index: Default::default(),
             exclusions: Some(vec![]),
+            children: vec![],
             since: None,
             scan: Default::default(),
             startup: None,

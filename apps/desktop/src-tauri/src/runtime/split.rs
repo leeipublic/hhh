@@ -1,0 +1,313 @@
+use super::*;
+use hhh_core::store::delegation::Delegation;
+use std::time::Instant;
+pub(super) struct Offer {
+    token: String,
+    issued: Instant,
+    plan: Plan,
+}
+#[derive(Clone)]
+pub(crate) struct Plan {
+    parent: String,
+    root: PathBuf,
+    child: Delegation,
+}
+impl Plan {
+    pub(crate) fn probe(&self) -> Result<()> {
+        let dir = tempfile::tempdir().map_err(|_| "storage")?;
+        let key = getrandom::u64().map_err(|_| "key_unavailable")?;
+        let mut secret = [0; 32];
+        getrandom::fill(&mut secret).map_err(|_| "key_unavailable")?;
+        let mut t = Tracker::start_selected_using(
+            &self.root,
+            &dir.path().join(format!("probe-{key}.sqlite")),
+            &[],
+            &self.child.identity,
+            |_| Ok(secret),
+        )?;
+        t.prepare_recording()?;
+        let start = Instant::now();
+        while !t.prepared() {
+            t.tick(Duration::from_millis(8))?;
+            if !t.issues().is_empty() || start.elapsed() > Duration::from_secs(900) {
+                return Err("index");
+            }
+            thread::sleep(Duration::from_millis(4));
+        }
+        t.release_inventory();
+        Ok(())
+    }
+}
+impl Project {
+    pub(super) fn owns(&self, other: &Project) -> bool {
+        self.children.iter().any(|d| {
+            d.child_id == other.view.id
+                && d.identity == other.identity
+                && self
+                    .exclusions
+                    .as_ref()
+                    .is_some_and(|e| e.contains(&d.relative))
+                && root_parts(&self.canonical.join(&d.relative))
+                    .is_ok_and(|parts| root_parts(&other.canonical) == Ok(parts))
+        })
+    }
+    fn idle_for_split(&self) -> bool {
+        self.tracker.is_none()
+            && !self.view.tracking
+            && self.importing.batch.is_none()
+            && self.index.request.is_none()
+            && self.exclusions.is_some()
+            && self.view.error.is_none()
+    }
+    fn grant_store(&self) -> Result<Store> {
+        self.check_folder()?;
+        let key = existing_project_key(&self.db)?;
+        matching_grant(&self.db, key, &self.verified_scope()?)?;
+        Store::open(&self.db, &self.root, key)
+    }
+}
+impl Projects {
+    pub(super) fn offer_split(
+        &mut self,
+        project: &Project,
+        conflict: &mut overlap::FolderConflict,
+    ) -> Result<()> {
+        if conflict.kind != "inside" || conflict.projects.len() != 1 || self.splitting.is_some() {
+            return Ok(());
+        }
+        let id = &conflict.projects[0].id;
+        let parent = self
+            .items
+            .iter()
+            .find(|p| &p.view.id == id)
+            .ok_or("stale")?;
+        if !parent.idle_for_split() || self.journal.active.contains_key(id) {
+            return Ok(());
+        }
+        let relative: PathBuf = project
+            .canonical
+            .components()
+            .skip(parent.canonical.components().count())
+            .collect();
+        if relative.as_os_str().is_empty() {
+            return Err("scope");
+        }
+        let child_parts = root_parts(&project.canonical)?;
+        for p in parent.exclusions.as_deref().ok_or("scope")? {
+            let parts = root_parts(&parent.canonical.join(p))?;
+            if child_parts.starts_with(&parts) || parts.starts_with(&child_parts) {
+                return Ok(());
+            }
+        }
+        let token = uuid::Uuid::new_v4().to_string();
+        let revision = parent.view.scope_revision;
+        self.offer = Some(Offer {
+            token: token.clone(),
+            issued: Instant::now(),
+            plan: Plan {
+                parent: id.clone(),
+                root: project.root.clone(),
+                child: Delegation {
+                    child_id: project.view.id.clone(),
+                    relative,
+                    identity: project.identity.clone(),
+                    revision,
+                },
+            },
+        });
+        conflict.split_token = Some(token);
+        conflict.revision = Some(revision);
+        Ok(())
+    }
+    pub(crate) fn cancel_split(&mut self, token: String) -> Result<()> {
+        if self.offer.as_ref().is_some_and(|o| o.token == token) {
+            self.offer = None
+        }
+        Ok(())
+    }
+    fn validate_split(&self, plan: &Plan) -> Result<(usize, Project)> {
+        let i = self
+            .items
+            .iter()
+            .position(|p| p.view.id == plan.parent)
+            .ok_or("stale")?;
+        let parent = &self.items[i];
+        if !parent.idle_for_split()
+            || self.journal.active.contains_key(&plan.parent)
+            || parent.view.scope_revision != plan.child.revision
+        {
+            return Err("busy");
+        }
+        parent.check_folder()?;
+        let p = Project::new(plan.root.clone())?;
+        if p.identity != plan.child.identity
+            || p.view.id != plan.child.child_id
+            || root_parts(&p.canonical)?
+                != root_parts(&parent.canonical.join(&plan.child.relative))?
+        {
+            return Err("root_changed");
+        }
+        if self.items.iter().enumerate().any(|(j, item)| {
+            j != i && (item.identity == p.identity || overlap(&item.canonical, &p.canonical))
+        }) {
+            return Err("nested_root");
+        }
+        self.check_unavailable(&p, existing_project_key)?;
+        if marker_valid(&p.db.with_extension("tracking"))?
+            || marker_valid(&p.db.with_extension("paused"))?
+        {
+            return Err("busy");
+        }
+        Ok((i, p))
+    }
+    pub(crate) fn prepare_split(&mut self, token: String, revision: u64) -> Result<Plan> {
+        let offer = self.offer.take().ok_or("stale")?;
+        if self.splitting.is_some()
+            || offer.token != token
+            || offer.plan.child.revision != revision
+            || offer.issued.elapsed() > Duration::from_secs(120)
+        {
+            return Err("stale");
+        }
+        let plan = offer.plan;
+        let (i, _) = self.validate_split(&plan)?;
+        self.items[i].grant_store()?.prepare_split(&plan.child)?;
+        self.splitting = Some(plan.parent.clone());
+        Ok(plan)
+    }
+    pub(crate) fn finish_split(&mut self, plan: Plan, probe: Result<()>) -> Result<String> {
+        if self.splitting.take().as_ref() != Some(&plan.parent) {
+            return Err("stale");
+        }
+        let parent = self
+            .items
+            .iter()
+            .find(|p| p.view.id == plan.parent)
+            .ok_or("stale")?;
+        let mut store = parent.grant_store()?;
+        let (i, mut child) = probe
+            .and_then(|_| self.validate_split(&plan))
+            .inspect_err(|_| {
+                let _ = store.abort_split(&plan.child);
+            })?;
+        let key = if child.db.try_exists().map_err(|_| "storage")? {
+            existing_project_key(&child.db)?
+        } else {
+            project_key(&child.db)?
+        };
+        let mut child_store = Store::open(&child.db, &child.root, key)?;
+        child_store.bind_scope(child.identity.clone(), &[])?;
+        child.load_history(&child_store, true)?;
+        child.verified_scope()?;
+        drop(child_store);
+        let parent = &mut self.items[i];
+        if let Some(t) = &mut parent.index.warm {
+            t.release_inventory()
+        }
+        parent.index = Preparation::queued();
+        store.confirm_split(&plan.child)?;
+        parent.invalidate_scope();
+        parent.children = store.delegations()?;
+        parent.exclusions = Some(store.exclusions()?);
+        let id = child.view.id.clone();
+        child.register(key).inspect_err(|_| {
+            self.unavailable.insert(id.clone());
+        })?;
+        child.view.scope_revision += 1;
+        self.items.push(child);
+        Ok(id)
+    }
+    // Confirmed parent grants are the recovery log. Never infer authorization
+    // from a leftover database, basename or marker alone.
+    pub(super) fn recover_children(
+        &mut self,
+        directory: &Path,
+        key_for: &impl Fn(&Path) -> Result<[u8; 32]>,
+        select: &impl Fn(PathBuf) -> Result<Project>,
+    ) {
+        let missing: Vec<_> = self
+            .items
+            .iter()
+            .flat_map(|p| p.children.clone())
+            .filter(|d| !self.items.iter().any(|p| p.view.id == d.child_id))
+            .collect();
+        for d in missing {
+            let result = (|| {
+                if d.child_id.len() != 64 || !d.child_id.bytes().all(|c| c.is_ascii_hexdigit()) {
+                    return Err("scope");
+                }
+                let db = directory.join(format!("{}.sqlite", d.child_id));
+                if !db.symlink_metadata().is_ok_and(|m| m.is_file()) {
+                    return Err("storage");
+                }
+                let key = key_for(&db)?;
+                let mut child = select(database_root(&db, key)?)?;
+                if child.db != db
+                    || child.identity != d.identity
+                    || !self.items.iter().any(|p| p.owns(&child))
+                {
+                    return Err("scope");
+                }
+                self.check(&child)?;
+                matching_grant(&db, key, &child.verified_scope()?)?;
+                child.register(key)?;
+                self.items.push(child);
+                Ok(())
+            })();
+            if result.is_err() {
+                self.unavailable.insert(d.child_id);
+            }
+        }
+    }
+}
+#[test]
+fn split_restart_at_each_boundary() {
+    for stage in 0..4 {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
+        let root = dir.join("main");
+        let sub = root.join("book");
+        std::fs::create_dir_all(&sub).unwrap();
+        let key = [17; 32];
+        let select = |path: PathBuf| {
+            let mut p = Project::new(path)?;
+            p.db = dir.join(format!("{}.sqlite", p.view.id));
+            Ok(p)
+        };
+        let mut parent = select(root).unwrap();
+        parent.register(key).unwrap();
+        let mut child = select(sub).unwrap();
+        let d = Delegation {
+            child_id: child.view.id.clone(),
+            identity: child.identity.clone(),
+            relative: "book".into(),
+            revision: 0,
+        };
+        let mut s = Store::open(&parent.db, &parent.root, key).unwrap();
+        s.prepare_split(&d).unwrap();
+        if stage >= 1 {
+            Store::open(&child.db, &child.root, key)
+                .unwrap()
+                .bind_scope(child.identity.clone(), &[])
+                .unwrap();
+        }
+        if stage >= 2 {
+            s.confirm_split(&d).unwrap();
+        }
+        if stage >= 3 {
+            child.register(key).unwrap();
+        }
+        drop(s);
+        for _ in 0..2 {
+            let mut projects = Projects::default();
+            projects.restore_with(dir, |_| Ok(key), select);
+            assert_eq!(
+                projects.items.len(),
+                if stage >= 2 { 2 } else { 1 },
+                "stage {stage}"
+            );
+            assert!(projects.unavailable.is_empty());
+            assert!(projects.items.iter().all(|p| p.tracker.is_none()));
+        }
+    }
+}
