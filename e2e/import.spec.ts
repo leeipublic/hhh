@@ -249,3 +249,122 @@ for (const [width, mode] of [
       ]);
     },
   );
+
+test("history_08 · an evidence date after the analysis date cannot be chosen", async ({
+  page,
+}) => {
+  await page.setViewportSize({ width: 1024, height: 730 });
+  const id = "cd".repeat(32);
+  const observation = () => ({
+    source: "historical_import",
+    format: "docx",
+    state: "standalone",
+    metrics: { characters: 9 },
+  });
+  // 20:00 at UTC-8 is already 2026-12-15 in UTC, the zone of file_day.
+  const analyzed_at = "2026-12-14T20:00:00-08:00";
+  const late: Row = {
+    id: 1,
+    relative: "늦은 원고.docx",
+    record: { analyzed_at, observation: observation() },
+    evidence: {
+      embedded_day: "2026-12-14",
+      embedded_stamp: "2026-12-14T19:58:00-08:00",
+      file_day: "2026-12-15",
+      file_stamp: "2026-12-15T03:59:00Z",
+      conflict: true,
+    },
+  };
+  // The editor kept its own UTC+9 offset, so its day is after the analysis
+  // date too.
+  const ahead: Row = {
+    id: 2,
+    relative: "앞선 원고.docx",
+    record: { analyzed_at, observation: observation() },
+    evidence: {
+      embedded_day: "2026-12-15",
+      embedded_stamp: "2026-12-15T09:00:00+09:00",
+      file_day: "2026-12-14",
+      file_stamp: "2026-12-14T23:59:00Z",
+      conflict: true,
+    },
+  };
+  const rows = [late, ahead];
+  const project = {
+    id,
+    name: "늦은 정류장",
+    tracking: false,
+    pending: 0,
+    error: null,
+    rows,
+  };
+  const report = {
+    total: 2,
+    processed: 2,
+    new_versions: 2,
+    duplicates: 0,
+    undated: 2,
+    conflicts: 2,
+    failed: 0,
+    reasons: {},
+  };
+  const dates: [number, string | null, string | undefined][] = [];
+  await page.exposeFunction(
+    "command",
+    (
+      cmd: string,
+      args: {
+        input: {
+          project: string;
+          kind: string;
+          later?: number;
+          day?: string | null;
+          day_source?: string;
+        };
+      },
+    ) => {
+      if (cmd === "state")
+        return { projects: [project], apps: [], autostart: false };
+      if (cmd !== "import_history" || args.input.project !== id)
+        throw new Error("unexpected IPC");
+      if (args.input.kind === "date") {
+        const { later, day = null, day_source } = args.input;
+        dates.push([later!, day, day_source]);
+        const row = rows.find((row) => row.id === later);
+        if (row) row.record.observation.date = day ?? undefined;
+      }
+      return { running: false, report };
+    },
+  );
+  await page.addInitScript(() => {
+    Object.assign(window, {
+      __TAURI_INTERNALS__: { invoke: Reflect.get(window, "command") },
+    });
+  });
+  await page.goto("/");
+  const reason = "기기 분석일보다 늦어 작업일로 쓸 수 없음";
+  for (const [name, blocked, allowed] of [
+    ["늦은 원고.docx", /^파일 수정일 2026-12-15/, /^문서 수정일 2026-12-14/],
+    ["앞선 원고.docx", /^문서 수정일 2026-12-15/, /^파일 수정일 2026-12-14/],
+  ] as const) {
+    await page
+      .getByRole("button", { name: "과거 기록 편집 · " + name, exact: true })
+      .click();
+    const dialog = page.getByRole("dialog");
+    const unusable = dialog.getByRole("button", { name: blocked });
+    const usable = dialog.getByRole("button", { name: allowed });
+    await expect(unusable).toBeDisabled();
+    await expect(unusable).toContainText(reason);
+    await expect(usable).toBeEnabled();
+    await expect(usable).not.toContainText(reason);
+    await usable.click();
+    await dialog
+      .getByRole("button", { name: "작업일 저장", exact: true })
+      .click();
+    await expect(dialog).not.toBeVisible();
+  }
+  expect(dates).toEqual([
+    [1, "2026-12-14", "embedded"],
+    [2, "2026-12-14", "file"],
+  ]);
+});

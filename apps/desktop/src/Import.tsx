@@ -9,6 +9,7 @@ import {
 } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { Icon } from "./Icons";
+import { acceptsWorkDay } from "./workDay.js";
 import {
   currentPath,
   pastPaths,
@@ -989,6 +990,18 @@ export function EditImport({
     assign(value);
     setSource(value ? origin : null);
   }
+  // edit_history rejects a candidate dated after the analysis date.
+  const usable = (candidate: string) =>
+    acceptsWorkDay(candidate, row.record.analyzed_at);
+  const laterThanAnalysis = (candidate: string) =>
+    !usable(candidate) && (
+      <small>
+        {tr(
+          "기기 분석일보다 늦어 작업일로 쓸 수 없음",
+          "After the local analysis date · Cannot be the work date",
+        )}
+      </small>
+    );
   const picker = useRef<HTMLSelectElement>(null);
   const [choice, select] = useState<string | { rows: Row[]; id: number }>("");
   const canSuggest =
@@ -1098,7 +1111,7 @@ export function EditImport({
           {evidence.embedded_day && (
             <button
               className={ui.choice}
-              disabled={busy || stale}
+              disabled={busy || stale || !usable(evidence.embedded_day)}
               aria-pressed={
                 source === "embedded" && day === evidence.embedded_day
               }
@@ -1108,12 +1121,13 @@ export function EditImport({
                 {tr("문서 수정일", "Document modified")} {evidence.embedded_day}
               </span>
               {evidenceTime(evidence.embedded_stamp)}
+              {laterThanAnalysis(evidence.embedded_day)}
             </button>
           )}
           {evidence.file_day && (
             <button
               className={ui.choice}
-              disabled={busy || stale}
+              disabled={busy || stale || !usable(evidence.file_day)}
               aria-pressed={source === "file" && day === evidence.file_day}
               onClick={() => choose(evidence.file_day!, "file")}
             >
@@ -1121,6 +1135,7 @@ export function EditImport({
                 {tr("파일 수정일", "File modified")} {evidence.file_day}
               </span>
               {evidenceTime(evidence.file_stamp)}
+              {laterThanAnalysis(evidence.file_day)}
             </button>
           )}
         </div>
