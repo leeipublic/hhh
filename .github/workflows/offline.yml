@@ -28,6 +28,16 @@ jobs:
       - run: pnpm exec playwright test e2e
       - run: cargo fmt --all -- --check
       - run: cargo clippy --workspace --all-targets --locked -- -D warnings
+      # Scope checks compare directory handles with the exact path, including case.
+      - name: Use the physical temporary directory for Rust tests
+        shell: bash
+        run: |
+          node -e '
+            const fs = require("node:fs");
+            const dir = fs.realpathSync.native(process.env.RUNNER_TEMP);
+            for (const key of ["TMP", "TEMP", "TMPDIR"])
+              fs.appendFileSync(process.env.GITHUB_ENV, key + "=" + dir + "\n");
+          '
       - run: cargo test --workspace --locked
       - run: cargo build -p hhh-cli -p hhh-desktop --locked --features custom-protocol
       - run: cargo clippy --workspace --all-targets --all-features --locked -- -D warnings
