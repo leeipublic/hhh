@@ -192,10 +192,6 @@
     font-size: 12px;
     margin-left: auto;
   }
-  .group {
-    padding-top: 12px;
-    border-top: 1px solid var(--line);
-  }
   .appname {
     padding: 6px 9px;
     font-size: 14px;
@@ -451,17 +447,28 @@
   .mobile {
     display: none;
   }
-  .question {
-    width: 44px;
+  .helpLine {
+    display: flex;
+    align-items: center;
+    gap: 0;
+    flex: none;
+  }
+  .helpLine button.question {
+    flex: none;
+    width: 28px;
+    height: 28px;
+    min-height: 28px;
     padding: 0;
   }
-  .question span {
-    border: 1.5px solid;
+  .helpLine .question span {
+    display: grid;
+    place-items: center;
+    border: 1px solid;
     border-radius: 50%;
-    width: 19px;
-    line-height: 17px;
-    font: bold 15px Arial;
-    color: var(--green);
+    width: 15px;
+    height: 15px;
+    font: 600 11px/1 Arial, sans-serif;
+    color: var(--sub);
   }
   .past {
     margin-top: 12px;
@@ -614,14 +621,6 @@
   }
   .nested .nested {
     margin-left: 16px;
-  }
-  .group {
-    min-height: 106px;
-    flex: 0 1 auto;
-  }
-  .openApps {
-    max-height: clamp(86px, 26vh, 240px);
-    overflow: auto;
   }
   .deskHeader {
     position: relative;

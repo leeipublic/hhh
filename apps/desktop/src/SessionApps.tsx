@@ -157,7 +157,7 @@ export function LiveTable({ live, stale }: { live: Live; stale: boolean }) {
               ))}
             </div>
           ))}
-          <div className="row">
+          <div className="helpLine">
             <small>{tr("시간 계산 방법", "How time is calculated")}</small>
             <Help label={tr("시간 계산", "Timing")}>
               {tr(
