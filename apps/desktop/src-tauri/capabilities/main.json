@@ -24,6 +24,7 @@
     "allow-choose-folder",
     "allow-split-project",
     "allow-cancel-split",
+    "allow-retire-child",
     "allow-reconnect-folder",
     "allow-set-app-recording-preference",
     "allow-stop-session-apps",

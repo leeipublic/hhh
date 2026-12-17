@@ -324,6 +324,8 @@ export function OtherFiles({
     document.addEventListener("visibilitychange", change);
     return () => document.removeEventListener("visibilitychange", change);
   }, []);
+  const [retire, confirmRetire] = useState(false),
+    [reinclude, include] = useState(false);
   const [report, set] = useState<Report>(),
     [open, expand] = useState(false),
     [error, fail] = useState(false),
@@ -600,6 +602,60 @@ export function OtherFiles({
             >
               {tr("다시 확인", "Rebuild index")}
             </button>
+          </div>
+        )}
+        {p.splitParent && !active && !locked && (
+          <div>
+            {!retire ? (
+              <button onClick={() => confirmRetire(true)}>
+                {tr("독립 프로젝트 등록 해제", "Unregister separate project")}
+              </button>
+            ) : (
+              <>
+                <p>
+                  {tr(
+                    "이전 기록과 실제 파일은 유지합니다. 두 프로젝트의 세션을 먼저 종료해 주세요.",
+                    "Files and previous records are kept. End both sessions first.",
+                  )}
+                </p>
+                <label>
+                  <input
+                    type="checkbox"
+                    checked={reinclude}
+                    onChange={(e) => include(e.target.checked)}
+                  />
+                  {tr(
+                    `앞으로 ‘${p.splitParent}’에서 다시 기록`,
+                    `Track future changes in ${p.splitParent}`,
+                  )}
+                </label>
+                <button
+                  disabled={busy}
+                  onClick={() => {
+                    confirmRetire(false);
+                    include(false);
+                  }}
+                >
+                  {tr("취소", "Cancel")}
+                </button>
+                <button
+                  disabled={busy}
+                  onClick={async () => {
+                    block(true);
+                    try {
+                      await invoke("retire_child", { ...args, reinclude });
+                      refresh();
+                    } catch {
+                      fail(true);
+                    } finally {
+                      block(false);
+                    }
+                  }}
+                >
+                  {tr("등록 해제 확인", "Confirm removal")}
+                </button>
+              </>
+            )}
           </div>
         )}
         {open && report && (

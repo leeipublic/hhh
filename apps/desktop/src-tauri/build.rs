@@ -49,6 +49,7 @@ fn main() {
         "choose_folder",
         "split_project",
         "cancel_split",
+        "retire_child",
         "reconnect_folder",
         "set_app_recording_preference",
         "stop_session_apps",

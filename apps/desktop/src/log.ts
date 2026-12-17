@@ -150,6 +150,7 @@ export type Project = Log & {
     pending: boolean;
   } | null;
   scopeRevision?: number;
+  splitParent?: string;
   startedAt?: number | null;
   elapsedMs?: number;
   importState?: ImportStatus;

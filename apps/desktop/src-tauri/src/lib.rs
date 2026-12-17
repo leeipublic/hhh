@@ -235,6 +235,14 @@ async fn split_project(app: AppHandle, token: String, revision: u64) -> Result<S
     .await
 }
 #[tauri::command]
+async fn retire_child(app: AppHandle, id: String, revision: u64, reinclude: bool) -> Result<()> {
+    background(move || {
+        app.state::<Host>()
+            .call(move |p| p.retire_child(id, revision, reinclude))
+    })
+    .await
+}
+#[tauri::command]
 async fn cancel_split(app: AppHandle, token: String) -> Result<()> {
     background(move || app.state::<Host>().call(move |p| p.cancel_split(token))).await
 }
@@ -501,6 +509,7 @@ pub fn run() {
             choose_folder,
             split_project,
             cancel_split,
+            retire_child,
             reconnect_folder,
             set_app_recording_preference,
             stop_session_apps,

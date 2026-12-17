@@ -39,6 +39,16 @@ impl Plan {
     }
 }
 impl Project {
+    pub(super) fn check_children(&self) -> Result<()> {
+        for d in &self.children {
+            if Scope::new(&self.root.join(&d.relative), &[]).and_then(|s| s.root_identity())
+                != Ok(d.identity.clone())
+            {
+                return Err("root_changed");
+            }
+        }
+        Ok(())
+    }
     pub(super) fn owns(&self, other: &Project) -> bool {
         self.children.iter().any(|d| {
             d.child_id == other.view.id
@@ -67,6 +77,83 @@ impl Project {
     }
 }
 impl Projects {
+    pub(crate) fn retire_child(
+        &mut self,
+        id: String,
+        revision: u64,
+        reinclude: bool,
+    ) -> Result<()> {
+        self.retire_using(id, revision, reinclude, existing_project_key)
+    }
+    fn retire_using(
+        &mut self,
+        id: String,
+        revision: u64,
+        reinclude: bool,
+        key_for: impl Fn(&Path) -> Result<[u8; 32]>,
+    ) -> Result<()> {
+        let ci = self
+            .items
+            .iter()
+            .position(|p| p.view.id == id)
+            .ok_or("stale")?;
+        let child = &self.items[ci];
+        if child.view.scope_revision != revision || !child.children.is_empty() {
+            return Err("stale");
+        }
+        let pi = self
+            .items
+            .iter()
+            .position(|p| p.owns(child))
+            .ok_or("stale")?;
+        let parent = &self.items[pi];
+        for p in [parent, child] {
+            if !p.idle_for_split()
+                || self.journal.active.contains_key(&p.view.id)
+                || self.splitting.as_ref() == Some(&p.view.id)
+            {
+                return Err("busy");
+            }
+            matching_grant(&p.db, key_for(&p.db)?, &p.verified_scope()?)?;
+            if !marker_valid(&p.db.with_extension("paused"))?
+                || marker_valid(&p.db.with_extension("tracking"))?
+            {
+                return Err("stale");
+            }
+        }
+        let d = parent
+            .children
+            .iter()
+            .find(|d| d.child_id == id)
+            .ok_or("stale")?
+            .clone();
+        let mut store = Store::open(&parent.db, &parent.root, key_for(&parent.db)?)?;
+        let marker = child.db.with_extension("paused");
+        let retired = child
+            .db
+            .with_extension(format!("{}.retired", uuid::Uuid::new_v4()));
+        for i in [ci, pi] {
+            let project = &mut self.items[i];
+            if let Some(t) = project.index.warm.as_mut() {
+                t.release_inventory()
+            }
+            project.index = Preparation::queued();
+        }
+        // A crash before retiring the grant restores the paused child from the parent.
+        // A crash after it leaves no child registration marker.
+        std::fs::rename(&marker, &retired).map_err(|_| "storage")?;
+        if let Err(e) = store.retire_split(&d, reinclude) {
+            let _ = File::create_new(&marker);
+            return Err(e);
+        }
+        self.items[ci].invalidate_scope();
+        let parent = &mut self.items[pi];
+        parent.invalidate_scope();
+        parent.children = store.delegations()?;
+        parent.exclusions = Some(store.exclusions()?);
+        self.items.remove(ci);
+        Ok(())
+    }
     pub(super) fn offer_split(
         &mut self,
         project: &Project,
@@ -298,7 +385,7 @@ fn split_restart_at_each_boundary() {
             child.register(key).unwrap();
         }
         drop(s);
-        for _ in 0..2 {
+        for restart in 0..2 {
             let mut projects = Projects::default();
             projects.restore_with(dir, |_| Ok(key), select);
             assert_eq!(
@@ -308,6 +395,30 @@ fn split_restart_at_each_boundary() {
             );
             assert!(projects.unavailable.is_empty());
             assert!(projects.items.iter().all(|p| p.tracker.is_none()));
+            if restart == 1 && stage >= 2 {
+                let moved = dir.join("main/other");
+                std::fs::rename(&child.root, &moved).unwrap();
+                assert!(
+                    projects
+                        .items
+                        .iter()
+                        .find(|p| p.view.id == parent.view.id)
+                        .unwrap()
+                        .verified_scope()
+                        .is_err()
+                );
+                std::fs::rename(moved, &child.root).unwrap();
+                projects
+                    .retire_using(d.child_id.clone(), 0, stage == 3, |_| Ok(key))
+                    .unwrap();
+                let mut restored = Projects::default();
+                restored.restore_with(dir, |_| Ok(key), select);
+                assert_eq!(restored.items.len(), 1);
+                assert_eq!(
+                    restored.items[0].exclusions.as_ref().unwrap().is_empty(),
+                    stage == 3
+                );
+            }
         }
     }
 }

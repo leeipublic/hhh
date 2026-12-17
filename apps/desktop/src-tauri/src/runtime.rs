@@ -98,6 +98,8 @@ pub(crate) struct View {
     elapsed_ms: u64,
     #[serde(rename = "scopeRevision")]
     scope_revision: u64,
+    #[serde(rename = "splitParent", skip_serializing_if = "Option::is_none")]
+    split_parent: Option<String>,
     #[serde(rename = "importState")]
     import_state: Option<Value>,
     inventory: Option<Value>,
@@ -174,6 +176,7 @@ impl Project {
         self.scan.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     }
     fn verified_scope(&self) -> Result<Scope> {
+        self.check_children()?;
         let scope = Scope::new(&self.root, &[])?;
         if scope.root_identity()? != self.identity {
             return Err("root_changed");
@@ -366,6 +369,7 @@ impl Project {
                 started_at: None,
                 elapsed_ms: 0,
                 scope_revision: 0,
+                split_parent: None,
                 import_state: None,
                 inventory: None,
                 index: None,
@@ -733,13 +737,8 @@ impl Projects {
         key_for: impl Fn(&Path) -> Result<[u8; 32]>,
     ) -> Result<String> {
         self.withdraw_lost(true);
-        self.check(&project)?;
         let scope = project.verified_scope()?;
-        let mut others = self
-            .items
-            .iter()
-            .map(|p| p.canonical.clone())
-            .collect::<Vec<_>>();
+        let mut others = Vec::new();
         let directory = project.db.parent().ok_or("storage")?;
         let mut candidate = None;
         for id in &self.unavailable {
@@ -772,6 +771,19 @@ impl Projects {
                 Err(_) => return Err("storage"),
             }
         }
+        if project.db == db && project.root == database_root(&db, key)? {
+            let store = Store::open(&db, &project.root, key)?;
+            project.exclusions = Some(store.exclusions()?);
+            project.children = store.delegations()?;
+            project.check_children()?;
+        }
+        self.check(&project)?;
+        others.extend(
+            self.items
+                .iter()
+                .filter(|other| !project.owns(other) && !other.owns(&project))
+                .map(|other| other.canonical.clone()),
+        );
         if others.iter().any(|p| overlap(p, &project.canonical)) {
             return Err("nested_root");
         }
@@ -1059,6 +1071,7 @@ impl Projects {
         if p.view.scope_revision != revision {
             return Err("stale");
         }
+        p.check_children()?;
         let mut excluded = p.exclusions.clone().ok_or("scope")?;
         excluded.extend(additions);
         let scope = Scope::new(&p.root, &excluded)?;
@@ -1069,9 +1082,14 @@ impl Projects {
     }
 
     pub(crate) fn views(&self) -> (Vec<View>, bool) {
+        let parents: std::collections::BTreeMap<_, _> = self
+            .items
+            .iter()
+            .flat_map(|p| p.children.iter().map(|d| (&d.child_id, &p.view.name)))
+            .collect();
         (
             self.items.iter().map(|p| {
-                let mut v = p.view.clone();v.inventory=p.tracker.as_ref().or(p.index.warm.as_ref()).and_then(Tracker::inventory);v.index=p.index.status();
+                let mut v = p.view.clone();v.split_parent=parents.get(&p.view.id).copied().cloned();v.inventory=p.tracker.as_ref().or(p.index.warm.as_ref()).and_then(Tracker::inventory);v.index=p.index.status();
                 if let Some(start) = p.since {
                     v.elapsed_ms = start.elapsed().as_millis() as u64;
                 }
@@ -1328,6 +1346,7 @@ mod tests {
                 started_at: None,
                 elapsed_ms: 0,
                 scope_revision: 0,
+                split_parent: None,
                 import_state: None,
                 inventory: None,
                 index: None,
