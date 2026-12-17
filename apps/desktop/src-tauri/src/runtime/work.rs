@@ -125,6 +125,7 @@ impl Projects {
         }
     }
     pub fn begin(&mut self, id: &str, exclusions: &[PathBuf], apps: Option<Choice>) -> Result<()> {
+        self.check_recording_peers(id)?;
         if self.sessions.mode() == "never" && apps.is_some_and(|c| c.enabled) {
             return Err("consent_changed");
         }
@@ -185,6 +186,9 @@ impl Projects {
     }
     pub fn change(&mut self, id: &str, next: Phase, now: u64, gap: bool) -> Result<()> {
         let s = self.journal.active.get(id).ok_or("stale")?;
+        if next == Running {
+            self.check_recording_peers(id)?;
+        }
         let mut changed = s.clone();
         let running = s.state == Running;
         if gap {

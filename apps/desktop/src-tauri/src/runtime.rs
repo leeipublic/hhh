@@ -100,6 +100,8 @@ pub(crate) struct View {
     scope_revision: u64,
     #[serde(rename = "splitParent", skip_serializing_if = "Option::is_none")]
     split_parent: Option<String>,
+    #[serde(rename = "recordingPeers", skip_serializing_if = "Vec::is_empty")]
+    recording_peers: Vec<String>,
     #[serde(rename = "importState")]
     import_state: Option<Value>,
     inventory: Option<Value>,
@@ -370,6 +372,7 @@ impl Project {
                 elapsed_ms: 0,
                 scope_revision: 0,
                 split_parent: None,
+                recording_peers: vec![],
                 import_state: None,
                 inventory: None,
                 index: None,
@@ -711,7 +714,7 @@ impl Projects {
                 key: zeroize::Zeroizing::new(key),
             });
         }
-        self.check(&project)?;
+        self.link_restored_history(&mut project)?;
         self.items.push(project);
         Ok(())
     }
@@ -877,6 +880,9 @@ impl Projects {
     }
 
     pub(crate) fn tracking(&mut self, id: &str, enabled: bool) -> Result<()> {
+        if enabled {
+            self.check_recording_peers(id)?;
+        }
         let p = self
             .items
             .iter_mut()
@@ -886,6 +892,9 @@ impl Projects {
     }
 
     pub(crate) fn import(&mut self, input: HistoryCommand) -> Result<Value> {
+        if matches!(input.kind.as_str(), "start" | "pick") {
+            self.check_recording_peers(&input.project)?;
+        }
         if self.splitting.as_ref() == Some(&input.project) {
             return Err("busy");
         }
@@ -1347,6 +1356,7 @@ mod tests {
                 elapsed_ms: 0,
                 scope_revision: 0,
                 split_parent: None,
+                recording_peers: vec![],
                 import_state: None,
                 inventory: None,
                 index: None,

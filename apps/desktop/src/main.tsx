@@ -1,6 +1,6 @@
 import "./shell";
 import { FolderConflict, type Conflict } from "./FolderConflict";
-import { useBatch, OtherFiles } from "./RecordingIndex";
+import { useBatch, OtherFiles, occupiedPeer } from "./RecordingIndex";
 import { tr } from "./i18n.js";
 import { useAppLanguage, Language } from "./Language";
 import { ProjectNav, usePanel } from "./ProjectPanel";
@@ -126,6 +126,10 @@ const messages: () => Record<string, string> = () => ({
     "앱 기록 설정이 바뀌었습니다. 다시 시작해 주세요.",
     "App recording settings changed. Start again to confirm.",
   ),
+  recording_overlap: tr(
+    "겹치는 폴더의 기록이나 가져오기가 진행 중입니다. 해당 작업을 마친 후 다시 시도하세요.",
+    "Another overlapping folder is recording or importing. Finish that task and try again.",
+  ),
   nested_root: tr(
     "이미 선택한 폴더와 겹칩니다. 다른 폴더를 선택하세요.",
     "Overlaps a selected folder. Choose another.",
@@ -218,6 +222,10 @@ function App() {
   const [busy, block] = useState(false);
   const current =
     data.projects.find((p) => p.id === active) ?? data.projects[0];
+  const blockedBy = current && occupiedPeer(current, data.projects);
+  const related =
+    blockedBy ??
+    data.projects.find((p) => current?.recordingPeers?.includes(p.id));
   const flow = usePanel(current?.id, work);
   const screen = flow.view.screen;
   const activeSession = current && data.journal?.active[current.id];
@@ -474,10 +482,12 @@ function App() {
       className="solid"
       aria-describedby="project-recording-scope"
       aria-disabled={
-        busy || batch.busy || (!current.tracking && startMode === "wait")
+        busy ||
+        batch.busy ||
+        (!current.tracking && (!!blockedBy || startMode === "wait"))
       }
       onClick={() => {
-        if (busy || batch.busy) return;
+        if (busy || batch.busy || (!current.tracking && blockedBy)) return;
         if (current.tracking) void act("pause_tracking", { id: current.id });
         else if (startMode === "ask")
           ask({ id: current.id, revision: current.scopeRevision });
@@ -853,9 +863,38 @@ function App() {
                   )}
                 </div>
               )}
+              {related && recordingScreen && (
+                <small
+                  role="status"
+                  style={{
+                    display: "block",
+                    overflowWrap: "anywhere",
+                    marginBlock: "8px",
+                  }}
+                >
+                  {blockedBy
+                    ? tr(
+                        "‘" +
+                          related.name +
+                          "’에서 진행 중인 기록이나 가져오기를 마친 후 시작하세요.",
+                        "Finish recording or importing in “" +
+                          related.name +
+                          "” before starting here.",
+                      )
+                    : tr(
+                        "‘" +
+                          related.name +
+                          "’와 폴더가 겹쳐요. 기록은 별도로 보관하며 한 번에 한 프로젝트만 기록할 수 있어요.",
+                        "This folder overlaps with “" +
+                          related.name +
+                          "”. Histories are separate. Record one project at a time.",
+                      )}
+                </small>
+              )}
               {journal && current && recordingScreen && (
                 <SessionControl
                   {...{ act, counts, busy, stale, apps }}
+                  peerBusy={!!blockedBy}
                   p={current}
                   j={journal}
                   settings={() => {

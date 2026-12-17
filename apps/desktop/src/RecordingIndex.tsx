@@ -7,6 +7,16 @@ import "./recordingIndex.css";
 import { decideStart } from "./recordingChoice";
 import { unionMs } from "./log";
 type Kind = "start" | "resume" | "pause" | "stop";
+export function occupiedPeer(p: Project, projects: Project[]) {
+  return p.recordingPeers?.length
+    ? projects.find(
+        (other) =>
+          p.recordingPeers?.includes(other.id) &&
+          (other.tracking || other.index?.ticket || other.importState?.running),
+      )
+    : undefined;
+}
+
 export function useBatch(
   data: Snapshot,
   disabled: boolean,
@@ -38,6 +48,15 @@ export function useBatch(
                 ? a.state === "running"
                 : a.state !== "running"));
     });
+  function overlaps(kind: Kind) {
+    if (kind !== "start" && kind !== "resume") return false;
+    const list = targets(kind);
+    return list.some(
+      (p) =>
+        occupiedPeer(p, data.projects) ||
+        p.recordingPeers?.some((id) => list.some((other) => other.id === id)),
+    );
+  }
   const close = () => {
     choose(null);
     ask(undefined);
@@ -207,6 +226,14 @@ export function useBatch(
         </div>
       ) : (
         <div className="batchActions">
+          {(overlaps("start") || overlaps("resume")) && (
+            <small role="status">
+              {tr(
+                "겹치는 상위·하위 폴더는 하나씩 기록하세요.",
+                "Record overlapping folders one at a time.",
+              )}
+            </small>
+          )}
           {apps && !apps.available && targets("start").length > 0 && (
             <small>
               {tr(
@@ -224,6 +251,7 @@ export function useBatch(
                 data-action={k}
                 disabled={
                   busy ||
+                  overlaps(k) ||
                   !list.length ||
                   (k === "start" && startMode === "wait")
                 }

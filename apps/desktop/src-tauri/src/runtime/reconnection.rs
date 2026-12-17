@@ -408,3 +408,58 @@ fn interrupted_folder_import_reopens_paused_and_keeps_the_explicit_edit_revision
     assert_eq!(rows[0]["record"]["observation"]["date"], "2017-02-03");
     assert!(!after.items[0].view.tracking);
 }
+
+#[test]
+fn legacy_nested_history_restores_in_both_orders_without_rebinding() {
+    let temp = tempfile::tempdir().unwrap();
+    let base = temp.path().canonicalize().unwrap();
+    let parent = base.join("parent");
+    let child = parent.join("child");
+    fs::create_dir_all(&child).unwrap();
+    let a = database(&base);
+    let b = base.join(format!("{}.sqlite", "bd".repeat(32)));
+    for (root, db) in [(&parent, &a), (&child, &b)] {
+        fs::write(root.join("scene.tscn"), "[gd_scene format=3]\n").unwrap();
+        let mut tracker = Tracker::with_key(root, db, &[], KEY).unwrap();
+        tracker.reconcile().unwrap();
+        File::create_new(db.with_extension("paused")).unwrap();
+    }
+    let select = |root: PathBuf| {
+        Ok(selected(
+            &root,
+            if root == parent { a.clone() } else { b.clone() },
+        ))
+    };
+    for order in [[&a, &b], [&b, &a]] {
+        let mut projects = Projects::default();
+        for db in order {
+            projects.reopen(db, false, KEY, select).unwrap();
+        }
+        assert_eq!(projects.items.len(), 2);
+        for p in &projects.items {
+            assert!(!p.view.tracking && p.index.queued);
+            assert_eq!(p.view.rows.len(), 1);
+            assert_eq!(database_root(&p.db, KEY).unwrap(), p.root);
+            assert!(p.db.with_extension("paused").is_file());
+            assert!(p.children.is_empty() && p.exclusions.as_ref().unwrap().is_empty());
+        }
+        assert_eq!(projects.check(&projects.items[0]), Err("nested_root"));
+        let id = projects.items[1].view.id.clone();
+        assert_eq!(projects.items[0].view.recording_peers, vec![id.clone()]);
+        projects.items[0].reserve(&[], None, None).unwrap();
+        assert_eq!(projects.begin(&id, &[], None), Err("recording_overlap"));
+        assert_eq!(projects.tracking(&id, true), Err("recording_overlap"));
+        projects.items[0].index.request = None;
+        projects.items[0].view.tracking = true;
+        assert_eq!(
+            projects.check_recording_peers(&id),
+            Err("recording_overlap")
+        );
+        projects.items[0].view.tracking = false;
+        assert_eq!(projects.check_recording_peers(&id), Ok(()));
+    }
+    let mut projects = Projects::default();
+    projects.restore_with(&base, |_| Ok(KEY), select);
+    assert!(projects.unavailable.is_empty());
+    assert_eq!(projects.items.len(), 2);
+}

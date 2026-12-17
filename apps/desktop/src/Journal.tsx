@@ -96,6 +96,7 @@ function Strip({ s }: { s: Session }) {
   );
 }
 export function SessionControl({
+  peerBusy,
   p,
   j,
   counts,
@@ -110,6 +111,7 @@ export function SessionControl({
   panel,
   apps,
 }: {
+  peerBusy?: boolean;
   p: Project;
   j: Journal;
   counts?: Counts | null;
@@ -295,7 +297,7 @@ export function SessionControl({
               <>
                 <button
                   className="solid"
-                  disabled={busy || (stale && !p.tracking)}
+                  disabled={busy || ((peerBusy || stale) && !p.tracking)}
                   onClick={() =>
                     act(p.tracking ? "pause_tracking" : "work_action", {
                       id: p.id,

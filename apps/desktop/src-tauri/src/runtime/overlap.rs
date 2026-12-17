@@ -21,6 +21,58 @@ pub(super) struct Summary {
     name: String,
 }
 
+impl Projects {
+    // Older versions could register both roots independently. Recover only
+    // authenticated histories, without changing either grant or assigning
+    // ownership. New selections and rebinds still use the strict checks.
+    pub(super) fn link_restored_history(&mut self, project: &mut Project) -> Result<()> {
+        let mut peers = Vec::new();
+        for (i, other) in self.items.iter().enumerate() {
+            if other.identity == project.identity || other.view.id == project.view.id {
+                return Err("nested_root");
+            }
+            if !overlap(&other.canonical, &project.canonical)
+                || other.owns(project)
+                || project.owns(other)
+            {
+                continue;
+            }
+            // Normalization collisions and ambiguous aliases are not ancestry.
+            if project.startup.is_none()
+                || other.startup.is_none()
+                || project.canonical == other.canonical
+                || !(project.canonical.starts_with(&other.canonical)
+                    || other.canonical.starts_with(&project.canonical))
+            {
+                return Err("nested_root");
+            }
+            peers.push(i);
+        }
+        // Mutate only after every pair has passed validation.
+        for i in peers {
+            let peer = &mut self.items[i].view;
+            project.view.recording_peers.push(peer.id.clone());
+            peer.recording_peers.push(project.view.id.clone());
+        }
+        Ok(())
+    }
+
+    // Reservations count too. A queued start must not race a second start
+    // before the first tracker has finished preparing its baseline.
+    pub(super) fn check_recording_peers(&self, id: &str) -> Result<()> {
+        if self.items.iter().any(|p| {
+            (p.tracker.is_some()
+                || p.view.tracking
+                || p.index.request.is_some()
+                || p.importing.batch.is_some())
+                && p.view.recording_peers.iter().any(|peer| peer == id)
+        }) {
+            return Err("recording_overlap");
+        }
+        Ok(())
+    }
+}
+
 pub(super) fn classify_overlap(
     candidate: &Project,
     items: &[Project],

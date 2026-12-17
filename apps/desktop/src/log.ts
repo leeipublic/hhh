@@ -151,6 +151,7 @@ export type Project = Log & {
   } | null;
   scopeRevision?: number;
   splitParent?: string;
+  recordingPeers?: string[];
   startedAt?: number | null;
   elapsedMs?: number;
   importState?: ImportStatus;

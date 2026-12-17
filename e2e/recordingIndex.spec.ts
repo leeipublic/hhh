@@ -203,3 +203,41 @@ test("skipped documents allow recording and recorded files use a compact history
   );
   await expect(file.locator(".recordedMark svg")).toHaveCSS("width", "14px");
 });
+
+test("recovered nested projects stay accessible but cannot start together", async ({
+  page,
+}) => {
+  await page.addInitScript({ path: "e2e/fixtures/local.js" });
+  await page.addInitScript(() => {
+    const ipc = Reflect.get(window, "__TAURI_INTERNALS__");
+    const original = ipc.invoke;
+    ipc.invoke = async (cmd: string, args: unknown) => {
+      const v = await original(cmd, args);
+      if (cmd === "state") {
+        v.appRecording.mode = "never";
+        v.journal.active = {};
+        v.projects = ["a", "b", "c"].map((id) => ({
+          ...v.projects[0],
+          id,
+          name: "Folder " + id,
+          tracking: false,
+          recordingPeers: id === "a" ? ["b"] : id === "b" ? ["a"] : [],
+        }));
+      }
+      return v;
+    };
+  });
+  await page.goto("/");
+  const button = (name: string) =>
+    page.getByRole("button", { name, exact: true });
+  await expect(page.getByText(/Folder b.*한 번에 한 프로젝트/)).toBeVisible();
+  await button("여러 폴더 선택").click();
+  const tick = (id: string) =>
+    page.getByRole("checkbox", { name: "기록 대상으로 선택 Folder " + id });
+  await tick("a").check();
+  await tick("b").check();
+  await expect(button("선택한 2개 기록 시작")).toBeDisabled();
+  await tick("b").uncheck();
+  await tick("c").check();
+  await expect(button("선택한 2개 기록 시작")).toBeEnabled();
+});
