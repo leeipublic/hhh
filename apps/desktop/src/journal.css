@@ -23,7 +23,7 @@
   padding: 16px 18px;
   z-index: 2147483647;
   border: 1px solid var(--line);
-  box-shadow: 0 8px 36px #102c2540;
+  box-shadow: 0 8px 36px #24242440;
   border-radius: 13px;
   font-size: 14px;
   background: var(--paper);
@@ -120,7 +120,7 @@
     background: var(--line);
   }
   .ribbon i {
-    background: #268564;
+    background: #676767;
     min-width: 2px;
   }
   .ribbon i[data-kind="manual"] {
@@ -134,7 +134,7 @@
     );
   }
   .ribbon i[data-kind="gap"] {
-    background: #899690;
+    background: #929292;
   }
   .journal {
     display: grid;
@@ -251,7 +251,7 @@
     height: 15px;
   }
   [data-tone="green"] {
-    color: var(--green);
+    color: var(--gain);
   }
   [data-tone="red"] {
     color: var(--loss);
@@ -352,34 +352,6 @@
     border-radius: 14px;
     padding: 16px;
   }
-  .plot small {
-    display: block;
-  }
-  .plot > div {
-    height: 92px;
-    display: flex;
-    align-items: end;
-    gap: 6px;
-    margin-top: 22px;
-  }
-  .plot span {
-    min-width: 0;
-    flex: 1;
-    max-width: 88px;
-    border-radius: 5px 5px 0 0;
-    background: #328767;
-    line-height: 0;
-    text-indent: 2px;
-    font-size: 13px;
-    color: var(--ink);
-    display: flex;
-    position: relative;
-    align-items: start;
-    justify-content: center;
-    padding-top: 0;
-    border-top: 5px solid transparent;
-    background-clip: padding-box;
-  }
   .figures {
     display: grid;
     grid-template-columns: repeat(auto-fit, minmax(123px, 1fr));
@@ -404,7 +376,7 @@
   .daybar i {
     display: block;
     height: 100%;
-    background: #318b69;
+    background: #6e6e6e;
   }
   .preflayout {
     display: grid;
@@ -601,10 +573,6 @@
 }
 .studio .sheetDetail .rank strong {
   white-space: normal;
-}
-.studio .sheetDetail .plot span b {
-  transform: translateY(-10px);
-  font-weight: 500;
 }
 
 .workShare > div,

@@ -3,31 +3,31 @@
     "Segoe UI Variable", "Apple SD Gothic Neo", "Malgun Gothic", sans-serif;
   color-scheme: light dark;
   --paper: #fff;
-  --ink: #212625;
-  --soft: #f6f7f6;
-  --muted: #596561;
-  --edge: #e3e7e5;
-  --wash: #e2efea;
-  --green: #186349;
-  --primary: #173e36;
+  --ink: #252525;
+  --soft: #f7f7f7;
+  --muted: #616161;
+  --edge: #e6e6e6;
+  --wash: #ebebeb;
+  --green: #4b4b4b;
+  --primary: #323232;
   --contrast: #fff;
-  --dot: #148352;
+  --dot: #5e5e5e;
   color: var(--ink);
   background: var(--paper);
   font-size: 14px;
 }
 @media (prefers-color-scheme: dark) {
   :root {
-    --paper: #191c1b;
-    --ink: #edf2ef;
-    --soft: #121514;
-    --muted: #a9b6b1;
-    --edge: #333a37;
-    --wash: #263f36;
-    --green: #a5e6ca;
-    --primary: #c1efda;
-    --contrast: #173e36;
-    --dot: #59d393;
+    --paper: #1b1b1b;
+    --ink: #f0f0f0;
+    --soft: #141414;
+    --muted: #b2b2b2;
+    --edge: #383838;
+    --wash: #373737;
+    --green: #d0d0d0;
+    --primary: #dfdfdf;
+    --contrast: #323232;
+    --dot: #a8a8a8;
   }
 }
 * {
@@ -940,16 +940,16 @@ svg {
   }
 }
 .askApps {
-  border: 1px solid #d5dcd7;
+  border: 1px solid #d9d9d9;
   border-radius: 16px;
   width: min(460px, 90vw);
   padding: 24px;
-  color: #22362c;
+  color: #2f2f2f;
   background: #fff;
   line-height: 1.65;
 }
 .askApps::backdrop {
-  background: #12251d66;
+  background: #1f1f1f66;
 }
 .askApps h2 {
   font-size: 18px;
@@ -970,7 +970,7 @@ svg {
 .appStatus,
 .recordModes {
   padding: 12px 16px;
-  border: 1px solid #d6ded9;
+  border: 1px solid #dbdbdb;
   border-radius: 9px;
   font-size: 13px;
 }
@@ -1001,7 +1001,7 @@ svg {
 }
 .sessions th,
 .sessions td {
-  border-bottom: 1px solid #82938a55;
+  border-bottom: 1px solid #8d8d8d55;
   padding: 9px 5px;
   vertical-align: top;
 }
@@ -1015,4 +1015,12 @@ svg {
 }
 .sessions button[aria-pressed="true"] {
   outline: 2px solid currentColor;
+}
+
+.problem[role="alert"] {
+  color: var(--warning);
+  background: color-mix(in srgb, var(--warning) 7%, var(--paper));
+  border-inline-start: 3px solid currentColor;
+  padding: 12px 16px;
+  border-radius: 8px;
 }

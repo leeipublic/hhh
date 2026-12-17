@@ -88,7 +88,7 @@
     z-index: 6;
     border: 1px solid var(--line);
     border-radius: 14px;
-    box-shadow: 0 10px 35px #102f2624;
+    box-shadow: 0 10px 35px #25252524;
     padding: 6px;
     max-height: calc(100dvh - 160px);
     overflow: auto;
@@ -236,7 +236,7 @@
     background: var(--paper);
     color: var(--green);
     font-weight: 700;
-    box-shadow: 0 1px 4px #18392e24;
+    box-shadow: 0 1px 4px #2f2f2f24;
   }
   .fileUnit {
     border-top: 1px solid var(--line);
@@ -262,8 +262,8 @@
     color: #6740a6;
   }
   .format[data-kind="sheet"] {
-    background: #daf1e7;
-    color: #175d45;
+    background: #e9e9e9;
+    color: #474747;
   }
   .format[data-kind="pdf"] {
     background: #ffebe5;

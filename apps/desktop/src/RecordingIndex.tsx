@@ -742,7 +742,14 @@ export function OtherFiles({
             </div>
             <strong>
               {tr("순증감", "Net")} {BigInt(report.net) > 0n ? "+" : ""}
-              {report.net} B · +{report.plus} B / −{report.minus} B
+              {report.net} B ·{" "}
+              <span data-tone={BigInt(report.plus) ? "green" : undefined}>
+                +{report.plus} B
+              </span>{" "}
+              /{" "}
+              <span data-tone={BigInt(report.minus) ? "red" : undefined}>
+                −{report.minus} B
+              </span>
             </strong>
             <p>
               {Object.entries(labels)
@@ -766,9 +773,21 @@ export function OtherFiles({
                 </span>
                 <span>
                   {r.before ?? "—"} → {r.after ?? "—"} B ·{" "}
-                  {r.delta == null
-                    ? "?"
-                    : (BigInt(r.delta) > 0n ? "+" : "") + r.delta + " B"}
+                  {r.delta == null ? (
+                    tr("미확인", "Unknown")
+                  ) : (
+                    <b
+                      data-tone={
+                        BigInt(r.delta) > 0n
+                          ? "green"
+                          : BigInt(r.delta) < 0n
+                            ? "red"
+                            : undefined
+                      }
+                    >
+                      {(BigInt(r.delta) > 0n ? "+" : "") + r.delta + " B"}
+                    </b>
+                  )}
                 </span>
               </div>
             ))}

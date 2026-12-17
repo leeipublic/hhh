@@ -170,7 +170,12 @@ export function SessionControl({
     .map((id) => p.rows.find((r) => r.id === id));
   return (
     <>
-      <section className="nowCard" data-phase={s?.state}>
+      <section
+        className="nowCard"
+        data-phase={
+          stale ? "checking" : (s?.state ?? p.index?.state ?? "ready")
+        }
+      >
         <div className="spread">
           <div className="helpLine">
             <h2 aria-live="polite">
@@ -182,10 +187,7 @@ export function SessionControl({
                   {labels()[s.state]}
                 </>
               ) : p.index?.state === "failed" ? (
-                tr(
-                  "색인 실패 · 시작을 눌러 재시도",
-                  "Indexing failed · Press Start to retry",
-                )
+                tr("폴더 확인 실패", "Folder check failed")
               ) : p.index &&
                 (p.index.state === "queued" || p.index.state === "indexing") ? (
                 tr("프로젝트 색인 중", "Indexing project")
@@ -214,19 +216,24 @@ export function SessionControl({
             </Help>
           </div>
           {!s ? (
-            <small>
+            <small role={p.index?.state === "failed" ? "alert" : undefined}>
               {p.index?.state === "failed" ? (
                 p.error === "unavailable" ? (
                   tr(
-                    "폴더 접근 권한과 변경 중인 파일을 확인하세요.",
-                    "Check folder access and files still being changed.",
+                    "폴더의 위치와 접근 권한, 변경 중인 파일을 확인하세요.",
+                    "Check the folder location, permissions and files still being changed.",
                   )
                 ) : p.error === "locked" ? (
                   tr(
                     "잠긴 파일을 닫고 다시 시도하세요.",
                     "Close locked files and try again.",
                   )
-                ) : null
+                ) : (
+                  tr(
+                    "기록을 시작하기 전에 폴더를 다시 확인하세요.",
+                    "Check the folder before recording.",
+                  )
+                )
               ) : counts === null ? (
                 <button onClick={refresh}>
                   {tr(
@@ -279,16 +286,22 @@ export function SessionControl({
                 </small>
               </>
             ) : (
-              <small>
-                {tr("폴더 전체 · 앱 활동", "Entire folder · App activity")}{" "}
-                {scope}
-                {scenes !== undefined &&
-                  tr(" · 중간 이미지 ", " · Progress images ") +
-                    (scenes === null
-                      ? tr("확인 중", "Checking")
-                      : scenes
-                        ? tr("보관 중", "Enabled")
-                        : tr("꺼짐", "Off"))}
+              <small className="recordScope">
+                <span>{tr("폴더 전체", "Entire folder")}</span>
+                <span>
+                  {tr("앱 활동 · ", "App activity · ")}
+                  {scope}
+                </span>
+                {scenes !== undefined && (
+                  <span>
+                    {tr("중간 이미지 · ", "Progress images · ") +
+                      (scenes === null
+                        ? tr("확인 중", "Checking")
+                        : scenes
+                          ? tr("보관 중", "Enabled")
+                          : tr("꺼짐", "Off"))}
+                  </span>
+                )}
               </small>
             )}
           </div>
@@ -408,23 +421,37 @@ const historical = (r: Row) =>
 const filename = (r: Row) => currentPath(r).split("/").at(-1)!;
 const ext = (r: Row) =>
   r.record.observation.format?.toUpperCase() || tr("기타", "Other");
-function Chips({ r }: { r: Row }) {
+function netChange(row: Row) {
+  const c = row.record.observation.changes;
+  if (!c) return;
+  return (
+    [
+      [c.layers_net_change, tr("레이어 순변화", "Net layers")],
+      [c.worksheets_net_change, tr("워크시트 순변화", "Net worksheets")],
+      [c.slides_net_change, tr("슬라이드 순변화", "Net slides")],
+      [c.nodes_net_change, tr("노드 순변화", "Net nodes")],
+    ] as const
+  ).find(([value]) => value != null && value !== 0);
+}
+
+function Chips({ r, inList = false }: { r: Row; inList?: boolean }) {
   const o = r.record.observation,
     c = o.changes,
     add = c?.characters_added,
     del = c?.characters_removed;
   const safe = !r.correction && !analysisLimit(o.limits);
+  const net = safe && o.state === "changed" ? netChange(r) : undefined;
   return (
     <div className="chips">
       {safe &&
         o.state === "baseline" &&
         !summary(r).startsWith(tr("첫 저장본", "First save")) && (
-          <span data-tone="blue">
+          <span data-tone="gray">
             <Icon name="save" />
             {tr("첫 저장본", "First save")}
           </span>
         )}
-      {safe && (add || del) ? (
+      {safe && o.state === "changed" && (add || del) ? (
         <>
           {!!add && (
             <span data-tone="green">
@@ -443,18 +470,30 @@ function Chips({ r }: { r: Row }) {
             </span>
           )}
         </>
+      ) : net && net[0] != null ? (
+        <>
+          {net[1]}{" "}
+          <span data-tone={net[0] > 0 ? "green" : "red"}>
+            {net[0] > 0 ? "+" : "−"}
+            {Math.abs(net[0]).toLocaleString(locale())}
+            {tr("개", "")}
+          </span>
+          {c?.mask_changed != null && (
+            <span>
+              {c.mask_changed
+                ? tr("마스크 변경", "Mask changed")
+                : tr("마스크 동일", "Mask unchanged")}
+            </span>
+          )}
+        </>
       ) : (
-        <span
-          data-tone={!safe ? "gray" : o.state === "changed" ? "gold" : "blue"}
-        >
+        <span data-tone="gray">
           <Icon name={o.state === "changed" ? "pencil" : "doc"} />
           {summary(r)}
         </span>
       )}
-      {currentPath(r) !== r.relative && (
-        <span data-tone="purple">{tr("↗ 이동", "↗ Moved")}</span>
-      )}
-      {historical(r) && <span>{tr("가져옴", "Imported")}</span>}
+      {currentPath(r) !== r.relative && <span>{tr("이동", "Moved")}</span>}
+      {!inList && historical(r) && <span>{tr("가져옴", "Imported")}</span>}
     </div>
   );
 }
@@ -494,15 +533,16 @@ function FileLine({
         <b title={currentPath(r)}>{filename(r)}</b>
         <small>
           {when}
+          {historical(r) && tr(" · 가져옴", " · Imported")}
           {count != null && tr(" · 저장 ", " · Saves ") + count + tr("건", "")}
         </small>
       </span>
-      <Chips r={r} />
+      <Chips r={r} inList />
       <Icon name="arrow" />
     </button>
   );
 }
-function Chart({ rows }: { rows: Row[] }) {
+function seriesFor(rows: Row[]) {
   const keys = [
     "characters",
     "layers",
@@ -510,48 +550,124 @@ function Chart({ rows }: { rows: Row[] }) {
     "nodes",
     "worksheets",
   ] as const;
-  const i = keys.findIndex((k) =>
+  const index = keys.findIndex((k) =>
     rows.some((r) => r.record.observation.metrics?.[k] != null),
   );
-  if (i < 0) return null;
-  const values = metricSeries(rows, keys[i]).slice(-24);
-  const max = Math.max(1, ...values.map((v) => v ?? 0));
+  if (index < 0) return;
+  const values = metricSeries(rows, keys[index]);
+  return { index, values: new Map(rows.map((r, i) => [r.id, values[i]])) };
+}
+
+function versionStamp(r: Row) {
+  return (
+    displayDate(rowTime(r.record)?.replace("T", " ").slice(0, 19)) ??
+    r.record.observation.date ??
+    tr("날짜 미상", "Unknown date")
+  );
+}
+
+function Chart({
+  rows,
+  series,
+  selected,
+  preview,
+  choose,
+}: {
+  rows: Row[];
+  series: NonNullable<ReturnType<typeof seriesFor>>;
+  selected: number;
+  preview: (id?: number) => void;
+  choose: (id: number) => void;
+}) {
+  const title = [
+    tr("본문 글자 수", "Characters"),
+    tr("레이어 수", "Layers"),
+    tr("슬라이드 수", "Slides"),
+    tr("노드 수", "Nodes"),
+    tr("워크시트 수", "Worksheets"),
+  ][series.index];
+  const visible = rows.slice(-24);
+  const peak = Math.max(0, ...visible.map((r) => series.values.get(r.id) ?? 0));
   return (
     <div className="plot">
-      <b>
-        {
-          [
-            tr("본문 글자 수", "Characters"),
-            tr("레이어 수", "Layers"),
-            tr("슬라이드 수", "Slides"),
-            tr("노드 수", "Nodes"),
-            tr("워크시트 수", "Worksheets"),
-          ][i]
-        }
-      </b>
-      <small>
-        {tr("최근", "Latest")} {quantity(values.length, "개 저장본", "save")}{" "}
-        {tr("· 최대", "· Peak")} {Math.max(...values.map((v) => v ?? 0))}
-      </small>
-      <div>
-        {values.map((v, k) => (
-          <span
-            key={k}
-            title={
-              k + 1 + tr("번째 · ", " · ") + (v ?? tr("미확인", "Unknown"))
-            }
-            style={{
-              height:
-                (v === undefined ? 0 : Math.max(2, (100 * v) / max)) + "%",
-            }}
-          >
-            <b>{values.length <= 6 ? (v ?? "–") : ""}</b>
-          </span>
-        ))}
+      <header className="spread">
+        <b>{title}</b>
+        <small>
+          {tr("최근", "Latest")} {quantity(visible.length, "개 저장본", "save")}{" "}
+          {tr("· 최대", "· Peak")} {peak.toLocaleString(locale())}
+        </small>
+      </header>
+      <div
+        className="columns"
+        role="group"
+        aria-label={title}
+        onMouseLeave={() => preview()}
+      >
+        {visible.map((r) => {
+          const value = series.values.get(r.id);
+          const label = value?.toLocaleString(locale()) ?? "–";
+          const time = versionStamp(r);
+          const description =
+            time +
+            " · " +
+            title +
+            " " +
+            (value == null ? tr("미확인", "Unknown") : label);
+          return (
+            <button
+              key={r.id}
+              title={description}
+              aria-label={description}
+              aria-pressed={selected === r.id}
+              onMouseMove={() => preview(r.id)}
+              onClick={() => {
+                preview(undefined);
+                choose(r.id);
+              }}
+            >
+              <i
+                style={{ height: value ? Math.max(2, (value / peak) * 96) : 0 }}
+              >
+                {visible.length <= 6 && <b>{label}</b>}
+              </i>
+              {visible.length <= 6 && (
+                <small>{time.match(/\d{2}:\d{2}:\d{2}/)?.[0] ?? time}</small>
+              )}
+            </button>
+          );
+        })}
       </div>
     </div>
   );
 }
+
+function comparison(r: Row, series: ReturnType<typeof seriesFor>) {
+  if (!series) return null;
+  const { observation: o } = r.record;
+  const current = series.values.get(r.id);
+  if (current == null || o.state === "baseline") return null;
+  const previous =
+    r.previous != null &&
+    !r.correction &&
+    !analysisLimit(o.limits) &&
+    o.state === "changed"
+      ? series.values.get(r.previous)
+      : undefined;
+  const unit = [
+    tr("자", " chars"),
+    tr("개", " layers"),
+    tr("장", " slides"),
+    tr("개", " nodes"),
+    tr("개", " worksheets"),
+  ][series.index];
+  return (
+    <small>
+      {previous != null && previous.toLocaleString(locale()) + unit + " → "}
+      {current.toLocaleString(locale()) + unit}
+    </small>
+  );
+}
+
 function AppDetail({ id, project }: { id: string; project: string }) {
   const [view, set] = useState<Preview | null>();
   useEffect(() => {
@@ -626,6 +742,15 @@ function Detail({
     const ids = row ? connected(rows, row.id) : new Set(s?.rows);
     return rows.filter((r) => ids.has(r.id));
   }, [rows, row?.id, s?.rows]);
+  const series = useMemo(
+    () => (row ? seriesFor(versions) : undefined),
+    [versions, row?.id],
+  );
+  const [chosen, choose] = useState<number>();
+  const [hovered, preview] = useState<number>();
+  const selected =
+    hovered ??
+    (chosen != null && series?.values.has(chosen) ? chosen : row?.id);
   const timeline = useMemo(() => {
     const list: { at: number; r?: Row; part?: Part }[] = versions.map((r) => ({
       at:
@@ -650,14 +775,23 @@ function Detail({
       }
     >
       <div className="spread">
-        <h2>
-          {row
-            ? filename(row)
-            : s?.title ||
-              (finished
-                ? tr("이번 세션 결과", "This session")
-                : tr("세션 결과", "Session results"))}
-        </h2>
+        <div className="detailTitle">
+          <h2>
+            {row
+              ? filename(row)
+              : s?.title ||
+                (finished
+                  ? tr("이번 세션 결과", "This session")
+                  : tr("세션 결과", "Session results"))}
+          </h2>
+          {row && (
+            <small title={currentPath(row)}>
+              {currentPath(row) !== filename(row) && currentPath(row) + " · "}
+              {tr("저장", "Saves")} {versions.length}
+              {tr("건", "")}
+            </small>
+          )}
+        </div>
         <button className={finished ? "solid" : "border"} onClick={back}>
           {finished
             ? tr("완료", "Done")
@@ -668,11 +802,22 @@ function Detail({
       </div>
       {row && (
         <>
-          <small>
-            {currentPath(row)} {tr("· 저장", "· Saves")} {versions.length}
-            {tr("건", "")}
-          </small>
-          <Chart rows={versions} />
+          {series && (
+            <Chart
+              rows={versions}
+              series={series}
+              selected={selected ?? row.id}
+              preview={preview}
+              choose={(id) => {
+                preview(undefined);
+                choose(id);
+                const position = timeline.findIndex(
+                  (entry) => entry.r?.id === id,
+                );
+                if (position >= limit) more(position + 1);
+              }}
+            />
+          )}
         </>
       )}
       {s && (
@@ -793,19 +938,32 @@ function Detail({
                   {seconds(part.to - part.at)}
                 </div>
               ) : !r ? null : (
-                <div key={r.id} aria-current={row?.id === r.id}>
+                <div
+                  key={r.id}
+                  className={s ? undefined : "versionRow"}
+                  aria-current={selected === r.id}
+                  onMouseMove={s ? undefined : () => preview(r.id)}
+                  onMouseLeave={s ? undefined : () => preview(undefined)}
+                >
                   {s ? (
                     <FileLine r={r} onClick={() => go({ file: r.id })} />
                   ) : (
                     <>
-                      <small>
-                        {displayDate(
-                          rowTime(r.record)?.replace("T", " ").slice(0, 19),
-                        ) ??
-                          r.record.observation.date ??
-                          tr("날짜 미상", "Unknown date")}
-                      </small>
+                      <button
+                        className="versionTime"
+                        aria-pressed={selected === r.id}
+                        onClick={() => {
+                          preview(undefined);
+                          choose(r.id);
+                        }}
+                      >
+                        {versionStamp(r).replace(
+                          / (\d{2}:\d{2}:\d{2})$/,
+                          "\n$1",
+                        )}
+                      </button>
                       <Chips r={r} />
+                      {comparison(r, series) ?? <small />}
                       {byRow.has(r.id) ? (
                         <button
                           onClick={() => go({ session: byRow.get(r.id)!.id })}
@@ -858,6 +1016,33 @@ function grouped(rows: Row[]) {
 }
 // Resolve only displayed cards. Icon handles are local, revocable and
 // never stored in a work session.
+function SessionChanges({
+  session,
+  rows,
+}: {
+  session: Session;
+  rows: Map<number, Row>;
+}) {
+  let add = 0,
+    remove = 0;
+  for (const id of session.rows) {
+    const r = rows.get(id);
+    if (!r || r.correction) continue;
+    const o = r.record.observation;
+    if (analysisLimit(o.limits) || o.state !== "changed") continue;
+    add += o.changes?.characters_added ?? 0;
+    remove += o.changes?.characters_removed ?? 0;
+  }
+  return add || remove ? (
+    <span className="chips sessionChanges">
+      {!!add && <span data-tone="green">+{quantity(add, "자", "char")}</span>}
+      {!!remove && (
+        <span data-tone="red">−{quantity(remove, "자", "char")}</span>
+      )}
+    </span>
+  ) : null;
+}
+
 function LastApps({ session: s }: { session: Session }) {
   const id = s.captures.at(-1);
   const [items, set] = useState<{ name: string; iconKey?: string | null }[]>(
@@ -990,23 +1175,47 @@ function AppTotals({ list }: { list: Session[] }) {
   );
 }
 function Stats({
+  byRow,
+  through,
+  since,
   list,
   rows,
   select,
   show,
 }: {
+  byRow: Map<number, Session>;
+  through: string;
+  since: string;
   list: Session[];
   rows: Row[];
   select: (v: string) => void;
   show: (t: Target) => void;
 }) {
-  const days = new Map<string, number>();
+  const days = new Map<string, { ms: number; count: number; gap: boolean }>();
   for (const s of list) {
     const k = date(began(s));
-    days.set(k, (days.get(k) ?? 0) + duration(s));
+    const day = days.get(k) ?? { ms: 0, count: 0, gap: false };
+    day.ms += duration(s);
+    day.count++;
+    day.gap ||= s.parts.some((part) => part.kind === "gap");
+    days.set(k, day);
   }
-  const all = [...days].sort(([a], [b]) => b.localeCompare(a)),
-    max = Math.max(1, ...days.values());
+  const outside = rows.filter((r) => !byRow.has(r.id)).length;
+  const all = [...days].sort(([a], [b]) => b.localeCompare(a));
+  const peak = all.reduce((v, [, d]) => Math.max(v, d.ms), 0);
+  const axis =
+    [1, 5, 15, 30, 60, 120, 240, 480, 720, 1440].find(
+      (m) => m * 60000 >= peak,
+    ) ?? Math.ceil(peak / 3600000) * 60;
+  const cursor = new Date(through + "T12:00:00");
+  const recent: string[] = [];
+  for (let i = 0; i < 28 && Number.isFinite(+cursor); i++) {
+    const key = date(+cursor);
+    if (since && key < since) break;
+    recent.unshift(key);
+    cursor.setDate(cursor.getDate() - 1);
+  }
+  const count = recent.filter((k) => (days.get(k)?.ms ?? 0) > 0).length;
   return (
     <>
       <div className="figures">
@@ -1020,7 +1229,10 @@ function Stats({
             seconds(list.reduce((v, s) => v + duration(s, false), 0)),
             tr("휴식", "Break"),
           ],
-          [rows.length + tr("건", ""), tr("저장본", "Saves")],
+          [
+            rows.length.toLocaleString(locale()) + tr("건", ""),
+            tr("전체 저장본", "Total saves"),
+          ],
         ].map(([v, label]) => (
           <div key={label}>
             <small>{label}</small>
@@ -1028,13 +1240,88 @@ function Stats({
           </div>
         ))}
       </div>
-      <h3>{tr("시작일별 작업 시간", "Work time by start date")}</h3>
+      <small className="saveSources">
+        {tr("세션 내 ", "In sessions ")}
+        {(rows.length - outside).toLocaleString(locale())}
+        {tr("건 · 세션 밖 ", " · Outside sessions ")}
+        {outside.toLocaleString(locale())}
+        {tr("건 (가져온 기록 등)", " (including imports)")}
+      </small>
+      {!!recent.length && (
+        <section className="workDays">
+          <div className="spread">
+            <b>
+              {tr("작업한 날 ", "Active days ")}
+              {count}
+              {tr("일", "")}
+            </b>
+            <small>
+              {recent[0]} – {through}
+            </small>
+          </div>
+          <div className="dayTiles">
+            {recent.map((k) => {
+              const day = days.get(k);
+              const minutes = (day?.ms ?? 0) / 60000;
+              const caption =
+                k +
+                " · " +
+                (day
+                  ? seconds(day.ms) +
+                    " · " +
+                    quantity(day.count, "회", "session") +
+                    (day.gap
+                      ? tr(" · 일부 확인 불가", " · Partly unknown")
+                      : "")
+                  : tr("기록 없음", "No records"));
+              return (
+                <button
+                  key={k}
+                  data-level={
+                    minutes === 0
+                      ? 0
+                      : minutes < 15
+                        ? 1
+                        : minutes < 30
+                          ? 2
+                          : minutes < 45
+                            ? 3
+                            : 4
+                  }
+                  data-gap={day?.gap}
+                  title={caption}
+                  aria-label={caption}
+                  disabled={!day}
+                  onClick={() => select(k)}
+                />
+              );
+            })}
+          </div>
+          <small>
+            {tr(
+              "세션 시작일 기준 · 작업 시간  15분 미만 / 15분 / 30분 / 45분 이상",
+              "By session start · Work time  <15 / 15 / 30 / 45+ min",
+            )}
+            {recent.some((k) => days.get(k)?.gap) &&
+              tr(
+                " · 빗금은 일부 확인 불가",
+                " · Stripes indicate missing time",
+              )}
+          </small>
+        </section>
+      )}
+      <div className="spread">
+        <h3>{tr("시작일별 작업 시간", "Work time by start date")}</h3>
+        <small>
+          {tr("눈금 범위 ", "Scale ")}0 – {quantity(axis, "분", "minute")}
+        </small>
+      </div>
       {all.length ? (
-        all.slice(0, 31).map(([d, v]) => (
+        all.slice(0, 31).map(([d, { ms: v }]) => (
           <button className="daybar" key={d} onClick={() => select(d)}>
             <small>{d}</small>
             <span>
-              <i style={{ width: (100 * v) / max + "%" }} />
+              <i style={{ width: (100 * v) / (axis * 60000) + "%" }} />
             </span>
             {seconds(v)}
           </button>
@@ -1103,6 +1390,10 @@ export function JournalView({
     [limit, more] = useState(8),
     [reverse, sort] = useState(false),
     [source, choose] = useState("");
+  const indexedRows = useMemo(
+    () => new Map(p.rows.map((r) => [r.id, r])),
+    [p.rows],
+  );
   const active = j.active[p.id];
   const route = panel.view,
     screen = route.screen;
@@ -1173,14 +1464,15 @@ export function JournalView({
   const rows = p.rows.filter(
     (r) =>
       inLocation(r, path, past) &&
-      (!format || ext(r) === format) &&
-      (!source ||
+      (page !== 1 || !format || ext(r) === format) &&
+      (page !== 1 ||
+        !source ||
         (source === "old"
           ? !byRow.has(r.id)
           : source === "import"
             ? historical(r)
             : byRow.has(r.id))) &&
-      currentPath(r).toLowerCase().includes(q) &&
+      (page === 2 || currentPath(r).toLowerCase().includes(q)) &&
       within(
         (rowTime(r.record) ?? r.record.observation.date ?? "").slice(0, 10),
       ),
@@ -1191,7 +1483,10 @@ export function JournalView({
     (s) =>
       within(date(began(s))) &&
       (!path || match.has(s.id)) &&
-      (!q || s.title.toLowerCase().includes(q) || match.has(s.id)),
+      (page === 2 ||
+        !q ||
+        s.title.toLowerCase().includes(q) ||
+        match.has(s.id)),
   );
   if (reverse) {
     groups.reverse();
@@ -1435,6 +1730,12 @@ export function JournalView({
               {tr("개 분석 중…", " being analyzed…")}
             </p>
           )}
+          {page === 1 && !!groups.length && (
+            <div className="fileHead" aria-hidden="true">
+              <small>{tr("파일", "File")}</small>
+              <small>{tr("최근 저장본의 변화", "Latest change")}</small>
+            </div>
+          )}
           {page === 0 ? (
             sessions.slice(0, limit).map((s, i) => (
               <div key={s.id}>
@@ -1474,6 +1775,7 @@ export function JournalView({
                           seconds(duration(s, false))}
                     </small>
                   </span>
+                  <SessionChanges session={s} rows={indexedRows} />
                   {active === s &&
                     live?.apps
                       ?.slice(0, 3)
@@ -1504,10 +1806,14 @@ export function JournalView({
               ))
           ) : (
             <Stats
+              byRow={byRow}
+              through={(period === "custom" && stop) || date(Date.now())}
+              since={period === "custom" ? start : period ? date(+min) : ""}
               rows={rows}
               list={sessions}
               show={go}
               select={(v) => {
+                search("");
                 range("custom");
                 from(v);
                 to(v);

@@ -115,17 +115,8 @@
     color: var(--sub);
   }
   @media (prefers-reduced-motion: no-preference) {
-    .nowCard,
-    .resultPage,
-    .projectNav + .journal {
-      animation: panelEnter 150ms ease-out;
-    }
-    .projectNav button,
     .nowCard button {
-      transition:
-        background-color 130ms,
-        color 130ms,
-        border-color 130ms;
+      transition: background-color 130ms;
     }
   }
   @media (max-width: 600px) {
@@ -162,14 +153,6 @@
     .summaryLine strong {
       width: 100%;
     }
-  }
-}
-@keyframes panelEnter {
-  from {
-    opacity: 0.6;
-  }
-  to {
-    opacity: 1;
   }
 }
 

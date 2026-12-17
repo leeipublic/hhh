@@ -44,24 +44,35 @@ export function Icon({ name }: { name: keyof typeof paths }) {
 
 export function FolderArt() {
   return (
-    <svg className="art" viewBox="0 0 116 90" fill="none" aria-hidden="true">
-      <circle cx="58" cy="45" r="44" fill="#e5f2ec" />
+    <svg
+      className="art"
+      viewBox="0 0 146 112"
+      fill="none"
+      stroke="var(--activity)"
+      strokeWidth="2"
+      strokeLinejoin="round"
+      aria-hidden="true"
+    >
       <path
-        d="M16 70V22h32l9 8h43v40Z"
-        fill="#65ab89"
-        stroke="#154537"
-        strokeWidth="2"
+        fill="var(--selected)"
+        d="M17 33Q17 26 24 26H57L70 38H120Q127 38 127 45V93H17Z"
       />
+      <rect x="43" y="10" width="61" height="71" rx="6" fill="var(--paper)" />
+      <path d="M54 24H89M54 34H78" />
       <path
-        d="M35 53V12h49v41"
-        fill="white"
-        stroke="#154537"
-        strokeWidth="2"
-        transform="rotate(8 60 40)"
+        d="M17 93L9 56Q8 49 15 49H128Q136 49 135 56L127 93Z"
+        fill="var(--selected)"
       />
-      <path d="M47 23l25 4m-27 3 21 4" stroke="#84b79b" strokeWidth="2" />
-      <path d="M16 71 9 39h83l8 32Z" fill="#1e604c" />
-      <path d="M48 54h14m-7-7v14" stroke="white" strokeWidth="3" />
+      <path d="M54 71H90" />
+      {[54, 72, 90].map((x) => (
+        <circle
+          key={x}
+          cx={x}
+          cy="71"
+          r="4"
+          fill={x === 90 ? "var(--activity)" : "var(--paper)"}
+        />
+      ))}
     </svg>
   );
 }

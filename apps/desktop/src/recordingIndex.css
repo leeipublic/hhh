@@ -56,12 +56,11 @@
   content: "";
   width: 7px;
   height: 7px;
-  background: #ef4545;
+  background: var(--activity);
   border-radius: 50%;
-  animation: recordBeat 2s ease-in-out infinite;
 }
 .studio .projectSignal.indexFailed {
-  color: #e45446;
+  color: var(--danger);
   font-weight: 700;
 }
 @keyframes indexRoll {
@@ -69,11 +68,7 @@
     transform: rotate(360deg);
   }
 }
-@keyframes recordBeat {
-  50% {
-    opacity: 0.4;
-  }
-}
+
 @media (prefers-reduced-motion: reduce) {
   .studio .projectSignal.spin,
   .studio .projectSignal.recordingSignal::before {
@@ -341,8 +336,8 @@
   justify-content: flex-start;
 }
 .studio .byteChoice button[aria-checked="true"] {
-  background: var(--accent, #bfeedd);
-  color: var(--bg, #101513);
+  background: var(--accent, #dfdfdf);
+  color: var(--bg, #131313);
   justify-content: flex-end;
 }
 .studio .byteChoice span:only-child {

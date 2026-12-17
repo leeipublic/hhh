@@ -36,6 +36,7 @@ import { SceneAlbum } from "./SceneAlbum";
 import { Tree } from "./Tree";
 import { WorkLog, type ScrollPositions } from "./WorkLog";
 import s from "./work.module.css";
+import "./recordTheme.css";
 
 const fileIssues: () => Record<string, [string, string]> = () => ({
   mismatch: [
@@ -519,7 +520,9 @@ function App() {
         : !data.journal && current.startedAt != null
           ? tr("작업 기록 다시 시작", "Restart recording")
           : data.journal
-            ? tr("기록 시작", "Start recording")
+            ? current.index?.state === "failed"
+              ? tr("다시 확인하고 기록 시작", "Retry and start recording")
+              : tr("기록 시작", "Start recording")
             : tr("작업 기록 시작", "Start recording")}
     </button>
   );
@@ -855,18 +858,28 @@ function App() {
                   )}
                 </section>
               )}
-              {problem && (
-                <div className={s.problem} role="alert">
-                  {fileIssue ? (
-                    <details key={fileIssue[0]}>
-                      <summary>{fileIssue[0]}</summary>
-                      <p>{fileIssue[1]}</p>
-                    </details>
-                  ) : (
-                    problem
-                  )}
-                </div>
-              )}
+              {problem &&
+                !(
+                  journal &&
+                  recordingScreen &&
+                  current?.index?.state === "failed" &&
+                  current.error === "unavailable" &&
+                  !error &&
+                  !offline &&
+                  !activeSession &&
+                  !settings
+                ) && (
+                  <div className={s.problem} role="alert">
+                    {fileIssue ? (
+                      <details key={fileIssue[0]}>
+                        <summary>{fileIssue[0]}</summary>
+                        <p>{fileIssue[1]}</p>
+                      </details>
+                    ) : (
+                      problem
+                    )}
+                  </div>
+                )}
               {journal?.error && (
                 <div className="warn" role="alert">
                   {tr(
@@ -940,17 +953,15 @@ function App() {
                   {action}
                 </SessionControl>
               )}
-              {journal &&
-                current &&
-                (recordingScreen || screen === "files") && (
-                  <OtherFiles
-                    key={"other-" + current.id + "-" + current.scopeRevision}
-                    p={current}
-                    active={activeSession}
-                    checked={checked}
-                    refresh={() => reload((v) => v + 1)}
-                  />
-                )}
+              {journal && current && recordingScreen && (
+                <OtherFiles
+                  key={"other-" + current.id + "-" + current.scopeRevision}
+                  p={current}
+                  active={activeSession}
+                  checked={checked}
+                  refresh={() => reload((v) => v + 1)}
+                />
+              )}
               {!journal && current && (
                 <Control
                   project={current}
@@ -1113,14 +1124,14 @@ function App() {
                   <FolderArt />
                   <h1>
                     {tr(
-                      "어떤 폴더에서 작업하세요?",
-                      "Which folder do you work in?",
+                      "어떤 폴더의 작업을 기록할까요?",
+                      "Which folder would you like to track?",
                     )}
                   </h1>
                   <p>
                     {tr(
-                      "폴더를 고르면 기록할 수 있는 파일을 알려드려요. 직접 시작하기 전에는 기록하지 않아요.",
-                      "Choose a folder to see which files you can record. Recording starts only when you choose to start it.",
+                      "기록을 시작하면 파일을 저장할 때마다 바뀐 내용을 시간순으로 볼 수 있어요.",
+                      "Start recording to see what changes each time you save a file.",
                     )}
                   </p>
                   <div className="actions">
