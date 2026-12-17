@@ -44,7 +44,11 @@ impl Consent {
         {
             self.available = crate::macos::recording_available();
         }
-        #[cfg(not(target_os = "macos"))]
+        #[cfg(windows)]
+        {
+            self.available = crate::windows::recording_available();
+        }
+        #[cfg(not(any(target_os = "macos", windows)))]
         {
             self.available = false;
         }
@@ -102,6 +106,11 @@ impl Consent {
             && self.set(if enabled { "always" } else { "never" }).is_err()
         {
             self.error = true;
+        }
+        #[cfg(all(windows, not(test)))]
+        if self.available && enabled && !crate::windows::recording_available() {
+            self.error = true;
+            return;
         }
         if self.available && enabled {
             let Ok(_) = self.storage() else {

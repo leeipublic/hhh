@@ -18,6 +18,12 @@ use windows_sys::Win32::{
     },
 };
 
+pub fn recording_available() -> bool {
+    cfg!(feature = "windows-session-recording")
+        && snapshot().is_some_and(|(session, console, front, _, tick)| {
+            session == console && console == front && tick != 0 && app_observer::unlocked(session)
+        })
+}
 pub fn unavailable_reason() -> Option<&'static str> {
     // Cache only the coarse result. Re-rendering the list never polls the OS.
     static REASON: OnceLock<&str> = OnceLock::new();

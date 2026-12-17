@@ -185,6 +185,44 @@ impl Observer {
         }
         EVENTS.swap(0, Ordering::SeqCst)
     }
+    // No window enumeration or app name lookup between inventory checks.
+    pub fn foreground_frame(&self) -> Sample {
+        let session = super::session(std::process::id()).ok_or(Reason::Session)?;
+        if !unlocked(session) || unsafe { WTSGetActiveConsoleSessionId() } != session {
+            return Err(Reason::Session);
+        }
+        // SAFETY: the HWND is used for comparison/PID lookup only. Querying
+        // creation time distinguishes a recycled PID. Always close the handle.
+        unsafe {
+            let win = GetForegroundWindow();
+            let mut pid = 0;
+            if win.is_null()
+                || GetWindowThreadProcessId(win, &mut pid) == 0
+                || super::session(pid) != Some(session)
+            {
+                return Err(Reason::Lost);
+            }
+            let h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+            if h.is_null() {
+                return Err(Reason::Permission);
+            }
+            let [mut a, mut b, mut c, mut d] = [FILETIME::default(); 4];
+            let ok = GetProcessTimes(h, &mut a, &mut b, &mut c, &mut d);
+            CloseHandle(h);
+            let key = Execution {
+                session,
+                pid,
+                start: ((a.dwHighDateTime as u128) << 32) | a.dwLowDateTime as u128,
+            };
+            if ok == 0 || win != GetForegroundWindow() || !self.known.contains_key(&key) {
+                return Err(Reason::Lost);
+            }
+            Ok(Frame {
+                front: Some(key),
+                apps: self.known.clone(),
+            })
+        }
+    }
     pub fn snapshot(&mut self) -> Sample {
         use crate::running::windows::{name, pids};
         let session = super::session(std::process::id()).ok_or(Reason::Session)?;

@@ -45,6 +45,13 @@ pub struct Capture {
     event: Option<(u64, &'static str)>,
     interruption: Option<Reason>,
 }
+fn credited_input(delta: u64, idle: Option<u64>, stable: bool) -> u64 {
+    if stable && delta <= 1500 && idle.is_some_and(|ms| ms < 5000) {
+        delta
+    } else {
+        0
+    }
+}
 impl Capture {
     pub fn new(project: &str, scope: &str) -> Self {
         Self {
@@ -110,9 +117,7 @@ impl Capture {
         {
             let active = self.record.active.get_or_insert_default();
             let v = active.entry(*front).or_default();
-            if idle < 5000 {
-                *v += ms - self.last;
-            }
+            *v += credited_input(ms - self.last, Some(idle), true);
         }
         self.last = ms;
         match frame {
@@ -263,6 +268,8 @@ pub struct Sessions {
     live: BTreeMap<String, Capture>,
     source: Option<native::Observer>,
     checked: Option<Instant>,
+    #[cfg(windows)]
+    inventory_at: Option<Instant>,
 }
 impl Sessions {
     pub(super) fn capture(&self, id: &str) -> Option<String> {
@@ -286,6 +293,10 @@ impl Sessions {
     pub fn start(&mut self, id: &str, catalog: super::catalog::Catalog) -> crate::Result<()> {
         if self.source.is_none() {
             self.source = Some(native::Observer::start().ok_or("unsupported")?);
+            #[cfg(windows)]
+            {
+                self.inventory_at = None;
+            }
         }
         if self.live.contains_key(id) {
             return Err("already_tracking");
@@ -317,15 +328,30 @@ impl Sessions {
         let mut sample = None;
         if let Some(source) = &mut self.source {
             let changes = source.changed();
-            let interval = if cfg!(target_os = "macos") { 250 } else { 5000 };
+            let interval = if cfg!(target_os = "macos") { 250 } else { 1000 };
             if changes > 0
                 || self
                     .checked
                     .is_none_or(|t| t.elapsed().as_millis() >= interval)
             {
                 self.checked = Some(Instant::now());
+                #[cfg(windows)]
+                let quick = changes == 0
+                    && self
+                        .inventory_at
+                        .is_some_and(|t| t.elapsed().as_millis() < 5000);
+                #[cfg(windows)]
+                if !quick {
+                    self.inventory_at = self.checked;
+                }
                 sample = Some(stable_sample(
-                    || (source.snapshot(), source.changed()),
+                    || {
+                        #[cfg(windows)]
+                        if quick {
+                            return (source.foreground_frame(), source.changed());
+                        }
+                        (source.snapshot(), source.changed())
+                    },
                     changes,
                 ));
             }
@@ -362,6 +388,16 @@ impl Sessions {
         Ok(())
     }
 }
+#[cfg(all(test, windows))]
+#[test]
+fn windows_sampling_never_credits_an_unverified_gap() {
+    assert_eq!(credited_input(1000, Some(30), true), 1000);
+    assert_eq!(credited_input(5000, Some(30), true), 0);
+    assert_eq!(credited_input(1000, Some(30), false), 0);
+    assert_eq!(credited_input(1000, None, true), 0);
+    assert_eq!(credited_input(1000, Some(5000), true), 0);
+}
+
 #[cfg(test)]
 #[path = "app_observer_tests.rs"]
 mod app_observer_tests;

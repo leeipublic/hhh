@@ -40,6 +40,7 @@ block2 = "0.6"
 objc2-foundation = { version = "0.3", default-features = false, features = ["NSDistributedNotificationCenter", "NSNotification", "NSOperation", "NSString", "NSDate", "block2"] }
 
 [features]
+windows-session-recording = []
 default = ["custom-protocol"]
 mac-session-recording= []
 local-inspection= []
