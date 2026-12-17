@@ -400,6 +400,7 @@ impl State {
                     page.step(scope, |p, f| files.push((p, f)))?;
                 }
                 let mut extra = vec![];
+                let mut directory = crate::scope::PageDirectory::default();
                 if let Some(paths) = &mut page.extra {
                     for p in paths.drain(..) {
                         if queue.contains_key(&p) || retired.contains(&p) {
@@ -418,7 +419,7 @@ impl State {
                             cat.recheck(scope, &p)?;
                             continue;
                         }
-                        match cat.sample(scope, &p, false) {
+                        match cat.page_sample(scope, &p, &mut directory) {
                             Ok(entry) => extra.push((p, entry)),
                             Err(_) => page.incomplete = true,
                         }

@@ -557,7 +557,10 @@ impl Scope {
     fn open_checked(&self, path: &Path) -> Checked<Opened> {
         let relative = self.approved(path)?;
         let parent = descend(self.directory()?, relative.parent().ok_or(DENIED)?)?;
-        let file = platform::child(&parent, relative.file_name().ok_or(DENIED)?, false)?;
+        self.open_child(path, relative, &parent)
+    }
+    fn open_child(&self, path: &Path, relative: &Path, parent: &File) -> Checked<Opened> {
+        let file = platform::child(parent, relative.file_name().ok_or(DENIED)?, false)?;
         platform::verify(&file, path, false)?;
         let metadata = file.metadata().map_err(|_| UNAVAILABLE)?;
         Ok(Opened {
@@ -1062,11 +1065,59 @@ mod platform {
     }
 }
 
+// Local to one inventory page. Reuse only the pinned parent, never a file
+// handle or a permission decision. Every open still verifies the final path.
+#[derive(Default)]
+pub(crate) struct PageDirectory(Option<(PathBuf, File, String)>);
+impl PageDirectory {
+    pub(crate) fn open(&mut self, scope: &Scope, path: &Path) -> Checked<Opened> {
+        if !other(path) {
+            return Err(DENIED);
+        }
+        let relative = scope.approved(path)?;
+        let parent = path.parent().ok_or(DENIED)?;
+        if self.0.as_ref().is_none_or(|(p, _, _)| p != parent) {
+            let dir = descend(scope.directory()?, relative.parent().ok_or(DENIED)?)?;
+            platform::verify(&dir, parent, true)?;
+            let id = platform::identity(&dir)?;
+            self.0 = Some((parent.to_owned(), dir, id));
+        }
+        let (_, dir, _) = self.0.as_ref().ok_or(DENIED)?;
+        scope.open_child(path, relative, dir)
+    }
+    pub(crate) fn identity(&self) -> Checked<String> {
+        let (parent, dir, id) = self.0.as_ref().ok_or(DENIED)?;
+        platform::verify(dir, parent, true)?;
+        Ok(id.clone())
+    }
+}
+
 #[cfg(all(test, any(windows, target_os = "macos")))]
 mod tests {
     use super::*;
     use std::fs;
 
+    #[test]
+    fn page_directory_checks_each_file_and_folder_identity() {
+        let tmp = workspace();
+        let root = tmp.path();
+        let dir = root.join("book");
+        let p = dir.join("a.wav");
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(&p, b"data").unwrap();
+        let scope = Scope::new(root, &["hidden".into()]).unwrap();
+        let mut batch = PageDirectory::default();
+        let first = batch.open(&scope, &p).unwrap();
+        assert_eq!(first.size, 4);
+        assert!(batch.open(&scope, &root.join("hidden/a.wav")).is_err());
+        assert!(batch.open(&scope, &dir.join("doc.tscn")).is_err());
+        drop(first);
+        if fs::rename(&dir, root.join("old")).is_ok() {
+            fs::create_dir(&dir).unwrap();
+            fs::write(&p, b"changed").unwrap();
+            assert!(batch.open(&scope, &p).is_err());
+        }
+    }
     fn workspace() -> tempfile::TempDir {
         // Temporary paths may contain aliases or different casing on hosted runners.
         let base = std::env::temp_dir().canonicalize().unwrap();

@@ -346,6 +346,7 @@ impl Catalog {
         mut file: Opened,
         live: bool,
         hash: bool,
+        mut directory: Option<&mut crate::scope::PageDirectory>,
     ) -> Result<Entry> {
         let mut fingerprint = None;
         if hash
@@ -363,7 +364,7 @@ impl Catalog {
             let _permit = if file.size >= crate::watch::hashing::THRESHOLD {
                 match crate::watch::hashing::Permit::reserve(true) {
                     Ok(p) => Some(p),
-                    Err(_) => return self.entry(scope, path, file, live, false),
+                    Err(_) => return self.entry(scope, path, file, live, false, directory),
                 }
             } else {
                 None
@@ -380,7 +381,10 @@ impl Catalog {
                 sha.update(&bytes[..got]);
                 n += got as u64;
             }
-            let again = Self::open_byte(scope, path)?;
+            let again = match directory.as_mut() {
+                Some(d) => d.open(scope, path)?,
+                None => Self::open_byte(scope, path)?,
+            };
             if n != file.size || !file.unchanged(&again) {
                 return Err("locked");
             }
@@ -388,7 +392,10 @@ impl Catalog {
         }
         Ok(Entry {
             baseline_at: (!live).then(now),
-            parent: scope.parent_identity(path)?,
+            parent: match directory {
+                Some(d) => d.identity()?,
+                None => scope.parent_identity(path)?,
+            },
             path: file.relative,
             id: file.identity,
             size: file.size,
@@ -433,7 +440,7 @@ impl Catalog {
         if !other && self.warm.len() < 64 {
             self.warm.push(file.relative.clone());
         }
-        let e = self.entry(scope, path, file, false, recording && other)?;
+        let e = self.entry(scope, path, file, false, recording && other, None)?;
         self.save(&k, &e)
     }
     pub fn transaction<T>(&mut self, f: impl FnOnce(&mut Self) -> Result<T>) -> Result<T> {
@@ -486,7 +493,16 @@ impl Catalog {
     }
     pub(crate) fn sample(&mut self, scope: &Scope, path: &Path, live: bool) -> Result<Entry> {
         let f = Self::open_byte(scope, path)?;
-        self.entry(scope, path, f, live, true)
+        self.entry(scope, path, f, live, true, None)
+    }
+    pub(crate) fn page_sample(
+        &mut self,
+        scope: &Scope,
+        path: &Path,
+        directory: &mut crate::scope::PageDirectory,
+    ) -> Result<Entry> {
+        let file = directory.open(scope, path)?;
+        self.entry(scope, path, file, false, true, Some(directory))
     }
     pub(crate) fn save_sample(&self, scope: &Scope, path: &Path, e: Entry) -> Result<()> {
         let k = self.token(scope.approved(path)?)?;
@@ -535,7 +551,7 @@ impl Catalog {
             return Err("unstable");
         }
         let live = !self.quiet && action != Action::Baseline;
-        let e = self.entry(scope, path, f, live, action != Action::Detailed)?;
+        let e = self.entry(scope, path, f, live, action != Action::Detailed, None)?;
         scope.verified_selection()?;
         if !live || action == Action::Detailed {
             self.save(&k, &e)?
