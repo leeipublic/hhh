@@ -1,29 +1,61 @@
 # hhh Offline
 
-**hhh Offline은 macOS와 Windows에서 사용하는 hhh의 오프라인 버전입니다.** 계정이나 인터넷 연결 없이 작업 폴더의 변화를 기록하고 이전 저장본과 비교할 수 있습니다. 작업 이력을 JSON으로 내보내고 함께 제공하는 명령줄 도구로 확인할 수도 있습니다.
+*for human, by human, of human*
 
-**모든 로컬 기능은 공식 앱과 동일하게 동작합니다.** 오프라인 버전에서는 hhh.zone과 통신하는 기능만 제외했습니다. 여기에는 로그인, 기록 게시, 파일 업로드, 온라인 분류 목록 갱신이 포함됩니다. 작업 기록과 파일은 hhh.zone으로 전송되지 않습니다.
+**hhh helps creators show the work behind a finished piece.** Each *h* stands for *human*.
 
-## hhh.zone 게시 기능을 공식 앱에만 둔 이유
+**hhh Offline is the offline edition of hhh for macOS and Windows.** Work in your usual editor while hhh records changes in a folder you choose. Compare saved versions and export a record as JSON, all on your device. No account or internet connection is required.
 
-웹에 공개된 작업 기록은 다른 사람이 작품의 제작 과정을 살펴보는 근거가 됩니다. 이 기록을 신뢰하려면 **어디에서 생성됐고 게시되기까지 누군가 임의로 바꾸지는 않았는지** 확인할 수 있어야 합니다.
+## What went into one line of dialogue?
 
-예를 들어 내보낸 JSON에서 파일 저장 시각을 바꿔도 JSON 형식은 여전히 올바를 수 있습니다. 앱 코드를 수정해 처음부터 다른 시각을 기록할 수도 있습니다. 파일 형식만 검사해서는 이런 변경을 구분하기 어렵습니다.
+Imagine Mina, a game writer, comparing two drafts of a scene.
 
-이 저장소의 코드는 누구나 살펴보고 필요에 맞게 수정할 수 있습니다. hhh.zone 게시 기능은 공개 기록의 출처를 확인하고 변조 위험을 줄이기 위해 공식 앱에만 두었습니다.
+| Draft | Dialogue |
+| --- | --- |
+| First | “She left the light on.” |
+| Final | “She left the **porch** light on.” |
 
-## 기록 시작
+The comparison shows six extra characters, including the space. Mina shares the record with a note.
 
-1. **폴더 추가**에서 작업 폴더를 고릅니다. 제외할 하위 경로를 설정한 뒤 기록을 시작합니다. 앱 기록을 허용할 수 있는 환경에서는 수집 범위를 확인하고 선택합니다.
-2. 파일을 저장하고 이전 버전과의 차이를 확인합니다. 기록을 멈춘 사이에 발견한 파일은 재검사로 표시합니다. 과거 작업을 가져와도 저장 당시의 작업 시간을 추정하지 않습니다.
-3. 이력에서 **기록 내보내기**를 선택합니다. 내보낸 파일에 들어 있는 시각과 수치를 검토한 뒤 전달하세요. 원본 파일의 백업은 따로 유지하세요.
-4. 창을 닫으면 백그라운드에서 실행될 수 있습니다. 완전히 종료하려면 트레이 메뉴에서 **종료**를 선택합니다.
+> I tried three ways to say she was waiting for him. Then I realized he’d see the porch light from the road.
 
-앱은 OS 자격 증명 저장소로 로컬 기록의 암호화 키를 관리합니다. 데이터 폴더는 macOS의 `~/Library/Application Support/hhh-offline`, Windows의 `%LOCALAPPDATA%\hhh-offline`입니다. 다른 배포판의 데이터베이스나 자격 증명을 가져오지 않습니다. 키를 잃으면 기록을 복원하지 못할 수 있습니다. 데이터베이스 파일을 직접 옮기거나 다른 앱의 파일로 대체하지 마세요.
+The record shows what changed. Mina’s words tell us why it mattered. hhh never scores a creator’s effort by counting characters or minutes.
 
-## 빌드와 검사
+## What we believe
 
-[Tauri 2 개발 환경](https://v2.tauri.app/start/prerequisites/), Rust 1.100.1, Node 24.24.0, pnpm 10.34.10이 필요합니다. 개발 환경과 의존성 설치 과정은 네트워크를 사용할 수 있습니다. 앱은 내장 화면으로 실행합니다.
+Creators deserve recognition and fair compensation for their work. We welcome AI as a creative tool. An illustrator might use it to explore how a scene would look under different lighting. We discourage training a model solely on someone else’s finished work to quickly produce close imitations or exact copies.
+
+Creators decide what to share and how to describe their use of AI. Seeing how a piece took shape can help an audience understand the choices behind it. **A record alone cannot prove authorship, time spent, or whether AI was used.**
+
+## Why this edition stays offline
+
+hhh Offline keeps the official app’s local features and leaves out sign-in, publishing, file uploads, and online catalog updates. **The app never sends your files or records to hhh.zone.**
+
+Anyone can inspect and modify this code. A person could change a timestamp in an exported record or modify the app to record a different time. In either case, the JSON could still pass a format check.
+
+We keep publishing to hhh.zone in the official app so the service can check where public records come from and reduce the risk of tampering. With hhh Offline, you decide whether to share an exported file yourself.
+
+## Record your first change
+
+1. Choose **Add folder**, select a project, and exclude any paths you want to leave out. If app activity recording is available, review what it collects before enabling it.
+2. Select **Start recording**. Save a supported file, edit it, and save it again. Open the history to compare the two versions.
+3. Choose **Export record**. Review the timestamps and measurements in the JSON before sharing it. Keep separate backups of your original files.
+4. Closing the window can leave hhh Offline running in the background. Choose **Quit** from the menu bar or system tray to stop it completely.
+
+Changes discovered after a pause are marked as rescans. You can also import older drafts. hhh does not count the gaps between file dates as time spent working.
+
+### Where your records live
+
+| Platform | Data folder |
+| --- | --- |
+| macOS | `~/Library/Application Support/hhh-offline` |
+| Windows | `%LOCALAPPDATA%\hhh-offline` |
+
+hhh Offline uses your operating system’s credential store to manage the encryption keys for local records. It keeps its database and credentials separate from the official app. Losing a key can make your records unrecoverable. Avoid moving or replacing the database by hand.
+
+## Build and run
+
+Install the [Tauri 2 prerequisites](https://v2.tauri.app/start/prerequisites/), Rust 1.100.1, Node.js 24.24.0, and pnpm 10.34.10. Setup may require internet access. Run these commands from the repository root to build the app with its interface bundled locally.
 
 ```sh
 pnpm install --frozen-lockfile
@@ -32,17 +64,25 @@ cargo build --locked -p hhh-cli -p hhh-desktop --features custom-protocol
 cargo run --locked -p hhh-desktop --features custom-protocol
 ```
 
-기록의 형식과 비교 근거를 확인하려면 아래 명령에서 예시 파일명을 바꾸세요. 결과에 표시되는 항목별 일치·불일치·근거 부족·미지원 상태를 확인하세요. 종료 코드 0에는 근거 부족이나 미지원도 포함됩니다. 기록만으로 창작자, 작업 시간의 진위, AI 사용 여부를 확인할 수 없습니다.
+## Verify an exported record
+
+Use the included command-line tool to check a record. If you have both drafts, supply them to check the comparison against the files. Replace the example filenames with your own.
 
 ```sh
 cargo run --locked -p hhh-cli -- verify record.json
 cargo run --locked -p hhh-cli -- verify record.json --before before.docx --after after.docx
 ```
 
-[검사 워크플로](.github/workflows/offline.yml) · [규격과 호환성](contracts/README.md) · [기여 안내](CONTRIBUTING.md)
+Read each result. Exit code `0` means no mismatch was found, which includes checks with insufficient evidence or unsupported formats. Exit code `1` indicates a mismatch and `2` indicates an error.
 
-## 라이선스
+## Contributing
 
-이 저장소의 hhh 소스 코드는 [Apache License 2.0](LICENSE)을 따릅니다. 수정판을 배포할 때는 라이선스 사본을 제공하고, 변경한 파일에 변경 사실을 표시하며, 관련 고지를 보존하세요. 이 라이선스로 hhh의 상표 사용권이나 온라인 서비스 이용 권한이 부여되지는 않습니다. 수정판의 배포 주체를 명확히 표시해 주세요.
+Which part of your creative process would you like someone to see? To [suggest a file format](https://github.com/leeipublic/hhh/issues/new?template=file-format.md) or report a problem, use fictional examples and files made for testing. Keep private drafts and client files out of public issues.
 
-[제3자 구성요소와 배포 시 확인 사항](THIRD_PARTY.md)
+[Contributing guide](CONTRIBUTING.md) · [Record formats and compatibility](contracts/README.md) · [macOS and Windows checks](.github/workflows/offline.yml)
+
+## License
+
+The hhh source code in this repository is licensed under the [Apache License 2.0](LICENSE). When distributing a modified version, include a copy of the license, mark changed files, preserve applicable notices, and clearly identify the distributor. The license does not grant rights to the hhh trademarks or access to the online service.
+
+[Third-party components and distribution notes](THIRD_PARTY.md)
