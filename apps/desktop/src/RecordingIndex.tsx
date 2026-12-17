@@ -1,0 +1,581 @@
+import { invoke } from "@tauri-apps/api/core";
+import { useState, useEffect, useRef } from "react";
+import type { Project, Session, Snapshot } from "./log";
+import { tr } from "./i18n.js";
+import "./recordingIndex.css";
+
+import { unionMs } from "./log";
+type Kind = "start" | "resume" | "pause" | "stop";
+export function useBatch(
+  data: Snapshot,
+  disabled: boolean,
+  excluded: Record<string, string>,
+  refresh: () => Promise<void>,
+  clear: (ids: string[]) => void,
+) {
+  const [selection, choose] = useState<string[] | null>(null),
+    [running, setRunning] = useState(""),
+    [failures, errors] = useState<Record<string, Kind>>({});
+  const [confirm, ask] = useState<{
+    kind: Kind;
+    targets: Project[];
+    sessions: Record<string, Session>;
+  }>();
+  const lock = useRef(false);
+  const sessions = data.journal?.active ?? {},
+    all = Object.values(sessions);
+  const selected = data.projects.filter((p) => selection?.includes(p.id));
+  const targets = (kind: Kind) =>
+    selected.filter((p) => {
+      const a = sessions[p.id];
+      return kind === "start"
+        ? !a && !p.tracking
+        : !!a &&
+            (kind === "stop" ||
+              (kind === "pause"
+                ? a.state === "running"
+                : a.state !== "running"));
+    });
+  const close = () => {
+    choose(null);
+    ask(undefined);
+    errors({});
+  };
+  useEffect(() => {
+    if (!selection) return;
+    const escape = (e: KeyboardEvent) => {
+      if (e.key === "Escape") {
+        e.preventDefault();
+        e.stopPropagation();
+        close();
+      }
+    };
+    window.addEventListener("keydown", escape, true);
+    return () => window.removeEventListener("keydown", escape, true);
+  }, [selection]);
+  const apps = data.appRecording;
+  async function run(
+    kind: Kind,
+    list: Project[],
+    snapshot: Record<string, Session>,
+    capture = false,
+  ) {
+    if (lock.current || disabled) return;
+    lock.current = true;
+    ask(undefined);
+    const request = crypto.randomUUID();
+    try {
+      for (const p of list) {
+        setRunning(p.id);
+        try {
+          await invoke("recording_item", {
+            item: {
+              request,
+              kind,
+              id: p.id,
+              session: snapshot[p.id]?.id ?? null,
+              revision: p.scopeRevision ?? 0,
+              exclusions: (excluded[p.id] ?? "").split("\n").filter(Boolean),
+              apps: { enabled: capture, remember: false },
+            },
+          });
+          errors((prev) => {
+            const copy = { ...prev };
+            delete copy[p.id];
+            return copy;
+          });
+          if (kind === "start") clear([p.id]);
+        } catch {
+          errors((prev) => ({ ...prev, [p.id]: kind }));
+        }
+        await refresh().catch(() => {});
+      }
+    } finally {
+      setRunning("");
+      lock.current = false;
+    }
+  }
+  function begin(kind: Kind, list: Project[]) {
+    if (
+      kind === "stop" ||
+      (kind === "start" && apps?.available && apps.mode === "ask")
+    )
+      ask({ kind, targets: list, sessions });
+    else
+      void run(
+        kind,
+        list,
+        sessions,
+        !!apps?.available && apps.mode === "always",
+      );
+  }
+  const count = all.filter((s) => s.state === "running").length;
+  const names = {
+    start: tr("기록 시작", "Start recording"),
+    pause: tr("일시정지", "Pause"),
+    resume: tr("재개", "Resume"),
+    stop: tr("종료", "End"),
+  };
+  const busy = !!running || disabled;
+  const toggle = () => (selection ? close() : choose([]));
+  const tools = data.journal && data.projects.length > 0 && (
+    <div className="selectTools">
+      <div>
+        <button aria-pressed={!!selection} onClick={toggle}>
+          {selection
+            ? tr("선택 닫기", "Done")
+            : tr("여러 폴더 선택", "Select projects")}
+        </button>
+        {all.length > 0 && (
+          <small
+            title={tr(
+              "현재 세션의 기록 구간을 합친 시간",
+              "Combined time of open sessions",
+            )}
+          >
+            {count} {tr("기록 중", "live")} · {Math.floor(unionMs(all) / 60000)}
+            {tr("분", " min")}
+          </small>
+        )}
+      </div>
+      {selection && (
+        <>
+          <small role="status">
+            {selected.length} {tr("선택", "selected")} ·{" "}
+            {targets("pause").length} {tr("기록 중", "recording")}
+            {Object.keys(failures).length > 0 &&
+              " · " +
+                Object.keys(failures).length +
+                tr("개 확인 필요", " need attention")}
+          </small>
+          {confirm ? (
+            <div className="confirmList">
+              <strong>{confirm.targets.map((p) => p.name).join(", ")}</strong>
+              {confirm.kind === "stop" ? (
+                <button
+                  disabled={busy}
+                  onClick={() => run("stop", confirm.targets, confirm.sessions)}
+                >
+                  {tr("위 세션 종료", "End these sessions")}
+                </button>
+              ) : (
+                <>
+                  <p>
+                    {tr(
+                      "선택한 프로젝트에 실행 앱 활동도 기록할까요?",
+                      "Record running apps for these projects?",
+                    )}
+                  </p>
+                  <button
+                    disabled={busy}
+                    onClick={() =>
+                      run("start", confirm.targets, confirm.sessions, true)
+                    }
+                  >
+                    {tr("앱 포함", "Include apps")}
+                  </button>
+                  <button
+                    disabled={busy}
+                    onClick={() =>
+                      run("start", confirm.targets, confirm.sessions)
+                    }
+                  >
+                    {tr("파일만", "Files only")}
+                  </button>
+                </>
+              )}
+              <button onClick={() => ask(undefined)}>
+                {tr("취소", "Cancel")}
+              </button>
+            </div>
+          ) : (
+            <div>
+              {(["start", "pause", "resume", "stop"] as Kind[]).map((k) => {
+                const list = targets(k);
+                return (
+                  <button
+                    key={k}
+                    disabled={busy || !list.length}
+                    onClick={() => begin(k, list)}
+                    aria-label={tr(
+                      "선택한 " + list.length + "개 " + names[k],
+                      names[k] + " " + list.length + " projects",
+                    )}
+                  >
+                    {names[k]} {list.length}
+                  </button>
+                );
+              })}
+            </div>
+          )}
+        </>
+      )}
+    </div>
+  );
+  function checkbox(p: Project) {
+    if (!selection) return null;
+    return (
+      <input
+        type="checkbox"
+        className="projectTick"
+        aria-label={tr("기록 대상으로 선택 ", "Select for recording ") + p.name}
+        checked={selection.includes(p.id)}
+        disabled={!!confirm || busy}
+        onChange={() =>
+          choose(
+            selection.includes(p.id)
+              ? selection.filter((id) => id !== p.id)
+              : [...selection, p.id],
+          )
+        }
+      />
+    );
+  }
+  function status(p: Project) {
+    const fail = failures[p.id],
+      session = sessions[p.id];
+    return (
+      selection && (
+        <small className="batchState">
+          {running === p.id ? (
+            tr("준비 중…", "Preparing…")
+          ) : fail ? (
+            <button
+              disabled={busy || !!confirm}
+              onClick={() => begin(fail, [p])}
+            >
+              {tr("확인 필요 · 다시 시도", "Needs attention · Retry")}
+            </button>
+          ) : session && session.state !== "running" ? (
+            tr("일시정지", "Paused")
+          ) : p.tracking ? (
+            tr("기록 중", "Recording")
+          ) : null}
+        </small>
+      )
+    );
+  }
+  return { tools, checkbox, status, busy: !!running };
+}
+type Policy = { enabled: boolean; skip: boolean };
+type EventRow = {
+  seq: number;
+  path: string;
+  from?: string;
+  kind: string;
+  at: number;
+  before: string | null;
+  after: string | null;
+  delta: string | null;
+  session?: string;
+};
+type Report = {
+  policy: Policy;
+  summary?: {
+    at: number;
+    complete: boolean;
+    bytes: string;
+    suggested: number;
+    counts: { checked: number };
+  };
+  rows: EventRow[];
+  totals: Record<string, number>;
+  net: string;
+  plus: string;
+  minus: string;
+};
+export function OtherFiles({
+  p,
+  active,
+  checked,
+  refresh,
+}: {
+  p: Project;
+  active?: Session;
+  checked?: number;
+  refresh: () => void;
+}) {
+  const [report, set] = useState<Report>(),
+    [open, expand] = useState(false),
+    [error, fail] = useState(false),
+    [busy, block] = useState(false);
+  const [day, date] = useState(""),
+    [kind, filter] = useState(""),
+    [sid, session] = useState(""),
+    [pages, page] = useState<number[]>([]),
+    [revision, reload] = useState(0);
+  const [history, list] = useState<Session[]>([]);
+  const labels: Record<string, string> = {
+    added: tr("추가", "Added"),
+    changed: tr("변경", "Changed"),
+    deleted: tr("삭제", "Deleted"),
+    moved: tr("이동", "Moved"),
+    unknown: tr("확인 필요", "Unverified"),
+  };
+  const args = { id: p.id, revision: p.scopeRevision ?? 0 };
+  const scanning = p.inventory?.scanning;
+  const progress = scanning
+    ? p.inventory?.counts.checked
+    : p.tracking
+      ? undefined
+      : checked;
+  useEffect(() => {
+    if (!open) return;
+    let disposed = false;
+    void invoke<Session[]>("work_history", { id: p.id })
+      .then((h) => {
+        if (!disposed && Array.isArray(h))
+          list(h.filter((s) => s.project === p.id));
+      })
+      .catch(() => {});
+    return () => {
+      disposed = true;
+    };
+  }, [p.id, open, active?.id]);
+  useEffect(() => {
+    let disposed = false,
+      timer: number;
+    const load = async () => {
+      const start = new Date(day + "T00:00:00");
+      try {
+        const v = await invoke<Report>("index_report", {
+          ...args,
+          query: {
+            summaryOnly: !open,
+            kind: kind || null,
+            session: sid || null,
+            before: pages.at(-1),
+            ...(day && {
+              from: start.getTime(),
+              until: start.setDate(start.getDate() + 1),
+            }),
+          },
+        });
+        if (!disposed && v?.policy) {
+          set(v);
+          fail(false);
+        }
+      } catch {
+        if (!disposed) fail(true);
+      }
+      if (!disposed && p.tracking && open)
+        timer = window.setTimeout(load, 3000);
+    };
+    void load();
+    return () => {
+      disposed = true;
+      clearTimeout(timer);
+    };
+  }, [
+    open,
+    p.id,
+    p.scopeRevision,
+    p.tracking,
+    scanning,
+    kind,
+    sid,
+    pages,
+    day,
+    revision,
+    checked === undefined,
+  ]);
+  const update = async (query: { reset?: boolean; policy?: Policy }) => {
+    block(true);
+    try {
+      const v = await invoke<Report>("index_report", { ...args, query });
+      set(v);
+      reload((n) => n + 1);
+      if (!query.reset) refresh();
+    } catch {
+      fail(true);
+    } finally {
+      block(false);
+    }
+  };
+  const policy = report?.policy ?? { enabled: false, skip: true };
+  const summary = report?.summary;
+  return (
+    <div className="otherFiles">
+      {!p.tracking && progress != null && summary && (
+        <small>
+          {tr("이전 색인", "Previous index")} ·{" "}
+          {summary.counts.checked.toLocaleString()} ·{" "}
+          {new Date(summary.at).toLocaleString()}
+        </small>
+      )}
+      {progress != null && (
+        <small role="status">
+          {p.tracking
+            ? tr(
+                "기록 중 · 기존 파일 확인 중",
+                "Recording · Checking existing files",
+              )
+            : tr("파일 확인 중", "Checking files")}{" "}
+          · {progress.toLocaleString()}
+        </small>
+      )}
+      <details onToggle={(e) => expand(e.currentTarget.open)}>
+        <summary>
+          {tr("기타 파일", "Other files")} ·{" "}
+          {policy.enabled ? tr("켜짐", "On") : tr("꺼짐", "Off")}
+        </summary>
+        <p>
+          {tr(
+            "이 기기에 파일 이름과 크기 등을 암호화해 색인합니다. 기타 파일을 켜면 기록 중 내용 지문과 크기 변화를 확인합니다. 원본은 보관하지 않습니다.",
+            "File names and sizes are indexed locally with encryption. Turn on other files to compare fingerprints and sizes while recording. File contents are not retained.",
+          )}
+        </p>
+        <label>
+          <input
+            type="checkbox"
+            checked={policy.enabled}
+            disabled={busy || p.tracking || !report}
+            onChange={() =>
+              update({ policy: { ...policy, enabled: !policy.enabled } })
+            }
+          />
+          {tr(
+            "이 프로젝트의 기타 파일 추적",
+            "Track other files in this project",
+          )}
+        </label>
+        {policy.enabled && (
+          <label>
+            <input
+              type="checkbox"
+              disabled={busy || p.tracking}
+              checked={policy.skip}
+              onChange={() =>
+                update({ policy: { ...policy, skip: !policy.skip } })
+              }
+            />
+            {tr("기타 파일에서 제외", "Skip in other files")} · .git,
+            node_modules, .cache, __pycache__{" "}
+            {summary && "(" + summary.suggested + " · " + summary.bytes + " B)"}
+          </label>
+        )}
+        {p.tracking && (
+          <small>
+            {tr(
+              "일시정지 후 범위를 변경할 수 있습니다.",
+              "Pause to change this setting.",
+            )}
+          </small>
+        )}
+        {summary && (
+          <small>
+            {tr("최근 검사", "Last scan")} ·{" "}
+            {new Date(summary.at).toLocaleString()} ·{" "}
+            {summary.counts.checked.toLocaleString()}{" "}
+            {summary.complete ? "" : tr("미완료", "Incomplete")}
+          </small>
+        )}
+        {!p.tracking && (
+          <div>
+            <button disabled={busy} onClick={() => update({ reset: true })}>
+              {tr("색인만 삭제", "Clear index only")}
+            </button>
+            <button onClick={refresh}>
+              {tr("다시 확인", "Rebuild index")}
+            </button>
+          </div>
+        )}
+        {error && (
+          <p role="alert">
+            {tr(
+              "색인을 확인할 수 없습니다. 다시 시도해 주세요.",
+              "Index unavailable. Try again.",
+            )}
+          </p>
+        )}
+        {open && report && (
+          <>
+            <div className="indexFilters">
+              <input
+                type="date"
+                aria-label={tr("날짜", "Date")}
+                value={day}
+                onChange={(e) => {
+                  date(e.target.value);
+                  page([]);
+                }}
+              />
+              <select
+                aria-label={tr("세션", "Session")}
+                value={sid}
+                onChange={(e) => {
+                  session(e.target.value);
+                  page([]);
+                }}
+              >
+                <option value="">{tr("전체 세션", "All sessions")}</option>
+                {[...(active ? [active] : []), ...history].map((s) => (
+                  <option key={s.id} value={s.id}>
+                    {s.title || new Date(s.parts[0]?.at).toLocaleString()}
+                  </option>
+                ))}
+              </select>
+              <select
+                aria-label={tr("변경 종류", "Change type")}
+                value={kind}
+                onChange={(e) => {
+                  filter(e.target.value);
+                  page([]);
+                }}
+              >
+                <option value="">{tr("모든 변경", "All changes")}</option>
+                {Object.entries(labels).map(([k, v]) => (
+                  <option key={k} value={k}>
+                    {v}
+                  </option>
+                ))}
+              </select>
+            </div>
+            <strong>
+              {tr("순증감", "Net")} {BigInt(report.net) > 0n ? "+" : ""}
+              {report.net} B · +{report.plus} B / −{report.minus} B
+            </strong>
+            <p>
+              {Object.entries(labels)
+                .map(([k, v]) => v + " " + (report.totals[k] ?? 0))
+                .join(" · ")}
+            </p>
+            <small>
+              {tr(
+                "저장 전후 크기 차이입니다. 미확정 변화는 합산하지 않습니다.",
+                "Size difference between saves. Unverified changes are excluded.",
+              )}
+            </small>
+            {report.rows.slice(0, 50).map((r) => (
+              <div className="changeLine" key={r.seq}>
+                <small>
+                  {new Date(r.at).toLocaleString()} · {labels[r.kind]}
+                </small>
+                <span>
+                  {r.from && r.from + " → "}
+                  {r.path}
+                </span>
+                <span>
+                  {r.before ?? "—"} → {r.after ?? "—"} B ·{" "}
+                  {r.delta == null
+                    ? "?"
+                    : (BigInt(r.delta) > 0n ? "+" : "") + r.delta + " B"}
+                </span>
+              </div>
+            ))}
+            {!!pages.length && (
+              <button onClick={() => page(pages.slice(0, -1))}>
+                {tr("이전", "Previous")}
+              </button>
+            )}
+            {report.rows.length > 50 && (
+              <button onClick={() => page([...pages, report.rows[49].seq])}>
+                {tr("다음", "Next")}
+              </button>
+            )}
+          </>
+        )}
+      </details>
+    </div>
+  );
+}

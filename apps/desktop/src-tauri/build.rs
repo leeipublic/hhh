@@ -33,6 +33,8 @@ fn main() {
         "set_language",
         "window_control",
         "project_files",
+        "index_report",
+        "recording_item",
         "state",
         "history_storage",
         "pending_page",

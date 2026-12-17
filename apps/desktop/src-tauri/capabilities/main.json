@@ -8,6 +8,8 @@
     "allow-set-language",
     "allow-window-control",
     "allow-project-files",
+    "allow-index-report",
+    "allow-recording-item",
     "allow-state",
     "allow-history-storage",
     "allow-pending-page",

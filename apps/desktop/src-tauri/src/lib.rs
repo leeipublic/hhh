@@ -72,6 +72,32 @@ fn now_ms() -> u64 {
 }
 
 #[tauri::command]
+async fn recording_item(app: AppHandle, item: runtime::Item) -> Result<()> {
+    background(move || app.state::<Host>().call(move |p| p.batch(item))).await
+}
+#[tauri::command]
+async fn index_report(
+    app: AppHandle,
+    id: String,
+    revision: u64,
+    query: hhh_core::store::catalog::Query,
+) -> Result<serde_json::Value> {
+    background(move || {
+        let host = app.state::<Host>();
+        let target = id.clone();
+        let change = query.writes();
+        let ((scope, _), (path, key, _)) = host.call(move |p| {
+            Ok((
+                p.folder(&target, revision, vec![])?,
+                p.index_access(&target, revision, change)?,
+            ))
+        })?;
+        let result = hhh_core::store::catalog::report(&path, &scope, key, query)?;
+        host.call(move |p| p.folder(&id, revision, vec![]).map(|_| result))
+    })
+    .await
+}
+#[tauri::command]
 async fn project_files(
     webview: tauri::Webview,
     id: String,
@@ -91,9 +117,10 @@ async fn project_files(
             scope.children(std::path::Path::new(&path), offset.unwrap_or(0))?
         } else {
             use std::sync::atomic::Ordering::Relaxed;
-            let token = scan.fetch_add(1, Relaxed) + 1;
+            let target = id.clone();
+            let (path, key, token) = host.call(move |p| p.index_access(&target, revision, true))?;
             let mut sent = std::time::Instant::now();
-            let counts = scope.survey(|n| {
+            let counts = hhh_core::store::catalog::survey(&scope, &path, key, |n| {
                 if scan.load(Relaxed) != token {
                     return true;
                 }
@@ -453,6 +480,8 @@ pub fn run() {
             set_app_recording_preference,
             stop_session_apps,
             project_files,
+            index_report,
+            recording_item,
             app_icon,
             list_app_sessions,
             preview_session_apps,

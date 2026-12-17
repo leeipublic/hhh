@@ -1,4 +1,5 @@
 import "./shell";
+import { useBatch, OtherFiles } from "./RecordingIndex";
 import { tr } from "./i18n.js";
 import { useAppLanguage, Language } from "./Language";
 import { ProjectNav, usePanel } from "./ProjectPanel";
@@ -237,6 +238,12 @@ function App() {
   detail.current = expanded || (data.journal && apps) ? current?.id : undefined;
   const [offline, disconnect] = useState(false);
   const stale = offline || !fresh;
+  const batch = useBatch(data, busy || stale, excluded, refresh, (ids) =>
+    exclude((prev) => ({
+      ...prev,
+      ...Object.fromEntries(ids.map((id) => [id, ""])),
+    })),
+  );
   const { counts, checked } = useSurvey(
     current,
     current ? (excluded[current.id] ?? "") : "",
@@ -452,9 +459,9 @@ function App() {
       ref={trackingButton}
       className="solid"
       aria-describedby="project-recording-scope"
-      aria-disabled={busy}
+      aria-disabled={busy || batch.busy}
       onClick={() => {
-        if (busy) return;
+        if (busy || batch.busy) return;
         if (current.tracking) void act("pause_tracking", { id: current.id });
         else if (!recording?.available) void start();
         else if (recording.mode === "ask") ask(current.id);
@@ -574,7 +581,10 @@ function App() {
                       ? tr("폴더 선택", "Choose folder")
                       : tr("프로젝트 폴더 추가", "Add project folder")
                   }
-                  title={tr("폴더 선택", "Choose folder")}
+                  title={tr(
+                    "폴더를 선택하면 파일 이름과 크기를 이 기기에 암호화해 색인합니다. 기타 파일은 따로 켤 수 있습니다.",
+                    "Choosing a folder builds an encrypted local index of names and sizes. Other files are opt-in.",
+                  )}
                   onClick={choose}
                 >
                   <Icon name="plus" />
@@ -615,8 +625,11 @@ function App() {
               )}
               <nav className="tree" aria-label={tr("프로젝트", "Projects")}>
                 <h2>{tr("프로젝트", "Projects")}</h2>
+                {batch.tools}
                 {data.projects.map((p) => (
                   <Tree
+                    tick={batch.checkbox(p)}
+                    state={batch.status(p)}
                     key={p.id}
                     refresh={browsing}
                     project={p}
@@ -845,6 +858,17 @@ function App() {
                   {action}
                 </SessionControl>
               )}
+              {journal &&
+                current &&
+                (recordingScreen || screen === "files") && (
+                  <OtherFiles
+                    key={"other-" + current.id}
+                    p={current}
+                    active={activeSession}
+                    checked={checked}
+                    refresh={() => reload((v) => v + 1)}
+                  />
+                )}
               {!journal && current && (
                 <Control
                   project={current}

@@ -1,7 +1,82 @@
 use super::*;
 use crate::app_sessions::consent::Choice;
 use crate::journal::{self, Phase, Phase::*, Session, Settings};
+#[derive(serde::Deserialize)]
+pub(crate) struct Item {
+    request: String,
+    id: String,
+    revision: u64,
+    session: Option<String>,
+    kind: String,
+    apps: Option<Choice>,
+    exclusions: Vec<PathBuf>,
+}
 impl Projects {
+    pub(crate) fn batch(&mut self, item: Item) -> Result<()> {
+        let Item {
+            request,
+            id,
+            revision,
+            session,
+            kind,
+            apps,
+            exclusions,
+        } = item;
+        if request.is_empty() || request.len() > 80 {
+            return Err("invalid");
+        }
+        if let Some((_, _, result)) = self
+            .requests
+            .iter()
+            .find(|(r, p, _)| *r == request && *p == id)
+        {
+            return *result;
+        }
+        let result = (|| {
+            let project = self
+                .items
+                .iter()
+                .find(|p| p.view.id == id)
+                .ok_or("unknown_project")?;
+            if project.view.scope_revision != revision
+                || self.journal.active.get(&id).map(|s| &s.id) != session.as_ref()
+            {
+                return Err("stale");
+            }
+            if kind == "start" && session.is_none() {
+                project.check_folder()?;
+                self.begin(
+                    &id,
+                    &exclusions,
+                    apps.map(|mut a| {
+                        a.remember = false;
+                        a
+                    }),
+                )
+            } else if session.is_some() && matches!(kind.as_str(), "resume" | "pause" | "stop") {
+                self.action(&id, &kind, session.as_deref(), None, None)
+            } else {
+                Err("invalid")
+            }
+        })();
+        if self.requests.len() >= 512 {
+            self.requests.pop_front();
+        }
+        self.requests.push_back((request, id, result));
+        result
+    }
+    fn bind(&mut self, id: &str) -> Result<()> {
+        let s = self.journal.active.get(id).ok_or("stale")?;
+        if let Some(t) = self
+            .items
+            .iter_mut()
+            .find(|p| p.view.id == id)
+            .and_then(|p| p.tracker.as_mut())
+        {
+            t.bind_session(&s.id)?;
+        }
+        Ok(())
+    }
     fn save(&mut self, id: &str) -> Result<()> {
         let s = self.journal.active.get(id).ok_or("stale")?;
         self.sessions
@@ -32,7 +107,7 @@ impl Projects {
         }
         self.journal.active.insert(id.to_owned(), s);
         self.capture(id, apps);
-        if self.save(id).is_err() {
+        if self.bind(id).and_then(|_| self.save(id)).is_err() {
             self.sessions.stop(id);
             let _ = self.tracking(id, false, &[]);
             self.journal.active.remove(id);
@@ -62,6 +137,8 @@ impl Projects {
             }
         } else if next == Running {
             self.tracking(id, true, &[])?;
+            changed = self.journal.active[id].clone();
+            changed.transition(Running, crate::now_ms())?;
         }
         let apps = changed.apps;
         self.journal.active.insert(id.to_owned(), changed);
@@ -74,7 +151,11 @@ impl Projects {
                 }),
             )
         }
-        let saved = self.save(id);
+        let saved = if next == Running {
+            self.bind(id).and_then(|_| self.save(id))
+        } else {
+            self.save(id)
+        };
         if saved.is_err() && next == Running {
             self.sessions.stop(id);
             let _ = self.tracking(id, false, &[]);

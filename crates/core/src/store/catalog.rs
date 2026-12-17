@@ -1,0 +1,600 @@
+//! Private, disposable index plus a separate append-only event ledger.
+//! Attach both under SQLite's rollback journal for atomic state/event updates.
+use super::{Result, cipher, mac, seal, storage, unseal};
+use crate::scope::{FileCounts, InventoryPage, Opened, Scope};
+use rusqlite::{Connection, OptionalExtension, params};
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
+use std::{io::Read, path::Path, sync::Mutex};
+
+pub(crate) static IO: Mutex<()> = Mutex::new(());
+#[derive(Clone, Serialize, Deserialize)]
+pub struct Policy {
+    pub enabled: bool,
+    pub skip: bool,
+}
+impl Default for Policy {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            skip: true,
+        }
+    }
+}
+#[derive(Serialize, Deserialize)]
+struct Entry {
+    baseline_at: Option<u64>,
+    path: String,
+    id: String,
+    parent: String,
+    size: u64,
+    modified: std::time::SystemTime,
+    hash: Option<[u8; 32]>,
+}
+pub(crate) struct Catalog {
+    db: Connection,
+    key: [u8; 32],
+    scope_id: [u8; 32],
+    pub policy: Policy,
+    warm: Vec<String>,
+    generation: i64,
+    budget: u64,
+    pub suggested: u64,
+    pub bytes: u128,
+}
+fn now() -> u64 {
+    std::time::UNIX_EPOCH
+        .elapsed()
+        .unwrap_or_default()
+        .as_millis() as u64
+}
+fn encode(key: &[u8; 32], tag: &[u8], v: &impl Serialize) -> Result<Vec<u8>> {
+    seal(
+        &cipher(key),
+        tag,
+        &serde_json::to_vec(v).map_err(|_| "index")?,
+    )
+}
+fn decode<T: serde::de::DeserializeOwned>(key: &[u8; 32], tag: &[u8], data: &[u8]) -> Result<T> {
+    serde_json::from_slice(&unseal(&cipher(key), tag, data)?).map_err(|_| "index")
+}
+fn connection(path: &Path) -> Result<Connection> {
+    let db = Connection::open_with_flags(
+        path,
+        rusqlite::OpenFlags::default() | rusqlite::OpenFlags::SQLITE_OPEN_NOFOLLOW,
+    )
+    .map_err(storage)?;
+    db.busy_timeout(std::time::Duration::from_secs(2))
+        .map_err(storage)?;
+    db.execute_batch("PRAGMA trusted_schema=OFF; CREATE TABLE IF NOT EXISTS config(k TEXT PRIMARY KEY,v BLOB NOT NULL); CREATE TABLE IF NOT EXISTS changes(id INTEGER PRIMARY KEY,v BLOB NOT NULL);").map_err(storage)?;
+    Ok(db)
+}
+fn get<T: serde::de::DeserializeOwned>(
+    db: &Connection,
+    key: &[u8; 32],
+    name: &str,
+) -> Result<Option<T>> {
+    db.query_row("SELECT v FROM config WHERE k=?", [name], |r| {
+        r.get::<_, Vec<u8>>(0)
+    })
+    .optional()
+    .map_err(storage)?
+    .map(|v| decode(key, name.as_bytes(), &v))
+    .transpose()
+}
+fn put(db: &Connection, key: &[u8; 32], name: &str, value: &impl Serialize) -> Result<()> {
+    db.execute(
+        "INSERT OR REPLACE INTO config VALUES(?,?)",
+        params![name, encode(key, name.as_bytes(), value)?],
+    )
+    .map_err(storage)?;
+    Ok(())
+}
+fn scope_key(scope: &Scope, key: &[u8; 32], policy: &Policy) -> Result<[u8; 32]> {
+    Ok(mac(
+        key,
+        &serde_json::to_vec(&(1, scope.verified_selection()?, policy)).map_err(|_| "index")?,
+    ))
+}
+#[derive(Deserialize, Default)]
+pub struct Query {
+    #[serde(rename = "summaryOnly")]
+    pub summary_only: Option<bool>,
+    pub policy: Option<Policy>,
+    pub reset: Option<bool>,
+    pub before: Option<i64>,
+    pub from: Option<u64>,
+    pub until: Option<u64>,
+    pub session: Option<String>,
+    pub kind: Option<String>,
+}
+impl Query {
+    pub fn writes(&self) -> bool {
+        self.policy.is_some() || self.reset == Some(true)
+    }
+}
+pub fn report(path: &Path, scope: &Scope, key: [u8; 32], q: Query) -> Result<Value> {
+    let db = connection(&path.with_extension("activity-index"))?;
+    if q.writes() {
+        let cache = path.with_extension("inventory");
+        if cache.try_exists().map_err(|_| "index")? {
+            std::fs::remove_file(cache).map_err(|_| "busy")?;
+        }
+        db.execute("DELETE FROM config WHERE k IN ('summary','warm')", [])
+            .map_err(storage)?;
+        if let Some(p) = q.policy {
+            put(&db, &key, "policy", &p)?;
+        }
+    }
+    let policy = get::<Policy>(&db, &key, "policy")?.unwrap_or_default();
+    let id = scope_key(scope, &key, &policy)?;
+    let summary = get::<([u8; 32], Value)>(&db, &key, "summary")?
+        .filter(|(s, _)| s == &id)
+        .map(|(_, v)| v);
+    let mut rows = vec![];
+    let mut totals = std::collections::BTreeMap::<String, u64>::new();
+    let (mut plus, mut minus) = (0i128, 0i128);
+    if q.summary_only == Some(true) {
+        return Ok(
+            json!({"policy":policy,"summary":summary,"rows":[],"totals":{},"net":"0","plus":"0","minus":"0"}),
+        );
+    }
+    let mut stmt = db
+        .prepare("SELECT id,v FROM changes ORDER BY id DESC")
+        .map_err(storage)?;
+    let mut it = stmt.query([]).map_err(storage)?;
+    while let Some(row) = it.next().map_err(storage)? {
+        let seq: i64 = row.get(0).map_err(storage)?;
+        let mut v: Value = decode(
+            &key,
+            &seq.to_le_bytes(),
+            &row.get::<_, Vec<u8>>(1).map_err(storage)?,
+        )?;
+        let at = v["at"].as_u64().ok_or("index")?;
+        if q.session.as_ref().is_some_and(|s| v["session"] != *s)
+            || q.kind.as_ref().is_some_and(|s| v["kind"] != *s)
+            || q.from.is_some_and(|t| at < t)
+            || q.until.is_some_and(|t| at >= t)
+        {
+            continue;
+        }
+        *totals
+            .entry(v["kind"].as_str().ok_or("index")?.into())
+            .or_default() += 1;
+        if let Some(d) = v["delta"].as_str() {
+            let n = d.parse::<i128>().map_err(|_| "index")?;
+            plus += n.max(0);
+            minus -= n.min(0);
+        }
+        if rows.len() < 51 && seq < q.before.unwrap_or(i64::MAX) {
+            v["seq"] = json!(seq);
+            rows.push(v);
+        }
+    }
+    Ok(
+        json!({"policy":policy,"summary":summary,"rows":rows,"totals":totals,"plus":plus.to_string(),"minus":minus.to_string(),"net":(plus-minus).to_string()}),
+    )
+}
+pub(crate) fn suggested(path: &Path) -> bool {
+    path.components().any(|c| {
+        [".git", "node_modules", ".cache", "__pycache__"]
+            .iter()
+            .any(|v| c.as_os_str().eq_ignore_ascii_case(v))
+    })
+}
+impl Catalog {
+    pub fn open(path: &Path, scope: &Scope, key: [u8; 32]) -> Result<Self> {
+        let cache = path.with_extension("inventory");
+        // Quarantine only a malformed, disposable index. Never replace a busy database or the ledger.
+        if cache.is_file()
+            && let Err(rusqlite::Error::SqliteFailure(code, _)) = Connection::open_with_flags(
+                &cache,
+                rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY
+                    | rusqlite::OpenFlags::SQLITE_OPEN_NOFOLLOW,
+            )
+            .and_then(|c| {
+                c.query_row("SELECT count(*) FROM sqlite_schema", [], |r| {
+                    r.get::<_, i64>(0)
+                })
+            })
+            && matches!(
+                code.code,
+                rusqlite::ErrorCode::NotADatabase | rusqlite::ErrorCode::DatabaseCorrupt
+            )
+        {
+            std::fs::rename(
+                &cache,
+                path.with_extension(format!("inventory-invalid-{}", now())),
+            )
+            .map_err(|_| "index")?;
+        }
+        let db = connection(&path.with_extension("activity-index"))?;
+        let policy = get::<Policy>(&db, &key, "policy")?.unwrap_or_default();
+        let scope_id = scope_key(scope, &key, &policy)?;
+        db.execute(
+            "ATTACH DATABASE ? AS idx",
+            [path.with_extension("inventory").to_str().ok_or("index")?],
+        )
+        .map_err(storage)?;
+        db.execute_batch("CREATE TABLE IF NOT EXISTS idx.files(k BLOB PRIMARY KEY,identity BLOB,g INTEGER,v BLOB); CREATE INDEX IF NOT EXISTS idx.by_file ON files(identity,g); CREATE TABLE IF NOT EXISTS idx.pass(n INTEGER PRIMARY KEY AUTOINCREMENT);").map_err(storage)?;
+        db.execute("INSERT INTO idx.pass DEFAULT VALUES", [])
+            .map_err(storage)?;
+        let generation = db.last_insert_rowid();
+        db.execute("DELETE FROM idx.pass WHERE n<?", [generation])
+            .map_err(storage)?;
+        Ok(Self {
+            db,
+            generation,
+            warm: Vec::new(),
+            key,
+            scope_id,
+            policy,
+            budget: 64 * 1024 * 1024,
+            suggested: 0,
+            bytes: 0,
+        })
+    }
+    // Only give the first page a head start. Never skip verification based on a cache hit.
+    pub fn candidates(&self, scope: &Scope) -> Result<Vec<std::path::PathBuf>> {
+        let Some((tag, paths)) = get::<([u8; 32], Vec<String>)>(&self.db, &self.key, "warm")?
+        else {
+            return Ok(vec![]);
+        };
+        if tag != self.scope_id {
+            return Ok(vec![]);
+        }
+        Ok(paths
+            .into_iter()
+            .take(64)
+            .map(|p| scope.root().join(p))
+            .filter(|p| scope.approved(p).is_ok() && crate::scope::eligible(p))
+            .collect())
+    }
+    pub fn summary(&self, counts: &FileCounts, complete: bool) -> Result<()> {
+        if complete {
+            // Clean stale entries in bounded batches.
+            self.db.execute("DELETE FROM idx.files WHERE rowid IN (SELECT rowid FROM idx.files WHERE g<? LIMIT 512)",[self.generation]).map_err(storage)?;
+            put(&self.db, &self.key, "warm", &(self.scope_id, &self.warm))?;
+        }
+        put(
+            &self.db,
+            &self.key,
+            "summary",
+            &(
+                self.scope_id,
+                json!({"counts":counts,"at":now(),"complete":complete,"suggested":self.suggested,"bytes":self.bytes.to_string()}),
+            ),
+        )
+    }
+    fn token(&self, path: &Path) -> Result<[u8; 32]> {
+        Ok(mac(
+            &self.scope_id,
+            crate::scope::relative_key(path)?
+                .as_os_str()
+                .as_encoded_bytes(),
+        ))
+    }
+    fn lookup(&self, k: &[u8]) -> Result<Option<Entry>> {
+        self.db
+            .query_row(
+                "SELECT v FROM idx.files WHERE k=? AND g=?",
+                params![k, self.generation],
+                |r| r.get::<_, Vec<u8>>(0),
+            )
+            .optional()
+            .map_err(storage)?
+            .map(|b| decode(&self.key, k, &b))
+            .transpose()
+    }
+    fn entry(
+        &mut self,
+        scope: &Scope,
+        path: &Path,
+        mut file: Opened,
+        live: bool,
+        hash: bool,
+    ) -> Result<Entry> {
+        let mut fingerprint = None;
+        if hash
+            && file.size <= if live { 16 * 1024 * 1024 } else { 1024 * 1024 }
+            && (live || file.size <= self.budget)
+        {
+            if !live {
+                self.budget -= file.size;
+            }
+            let mut sha = Sha256::new();
+            let mut input = (&mut file.file).take(file.size + 1);
+            let mut bytes = [0u8; 64 * 1024];
+            let mut n = 0;
+            loop {
+                let got = input.read(&mut bytes).map_err(|_| "locked")?;
+                if got == 0 {
+                    break;
+                }
+                sha.update(&bytes[..got]);
+                n += got as u64;
+            }
+            let again = scope.open_other(path)?;
+            if n != file.size || !file.unchanged(&again) {
+                return Err("locked");
+            }
+            fingerprint = Some(sha.finalize().into());
+        }
+        Ok(Entry {
+            baseline_at: (!live).then(now),
+            parent: scope.parent_identity(path)?,
+            path: file.relative,
+            id: file.identity,
+            size: file.size,
+            modified: file.modified,
+            hash: fingerprint,
+        })
+    }
+    fn save(&self, k: &[u8], e: &Entry) -> Result<()> {
+        self.db
+            .execute(
+                "INSERT OR REPLACE INTO idx.files VALUES(?,?,?,?)",
+                params![
+                    k,
+                    mac(&self.scope_id, e.id.as_bytes()),
+                    self.generation,
+                    encode(&self.key, k, e)?
+                ],
+            )
+            .map_err(storage)?;
+        Ok(())
+    }
+    pub fn baseline(
+        &mut self,
+        scope: &Scope,
+        path: &Path,
+        file: Opened,
+        recording: bool,
+        other: bool,
+    ) -> Result<()> {
+        let relative = scope.approved(path)?;
+        if other && suggested(relative) {
+            self.suggested += 1;
+            self.bytes += file.size as u128;
+            if self.policy.skip {
+                return Ok(());
+            }
+        }
+        let k = self.token(relative)?;
+        if self.lookup(&k)?.is_some() {
+            return Ok(());
+        }
+        if !other && self.warm.len() < 64 {
+            self.warm.push(file.relative.clone());
+        }
+        let e = self.entry(scope, path, file, false, recording && other)?;
+        self.save(&k, &e)
+    }
+    pub fn transaction<T>(&mut self, f: impl FnOnce(&mut Self) -> Result<T>) -> Result<T> {
+        self.db.execute_batch("BEGIN IMMEDIATE").map_err(storage)?;
+        let result = f(self);
+        self.db
+            .execute_batch(if result.is_ok() { "COMMIT" } else { "ROLLBACK" })
+            .map_err(storage)?;
+        result
+    }
+    fn log(
+        &self,
+        session: Option<&str>,
+        path: &Path,
+        kind: &str,
+        sizes: (Option<u64>, Option<u64>),
+        from: Option<&str>,
+        at: u64,
+    ) -> Result<()> {
+        let (a, b) = sizes;
+        let delta = a
+            .zip(b)
+            .filter(|_| kind != "unknown")
+            .map(|(a, b)| (b as i128 - a as i128).to_string());
+        let event = json!({"path":path,"from":from,"session":session,"kind":kind,"at":at,"before":a.map(|n|n.to_string()),"after":b.map(|n|n.to_string()),"delta":delta,"source":if session.is_some(){"live"}else{"rescan"}});
+        self.db
+            .execute("INSERT INTO changes(v) VALUES(x'')", [])
+            .map_err(storage)?;
+        let seq = self.db.last_insert_rowid();
+        self.db
+            .execute(
+                "UPDATE changes SET v=? WHERE id=?",
+                params![encode(&self.key, &seq.to_le_bytes(), &event)?, seq],
+            )
+            .map_err(storage)?;
+        Ok(())
+    }
+    pub fn observe(
+        &mut self,
+        scope: &Scope,
+        path: &Path,
+        session: Option<&str>,
+        create: bool,
+        at: u64,
+        last: bool,
+    ) -> Result<()> {
+        let rel = scope.approved(path)?;
+        if !self.policy.enabled || self.policy.skip && suggested(rel) {
+            return Ok(());
+        }
+        let k = self.token(rel)?;
+        let mut old = self.lookup(&k)?; // Current watch generation only.
+        // An enumeration result observed after a creation hint is not the previous state.
+        if create
+            && old
+                .as_ref()
+                .and_then(|e| e.baseline_at)
+                .is_some_and(|t| t >= at)
+        {
+            old = None;
+        }
+        let file = match scope.open_other(path) {
+            Ok(f) => f,
+            Err(_) if scope.folder_id(path).is_ok() => return Ok(()),
+            Err(_) => {
+                if let Some(e) = old.as_ref()
+                    && scope.confirmed_absent(path, &e.parent) == Ok(true)
+                {
+                    self.db
+                        .execute("DELETE FROM idx.files WHERE k=?", [k])
+                        .map_err(storage)?;
+                    return self.log(
+                        session,
+                        rel,
+                        if session.is_some() {
+                            "deleted"
+                        } else {
+                            "unknown"
+                        },
+                        (Some(e.size), Some(0)),
+                        None,
+                        at,
+                    );
+                }
+                if !last {
+                    return Err("locked");
+                }
+                return self.log(
+                    session,
+                    rel,
+                    "unknown",
+                    (old.map(|e| e.size), None),
+                    None,
+                    at,
+                );
+            }
+        };
+        let new = match self.entry(scope, path, file, true, true) {
+            Ok(e) => e,
+            Err(_) if !last => return Err("locked"),
+            Err(_) => {
+                return self.log(
+                    session,
+                    rel,
+                    "unknown",
+                    (old.map(|e| e.size), None),
+                    None,
+                    at,
+                );
+            }
+        };
+        let mut moved = false;
+        if old.is_none() {
+            let found = self
+                .db
+                .query_row(
+                    "SELECT k,v FROM idx.files WHERE identity=? AND g=?",
+                    params![mac(&self.scope_id, new.id.as_bytes()), self.generation],
+                    |r| Ok((r.get::<_, Vec<u8>>(0)?, r.get::<_, Vec<u8>>(1)?)),
+                )
+                .optional()
+                .map_err(storage)?;
+            if let Some((other, data)) = found {
+                let e: Entry = decode(&self.key, &other, &data)?;
+                if scope.confirmed_absent(&scope.root().join(&e.path), &e.parent) == Ok(true) {
+                    self.db
+                        .execute("DELETE FROM idx.files WHERE k=?", [other])
+                        .map_err(storage)?;
+                    old = Some(e);
+                    moved = true;
+                }
+            }
+        }
+        self.save(&k, &new)?;
+        let before = old.as_ref().map(|e| e.size);
+        let kind = match old.as_ref() {
+            None if create => "added",
+            None => "unknown",
+            Some(e) if e.size != new.size || e.hash.zip(new.hash).is_some_and(|(a, b)| a != b) => {
+                "changed"
+            }
+            Some(_) if moved => "moved",
+            Some(e) if e.hash.is_some() && new.hash.is_some() => return Ok(()),
+            _ => "unknown",
+        };
+        self.log(
+            session,
+            rel,
+            if session.is_some() { kind } else { "unknown" },
+            (
+                before.or(if create { Some(0) } else { None }),
+                Some(new.size),
+            ),
+            old.as_ref().filter(|_| moved).map(|e| e.path.as_str()),
+            at,
+        )
+    }
+}
+
+pub fn survey(
+    scope: &Scope,
+    path: &Path,
+    key: [u8; 32],
+    mut cancelled: impl FnMut(usize) -> bool,
+) -> Result<FileCounts> {
+    if cancelled(0) {
+        return Err("cancelled");
+    }
+    let mut cat = Catalog::open(path, scope, key)?;
+    let mut page = InventoryPage::start(scope);
+    if cat.policy.enabled {
+        page.extra = Some(vec![]);
+    }
+    while page.more() {
+        if cancelled(page.counts.checked) {
+            return Err("cancelled");
+        }
+        let _guard = IO.lock().map_err(|_| "index")?;
+        let mut files = vec![];
+        page.step(scope, |p, f| files.push((p, f)))?;
+        if files.is_empty() && page.extra.as_ref().is_none_or(Vec::is_empty) && !page.incomplete {
+            continue;
+        }
+        cat.transaction(|cat| {
+            for (p, f) in files {
+                if let Some(f) = f {
+                    cat.baseline(scope, &p, f, false, false)?;
+                }
+            }
+            if let Some(paths) = &mut page.extra {
+                for p in paths.drain(..) {
+                    if let Ok(f) = scope.open_other(&p) {
+                        cat.baseline(scope, &p, f, false, true)?;
+                    }
+                }
+            }
+            if cancelled(page.counts.checked) {
+                return Err("cancelled");
+            }
+            Ok(())
+        })?;
+        if page.incomplete {
+            return Err("incomplete");
+        }
+    }
+    scope.verified_selection()?;
+    if cancelled(page.counts.checked) {
+        return Err("cancelled");
+    }
+    cat.summary(&page.counts, true)?;
+    Ok(page.counts)
+}
+
+impl Catalog {
+    pub fn missing(&self, scope: &Scope, p: &Path) -> Result<bool> {
+        Ok(self.lookup(&self.token(scope.approved(p)?)?)?.is_none())
+    }
+    pub fn recheck(&mut self, scope: &Scope, p: &Path) -> Result<()> {
+        let k = self.token(scope.approved(p)?)?;
+        // An uncertain discovery cannot be assigned to a live session.
+        if let Some(e) = self.lookup(&k)?
+            && let Ok(f) = scope.open_other(p)
+            && (e.modified != f.modified || e.size != f.size || e.id != f.identity)
+        {
+            self.observe(scope, p, None, false, now(), true)?;
+        }
+        Ok(())
+    }
+}

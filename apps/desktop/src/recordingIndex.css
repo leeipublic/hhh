@@ -1,0 +1,97 @@
+.studio .selectTools {
+  display: grid;
+  gap: 6px;
+  margin: 0 0 8px;
+  line-height: 1.5;
+}
+.studio .selectTools > div,
+.studio .indexFilters {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 5px;
+}
+.studio .selectTools button,
+.studio .batchState button,
+.studio .otherFiles button {
+  border: 1px solid var(--line);
+  border-radius: 7px;
+  font-size: 12px;
+  min-height: 30px;
+  padding: 4px 7px;
+  white-space: normal;
+}
+.studio .selectTools small,
+.studio .batchState {
+  font-size: 12px;
+  opacity: 0.85;
+}
+.studio .selectTools button[aria-pressed="true"] {
+  background: var(--ink);
+  color: var(--paper);
+}
+.studio .selectTools .confirmList {
+  overflow-wrap: anywhere;
+  font-size: 13px;
+}
+.studio .folder input.projectTick,
+.studio .otherFiles input[type="checkbox"] {
+  width: 16px;
+  height: 16px;
+  min-width: 16px;
+  flex: none;
+  margin: 4px;
+  accent-color: var(--ink);
+}
+.studio .batchState:not(:empty) {
+  display: block;
+  padding: 2px 6px 4px 24px;
+}
+.studio .otherFiles {
+  font-size: 13px;
+  line-height: 1.6;
+  flex: none;
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+.studio .otherFiles details {
+  border-block: 1px solid var(--line);
+  padding: 9px 0;
+}
+.studio .otherFiles summary {
+  font-weight: 600;
+  cursor: pointer;
+}
+.studio .otherFiles label {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+}
+.studio .otherFiles small {
+  display: block;
+  font-size: 12px;
+  opacity: 0.82;
+}
+.studio .indexFilters {
+  margin-block: 12px;
+}
+.studio .indexFilters > * {
+  min-width: 0;
+  max-width: 100%;
+  background: var(--paper);
+  color: var(--ink);
+  border: 1px solid var(--line);
+  padding: 5px;
+  border-radius: 6px;
+}
+.studio .changeLine {
+  padding: 8px 0;
+  border-top: 1px solid var(--line);
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px 12px;
+  font-variant-numeric: tabular-nums;
+}
+.studio .changeLine span:last-child {
+  margin-left: auto;
+}

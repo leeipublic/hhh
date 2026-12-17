@@ -382,6 +382,8 @@ function Directory(props: BrowserProps) {
   );
 }
 export function Tree({
+  tick,
+  state,
   refresh,
   project,
   active,
@@ -389,6 +391,8 @@ export function Tree({
   selected,
   onSelect,
 }: {
+  tick?: React.ReactNode;
+  state?: React.ReactNode;
   project: Project;
   refresh: number;
   active: boolean;
@@ -411,6 +415,7 @@ export function Tree({
   return (
     <div>
       <div className="folder row" data-selected={active}>
+        {tick}
         <button
           aria-expanded={open}
           aria-label={
@@ -441,6 +446,7 @@ export function Tree({
           )}
         </button>
       </div>
+      {state}
       {open && (
         <>
           {disk && (

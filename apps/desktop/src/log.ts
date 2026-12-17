@@ -136,6 +136,12 @@ export type Row = {
 };
 type Log = { rows: Row[]; pending: number };
 export type Project = Log & {
+  inventory?: {
+    scanning: boolean;
+    counts: Counts;
+    incomplete: boolean;
+    pending: boolean;
+  } | null;
   scopeRevision?: number;
   startedAt?: number | null;
   elapsedMs?: number;
@@ -481,4 +487,18 @@ export function metricSeries(
     totals.set(r.id, next);
     return next;
   });
+}
+
+export function unionMs(sessions: Session[]) {
+  const parts = sessions
+    .flatMap((s) => s.parts)
+    .filter((p) => p.kind === "running")
+    .sort((a, b) => a.at - b.at);
+  let end = 0,
+    sum = 0;
+  for (const p of parts) {
+    sum += Math.max(0, p.to - Math.max(end, p.at));
+    end = Math.max(end, p.to);
+  }
+  return sum;
 }

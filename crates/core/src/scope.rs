@@ -18,12 +18,21 @@ pub fn eligible(path: &Path) -> bool {
 }
 
 fn allowed_name(path: &Path, backup: bool) -> bool {
+    crate::registry::format(path).is_some() && clean_name(path, backup)
+}
+pub(crate) fn other(path: &Path) -> bool {
+    crate::registry::format(path).is_none()
+        && clean_name(path, false)
+        && !path
+            .extension()
+            .is_some_and(|s| s.eq_ignore_ascii_case("tmp") || s.eq_ignore_ascii_case("bak"))
+}
+fn clean_name(path: &Path, backup: bool) -> bool {
     let Some(name) = path.file_name().and_then(OsStr::to_str) else {
         return false;
     };
     let name = name.to_ascii_lowercase();
-    crate::registry::format(path).is_some()
-        && !name.starts_with(['~', '#'])
+    !name.starts_with(['~', '#'])
         && !name.starts_with(".~")
         && !name.starts_with("._")
         && !name.contains(".tmp.")
@@ -41,10 +50,11 @@ pub struct Opened {
     pub file: File,
     pub relative: String,
     pub identity: String,
-    size: u64,
-    modified: SystemTime,
+    pub(crate) size: u64,
+    pub(crate) modified: SystemTime,
 }
 
+#[derive(PartialEq, Clone)]
 pub(crate) struct Stamp {
     identity: String,
     size: u64,
@@ -63,6 +73,13 @@ impl Stamp {
     }
 }
 impl Opened {
+    pub(crate) fn stamp(&self) -> Stamp {
+        Stamp {
+            identity: self.identity.clone(),
+            size: self.size,
+            modified: self.modified,
+        }
+    }
     pub(crate) fn into_stamp(self) -> Stamp {
         Stamp {
             identity: self.identity,
@@ -133,7 +150,8 @@ pub struct FileCounts {
 
 pub(crate) struct InventoryPage {
     pub(crate) counts: FileCounts,
-    names_only: bool,
+    pub(crate) names_only: bool,
+    pub(crate) extra: Option<Vec<PathBuf>>,
     todo: Vec<PathBuf>,
     current: Option<(PathBuf, File, Listing)>,
     pub(crate) incomplete: bool,
@@ -158,8 +176,14 @@ impl InventoryPage {
             todo: vec![scope.root.clone()],
             counts: Default::default(),
             names_only: false,
+            extra: None,
             current: None,
             incomplete: false,
+        }
+    }
+    pub(crate) fn prioritize(&mut self, path: PathBuf) {
+        if !self.todo.contains(&path) {
+            self.todo.push(path);
         }
     }
     pub(crate) fn more(&self) -> bool {
@@ -225,6 +249,11 @@ impl InventoryPage {
                             }
                         } else {
                             self.counts.unsupported += 1;
+                            if let Some(extra) = &mut self.extra
+                                && other(&child)
+                            {
+                                extra.push(child)
+                            }
                         }
                     }
                 }
@@ -386,7 +415,6 @@ impl Scope {
         platform::identity(&parent)
     }
 
-    #[cfg(target_os = "macos")]
     pub(crate) fn folder_id(&self, path: &Path) -> Checked<String> {
         let relative = self.approved(path)?;
         let dir = descend(self.directory()?, relative)?;
@@ -515,10 +543,19 @@ impl Scope {
         self.open_candidate(path, false)
     }
     pub(crate) fn open_candidate(&self, path: &Path, direct: bool) -> Checked<Opened> {
-        let relative = self.approved(path)?;
         if !allowed_name(path, direct) {
             return Err(DENIED);
         }
+        self.open_checked(path)
+    }
+    pub(crate) fn open_other(&self, path: &Path) -> Checked<Opened> {
+        if !other(path) {
+            return Err(DENIED);
+        }
+        self.open_checked(path)
+    }
+    fn open_checked(&self, path: &Path) -> Checked<Opened> {
+        let relative = self.approved(path)?;
         let parent = descend(self.directory()?, relative.parent().ok_or(DENIED)?)?;
         let file = platform::child(&parent, relative.file_name().ok_or(DENIED)?, false)?;
         platform::verify(&file, path, false)?;

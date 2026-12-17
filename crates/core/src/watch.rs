@@ -204,7 +204,12 @@ struct CallbackStats {
     peak_ns: std::sync::atomic::AtomicU64,
 }
 
+#[path = "watch_index.rs"]
+mod index;
 pub struct Tracker {
+    index: Option<index::Worker>,
+    streaming: Option<PathBuf>,
+    session: Option<String>,
     #[cfg(debug_assertions)]
     stats: Arc<CallbackStats>,
     inspection: InspectionLease,
@@ -366,7 +371,7 @@ impl Tracker {
         }
         let lock = observer_lock(db, true)?;
         let key = key_for(db)?;
-        let mut tracker = Self::open(scope, db, exclusions, key)?;
+        let mut tracker = Self::open(scope, db, exclusions, key, true)?;
         tracker._lock = Some(lock);
         Ok(tracker)
     }
@@ -376,11 +381,17 @@ impl Tracker {
         // The credential-injected host manages its own writers. A shared
         // lease tells importers to yield while allowing read-only inspection.
         let lock = observer_lock(db, false)?;
-        let mut tracker = Self::open(scope, db, exclusions, key)?;
+        let mut tracker = Self::open(scope, db, exclusions, key, false)?;
         tracker._lock = Some(lock);
         Ok(tracker)
     }
-    fn open(initial: Scope, db: &Path, exclusions: &[PathBuf], key: [u8; 32]) -> Result<Self> {
+    fn open(
+        initial: Scope,
+        db: &Path,
+        exclusions: &[PathBuf],
+        key: [u8; 32],
+        stream: bool,
+    ) -> Result<Self> {
         let root = initial.root();
         let identity = initial.root_identity()?;
         let mut store = Store::open(db, initial.root(), key)?;
@@ -416,6 +427,9 @@ impl Tracker {
             .map_err(|_| "watch")?;
         let epoch = store.begin_epoch()?;
         let mut t = Self {
+            index: None,
+            streaming: stream.then(|| db.to_owned()),
+            session: None,
             inspection: InspectionLease(Arc::new(AtomicBool::new(false))),
             #[cfg(target_os = "macos")]
             pairs: native_pairs::Pairs::start(Scope::new(root, &effective)?, lost.clone()),
@@ -673,6 +687,21 @@ impl Tracker {
         self.checkpoint_open = true;
         self.next_scan = Instant::now() + INTERVAL;
         self.periodic = None;
+        if let Some(db) = &self.streaming {
+            if let Some(w) = &mut self.index
+                && source == Source::Periodic
+            {
+                return w.restart();
+            }
+            self.index.take();
+            self.index = Some(index::Worker::start(
+                &self.scope,
+                db,
+                self.key,
+                self.session.clone(),
+            )?);
+            return Ok(());
+        }
         if source == Source::Periodic {
             self.periodic = Some(crate::scope::InventoryPage::start(&self.scope));
             return self.advance_inventory(active);
@@ -748,6 +777,7 @@ impl Tracker {
     }
     fn close_checkpoint(&mut self) -> Result<()> {
         if self.checkpoint_open
+            && self.index.as_ref().is_none_or(|w| !w.busy())
             && !self.incomplete
             && self.periodic.is_none()
             && self.failed.is_empty()
@@ -828,6 +858,15 @@ impl Tracker {
                 && received.saturating_duration_since(*then) <= QUIET
         });
         for path in event.paths {
+            if let Some(worker) = &mut self.index
+                && self.scope.approved(&path).is_ok()
+            {
+                worker.hint(&path, event.kind, received, &self.lost);
+                if !self.checkpoint_open && worker.busy() {
+                    self.store.set_scan_dirty(self.epoch, true)?;
+                    self.checkpoint_open = true;
+                }
+            }
             if !eligible(&path) || self.scope.approved(&path).is_err() {
                 continue;
             }
@@ -1138,10 +1177,14 @@ impl Tracker {
             }
             self.present.clear();
             self.recover()?;
-        } else if Instant::now() >= self.next_scan {
+        } else if Instant::now() >= self.next_scan && self.index.as_ref().is_none_or(|w| !w.busy())
+        {
             self.scan(Source::Periodic, active)?
         } else if self.periodic.is_some() && !self.backlog && active.is_none() {
             self.advance_inventory(None)?;
+        }
+        if active.is_none() && !self.backlog {
+            self.read_index()?;
         }
         Ok(())
     }
@@ -1149,13 +1192,19 @@ impl Tracker {
     pub fn reconcile(&mut self) -> Result<()> {
         self.drain(None)?;
         self.scan(Source::Recovery, None)?;
-        while self.backlog || !self.pending.jobs.is_empty() {
+        while self.backlog
+            || self.index.as_ref().is_some_and(|w| w.scanning)
+            || !self.pending.jobs.is_empty()
+        {
             self.tick(Duration::from_millis(100))?
         }
         self.close_checkpoint()
     }
     /// Delay until the next local deadline. Hosts cap this to poll OS hints.
     pub fn next_wake(&self) -> Duration {
+        if self.index.as_ref().is_some_and(|w| w.scanning) {
+            return Duration::from_millis(4);
+        }
         if self.backlog || self.periodic.is_some() {
             return Duration::ZERO;
         }
@@ -1174,7 +1223,9 @@ impl Tracker {
         let (due, _) = self
             .pending
             .next(Instant::now(), self.live_turns >= 8, self.next_scan);
-        let timeout = if self.periodic.is_some() {
+        let timeout = if self.index.as_ref().is_some_and(|w| w.scanning) {
+            wait.min(Duration::from_millis(4))
+        } else if self.periodic.is_some() {
             Duration::ZERO
         } else {
             wait.min(due.saturating_duration_since(Instant::now()))
@@ -1624,8 +1675,6 @@ impl Tracker {
     }
 }
 pub fn database_path(root: &Path) -> Result<PathBuf> {
-    use sha2::{Digest, Sha256};
-    use std::fmt::Write;
     let home = if cfg!(windows) {
         std::env::var_os("LOCALAPPDATA").map(PathBuf::from)
     } else {
@@ -1633,6 +1682,11 @@ pub fn database_path(root: &Path) -> Result<PathBuf> {
     }
     .ok_or("storage")?;
     let folder = home.join("hhh-offline").join("records");
+    database_path_in(root, folder)
+}
+pub fn database_path_in(root: &Path, folder: PathBuf) -> Result<PathBuf> {
+    use sha2::{Digest, Sha256};
+    use std::fmt::Write;
     let scope = Scope::new(root, &[])?;
     let root = scope.root().canonicalize().map_err(|_| "scope")?;
     let mut name = String::new();

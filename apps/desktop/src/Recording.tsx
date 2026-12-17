@@ -26,10 +26,11 @@ export function useSurvey(
   const [progress, update] = useState<{ key: string; checked: number }>();
   const key = JSON.stringify([id, scope, exclusions, revision]);
   useEffect(() => {
-    if (!id || scope === undefined) return;
+    if (!id || scope === undefined || project?.tracking) return;
     let disposed = false;
     const timer = setTimeout(
       () => {
+        update({ key, checked: 0 });
         invoke<Counts>("project_files", {
           id,
           revision: scope,
@@ -41,10 +42,16 @@ export function useSurvey(
           exclusions: exclusions.split("\n").filter(Boolean),
         }).then(
           (value) => {
-            if (!disposed) set({ key, value });
+            if (!disposed) {
+              update(undefined);
+              set({ key, value });
+            }
           },
           () => {
-            if (!disposed) set({ key, value: null });
+            if (!disposed) {
+              update(undefined);
+              set({ key, value: null });
+            }
           },
         );
       },
@@ -54,7 +61,14 @@ export function useSurvey(
       disposed = true;
       clearTimeout(timer);
     };
-  }, [id, scope, key, exclusions]);
+  }, [id, scope, key, exclusions, project?.tracking]);
+  if (project?.tracking && project.inventory)
+    return {
+      counts: project.inventory.scanning ? undefined : project.inventory.counts,
+      checked: project.inventory.scanning
+        ? project.inventory.counts.checked
+        : undefined,
+    };
   return {
     counts: result?.key === key ? result.value : undefined,
     checked: progress?.key === key ? progress.checked : undefined,

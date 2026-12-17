@@ -20,6 +20,7 @@ use std::{
     thread,
     time::Duration,
 };
+pub(crate) use work::Item;
 
 type Result<T> = std::result::Result<T, &'static str>;
 
@@ -94,6 +95,7 @@ pub(crate) struct View {
     scope_revision: u64,
     #[serde(rename = "importState")]
     import_state: Option<Value>,
+    inventory: Option<Value>,
     pending: usize,
     rows: Vec<Value>,
     error: Option<&'static str>,
@@ -355,6 +357,7 @@ impl Project {
                 elapsed_ms: 0,
                 scope_revision: 0,
                 import_state: None,
+                inventory: None,
                 pending: 0,
                 rows: vec![],
                 error: None,
@@ -372,6 +375,7 @@ impl Project {
         if !exclusions.is_empty() || restored.is_some() {
             self.invalidate_scope();
         }
+        self.scan.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let tracker = if let Some(key) = restored {
             self.check_folder_using(|_| Ok(key))?;
             Tracker::start_selected_using(&self.root, &self.db, exclusions, &self.identity, |_| {
@@ -465,6 +469,7 @@ pub(crate) struct Projects {
     pub(crate) journal: crate::journal::Journal,
     pub(crate) sessions: crate::app_sessions::consent::Consent,
     items: Vec<Project>,
+    requests: std::collections::VecDeque<(String, String, Result<()>)>,
     cursor: usize,
     unavailable: std::collections::BTreeSet<String>,
 }
@@ -977,6 +982,32 @@ impl Projects {
             .unwrap_or_default())
     }
 
+    pub(crate) fn index_access(
+        &self,
+        id: &str,
+        revision: u64,
+        write: bool,
+    ) -> Result<(PathBuf, [u8; 32], u64)> {
+        let p = self
+            .items
+            .iter()
+            .find(|p| p.view.id == id)
+            .ok_or("unknown_project")?;
+        if p.view.scope_revision != revision {
+            return Err("stale");
+        }
+        if write && p.tracker.is_some() {
+            return Err("busy");
+        }
+        p.check_folder()?;
+        let key = project_key(&p.db)?;
+        let token = if write {
+            p.scan.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1
+        } else {
+            0
+        };
+        Ok((p.db.clone(), key, token))
+    }
     pub(crate) fn folder(
         &self,
         id: &str,
@@ -1003,7 +1034,7 @@ impl Projects {
     pub(crate) fn views(&self) -> (Vec<View>, bool) {
         (
             self.items.iter().map(|p| {
-                let mut v = p.view.clone();
+                let mut v = p.view.clone();v.inventory=p.tracker.as_ref().and_then(Tracker::inventory);
                 if let Some(start) = p.since {
                     v.elapsed_ms = start.elapsed().as_millis() as u64;
                 }
@@ -1158,6 +1189,21 @@ mod tests {
     use super::*;
 
     #[test]
+    fn batch_checks_scope_and_session_and_remembers_per_project_results() {
+        let mut projects = Projects {
+            items: vec![example_project(PathBuf::new())],
+            ..Default::default()
+        };
+        let item = |id: &str, revision: u64| {
+            serde_json::from_value(serde_json::json!({"request":"abc","id":id,"revision":revision,"session":"previous","kind":"stop","exclusions":[]})).unwrap()
+        };
+        assert_eq!(projects.batch(item("selected", 1)), Err("stale"));
+        assert_eq!(projects.batch(item("other", 0)), Err("unknown_project"));
+        assert_eq!(projects.batch(item("selected", 1)), Err("stale"));
+        assert_eq!(projects.requests.len(), 2);
+        assert!(projects.journal.active.is_empty());
+    }
+    #[test]
     fn import_commands_never_accept_paths_as_projects_or_enable_tracking() {
         let mut projects = Projects {
             items: vec![example_project(PathBuf::new())],
@@ -1244,6 +1290,7 @@ mod tests {
                 elapsed_ms: 0,
                 scope_revision: 0,
                 import_state: None,
+                inventory: None,
                 pending: 0,
                 rows: vec![
                     serde_json::json!({"id": 42, "relative": "private.docx", "record": fixture["record"]}),

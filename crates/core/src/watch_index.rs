@@ -1,0 +1,417 @@
+use super::*;
+use crate::{
+    scope::{FileCounts, InventoryPage, Stamp},
+    store::catalog::{Catalog, IO, suggested},
+};
+use std::collections::BTreeSet;
+enum Command {
+    Bind(String),
+    Scan,
+    Touch(PathBuf, bool, bool, u64),
+}
+struct Page {
+    files: Vec<(PathBuf, Option<Stamp>)>,
+    counts: FileCounts,
+    done: bool,
+    incomplete: bool,
+}
+pub(super) struct Worker {
+    send: mpsc::SyncSender<Command>,
+    recv: Receiver<Result<Page>>,
+    cancel: Arc<AtomicBool>,
+    pending: Arc<AtomicBool>,
+    enabled: Arc<AtomicBool>,
+    pub scanning: bool,
+    source: Source,
+    touched: BTreeSet<PathBuf>,
+    counts: FileCounts,
+}
+impl Drop for Worker {
+    fn drop(&mut self) {
+        self.cancel.store(true, Ordering::Release);
+    }
+}
+impl Worker {
+    pub fn start(
+        scope: &Scope,
+        path: &Path,
+        key: [u8; 32],
+        session: Option<String>,
+    ) -> Result<Self> {
+        let (send, rx) = mpsc::sync_channel(4096);
+        let (tx, recv) = mpsc::sync_channel(8);
+        let cancel = Arc::new(AtomicBool::new(false));
+        let pending = Arc::new(AtomicBool::new(false));
+        let enabled = Arc::new(AtomicBool::new(true));
+        let mut state = State {
+            rx,
+            tx: tx.clone(),
+            cancel: cancel.clone(),
+            pending: pending.clone(),
+            enabled: enabled.clone(),
+            session,
+        };
+        let id = scope.root_identity()?;
+        let (root, excluded, path) = (scope.root().to_owned(), scope.exclusions(), path.to_owned());
+        std::thread::Builder::new()
+            .name("inventory".into())
+            .spawn(move || {
+                let result = (|| {
+                    let scope = Scope::new(&root, &excluded)?;
+                    if scope.root_identity()? != id {
+                        return Err("root_changed");
+                    }
+                    state.run(&scope, &path, key)
+                })();
+                if let Err(e) = result {
+                    let _ = tx.send(Err(e));
+                }
+            })
+            .map_err(|_| "index")?;
+        Ok(Self {
+            send,
+            recv,
+            cancel,
+            pending,
+            enabled,
+            scanning: true,
+            source: Source::Recovery,
+            touched: Default::default(),
+            counts: Default::default(),
+        })
+    }
+    pub fn busy(&self) -> bool {
+        self.scanning || self.pending.load(Ordering::Acquire)
+    }
+    pub fn restart(&mut self) -> Result<()> {
+        self.source = Source::Periodic;
+        self.scanning = true;
+        self.counts = Default::default();
+        self.touched.clear();
+        self.send.try_send(Command::Scan).map_err(|_| "index")
+    }
+    pub fn hint(&mut self, path: &Path, kind: EventKind, received: Instant, lost: &AtomicBool) {
+        if eligible(path) && self.scanning && !matches!(kind, EventKind::Access(_)) {
+            self.touched.insert(path.to_owned());
+        }
+        if !self.enabled.load(Ordering::Acquire)
+            || !crate::scope::other(path)
+            || matches!(kind, EventKind::Access(_))
+        {
+            return;
+        }
+        let create = matches!(
+            kind,
+            EventKind::Create(_) | EventKind::Modify(ModifyKind::Name(RenameMode::To))
+        );
+        let remove = matches!(
+            kind,
+            EventKind::Remove(_) | EventKind::Modify(ModifyKind::Name(RenameMode::From))
+        );
+        self.pending.store(true, Ordering::Release);
+        if self
+            .send
+            .try_send(Command::Touch(
+                path.to_owned(),
+                create,
+                remove,
+                std::time::UNIX_EPOCH
+                    .elapsed()
+                    .unwrap_or_default()
+                    .saturating_sub(received.elapsed())
+                    .as_millis() as u64,
+            ))
+            .is_err()
+        {
+            lost.store(true, Ordering::Release);
+        }
+    }
+}
+struct State {
+    rx: Receiver<Command>,
+    tx: mpsc::SyncSender<Result<Page>>,
+    cancel: Arc<AtomicBool>,
+    pending: Arc<AtomicBool>,
+    enabled: Arc<AtomicBool>,
+    session: Option<String>,
+}
+struct Change {
+    due: Instant,
+    create: bool,
+    remove: bool,
+    at: u64,
+    attempt: u8,
+}
+impl State {
+    fn run(&mut self, scope: &Scope, path: &Path, key: [u8; 32]) -> Result<()> {
+        let mut cat = Catalog::open(path, scope, key)?;
+        self.enabled.store(cat.policy.enabled, Ordering::Release);
+        let mut pass = Some(InventoryPage::start(scope));
+        let mut queue = BTreeMap::<PathBuf, Change>::new();
+        let mut retired = BTreeSet::new();
+        let mut periodic = false;
+        let mut warmed = BTreeMap::new();
+        for p in cat.candidates(scope)? {
+            if self.cancel.load(Ordering::Acquire) {
+                return Ok(());
+            }
+            if let Ok(f) = scope.open(&p) {
+                warmed.insert(p, f.into_stamp());
+            }
+        }
+        if !warmed.is_empty() {
+            self.tx
+                .send(Ok(Page {
+                    files: warmed
+                        .iter()
+                        .map(|(p, s)| (p.clone(), Some(s.clone())))
+                        .collect(),
+                    counts: FileCounts::default(),
+                    done: false,
+                    incomplete: false,
+                }))
+                .map_err(|_| "cancelled")?;
+        }
+        let mut directories = BTreeSet::new();
+        while !self.cancel.load(Ordering::Acquire) {
+            let delay = if pass.is_some() {
+                Duration::ZERO
+            } else {
+                Duration::from_millis(40)
+            };
+            for i in 0..128 {
+                match self
+                    .rx
+                    .recv_timeout(if i == 0 { delay } else { Duration::ZERO })
+                {
+                    Ok(Command::Bind(s)) => self.session = Some(s),
+                    Ok(Command::Scan) => {
+                        periodic = true;
+                        pass = Some(InventoryPage::start(scope));
+                        retired.clear();
+                        cat.suggested = 0;
+                        cat.bytes = 0;
+                    }
+                    Ok(Command::Touch(p, create, remove, at)) => {
+                        if !cat.policy.enabled || cat.policy.skip && suggested(scope.approved(&p)?)
+                        {
+                            continue;
+                        }
+                        if queue.len() >= 4096 {
+                            self.tx.send(Err("overflow")).map_err(|_| "cancelled")?;
+                            return Ok(());
+                        }
+                        let at = queue.get(&p).map_or(at, |e| e.at);
+                        let create = create || queue.get(&p).is_some_and(|e| e.create);
+                        queue.insert(
+                            p,
+                            Change {
+                                due: Instant::now()
+                                    + Duration::from_millis(if remove { 430 } else { 200 }),
+                                create,
+                                remove,
+                                at,
+                                attempt: 0,
+                            },
+                        );
+                    }
+                    Err(mpsc::RecvTimeoutError::Disconnected) => return Ok(()),
+                    Err(_) => break,
+                }
+            }
+            for _ in 0..8 {
+                let Some(p) = queue
+                    .iter()
+                    .filter(|(_, e)| e.due <= Instant::now())
+                    .min_by_key(|(_, e)| (e.remove, e.due))
+                    .map(|(p, _)| p.clone())
+                else {
+                    break;
+                };
+                let mut e = queue.remove(&p).unwrap();
+                if self.cancel.load(Ordering::Acquire) {
+                    return Ok(());
+                }
+                if !e.remove && scope.folder_id(&p).is_ok() {
+                    if directories.len() < 256 && e.create {
+                        directories.insert(p);
+                    }
+                    continue;
+                }
+                // A verified rename retires the source. Do not count the trailing remove twice.
+                if e.remove && cat.missing(scope, &p)? {
+                    continue;
+                }
+                scope.verified_selection()?;
+                let observed = cat.transaction(|cat| {
+                    let result = cat.observe(
+                        scope,
+                        &p,
+                        self.session.as_deref(),
+                        e.create,
+                        e.at,
+                        e.attempt >= 4,
+                    );
+                    if self.cancel.load(Ordering::Acquire) {
+                        return Err("cancelled");
+                    }
+                    scope.verified_selection()?;
+                    result
+                });
+                if observed == Err("locked") && e.attempt < 4 {
+                    e.attempt += 1;
+                    e.due = Instant::now() + Duration::from_millis(250);
+                    queue.insert(p, e);
+                } else {
+                    observed?;
+                    if pass.is_some() {
+                        retired.insert(p);
+                    }
+                }
+            }
+            self.pending.store(!queue.is_empty(), Ordering::Release);
+            if pass.is_none() && !directories.is_empty() {
+                periodic = true;
+                let mut page = InventoryPage::start(scope);
+                for dir in std::mem::take(&mut directories) {
+                    page.prioritize(dir);
+                }
+                pass = Some(page);
+            }
+            let Some(page) = &mut pass else { continue };
+            if cat.policy.enabled {
+                page.extra = Some(vec![])
+            }
+            let mut files = vec![];
+            let mut candidates = vec![];
+            {
+                let _guard = IO.lock().map_err(|_| "index")?;
+                page.step(scope, |p, f| files.push((p, f)))?;
+                if !files.is_empty() || page.extra.as_ref().is_some_and(|v| !v.is_empty()) {
+                    cat.transaction(|cat| {
+                        for (p, f) in files {
+                            let stamp = f.as_ref().map(crate::scope::Opened::stamp);
+                            if let Some(file) = f
+                                && cat.baseline(scope, &p, file, true, false).is_err()
+                            {
+                                page.incomplete = true;
+                            }
+                            if stamp.is_none() || warmed.remove(&p).as_ref() != stamp.as_ref() {
+                                candidates.push((p, stamp));
+                            }
+                        }
+                        if let Some(paths) = &mut page.extra {
+                            for p in paths.drain(..) {
+                                if queue.contains_key(&p) || retired.contains(&p) {
+                                    continue;
+                                }
+                                if periodic && !cat.missing(scope, &p)? {
+                                    cat.recheck(scope, &p)?;
+                                    continue;
+                                }
+                                if let Ok(f) = scope.open_other(&p)
+                                    && cat.baseline(scope, &p, f, true, true).is_err()
+                                {
+                                    page.incomplete = true;
+                                }
+                            }
+                        }
+                        if self.cancel.load(Ordering::Acquire) {
+                            return Err("cancelled");
+                        }
+                        scope.verified_selection()?;
+                        Ok(())
+                    })?;
+                }
+            }
+            let done = !page.more();
+            if done && !self.cancel.load(Ordering::Acquire) {
+                cat.summary(&page.counts, !page.incomplete)?;
+            }
+            self.tx
+                .send(Ok(Page {
+                    files: candidates,
+                    counts: page.counts.clone(),
+                    done,
+                    incomplete: page.incomplete,
+                }))
+                .map_err(|_| "cancelled")?;
+            if done {
+                pass = None;
+                retired.clear();
+            }
+        }
+        Ok(())
+    }
+}
+impl Tracker {
+    pub fn bind_session(&mut self, s: &str) -> Result<()> {
+        if let Some(w) = &self.index {
+            w.send
+                .try_send(Command::Bind(s.to_owned()))
+                .map_err(|_| "index")?;
+        }
+        self.session = Some(s.to_owned());
+        Ok(())
+    }
+    pub fn inventory(&self) -> Option<Value> {
+        self.index.as_ref().map(|w|json!({"scanning":w.scanning,"counts":w.counts,"incomplete":self.incomplete,"pending":w.busy()}))
+    }
+    pub(super) fn read_index(&mut self) -> Result<()> {
+        for _ in 0..4 {
+            let Some(w) = &mut self.index else { break };
+            let page = match w.recv.try_recv() {
+                Ok(Err("overflow")) => {
+                    self.lost.store(true, Ordering::Release);
+                    break;
+                }
+                Ok(v) => v?,
+                Err(mpsc::TryRecvError::Empty) => break,
+                Err(_) => return Err("index"),
+            };
+            if !w.scanning {
+                self.store.set_scan_dirty(self.epoch, true)?;
+                self.checkpoint_open = true;
+                w.scanning = true;
+                w.source = Source::Periodic;
+            }
+            w.counts = page.counts;
+            let source = w.source;
+            let mut add = vec![];
+            for (p, stamp) in page.files {
+                if w.touched.contains(&p) || self.pending.jobs.contains_key(&p) {
+                    continue;
+                }
+                if source == Source::Periodic
+                    && !self.failed.contains_key(&p)
+                    && self
+                        .present
+                        .get(&p)
+                        .and_then(Option::as_ref)
+                        .zip(stamp.as_ref())
+                        .is_some_and(|(a, b)| a == b)
+                {
+                    continue;
+                }
+                if source == Source::Recovery
+                    && let Some(stamp) = stamp
+                {
+                    self.recovery
+                        .entry(p.clone())
+                        .or_insert((Instant::now(), stamp));
+                }
+                add.push(p);
+            }
+            if page.done {
+                w.scanning = false;
+                w.touched.clear();
+                self.incomplete = page.incomplete;
+                self.next_scan = Instant::now() + INTERVAL;
+            }
+            for p in add {
+                self.queue(p, source, None);
+            }
+        }
+        Ok(())
+    }
+}

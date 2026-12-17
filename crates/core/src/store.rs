@@ -11,6 +11,7 @@ use sha2::Sha256;
 use std::path::{Path, PathBuf};
 
 pub mod activity_store;
+pub mod catalog;
 mod corrections;
 mod folders;
 pub mod scenes;

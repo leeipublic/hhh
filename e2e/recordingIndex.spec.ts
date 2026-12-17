@@ -1,0 +1,99 @@
+import { test, expect } from "@playwright/test";
+test("independent recording, failure retry, selection and local byte report", async ({
+  page,
+}) => {
+  await page.addInitScript({ path: "e2e/fixtures/local.js" });
+  await page.addInitScript(() => {
+    const ipc = Reflect.get(window, "__TAURI_INTERNALS__");
+    const orig = ipc.invoke;
+    const sessions: Record<string, any> = {};
+    let retry = false;
+    ipc.invoke = async (cmd: string, args: any = {}) => {
+      if (cmd === "index_report")
+        return {
+          policy: { enabled: true, skip: true },
+          totals: { changed: 1 },
+          minus: "0",
+          plus: "256",
+          net: "256",
+          rows: [
+            {
+              seq: 1,
+              path: "audio/take.wav",
+              kind: "changed",
+              before: "256",
+              after: "512",
+              delta: "256",
+              at: Date.now(),
+            },
+          ],
+        };
+      if (cmd === "recording_item") {
+        const { kind, id, session } = args.item;
+        if (id === "b" && !retry) {
+          retry = true;
+          throw Error("denied");
+        }
+        if (kind === "start") {
+          if (sessions[id]) throw Error("duplicate");
+          const at = Date.now();
+          sessions[id] = {
+            id: "session" + id,
+            project: id,
+            state: "running",
+            title: "",
+            rows: [],
+            captures: [],
+            apps: false,
+            parts: [{ at, to: at, kind: "running" }],
+          };
+        } else if (sessions[id].id !== session) throw Error("stale");
+        else if (kind === "stop") delete sessions[id];
+        else sessions[id].state = kind === "pause" ? "manual" : "running";
+        return;
+      }
+      const v = await orig(cmd, args);
+      if (cmd === "state") {
+        v.appRecording.mode = "never";
+        v.projects = ["a", "b"].map((id) => ({
+          ...v.projects[0],
+          id,
+          name: "Folder " + id,
+          tracking: sessions[id]?.state === "running",
+        }));
+        v.journal.active = structuredClone(sessions);
+      }
+      return v;
+    };
+  });
+  await page.goto("/");
+  const button = (name: string) =>
+    page.getByRole("button", { name, exact: true });
+  await button("여러 폴더 선택").click();
+  const tick = (id: string) =>
+    page.getByRole("checkbox", { name: "기록 대상으로 선택 Folder " + id });
+  await tick("a").focus();
+  await page.keyboard.press("Space");
+  await tick("b").check();
+  await button("선택한 2개 기록 시작").click();
+  await button("확인 필요 · 다시 시도").click();
+  await expect(button("선택한 2개 일시정지")).toBeEnabled();
+  await tick("a").uncheck();
+  await button("선택한 1개 일시정지").click();
+  await expect(button("선택한 1개 재개")).toBeEnabled();
+  await button("선택한 1개 종료").click();
+  await button("위 세션 종료").click();
+  await expect(button("선택한 1개 기록 시작")).toBeEnabled();
+  await page.keyboard.press("Escape");
+  await expect(tick("a")).toHaveCount(0);
+  await expect(page.locator(".selectTools")).toContainText("1 기록 중");
+  await page.locator(".otherFiles summary").click();
+  await expect(page.locator(".otherFiles")).toContainText("순증감 +256 B");
+  await expect(page.locator(".changeLine")).toContainText("audio/take.wav");
+  await page.setViewportSize({ width: 320, height: 480 });
+  expect(
+    await page
+      .locator(".deskBody")
+      .evaluate((e) => e.scrollWidth - e.clientWidth),
+  ).toBeLessThanOrEqual(1);
+});
