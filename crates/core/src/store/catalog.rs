@@ -1135,6 +1135,7 @@ pub(crate) mod inject {
     }
     /// Like `fail_save`, and runs `before` first, for example to replace the
     /// selected folder at the moment the failure is handled.
+    #[cfg(target_os = "macos")]
     pub(crate) fn fail_save_after(
         name: &str,
         code: &'static str,
