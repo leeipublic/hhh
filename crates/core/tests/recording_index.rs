@@ -1380,5 +1380,15 @@ fn rename_beside_a_link_never_leaves_outside_scope() {
 /// the folder it came from.
 #[test]
 fn move_across_folders_while_recording_never_leaves_outside_scope() {
-    moves_never_leave_outside_scope(|_| {}, |i| format!("{}/draft.docx", ["a", "b"][i % 2]));
+    // Store::head looks up the exact relative name reported by the watcher.
+    moves_never_leave_outside_scope(
+        |_| {},
+        |i| {
+            format!(
+                "{}{}draft.docx",
+                ["a", "b"][i % 2],
+                std::path::MAIN_SEPARATOR
+            )
+        },
+    );
 }
