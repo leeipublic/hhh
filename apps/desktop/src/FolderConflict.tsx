@@ -1,5 +1,6 @@
 import { invoke } from "@tauri-apps/api/core";
 import { useLayoutEffect, useRef, useState } from "react";
+import { splitFailure } from "./errorText";
 import { tr } from "./i18n.js";
 export type Conflict = {
   kind: "inside" | "contains";
@@ -24,6 +25,7 @@ export function FolderConflict({
   const [stage, set] = useState<"offer" | "confirm" | "busy" | "error">(
     "offer",
   );
+  const [failure, fail] = useState<unknown>();
   const token = value.splitToken;
   const cancel = () => {
     if (token) void invoke("cancel_split", { token }).catch(() => {});
@@ -49,7 +51,8 @@ export function FolderConflict({
       });
       await refresh();
       select(id);
-    } catch {
+    } catch (code) {
+      fail(code);
       set("error");
     }
   };
@@ -100,14 +103,7 @@ export function FolderConflict({
       ) : (
         <>
           <p>{value.selectedName}</p>
-          {stage === "error" && (
-            <p role="alert">
-              {tr(
-                "분리 상태를 확인하고 폴더를 다시 선택해 주세요.",
-                "Check the projects and select the folder again.",
-              )}
-            </p>
-          )}
+          {stage === "error" && <p role="alert">{splitFailure(failure)}</p>}
           <div style={{ maxHeight: "40vh", overflow: "auto" }}>
             {value.projects.map((p) => (
               <div key={p.id} className="spread">

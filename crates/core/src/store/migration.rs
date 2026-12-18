@@ -69,21 +69,6 @@ fn available(_: &Path) -> Result<u64> {
     Err("unsupported")
 }
 
-// macOS temporary directories may be under /var -> /private/var. Resolve
-// trusted parent components only, and keep NOFOLLOW on the database itself.
-fn database_path(path: &Path) -> Result<PathBuf> {
-    let dir = path.parent().ok_or("path")?;
-    let dir = if dir.as_os_str().is_empty() {
-        Path::new(".")
-    } else {
-        dir
-    };
-    Ok(dir
-        .canonicalize()
-        .map_err(|_| "path")?
-        .join(path.file_name().ok_or("path")?))
-}
-
 pub(super) fn exclusive(path: &Path) -> Result<Connection> {
     let db = Connection::open_with_flags(
         database_path(path)?,

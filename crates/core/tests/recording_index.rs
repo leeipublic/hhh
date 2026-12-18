@@ -730,6 +730,31 @@ fn prepare_inventory(root: &Path, db: &Path) -> Tracker {
     t
 }
 
+// A GUI app on macOS gets a temporary folder under /var -> /private/var.
+#[cfg(unix)]
+#[test]
+fn records_folder_reached_through_a_link() {
+    let tmp = tempfile::tempdir().unwrap();
+    let real = tmp.path().join("real");
+    fs::create_dir(&real).unwrap();
+    let linked = tmp.path().join("linked");
+    std::os::unix::fs::symlink(&real, &linked).unwrap();
+    let root = tmp.path().join("project");
+    fs::create_dir(&root).unwrap();
+    fs::write(root.join("story.tscn"), "[gd_scene format=3]\n").unwrap();
+    let db = linked.join("store.sqlite");
+    prepare_inventory(&root, &db).release_inventory();
+    let scope = Scope::new(&root, &[]).unwrap();
+    let r = catalog::report(&db, &scope, KEY, Query::default()).unwrap();
+    assert_eq!(r["summary"]["complete"], true, "{r}");
+    assert_eq!(
+        catalog::survey(&scope, &db, KEY, |_| false)
+            .unwrap()
+            .checked,
+        1
+    );
+}
+
 #[test]
 fn reopened_inventory_tracks_only_first_live_changes() {
     let temp = tempfile::tempdir().unwrap();

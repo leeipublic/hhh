@@ -6,6 +6,7 @@ import {
   indexGuidance,
   message,
   moreUnreadable,
+  splitFailure,
   unreadableNotice,
 } from "../apps/desktop/src/errorText.js";
 
@@ -72,4 +73,53 @@ test("the shared error text imports only the language module and no network code
   expect(source).not.toMatch(
     /\bfetch\b|XMLHttpRequest|WebSocket|https?:\/\/|hhh\.zone|@tauri-apps/,
   );
+});
+
+test("a failed split names the cause it can and keeps the old sentence otherwise", () => {
+  try {
+    selectLanguage("ko");
+    const again = " 다시 시도하려면 폴더를 다시 선택하세요.";
+    expect(splitFailure("storage")).toBe(
+      "저장 위치의 권한과 여유 공간을 확인하세요." + again,
+    );
+    expect(splitFailure("full")).toBe(splitFailure("storage"));
+    expect(splitFailure("busy")).toBe(
+      "상위 프로젝트의 기록·가져오기·색인이 끝나고 오류가 없는지 확인한 뒤 폴더를 다시 선택하세요.",
+    );
+    for (const code of ["read", "unstable"])
+      expect(splitFailure(code)).toBe(message("unreadable") + again);
+    for (const code of ["watch", "incomplete", "locked"])
+      expect(splitFailure(code)).toBe(message(code) + again);
+    for (const code of ["nested_root", "network_folder", "outside_scope"])
+      expect(splitFailure(code)).toBe(message(code));
+    for (const code of [
+      "stale",
+      "root_changed",
+      "root_mismatch",
+      "index",
+      "encode",
+      "constructor",
+      "toString",
+      7,
+    ])
+      expect(splitFailure(code)).toBe(
+        "분리 상태를 확인하고 폴더를 다시 선택해 주세요.",
+      );
+    selectLanguage("en");
+    expect(splitFailure("storage")).toBe(
+      "Check write permissions and free space. To try again, select the folder again.",
+    );
+    expect(splitFailure("busy")).toBe(
+      "Make sure the parent project has finished recording, importing, and indexing and shows no error, then select the folder again.",
+    );
+    expect(splitFailure("unopenable")).toBe(
+      indexGuidance("unopenable") + " To try again, select the folder again.",
+    );
+    expect(splitFailure("nested_root")).toBe(message("nested_root"));
+    expect(splitFailure(undefined)).toBe(
+      "Check the projects and select the folder again.",
+    );
+  } finally {
+    selectLanguage("ko");
+  }
 });

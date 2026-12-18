@@ -7,7 +7,11 @@ use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
-use std::{io::Read, path::Path, sync::Mutex};
+use std::{
+    io::Read,
+    path::{Path, PathBuf},
+    sync::Mutex,
+};
 
 pub(crate) static IO: Mutex<()> = Mutex::new(());
 #[derive(Clone, Serialize, Deserialize)]
@@ -196,9 +200,14 @@ fn encode(key: &[u8; 32], tag: &[u8], v: &impl Serialize) -> Result<Vec<u8>> {
 fn decode<T: serde::de::DeserializeOwned>(key: &[u8; 32], tag: &[u8], data: &[u8]) -> Result<T> {
     serde_json::from_slice(&unseal(&cipher(key), tag, data)?).map_err(|_| "index")
 }
+/// Catalog files sit beside the project database. Open them through its
+/// resolved folder, as [`super::database_path`] explains.
+fn resolved(path: &Path) -> Result<PathBuf> {
+    super::database_path(path).map_err(|_| "storage")
+}
 fn connection(path: &Path) -> Result<Connection> {
     let db = Connection::open_with_flags(
-        path,
+        resolved(path)?,
         rusqlite::OpenFlags::default() | rusqlite::OpenFlags::SQLITE_OPEN_NOFOLLOW,
     )
     .map_err(storage)?;
@@ -361,6 +370,8 @@ pub(crate) fn suggested(path: &Path) -> bool {
 }
 impl Catalog {
     pub fn open(path: &Path, scope: &Scope, key: [u8; 32]) -> Result<Self> {
+        // The quarantine check and ATTACH below open these files with NOFOLLOW too.
+        let path = &resolved(path)?;
         let cache = path.with_extension("inventory");
         // Quarantine only a malformed, disposable index. Never replace a busy database or the ledger.
         if cache.is_file()
@@ -1310,7 +1321,7 @@ impl Catalog {
             return Ok(());
         }
         let db = Connection::open_with_flags(
-            path,
+            resolved(path)?,
             rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE | rusqlite::OpenFlags::SQLITE_OPEN_NOFOLLOW,
         )
         .map_err(storage)?;
@@ -1407,6 +1418,72 @@ fn replay_repair_after_interruption() {
     assert_eq!(r["plus"], "5");
     assert_eq!(r["rows"][0]["session"], "original");
     assert_eq!(r["totals"]["changed"], 1);
+}
+// A GUI app on macOS gets a temporary folder under /var -> /private/var.
+#[cfg(all(test, unix))]
+#[test]
+fn catalog_files_open_through_a_linked_folder() {
+    let tmp = tempfile::tempdir().unwrap();
+    let real = tmp.path().join("real");
+    std::fs::create_dir(&real).unwrap();
+    let linked = tmp.path().join("linked");
+    std::os::unix::fs::symlink(&real, &linked).unwrap();
+    let root = tmp.path().join("art");
+    std::fs::create_dir(&root).unwrap();
+    std::fs::write(root.join("a.bin"), b"x").unwrap();
+    let db = linked.join("r.sqlite");
+    let key = [44; 32];
+    let scope = Scope::new(&root, &[]).unwrap();
+    let store = super::Store::open(&db, &root, key).unwrap();
+    let enable = Query {
+        policy: Some(Policy {
+            enabled: true,
+            skip: true,
+        }),
+        ..Default::default()
+    };
+    report(&db, &scope, key, enable).unwrap();
+    store
+        .save_repair(&Repair {
+            path: "a.tscn".to_owned(),
+            before: 1,
+            after: 3,
+            session: "linked".to_owned(),
+            epoch: 1,
+            ticket: Some(1),
+            at: 123,
+        })
+        .unwrap();
+    let mut cat = Catalog::open(&db, &scope, key).unwrap();
+    cat.flush_repairs(&db, &scope, true).unwrap();
+    drop(cat);
+    assert_eq!(
+        report(&db, &scope, key, Query::default()).unwrap()["plus"],
+        "2"
+    );
+    // A damaged index reached through the link is still set aside.
+    std::fs::write(db.with_extension("inventory"), b"corrupt test cache").unwrap();
+    assert_eq!(survey(&scope, &db, key, |_| false).unwrap().checked, 1);
+    assert!(std::fs::read_dir(&real).unwrap().any(|e| {
+        e.unwrap()
+            .file_name()
+            .to_string_lossy()
+            .starts_with("r.inventory-invalid-")
+    }));
+    // The database name itself is never followed.
+    let alias = real.join("alias.sqlite");
+    std::os::unix::fs::symlink(real.join("r.sqlite"), &alias).unwrap();
+    let mut cat = Catalog::open(&db, &scope, key).unwrap();
+    assert_eq!(cat.flush_repairs(&alias, &scope, true), Err("storage"));
+    std::os::unix::fs::symlink(
+        real.join("r.activity-index"),
+        real.join("alias.activity-index"),
+    )
+    .unwrap();
+    assert_eq!(
+        report(&alias, &scope, key, Query::default()).map(|_| ()),
+        Err("storage")
+    );
 }
 
 #[cfg(all(test, any(windows, target_os = "macos")))]

@@ -60,6 +60,22 @@ fn storage(err: rusqlite::Error) -> &'static str {
     }
 }
 
+/// SQLite rejects a link anywhere in a path opened with NOFOLLOW, and macOS
+/// temporary folders sit under /var -> /private/var. Resolve the trusted
+/// parent folder only and never follow a link in the database name itself.
+pub(crate) fn database_path(path: &Path) -> Result<PathBuf> {
+    let dir = path.parent().ok_or("path")?;
+    let dir = if dir.as_os_str().is_empty() {
+        Path::new(".")
+    } else {
+        dir
+    };
+    Ok(dir
+        .canonicalize()
+        .map_err(|_| "path")?
+        .join(path.file_name().ok_or("path")?))
+}
+
 fn mac(key: &[u8; 32], data: &[u8]) -> [u8; 32] {
     let mut h = Hmac::<Sha256>::new_from_slice(key).expect("valid HMAC key size");
     h.update(data);

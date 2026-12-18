@@ -72,19 +72,8 @@ impl Ledger {
         if boot == [0; 16] || key == [0; 32] {
             return Err("identity");
         }
-        // Resolve only the private parent (e.g. /var on macOS), not the file.
-        let parent = path.parent().ok_or("path")?;
-        let parent = if parent.as_os_str().is_empty() {
-            Path::new(".")
-        } else {
-            parent
-        };
-        let path = parent
-            .canonicalize()
-            .map_err(|_| "path")?
-            .join(path.file_name().ok_or("path")?);
         let mut db = Connection::open_with_flags(
-            path,
+            super::database_path(path)?,
             OpenFlags::SQLITE_OPEN_READ_WRITE
                 | OpenFlags::SQLITE_OPEN_CREATE
                 | OpenFlags::SQLITE_OPEN_NOFOLLOW,

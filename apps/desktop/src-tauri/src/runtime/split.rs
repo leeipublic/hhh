@@ -14,13 +14,16 @@ pub(crate) struct Plan {
 }
 impl Plan {
     pub(crate) fn probe(&self) -> Result<()> {
-        let dir = tempfile::tempdir().map_err(|_| "storage")?;
+        self.probe_in(&std::env::temp_dir())
+    }
+    fn probe_in(&self, base: &Path) -> Result<()> {
+        let dir = tempfile::tempdir_in(base).map_err(|_| "storage")?;
         let key = getrandom::u64().map_err(|_| "key_unavailable")?;
         let mut secret = [0; 32];
         getrandom::fill(&mut secret).map_err(|_| "key_unavailable")?;
         let mut t = Tracker::start_selected_using(
             &self.root,
-            &dir.path().join(format!("probe-{key}.sqlite")),
+            &probe_database(dir.path(), key)?,
             &[],
             &self.child.identity,
             |_| Ok(secret),
@@ -43,6 +46,12 @@ impl Plan {
         t.release_inventory();
         Ok(())
     }
+}
+// A GUI app on macOS gets a temporary folder under /var -> /private/var.
+// Use the resolved folder so no link appears in the database path.
+fn probe_database(dir: &Path, key: u64) -> Result<PathBuf> {
+    let dir = dir.canonicalize().map_err(|_| "storage")?;
+    Ok(dir.join(format!("probe-{key}.sqlite")))
 }
 impl Project {
     pub(super) fn check_children(&self) -> Result<()> {
@@ -376,6 +385,37 @@ fn probe_reports_the_cause_and_allows_partly_unreadable_folders() {
     // One readable document is enough. The linked one is only counted.
     std::fs::write(root.join("own.tscn"), scene).unwrap();
     assert_eq!(plan.probe(), Ok(()));
+}
+// A GUI app on macOS gets a temporary folder under /var -> /private/var.
+#[cfg(unix)]
+#[test]
+fn probe_works_in_a_linked_temporary_folder() {
+    let tmp = tempfile::tempdir().unwrap();
+    let real = tmp.path().join("real");
+    std::fs::create_dir(&real).unwrap();
+    let linked = tmp.path().join("linked");
+    std::os::unix::fs::symlink(&real, &linked).unwrap();
+    let root = tmp.path().join("book");
+    std::fs::create_dir(&root).unwrap();
+    std::fs::write(root.join("own.tscn"), "[gd_scene format=3]\n").unwrap();
+    let plan = Plan {
+        parent: "parent".into(),
+        root: root.clone(),
+        child: Delegation {
+            child_id: "child".into(),
+            relative: "book".into(),
+            identity: Scope::new(&root, &[]).unwrap().root_identity().unwrap(),
+            revision: 0,
+        },
+    };
+    assert_eq!(plan.probe_in(&linked), Ok(()));
+    // The probe leaves nothing behind.
+    assert_eq!(std::fs::read_dir(&real).unwrap().count(), 0);
+    // The database path itself holds no link, whatever the engine accepts.
+    assert_eq!(
+        probe_database(&linked, 7).unwrap(),
+        real.canonicalize().unwrap().join("probe-7.sqlite")
+    );
 }
 #[test]
 fn split_restart_at_each_boundary() {

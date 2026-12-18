@@ -228,6 +228,48 @@ export const messages: () => Record<string, string> = () => ({
     "Some files could not be read. Check formats and permissions.",
   ),
 });
+/** Split codes and the sentence above that also fits a failed split. */
+const splitCause: Record<string, string> = {
+  storage: "storage",
+  full: "storage",
+  key_unavailable: "key_unavailable",
+  key_missing: "key_missing",
+  decrypt: "decrypt",
+  unopenable: "unopenable",
+  folder_unavailable: "folder_unavailable",
+  unavailable: "unavailable",
+  locked: "locked",
+  scope: "scope",
+  watch: "watch",
+  incomplete: "incomplete",
+  read: "unreadable",
+  unstable: "unreadable",
+  // These already say which folder to select.
+  nested_root: "nested_root",
+  network_folder: "network_folder",
+  outside_scope: "outside_scope",
+};
+const selectsFolder = ["nested_root", "network_folder", "outside_scope"];
+
+/** Why a folder inside a project could not be registered separately. The
+ * dialog can only select a folder again, so each sentence ends with that. */
+export function splitFailure(code: unknown): string {
+  if (code === "busy")
+    return tr(
+      "상위 프로젝트의 기록·가져오기·색인이 끝나고 오류가 없는지 확인한 뒤 폴더를 다시 선택하세요.",
+      "Make sure the parent project has finished recording, importing, and indexing and shows no error, then select the folder again.",
+    );
+  const cause = own(splitCause, code);
+  const text = cause === undefined ? undefined : own(messages(), cause);
+  if (cause === undefined || text === undefined)
+    return tr(
+      "분리 상태를 확인하고 폴더를 다시 선택해 주세요.",
+      "Check the projects and select the folder again.",
+    );
+  return selectsFolder.includes(cause)
+    ? text
+    : `${text} ${tr("다시 시도하려면 폴더를 다시 선택하세요.", "To try again, select the folder again.")}`;
+}
 export const message = (key: unknown) =>
   own(messages(), key) ??
   tr(

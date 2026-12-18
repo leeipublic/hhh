@@ -31,16 +31,8 @@ impl Vault {
         if key == [0; 32] {
             return Err("key");
         }
-        // Resolve the host's private parent (e.g. /var on macOS), never
-        // follow a link in the database filename itself.
-        let path = path
-            .parent()
-            .ok_or("path")?
-            .canonicalize()
-            .map_err(|_| "path")?
-            .join(path.file_name().ok_or("path")?);
         let mut db = Connection::open_with_flags(
-            path,
+            crate::store::database_path(path)?,
             rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE
                 | rusqlite::OpenFlags::SQLITE_OPEN_CREATE
                 | rusqlite::OpenFlags::SQLITE_OPEN_NOFOLLOW,
