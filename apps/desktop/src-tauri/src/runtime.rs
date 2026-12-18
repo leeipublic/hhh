@@ -2,6 +2,7 @@ mod indexing;
 mod overlap;
 mod settle;
 mod split;
+#[cfg(hhh_online)] #[rustfmt::skip] #[path = "online/runtime.rs"] mod online_ext;
 use indexing::Preparation;
 pub(crate) use overlap::ChooseResult;
 mod work;
@@ -1235,6 +1236,18 @@ impl Host {
                 }
             })?;
         Ok(Self(tx))
+    }
+
+    /// Serves requests on the projects `make` returns, in a thread of its
+    /// own, without the records folder and service rounds of [`Host::launch`].
+    #[cfg(test)]
+    pub(crate) fn serve(make: impl FnOnce() -> Projects + Send + 'static) -> Self {
+        let (tx, rx) = mpsc::sync_channel::<Request>(16);
+        thread::spawn(move || {
+            let mut projects = make();
+            rx.iter().for_each(|action| action(&mut projects));
+        });
+        Self(tx)
     }
 
     pub(crate) fn shutdown_sessions(&self) {

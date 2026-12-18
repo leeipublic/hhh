@@ -1,3 +1,4 @@
+#[cfg(hhh_online)] #[rustfmt::skip] #[path = "../online/session_apps.rs"] mod online_ext;
 use super::{consent::Consent, store::Record};
 use crate::Result;
 use serde_json::{Value, json};

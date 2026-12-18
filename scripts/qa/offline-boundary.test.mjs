@@ -1,7 +1,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { readFileSync, readdirSync, existsSync } from "node:fs";
-import { join } from "node:path";
+import { join, posix } from "node:path";
 const root = process.env.HHH_SOURCE_ROOT || process.cwd();
 const desktop = join(root, "apps/desktop");
 const native = join(desktop, "src-tauri");
@@ -19,7 +19,7 @@ test("desktop ships only the local host and no online build switch", () => {
   }
   assert.doesNotMatch(
     read(join(native, "Cargo.toml")),
-    /^(?:reqwest|local-integration|offline-only)\s*=/m,
+    /^(?:reqwest|local-integration|offline-only|online)\s*=/m,
   );
 });
 const online =
@@ -94,25 +94,34 @@ test("credential service and executable are separate from standard installations
     read(join(root, "crates/edition/Cargo.toml")),
     /^\[(?:target\..*\.)?dependencies\]/m,
   );
-  // Both binaries install this edition first, from the one macro. Only the
-  // desktop test helper installs another, the test edition.
-  for (const file of [
-    join(root, "crates/cli/src/main.rs"),
-    join(native, "src/main.rs"),
+  // Both binaries install this edition first, from the one macro: the
+  // desktop app through `edition()` in its library, the one place another
+  // edition may change it. Only the desktop test helper installs another,
+  // the test edition.
+  for (const [file, edition] of [
+    [join(root, "crates/cli/src/main.rs"), "hhh_edition::edition!\\(\\)"],
+    [join(native, "src/main.rs"), "hhh_desktop::edition\\(\\)"],
   ]) {
     assert.match(
       read(file),
-      /fn main\(\) -> (?:std::process::)?ExitCode \{\s*(?:\/\/[^\n]*\s*)*if let Err\(message\) = hhh_core::edition::install\(hhh_edition::edition!\(\)\)/,
+      new RegExp(
+        `fn main\\(\\) -> (?:std::process::)?ExitCode \\{\\s*(?:\\/\\/[^\\n]*\\s*)*if let Err\\(message\\) = hhh_core::edition::install\\(${edition}\\)`,
+      ),
       file,
     );
   }
+  assert.match(
+    read(join(native, "src/lib.rs")),
+    /#\[cfg\(not\(hhh_online\)\)\]\npub fn edition\(\) -> hhh_core::edition::Edition \{\n {4}hhh_edition::edition!\(\)\n\}\n/,
+  );
   const installs = [];
   for (const dir of [join(root, "crates/cli/src"), join(native, "src")]) {
     for (const name of readdirSync(dir, { recursive: true }).filter((f) =>
       f.endsWith(".rs"),
     )) {
       const source = read(join(dir, name));
-      assert.doesNotMatch(source, /\bEdition\s*\{/, name);
+      // No struct literal; a function may return an `Edition`.
+      assert.doesNotMatch(source, /(?<!->[\s\w:]*)\bEdition\s*\{/, name);
       const calls = source.split("edition::install").length - 1;
       const args = [
         ...source.matchAll(/edition::install\(([^()]*(?:\(\))?)\)/g),
@@ -123,7 +132,7 @@ test("credential service and executable are separate from standard installations
   }
   assert.deepEqual(installs.sort(), [
     "lib.rs: hhh_core::edition::TEST",
-    "main.rs: hhh_edition::edition!()",
+    "main.rs: hhh_desktop::edition()",
     "main.rs: hhh_edition::edition!()",
   ]);
   // The engine takes both identifiers from the installed edition only. The
@@ -207,4 +216,170 @@ test("shared app code names the edition only through its identifier files", () =
   // The tray starts in Korean, like the window, and names the app.
   assert.match(lib, /shell::tray_text\("ko"\)/);
   assert.match(lib, /\.tooltip\(hhh_edition::APP_NAME\)/);
+});
+test("online extension points are absent here and pinned in shared sources", () => {
+  // Another edition adds its own code in these places. None of them exists
+  // here, and no `online` module may appear anywhere else in the sources.
+  for (const path of [
+    join(native, "src/online"),
+    join(native, "src/online.rs"),
+    join(desktop, "src/online"),
+  ]) {
+    assert.equal(existsSync(path), false, path);
+  }
+  for (const dir of [join(native, "src"), join(desktop, "src")]) {
+    for (const name of readdirSync(dir, { recursive: true })) {
+      assert.doesNotMatch(name, /(?:^|[\\/])online(?:\.\w+)?$/, name);
+    }
+  }
+  // The shared config is the only one: the Tauri CLI would merge another.
+  assert.deepEqual(
+    readdirSync(native).filter((f) =>
+      /\.conf\.json5?$|^tauri(?:\.\w+)?\.toml$/i.test(f),
+    ),
+    ["tauri.conf.json"],
+  );
+  // The build script declares and sets one cfg, and only for one feature
+  // besides the recording trial.
+  const build = read(join(native, "build.rs"));
+  assert.deepEqual(
+    [...build.matchAll(/rustc-(check-cfg|cfg)=([^"\s]*)/g)].map(
+      ([, kind, value]) => `${kind} ${value}`,
+    ),
+    ["check-cfg cfg(hhh_online)", "cfg hhh_online"],
+  );
+  assert.deepEqual(
+    [...build.matchAll(/CARGO_FEATURE_(\w+)/g)].map(([, name]) => name).sort(),
+    ["MAC_SESSION_RECORDING", "ONLINE", "ONLINE"],
+  );
+  // Directives and variable names are written out, so the lists above see
+  // every one: no directive is formatted and no variable name is built.
+  const directives = new Set([
+    "rerun-if-changed",
+    "rerun-if-env-changed",
+    "rustc-cfg",
+    "rustc-check-cfg",
+    "rustc-env",
+    "rustc-link-lib",
+    "warning",
+  ]);
+  for (const [, directive] of build.matchAll(/\bcargo::?([^="\s]*)/g)) {
+    assert.ok(directives.has(directive), `build.rs: cargo:${directive}`);
+  }
+  assert.doesNotMatch(build, /\benv::vars|\bvar(?:_os)?\(\s*[^"\s]/);
+  // No other cfg is declared to the compiler, which rejects unknown ones.
+  for (const manifest of [
+    join(root, "Cargo.toml"),
+    join(native, "Cargo.toml"),
+    ...readdirSync(join(root, "crates")).map((name) =>
+      join(root, "crates", name, "Cargo.toml"),
+    ),
+  ]) {
+    assert.doesNotMatch(read(manifest), /check-cfg|unexpected_cfgs/, manifest);
+  }
+  for (const dir of [root, desktop, native]) {
+    for (const name of ["config", "config.toml"]) {
+      assert.equal(existsSync(join(dir, ".cargo", name)), false, dir);
+    }
+  }
+  for (const [name, source] of sources(join(root, ".github"), /\.ya?ml$/)) {
+    assert.doesNotMatch(source, /--cfg\b/, name);
+  }
+  // Rust sources test only the features their own crate declares, so no
+  // feature of another edition can be named in shared code.
+  const declared = (manifest) => {
+    const section = read(manifest).split(/^\[features\]$/m)[1] ?? "";
+    return [...section.split(/^\[/m)[0].matchAll(/^([\w-]+)\s*=/gm)].map(
+      ([, name]) => name,
+    );
+  };
+  const crates = [
+    [native, join(native, "src")],
+    ...readdirSync(join(root, "crates")).map((name) => [
+      join(root, "crates", name),
+      join(root, "crates", name),
+    ]),
+  ];
+  for (const [crate, dir] of crates) {
+    const features = declared(join(crate, "Cargo.toml"));
+    // Only an edition with `src/online` declares the feature that sets
+    // `hhh_online`.
+    assert.ok(!features.includes("online"), crate);
+    const files = sources(dir, /\.rs$/);
+    if (crate === native) files.push([join(native, "build.rs"), build]);
+    for (const [name, source] of files) {
+      for (const [, feature] of source.matchAll(/\bfeature\s*=\s*"([^"]*)"/g)) {
+        assert.ok(features.includes(feature), `${name}: ${feature}`);
+      }
+      if (crate !== native) assert.doesNotMatch(source, /hhh_online/, name);
+    }
+  }
+  // Every `hhh_online` site is one of these lines. Each declares a module
+  // from `src/online` or hands one call over to it, so code of another
+  // edition cannot grow inside a shared file. `cfg(not(hhh_online))` items
+  // are the defaults this edition compiles. Tests, examples and benches are
+  // scanned too; the build script was checked above.
+  const sites = [];
+  let defaults = 0;
+  const rust = readdirSync(native, { recursive: true })
+    .map((name) => name.replaceAll("\\", "/"))
+    .filter(
+      (name) =>
+        name.endsWith(".rs") &&
+        name !== "build.rs" &&
+        !/^(?:gen|target)\//.test(name),
+    );
+  assert.ok(rust.includes("src/lib.rs"));
+  for (const name of rust) {
+    const lines = read(join(native, name)).split("\n");
+    lines.forEach((line, i) => {
+      const text = line.trim();
+      if (!text.includes("hhh_online") || text.startsWith("//")) return;
+      if (text === "#[cfg(not(hhh_online))]") {
+        assert.doesNotMatch(lines[i + 1], /\bonline(?:_ext)?::/, name);
+        defaults++;
+        return;
+      }
+      const module =
+        /^#\[cfg\(hhh_online\)\] #\[rustfmt::skip\] (?:#\[path = "([^"]+)"\] )?mod (online|online_ext);$/.exec(
+          text,
+        );
+      if (module) {
+        const [, path, ident] = module;
+        // Without `#[path]`, only the crate root may declare `online`.
+        const resolved = path
+          ? posix.normalize(posix.join(posix.dirname(name), path))
+          : name === "src/lib.rs" && ident === "online" && "src/online.rs";
+        assert.match(resolved || "", /^src\/online(?:\.rs|\/\w+\.rs)$/, name);
+        sites.push(`${name}: mod ${ident} = ${resolved}`);
+        return;
+      }
+      assert.equal(text, "#[cfg(hhh_online)]", `${name}:${i + 1}`);
+      const call = lines[i + 1].trim();
+      assert.match(
+        call,
+        /^(?:return |let \w+ = |(?:pub )?use |\w+: )?(?:online|online_ext)::\w+(?:\((?:&?\w+(?:\(\))?(?:, )?)*\)\??)?[;,]$/,
+        `${name}:${i + 2}`,
+      );
+      sites.push(`${name}: ${call}`);
+    });
+  }
+  assert.deepEqual(sites.sort(), [
+    "src/app_sessions/catalog.rs: mod online_ext = src/online/catalog.rs",
+    "src/app_sessions/catalog.rs: pub use online_ext::current;",
+    "src/app_sessions/projection.rs: mod online_ext = src/online/session_apps.rs",
+    "src/app_sessions/store.rs: mod online_ext = src/online/catalog_store.rs",
+    "src/journal.rs: mod online_ext = src/online/journal.rs",
+    "src/lib.rs: extension: online::state(&app),",
+    "src/lib.rs: mod online = src/online.rs",
+    "src/lib.rs: online::quit(app);",
+    "src/lib.rs: online::setup(app, &directory)?;",
+    "src/lib.rs: pub use online::command_line;",
+    "src/lib.rs: pub use online::edition;",
+    "src/lib.rs: return online::around_erase(&app, &project, &session_id, erase_session);",
+    "src/lib.rs: return online::handler(local_commands());",
+    "src/lib.rs: use online::service_key;",
+    "src/runtime.rs: mod online_ext = src/online/runtime.rs",
+  ]);
+  assert.equal(defaults, 7);
 });

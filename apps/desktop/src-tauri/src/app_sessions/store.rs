@@ -7,6 +7,7 @@ use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{collections::BTreeMap, path::Path};
+#[cfg(hhh_online)] #[rustfmt::skip] #[path = "../online/catalog_store.rs"] mod online_ext;
 type Result<T> = std::result::Result<T, &'static str>;
 fn db(_: rusqlite::Error) -> &'static str {
     "storage"

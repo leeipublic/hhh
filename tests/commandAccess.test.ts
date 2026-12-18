@@ -11,7 +11,9 @@ test("every desktop handler is explicitly granted to the bundled main window onl
     .map((x) => x.trim().split("::").at(-1)!)
     .filter(Boolean)
     .sort();
-  const manifest = read("build.rs").split(".commands(&[")[1].split("]")[0];
+  const manifest = read("build.rs")
+    .split("const COMMANDS: &[&str] = &[")[1]
+    .split("]")[0];
   const declared = [...manifest.matchAll(/"(\w+)"/g)].map((m) => m[1]).sort();
   const acl = JSON.parse(read("capabilities/main.json"));
   expect(commands).toContain("scene_action");

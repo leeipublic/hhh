@@ -1,3 +1,4 @@
+#[cfg(hhh_online)] #[rustfmt::skip] #[path = "../online/catalog.rs"] mod online_ext;
 use super::store::Product;
 use serde::{Deserialize, Serialize};
 #[derive(Serialize, Deserialize, Clone)]
@@ -107,6 +108,13 @@ impl Catalog {
         None
     }
 }
+/// The app list a new app recording uses.
+#[cfg(not(hhh_online))]
+pub fn current(_: &super::store::Store) -> Catalog {
+    Catalog::bundled()
+}
+#[cfg(hhh_online)]
+pub use online_ext::current;
 #[cfg(test)]
 mod tests {
     use super::*;

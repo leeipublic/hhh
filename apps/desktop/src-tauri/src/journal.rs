@@ -3,6 +3,7 @@ use crate::{Result, app_sessions::store::Store};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::time::Instant;
+#[cfg(hhh_online)] #[rustfmt::skip] #[path = "online/journal.rs"] mod online_ext;
 
 #[cfg(target_os = "macos")]
 pub fn idle() -> Option<u64> {

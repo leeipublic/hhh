@@ -220,7 +220,7 @@ impl Consent {
         let Some(store) = self.store.as_mut() else {
             return;
         };
-        let catalog = super::catalog::Catalog::bundled();
+        let catalog = super::catalog::current(store);
         match self.captures.start(id, catalog, store) {
             Ok(()) => {}
             // The part before a quick pause could not be saved.

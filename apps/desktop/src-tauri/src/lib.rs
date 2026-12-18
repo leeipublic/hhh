@@ -1,5 +1,16 @@
+//! Extension points: a build with an `online` cargo feature sets the cfg
+//! `hhh_online` (see `build.rs`) and adds its own modules from `src/online`.
+//! Each `cfg(hhh_online)` site in these sources only hands over to such a
+//! module, and `scripts/qa/offline-boundary.test.mjs` pins every site. This
+//! edition declares no such feature, so none of them is ever compiled.
+
+#[cfg(hhh_online)] #[rustfmt::skip] mod online;
+
 // Never fall back to an ephemeral credential in a running desktop app.
+#[cfg(not(hhh_online))]
 use hhh_core::vault::project_key as service_key;
+#[cfg(hhh_online)]
+use online::service_key;
 mod activity_host;
 pub mod app_sessions;
 #[cfg(test)]
@@ -53,6 +64,9 @@ struct Snapshot {
     autostart: bool,
     apps: Vec<native_icons::Entry>,
     app_recording: app_sessions::consent::Status,
+    /// Fields an extension build adds. Empty otherwise.
+    #[serde(flatten)]
+    extension: serde_json::Map<String, serde_json::Value>,
 }
 
 // Dialogs block their caller, as can the OS credential store and worker replies.
@@ -167,6 +181,10 @@ async fn state(app: AppHandle, detail: Option<String>) -> Result<Snapshot> {
             autostart: app.autolaunch().is_enabled().unwrap_or(false),
             apps: running::apps(),
             app_recording,
+            #[cfg(hhh_online)]
+            extension: online::state(&app),
+            #[cfg(not(hhh_online))]
+            extension: serde_json::Map::new(),
         })
     })
     .await
@@ -261,13 +279,27 @@ async fn choose_folder(app: AppHandle) -> Result<Option<runtime::ChooseResult>> 
 #[tauri::command]
 async fn erase_app_session(app: AppHandle, project: String, session_id: String) -> Result<()> {
     background(move || {
-        let (p, id) = (project.clone(), session_id.clone());
-        app.state::<Host>()
-            .call(move |host| host.sessions.preview(&id, &p, None).map(|_| ()))?;
-        app.state::<Host>()
-            .call(move |host| host.sessions.storage()?.erase(&session_id))
+        #[cfg(hhh_online)]
+        return online::around_erase(&app, &project, &session_id, erase_session);
+        #[cfg(not(hhh_online))]
+        erase_session(&app.state::<Host>(), &project, &session_id, &mut || Ok(()))
     })
     .await
+}
+/// Erases the app recording of a session after checking that it belongs to
+/// `project`. `between` runs after that check and before the erase, outside
+/// the host thread.
+fn erase_session(
+    host: &Host,
+    project: &str,
+    session_id: &str,
+    between: &mut dyn FnMut() -> Result<()>,
+) -> Result<()> {
+    let (p, id) = (project.to_owned(), session_id.to_owned());
+    host.call(move |projects| projects.sessions.preview(&id, &p, None).map(|_| ()))?;
+    between()?;
+    let id = session_id.to_owned();
+    host.call(move |projects| projects.sessions.storage()?.erase(&id))
 }
 #[tauri::command]
 async fn app_icon(key: String) -> Option<String> {
@@ -457,6 +489,70 @@ fn test_edition() {
     hhh_core::edition::install(hhh_core::edition::TEST).unwrap();
 }
 
+/// The edition `main` installs before calling [`run`].
+#[cfg(not(hhh_online))]
+pub fn edition() -> hhh_core::edition::Edition {
+    hhh_edition::edition!()
+}
+#[cfg(hhh_online)]
+pub use online::edition;
+
+/// Answers a command-line request that opens no window, before [`run`].
+#[cfg(not(hhh_online))]
+pub fn command_line() -> Option<std::process::ExitCode> {
+    None
+}
+#[cfg(hhh_online)]
+pub use online::command_line;
+
+/// Every command of the window. Each one still needs a permission in
+/// `capabilities`, whichever handler it comes from.
+fn commands() -> impl Fn(tauri::ipc::Invoke) -> bool + Send + Sync + 'static {
+    #[cfg(hhh_online)]
+    return online::handler(local_commands());
+    #[cfg(not(hhh_online))]
+    local_commands()
+}
+
+/// The commands every edition has.
+fn local_commands() -> impl Fn(tauri::ipc::Invoke) -> bool + Send + Sync + 'static {
+    tauri::generate_handler![
+        shell::set_language,
+        shell::window_control,
+        state,
+        history_storage,
+        story::scene_action,
+        pending_page,
+        inspect_record,
+        activity_host::activity_support,
+        activity_host::activity_grant,
+        activity_host::activity_revoke,
+        activity_host::activity_delete,
+        activity_host::activity_reset,
+        choose_folder,
+        split_project,
+        cancel_split,
+        retire_child,
+        reconnect_folder,
+        set_app_recording_preference,
+        stop_session_apps,
+        project_files,
+        index_report,
+        recording_item,
+        app_icon,
+        list_app_sessions,
+        preview_session_apps,
+        erase_app_session,
+        start_tracking,
+        pause_tracking,
+        work_action,
+        work_history,
+        set_autostart,
+        export_record,
+        import_history,
+    ]
+}
+
 /// Exit status of a build whose bundle identifier is another edition's
 /// (`EX_CONFIG` in sysexits.h).
 const EDITION_MISMATCH: i32 = 78;
@@ -518,6 +614,8 @@ pub fn run() {
                 .on_menu_event(|app, event| match event.id().as_ref() {
                     "open" => show(app),
                     "quit" => {
+                        #[cfg(hhh_online)]
+                        online::quit(app);
                         app.exit(0);
                     }
                     _ => (),
@@ -535,7 +633,11 @@ pub fn run() {
                 service_key,
                 activity_reason,
             ));
-            app.manage(Host::launch(directory)?);
+            // An extension build sets up after the host runs, with the same
+            // records folder.
+            app.manage(Host::launch(directory.clone())?);
+            #[cfg(hhh_online)]
+            online::setup(app, &directory)?;
             Ok(())
         })
         .on_window_event(|window, event| {
@@ -546,41 +648,7 @@ pub fn run() {
                 let _ = window.hide();
             }
         })
-        .invoke_handler(tauri::generate_handler![
-            shell::set_language,
-            shell::window_control,
-            state,
-            history_storage,
-            story::scene_action,
-            pending_page,
-            inspect_record,
-            activity_host::activity_support,
-            activity_host::activity_grant,
-            activity_host::activity_revoke,
-            activity_host::activity_delete,
-            activity_host::activity_reset,
-            choose_folder,
-            split_project,
-            cancel_split,
-            retire_child,
-            reconnect_folder,
-            set_app_recording_preference,
-            stop_session_apps,
-            project_files,
-            index_report,
-            recording_item,
-            app_icon,
-            list_app_sessions,
-            preview_session_apps,
-            erase_app_session,
-            start_tracking,
-            pause_tracking,
-            work_action,
-            work_history,
-            set_autostart,
-            export_record,
-            import_history,
-        ])
+        .invoke_handler(commands())
         .build(context)
         .expect("failed to launch hhh")
         .run(|app, event| {
@@ -595,6 +663,74 @@ pub fn run() {
 #[cfg(test)]
 #[path = "windows/signals.rs"]
 mod windows_signal_replay;
+
+#[cfg(test)]
+mod erase_check {
+    use super::{Host, erase_session};
+    use crate::app_sessions::store::Record;
+    use crate::runtime::Projects;
+    use hhh_core::app_session::Summary;
+
+    fn host() -> Host {
+        Host::serve(|| {
+            let mut projects = Projects::default();
+            projects.sessions.test_storage();
+            let store = projects.sessions.storage().unwrap();
+            let record = Record {
+                project: "book".into(),
+                summary: Summary {
+                    end: 5000,
+                    ..Default::default()
+                },
+                ..Default::default()
+            };
+            store.append("s", 1, &record).unwrap();
+            store.seal("s").unwrap();
+            projects
+        })
+    }
+    fn kept(host: &Host) -> bool {
+        host.call(|projects| projects.sessions.storage()?.verified("s").map(|_| ()))
+            .is_ok()
+    }
+
+    #[test]
+    fn another_project_is_refused_before_the_step_and_the_erase() {
+        let host = host();
+        let mut steps = 0;
+        let result = erase_session(&host, "other", "s", &mut || {
+            steps += 1;
+            Ok(())
+        });
+        assert_eq!(result, Err("invalid"));
+        assert_eq!(steps, 0);
+        assert!(kept(&host));
+    }
+
+    #[test]
+    fn a_failed_step_keeps_the_session() {
+        let host = host();
+        assert_eq!(
+            erase_session(&host, "book", "s", &mut || Err("step")),
+            Err("step")
+        );
+        assert!(kept(&host));
+    }
+
+    #[test]
+    fn the_session_is_erased_after_the_check_and_the_step() {
+        let host = host();
+        let mut steps = 0;
+        erase_session(&host, "book", "s", &mut || {
+            assert!(kept(&host));
+            steps += 1;
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(steps, 1);
+        assert!(!kept(&host));
+    }
+}
 
 #[cfg(test)]
 mod edition_check {

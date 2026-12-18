@@ -1,3 +1,108 @@
+/// Commands of the window. Each one also needs a permission in
+/// `capabilities`.
+const COMMANDS: &[&str] = &[
+    "set_language",
+    "window_control",
+    "project_files",
+    "index_report",
+    "recording_item",
+    "state",
+    "history_storage",
+    "pending_page",
+    "inspect_record",
+    "activity_support",
+    "activity_grant",
+    "activity_revoke",
+    "activity_delete",
+    "activity_reset",
+    "scene_action",
+    "import_history",
+    "choose_folder",
+    "split_project",
+    "cancel_split",
+    "retire_child",
+    "reconnect_folder",
+    "set_app_recording_preference",
+    "stop_session_apps",
+    "app_icon",
+    "list_app_sessions",
+    "preview_session_apps",
+    "erase_app_session",
+    "start_tracking",
+    "pause_tracking",
+    "work_action",
+    "work_history",
+    "set_autostart",
+    "export_record",
+];
+
+/// Reads `src/online/build.txt`, one directive per line:
+/// `command <name>` adds a window command, `macos-objc <file>` compiles an
+/// Objective-C file under `src/online` on macOS, and `macos-framework <name>`
+/// links a system framework there. `#` starts a comment.
+fn extension() -> Vec<&'static str> {
+    let manifest = "src/online/build.txt";
+    println!("cargo:rerun-if-changed={manifest}");
+    let text = std::fs::read_to_string(manifest)
+        .unwrap_or_else(|e| panic!("the online feature needs {manifest}: {e}"));
+    let macos = std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("macos");
+    let mut commands = Vec::new();
+    let mut objc = Vec::new();
+    for line in text.lines().map(str::trim) {
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let (directive, value) = line
+            .split_once(char::is_whitespace)
+            .map(|(d, v)| (d, v.trim()))
+            .unwrap_or_else(|| panic!("{manifest}: no value in {line:?}"));
+        let simple = !value.is_empty()
+            && value
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b"_-./".contains(&b))
+            && !value.split('/').any(|part| part.is_empty() || part == "..");
+        assert!(simple, "{manifest}: unexpected value in {line:?}");
+        match directive {
+            "command" => commands.push(&*String::from(value).leak()),
+            "macos-objc" => objc.push(format!("src/online/{value}")),
+            "macos-framework" if macos => {
+                println!("cargo:rustc-link-lib=framework={value}");
+            }
+            "macos-framework" => {}
+            _ => panic!("{manifest}: unknown directive in {line:?}"),
+        }
+    }
+    if macos && !objc.is_empty() {
+        for file in &objc {
+            println!("cargo:rerun-if-changed={file}");
+        }
+        cc::Build::new()
+            .files(&objc)
+            .flag("-fblocks")
+            .flag("-fobjc-arc")
+            .compile("hhh_online");
+    }
+    commands
+}
+
+/// Whether the build turned on an `online` feature that this crate declares.
+/// Cargo passes an inherited `CARGO_FEATURE_ONLINE` through to build
+/// scripts, so the variable alone does not show that the feature exists.
+fn online() -> bool {
+    if std::env::var_os("CARGO_FEATURE_ONLINE").is_none() {
+        return false;
+    }
+    let manifest = std::fs::read_to_string("Cargo.toml").expect("Cargo.toml");
+    let mut section = "";
+    manifest.lines().map(str::trim).any(|line| {
+        if line.starts_with('[') {
+            section = line;
+            return false;
+        }
+        section == "[features]" && line.split('=').next().map(str::trim) == Some("online")
+    })
+}
+
 fn main() {
     match std::env::var("CARGO_CFG_TARGET_OS").as_deref() {
         Ok("macos") => {
@@ -56,41 +161,15 @@ fn main() {
             }
         }
     }
-    let manifest = tauri_build::AppManifest::new().commands(&[
-        "set_language",
-        "window_control",
-        "project_files",
-        "index_report",
-        "recording_item",
-        "state",
-        "history_storage",
-        "pending_page",
-        "inspect_record",
-        "activity_support",
-        "activity_grant",
-        "activity_revoke",
-        "activity_delete",
-        "activity_reset",
-        "scene_action",
-        "import_history",
-        "choose_folder",
-        "split_project",
-        "cancel_split",
-        "retire_child",
-        "reconnect_folder",
-        "set_app_recording_preference",
-        "stop_session_apps",
-        "app_icon",
-        "list_app_sessions",
-        "preview_session_apps",
-        "erase_app_session",
-        "start_tracking",
-        "pause_tracking",
-        "work_action",
-        "work_history",
-        "set_autostart",
-        "export_record",
-    ]);
+    // The `online` feature is declared only by an edition that ships
+    // `src/online`. It sets `hhh_online`, the one cfg the sources may test.
+    println!("cargo:rustc-check-cfg=cfg(hhh_online)");
+    let mut commands = COMMANDS.to_vec();
+    if online() {
+        println!("cargo:rustc-cfg=hhh_online");
+        commands.extend(extension());
+    }
+    let manifest = tauri_build::AppManifest::new().commands(commands.leak());
     tauri_build::try_build(tauri_build::Attributes::new().app_manifest(manifest))
         .expect("failed to build the desktop command manifest");
 }
