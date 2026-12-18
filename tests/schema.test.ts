@@ -1,3 +1,4 @@
+import { readFileSync } from "node:fs";
 import { expect, test } from "vitest";
 import {
   validateRecord,
@@ -90,4 +91,31 @@ test("unconfirmed formats cannot claim content metrics", () => {
       },
     }).status,
   ).toBe(422);
+});
+// R7: a creator may assign a day before 1970 to imported work. The day must
+// still be a real calendar day. The Rust contract tests share these cases.
+const preEpoch: {
+  name: string;
+  expected: "accepted" | "invalid";
+  record: Record<string, unknown>;
+}[] = JSON.parse(
+  readFileSync(
+    new URL("../fixtures/contracts/pre-epoch-records.json", import.meta.url),
+    "utf8",
+  ),
+);
+test.each(preEpoch)("pre-1970 day: $name", ({ expected, record }) => {
+  const raw = JSON.stringify(record);
+  const presentation = { work_label: "첫 장" };
+  if (expected === "accepted") {
+    expect(validateRecord(raw)).toEqual({ status: 200, value: record });
+    expect(
+      validatePublication(JSON.stringify({ record, presentation })),
+    ).toEqual({ status: 200, value: { record, presentation } });
+  } else {
+    expect(validateRecord(raw)).toEqual({ status: 422, code: "invalid" });
+    expect(
+      validatePublication(JSON.stringify({ record, presentation })),
+    ).toEqual({ status: 422, code: "invalid" });
+  }
 });

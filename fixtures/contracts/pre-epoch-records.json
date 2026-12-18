@@ -1,0 +1,56 @@
+[
+  {
+    "name": "day before 1970",
+    "expected": "accepted",
+    "record": {
+      "schema_version": "1.0",
+      "analyzer": { "id": "hhh.docx", "version": "1.0.0" },
+      "analyzed_at": "2026-12-14T11:00:00+07:00",
+      "observation": {
+        "source": "historical_import",
+        "format": "docx",
+        "state": "standalone",
+        "date": "1969-12-31",
+        "date_source": "creator_assigned",
+        "revision_marks": { "insertions": 0, "deletions": 0 },
+        "limits": ["unordered", "missing_basis", "limited"]
+      }
+    }
+  },
+  {
+    "name": "first day of 1900",
+    "expected": "accepted",
+    "record": {
+      "schema_version": "1.0",
+      "analyzer": { "id": "hhh.docx", "version": "1.0.0" },
+      "analyzed_at": "2026-12-14T11:00:00+07:00",
+      "observation": {
+        "source": "historical_import",
+        "format": "docx",
+        "state": "standalone",
+        "date": "1900-01-01",
+        "date_source": "creator_assigned",
+        "revision_marks": { "insertions": 0, "deletions": 0 },
+        "limits": ["unordered", "missing_basis", "limited"]
+      }
+    }
+  },
+  {
+    "name": "1900 is not a leap year",
+    "expected": "invalid",
+    "record": {
+      "schema_version": "1.0",
+      "analyzer": { "id": "hhh.docx", "version": "1.0.0" },
+      "analyzed_at": "2026-12-14T11:00:00+07:00",
+      "observation": {
+        "source": "historical_import",
+        "format": "docx",
+        "state": "standalone",
+        "date": "1900-02-29",
+        "date_source": "creator_assigned",
+        "revision_marks": { "insertions": 0, "deletions": 0 },
+        "limits": ["unordered", "missing_basis", "limited"]
+      }
+    }
+  }
+]

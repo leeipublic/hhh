@@ -141,6 +141,43 @@ fn conflicting_dates_are_candidates_and_must_be_selected() {
     store.edit_history(1, Some(3), HistoryEdit::Undo).unwrap();
     assert_eq!(store.rows().unwrap()[0]["record"], first["record"]);
 }
+/// R7: a file last modified before 1970 still offers its UTC day, and the
+/// creator can give the record that day or an earlier one that exists.
+#[test]
+fn a_file_modified_before_1970_offers_its_day() {
+    use hhh_core::store::HistoryEdit;
+    let (_tmp, root, db) = project();
+    let path = root.join("old.docx");
+    write_docx(&path, "old", "draft");
+    let noon = std::time::UNIX_EPOCH - std::time::Duration::from_secs(12 * 3600);
+    fs::File::options()
+        .write(true)
+        .open(&path)
+        .unwrap()
+        .set_modified(noon)
+        .unwrap();
+    assert_eq!(fs::metadata(&path).unwrap().modified().unwrap(), noon);
+    assert_eq!(collect(start(&root, &db, &[])).new_versions, 1);
+    let mut store = Store::open(&db, &root, KEY).unwrap();
+    let row = &store.rows().unwrap()[0];
+    assert_eq!(row["evidence"]["file_day"], "1969-12-31");
+    assert_eq!(row["evidence"]["file_stamp"], "1969-12-31T12:00:00Z");
+    assert!(row["record"]["observation"]["date"].is_null());
+    store
+        .edit_history(
+            1,
+            Some(0),
+            HistoryEdit::Date(Some("1969-12-31"), Some("file")),
+        )
+        .unwrap();
+    let observation = &store.rows().unwrap()[0]["record"]["observation"];
+    assert_eq!(observation["date"], "1969-12-31");
+    assert_eq!(observation["date_source"], "creator_assigned");
+    store.assign_day(1, Some("1900-01-01")).unwrap();
+    assert!(store.assign_day(1, Some("1900-02-29")).is_err());
+    let observation = &store.rows().unwrap()[0]["record"]["observation"];
+    assert_eq!(observation["date"], "1900-01-01");
+}
 #[test]
 fn manual_order_only_and_reversible_local_diffs() {
     let (_tmp, root, db) = project();
