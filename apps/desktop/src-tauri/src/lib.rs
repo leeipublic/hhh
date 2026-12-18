@@ -1,8 +1,8 @@
 //! Extension points: a build with an `online` cargo feature sets the cfg
 //! `hhh_online` (see `build.rs`) and adds its own modules from `src/online`.
 //! Each `cfg(hhh_online)` site in these sources only hands over to such a
-//! module, and `scripts/qa/offline-boundary.test.mjs` pins every site. This
-//! edition declares no such feature, so none of them is ever compiled.
+//! module, and `scripts/qa/offline-boundary.test.mjs` pins every site. An
+//! edition that declares no such feature never compiles them.
 
 #[cfg(hhh_online)] #[rustfmt::skip] mod online;
 
