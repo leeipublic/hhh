@@ -2,56 +2,77 @@
 
 *for human, by human, of human*
 
-**hhh helps creators show the work behind a finished piece.** Each *h* stands for *human*.
+**hhh** helps creators show the work behind a finished piece. **Seeing how a work took shape can build trust, even when no one can prove it was made without AI.**
 
-**hhh Offline is the offline edition of hhh for macOS and Windows.** Work in your usual editor while hhh records changes in a folder you choose. Compare saved versions and export a record as JSON, all on your device. No account or internet connection is required.
+**hhh Offline** is the open-source edition for macOS and Windows. Work in your usual editor while hhh records changes in a folder you choose. Compare saved versions and export a record as JSON, all on your device. No account or internet connection is required.
+
+[Build and run](#build-and-run) · [Record your first change](#record-your-first-change) · [Supported file formats](#supported-file-formats) · [Verify an exported record](#verify-an-exported-record)
+
+## What we believe
+
+Each **h** stands for *human*. Creators deserve recognition and fair compensation for their work. Imagine an illustrator who spends years making a graphic novel, sometimes using AI to explore how a scene might look under different lighting. We welcome AI as a tool that supports that creative process.
+
+Now imagine someone else training an AI model solely on the finished pages of that novel, then using it to produce a close imitation or an exact copy in a fraction of the time. **That’s the practice hhh aims to discourage.**
+
+Speed and resemblance alone cannot tell us what a model was trained on or whether anyone copied a work.
+
+Creators choose what to share. They can describe how AI helped them or say, “I made this without AI.” Either way, the statement comes from the creator. **hhh cannot verify or guarantee that a work was made without AI.** If a creator says nothing about AI, hhh draws no conclusion.
+
+## What can a sketch tell you?
+
+Imagine you’re commissioning a picture book about a child’s first day at school. Two artists each show you a finished illustration. You love both.
+
+Artist A shares only the finished piece. Artist B also shares the original idea, 12 sketches, three layouts they set aside, and revisions spanning 14 days. Beside one sketch, they’ve left a note.
+
+> I wanted the school to feel as big as it did on my first day. So I drew the gates from a six-year-old’s eye level.
+
+Neither artist can prove they worked without AI. Even a detailed history could be fabricated. And Artist A may have put just as much thought into the illustration.
+
+So what did you learn from Artist B? You can follow the shift in perspective from sketch to sketch and see how the gates came to loom over the child. That choice might be what convinces you to trust this artist with your story.
+
+That’s why we’re building hhh. We want creators to be able to show what they contributed and let their audiences and clients decide for themselves what that means to them.
 
 ## What went into one line of dialogue?
 
-Imagine Mina, a game writer, comparing two drafts of a scene.
+Imagine Mina, a writer on an open-source game, sharing two drafts of a line from scene 4.
 
 | Draft | Dialogue |
 | --- | --- |
 | First | “She left the light on.” |
 | Final | “She left the **porch** light on.” |
 
-The comparison shows six extra characters, including the space. Mina shares the record with a note.
+Mina explains why she added that word.
 
 > I tried three ways to say she was waiting for him. Then I realized he’d see the porch light from the road.
 
-The record shows what changed. Mina’s words tell us why it mattered. hhh never scores a creator’s effort by counting characters or minutes.
+The file comparison shows six extra characters, including the space. Mina’s note lets players see the thought behind them. hhh shows the changes without scoring Mina’s effort by character count or time spent in an editor.
 
-## What we believe
-
-Creators deserve recognition and fair compensation for their work. We welcome AI as a creative tool. An illustrator might use it to explore how a scene would look under different lighting. We discourage training a model solely on someone else’s finished work to quickly produce close imitations or exact copies.
-
-Creators decide what to share and how to describe their use of AI. Seeing how a piece took shape can help an audience understand the choices behind it. **A record alone cannot prove authorship, time spent, or whether AI was used.**
+Mina can keep writing in her usual editor. With hhh Offline, she can compare the two drafts on her computer and send the exported record to the team herself. She can share the two lines and her note separately.
 
 ## Why this edition stays offline
 
 hhh Offline keeps the official app’s local features and leaves out sign-in, publishing, file uploads, and online catalog updates. **The app never sends your files or records to hhh.zone.**
 
-Anyone can inspect and modify this code. A person could change a timestamp in an exported record or modify the app to record a different time. In either case, the JSON could still pass a format check.
+Anyone can inspect and modify this code. A person could change a timestamp in an exported record or modify the app to record a different time. In either case, the JSON could still pass a format check. **A record alone cannot prove authorship, time spent, or whether AI was used.**
 
 We keep publishing to hhh.zone in the official app so the service can check where public records come from and reduce the risk of tampering. With hhh Offline, you decide whether to share an exported file yourself.
 
-## Record your first change
+<details>
+<summary>How Mina could share the same change in the official app</summary>
 
-1. Choose **Add folder**, select a project, and exclude any paths you want to leave out. If app activity recording is available, review what it collects before enabling it.
-2. Select **Start recording**. Save a supported file, edit it, and save it again. Open the history to compare the two versions.
-3. Choose **Export record**. Review the timestamps and measurements in the JSON before sharing it. Keep separate backups of your original files.
-4. Closing the window can leave hhh Offline running in the background. Choose **Quit** from the menu bar or system tray to stop it completely.
+She could publish the change on the project’s timeline, then return to that entry later to add the two excerpts, a photo of her handwritten notes, or an explanation. Each addition would show when she posted it, without changing the date of the original entry.
 
-Changes discovered after a pause are marked as rescans. You can also import older drafts. hhh does not count the gaps between file dates as time spent working.
+From the desktop app’s feed and Creator Zone, Mina could write a project update and link to that entry. She could also edit a post she wrote on the web, replace an attachment, or take the post down. Her unpublished drafts would stay on her device.
 
-### Where your records live
+**Anyone could read every posted entry and attachment without signing in.** The rest of Mina’s script and any history she chose to keep off the timeline would stay on her device.
 
-| Platform | Data folder |
-| --- | --- |
-| macOS | `~/Library/Application Support/hhh-offline` |
-| Windows | `%LOCALAPPDATA%\hhh-offline` |
+On Mina’s work timeline, a player could scan her projects by date and see when she revised scene 4. Selecting that entry would show the two passages she shared, her explanation, and the source of the character count. A separate Updates tab would collect her announcements.
 
-hhh Offline uses your operating system’s credential store to manage the encryption keys for local records. It keeps its database and credentials separate from the official app. Losing a key can make your records unrecoverable. Avoid moving or replacing the database by hand.
+On the hhh website, a player could sign in to follow Mina across projects, cheer for this entry, or ask, “Why did you choose the porch light?” Mina could reply right below the question. Anyone could read the conversation in a browser without installing the app.
+
+On the hhh home page, players who follow both Mina and her game team would see her work once, grouped by project. **Discover** would let them explore how other creators developed a scene, a page, or a design, even before they sign in.
+
+</details>
 
 ## Build and run
 
@@ -66,7 +87,7 @@ cargo run --locked -p hhh-desktop --features custom-protocol
 
 ### Try app recording (Apple Silicon)
 
-Standard builds record files only. On **Record running apps**, Settings shows why. To record app names and open time for the sessions you choose, build the local trial on an Apple Silicon Mac:
+Standard builds record files only. On **Record running apps**, Settings shows why. To record app names and open time for the sessions you choose, run this script on an Apple Silicon Mac to build the local trial.
 
 ```sh
 scripts/build-mac-app-recording.sh
@@ -74,20 +95,109 @@ scripts/build-mac-app-recording.sh
 
 The script builds with the `mac-session-recording` feature and signs the app ad hoc. App recording works only on the macOS build the app was made on. After a macOS update, app recording turns off, the app shows the old and new build numbers, and you need to run the script again. Because the signature changes with each build, macOS may ask again for access to the app's keychain item.
 
-## Verify an exported record
+## Record your first change
 
-Use the included command-line tool to check a record. If you have both drafts, supply them to check the comparison against the files. Replace the example filenames with your own.
+1. Choose **Add folder**, select a project, and exclude any paths you want to leave out. If app activity recording is available, review what it collects before enabling it.
+2. Select **Start recording**. Save a supported file, edit it, and save it again. Open the history to compare the two versions.
+3. Choose **Export record**. Review the timestamps and measurements in the JSON before sharing it. Keep separate backups of your original files.
+4. Closing the window can leave hhh Offline running in the background. Choose **Quit** from the menu bar or system tray to stop it completely.
+
+Changes discovered after a pause are marked as rescans.
+
+### Import older drafts
+
+Pause live recording, choose **Import past work**, and check the exclusions for your project folder. Imported copies remain local and undated until you choose a work date. Only connect drafts if you know their order. Stopping a batch preserves completed rows. Restarting it scans again and skips matching copies.
+
+Mina could also import drafts she saved years ago. If both drafts survived, hhh could compare them today. With only the final document, it could still record that version and summarize any tracked edits left inside. The gap between file dates would never count as time spent writing.
+
+### Where your records live
+
+| Platform | Data folder |
+| --- | --- |
+| macOS | `~/Library/Application Support/hhh-offline` |
+| Windows | `%LOCALAPPDATA%\hhh-offline` |
+
+hhh Offline uses your operating system’s credential store to manage the encryption keys for local records. It keeps its database and credentials separate from the official app. Losing a key can make your records unrecoverable. Avoid moving or replacing the database by hand.
+
+## Supported file formats
+
+The [format registry](crates/core/src/registry.rs) lists 13 extensions. Seven have [measurement rules](contracts/formats.json). For the other six, the folder watcher tracks versions.
+
+| Working files | What the folder watcher compares |
+| --- | --- |
+| DOCX, HWPX | Body text in DOCX and text by section in HWPX |
+| PSD, KRA | Layer counts in supported 8-bit PSD files and composite images in KRA files |
+| XLSX, PPTX | Worksheet and slide counts, including hidden sheets and slides |
+| TSCN | Directly declared nodes. Referenced scenes are never opened. |
+| AI, CLIP, DWG, BLEND, PRPROJ, RPP | File versions only. A changed fingerprint alone says nothing about edits inside the file. |
+
+## Track saves from the command line
+
+After building, run these commands from a UTF-8 shell. Choose a local folder outside cloud sync. Stop tracking with Ctrl+C. No account is required.
 
 ```sh
-cargo run --locked -p hhh-cli -- verify record.json
-cargo run --locked -p hhh-cli -- verify record.json --before before.docx --after after.docx
+cargo run --locked -p hhh-cli -- watch "path/to/folder" --exclude "optional-subfolder"
+cargo run --locked -p hhh-cli -- history "path/to/folder"
+```
+
+The first scan establishes baselines. The watcher prints new records as JSON lines. After a restart, a changed file is labeled as a rescan. Exclusions persist across restarts and are additive.
+
+The command-line tool and desktop app share the same [local records and credentials](#where-your-records-live).
+
+## Compare local DOCX files
+
+Use two distinct versions in known order. Run these commands in a UTF-8 shell such as PowerShell 7.4+ or Bash. The first command measures the final draft on its own. The second compares it with the earlier draft.
+
+```sh
+cargo run --locked -p hhh-cli -- export --after final.docx > single.json
+cargo run --locked -p hhh-cli -- export --before draft.docx --after final.docx > change.json
+```
+
+## Verify an exported record
+
+Use the included command-line tool to check a record. The first command checks the record alone. The second checks the comparison above against both drafts. Replace the example filenames with your own.
+
+```sh
+cargo run --locked -p hhh-cli -- verify change.json
+cargo run --locked -p hhh-cli -- verify change.json --before draft.docx --after final.docx
 ```
 
 Read each result. Exit code `0` means no mismatch was found, which includes checks with insufficient evidence or unsupported formats. Exit code `1` indicates a mismatch and `2` indicates an error.
 
+Only add `--include-fingerprint` to export if you intend to let others test candidate copies. Verify that field separately with `--file final.docx`. The report distinguishes missing evidence from a failed check.
+
+### First experiment
+
+Try the first two changes with the DOCX commands above. For the last two, [import older drafts](#import-older-drafts) in the desktop app. Use invented documents.
+
+| Change | Expected result |
+| --- | --- |
+| Edit only the document’s title property | Different file fingerprint, unchanged body text |
+| Insert one letter in the body | One character added |
+| Import only the final file with no tracked changes | One historical entry, amount of change unknown |
+| Import an older draft, the final file and an identical copy of that file | Two distinct versions. Compare them once their relationship and order are clear. |
+
+## Why build this in the open?
+
+An editor plugin could export a small record that a game maintainer checks with an independent tool. A publisher could use the same format for a manuscript, or an artist for a character design. Publishing the comparison rules and test cases lets developers check that their tools agree and audit what leaves the creator’s device.
+
+## Run the contract tests
+
+From the repository root, after [building the app](#build-and-run), check the generated files and run the tests with the included [synthetic data](fixtures/contracts/approved-docx.json).
+
+```sh
+node contracts/generate.mjs --check
+node --test scripts/qa/*.test.mjs
+pnpm exec vitest run tests
+```
+
 ## Contributing
 
-Which part of your creative process would you like someone to see? To [suggest a file format](https://github.com/leeipublic/hhh/issues/new?template=file-format.md) or report a problem, use fictional examples and files made for testing. Keep private drafts and client files out of public issues.
+**Which part of your process would you like your audience to see?** As a reader, listener, viewer, or player, what would you love to know about a favorite work? [Open an issue](https://github.com/leeipublic/hhh/issues/new) with a fictional example. Please keep real manuscripts and client files out of public issues.
+
+### Help add a file format
+
+Use the [format proposal template](https://github.com/leeipublic/hhh/issues/new?template=file-format.md) when proposing a file type or improving a comparison. Describe one ordinary edit, what should change in the record, and which backup files to skip. A reproducible example using invented content is enough.
 
 [Contributing guide](CONTRIBUTING.md) · [Record formats and compatibility](contracts/README.md) · [macOS and Windows checks](.github/workflows/offline.yml)
 
