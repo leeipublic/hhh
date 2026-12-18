@@ -267,3 +267,47 @@ for (const change of ["scope", "mode"] as const)
     ).toBeVisible();
     await expect(page.locator("body")).not.toHaveAttribute("data-start", /.*/);
   });
+
+// While another command runs, the answer buttons wait, so an answer is not
+// taken and then lost. Here a folder choice started from the rail behind the
+// question holds until window.release is set.
+test("start answers wait while a command runs", async ({ page }) => {
+  await page.addInitScript({ path: "e2e/fixtures/local.js" });
+  await page.addInitScript(() => {
+    const api = Reflect.get(window, "__TAURI_INTERNALS__"),
+      orig = api.invoke;
+    api.invoke = async (cmd: string, args: any = {}) => {
+      if (cmd === "start_tracking") {
+        document.body.dataset.start = String(!!args.apps?.enabled);
+        return;
+      }
+      if (cmd === "choose_folder") {
+        document.body.dataset.choosing = "true";
+        while (!Reflect.get(window, "release"))
+          await new Promise((r) => setTimeout(r, 50));
+      }
+      return orig(cmd, args);
+    };
+  });
+  await page.goto("/");
+  await page.getByRole("button", { name: "기록 시작", exact: true }).click();
+  const dialog = page.getByRole("dialog", {
+    name: "열려 있는 앱도 기록할까요?",
+  });
+  const answers = ["파일만 기록", "파일과 앱 기록"].map((name) =>
+    dialog.getByRole("button", { name, exact: true }),
+  );
+  for (const answer of answers) await expect(answer).toBeEnabled();
+  // The question is modal, so the rail button gets a script click.
+  const choose = page.locator('aside.rail button[aria-label="폴더 선택"]');
+  await expect(choose).toHaveCount(1);
+  await choose.dispatchEvent("click");
+  await expect(page.locator("body")).toHaveAttribute("data-choosing", "true");
+  for (const answer of answers) await expect(answer).toBeDisabled();
+  await expect(dialog.getByRole("button", { name: "취소" })).toBeEnabled();
+  await page.evaluate(() => Reflect.set(window, "release", true));
+  await expect(answers[1]).toBeEnabled();
+  await answers[1].click();
+  await expect(dialog).toHaveCount(0);
+  await expect(page.locator("body")).toHaveAttribute("data-start", "true");
+});
