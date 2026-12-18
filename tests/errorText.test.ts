@@ -47,7 +47,7 @@ test("index codes have their own guidance in both languages", () => {
     expect(moreUnreadable(5, 3)).toBe("외 2개");
     selectLanguage("en");
     expect(indexGuidance("index")).toBe(
-      "Indexing stopped. Use Rebuild index in index settings.",
+      "Indexing stopped. Open Changes and excluded folders and use Rebuild index.",
     );
     expect(unreadableNotice(1)).toBe(
       "Couldn’t open 1 supported file. Other files are still recorded.",

@@ -501,11 +501,11 @@ const failures: [string, string][] = [
   ],
   [
     "index",
-    "색인이 중단됐습니다. 색인 설정에서 ‘색인 다시 만들기’를 누르세요.",
+    "색인이 중단됐습니다. ‘변경 내역과 제외 폴더’에서 ‘색인 다시 만들기’를 누르세요.",
   ],
   [
     "encode",
-    "색인이 중단됐습니다. 색인 설정에서 ‘색인 다시 만들기’를 누르세요.",
+    "색인이 중단됐습니다. ‘변경 내역과 제외 폴더’에서 ‘색인 다시 만들기’를 누르세요.",
   ],
 ];
 
@@ -620,8 +620,14 @@ test.describe("in English", () => {
         "network_folder",
         "Network folders can’t be recorded. Choose a folder on this device.",
       ],
-      ["index", "Indexing stopped. Use Rebuild index in index settings."],
-      ["encode", "Indexing stopped. Use Rebuild index in index settings."],
+      [
+        "index",
+        "Indexing stopped. Open Changes and excluded folders and use Rebuild index.",
+      ],
+      [
+        "encode",
+        "Indexing stopped. Open Changes and excluded folders and use Rebuild index.",
+      ],
     ]) {
       await page.goto("/?code=" + code);
       await expect(card.getByRole("alert")).toHaveText(text);
