@@ -26,3 +26,39 @@ test("scrollbar activity belongs only to the scrolled surface", async ({
   await expect(inner).toHaveJSProperty("scrollTop", 50);
   await expect(page.locator("#window-bar")).toHaveCount(0);
 });
+
+test("the app root fills the window, less the caption bar when there is one", async ({
+  page,
+}) => {
+  await page.setViewportSize({ width: 1100, height: 740 });
+  await page.addInitScript({ path: "e2e/fixtures/local.js" });
+  await page.goto("/");
+  const root = page.locator(".appRoot");
+  await expect(root.locator(".nowCard")).toBeVisible();
+  const measure = () =>
+    root.evaluate((el) => {
+      const view = el.lastElementChild!.getBoundingClientRect();
+      return {
+        display: getComputedStyle(el).display,
+        height: el.getBoundingClientRect().height,
+        viewBottom: view.bottom,
+      };
+    });
+  expect(await measure()).toEqual({
+    display: "flex",
+    height: 740,
+    viewBottom: 740,
+  });
+  // The integrated Windows caption bar is 32 pixels tall above the root.
+  await page.evaluate(() => {
+    const bar = document.createElement("div");
+    bar.id = "window-bar";
+    document.body.prepend(bar);
+    document.documentElement.classList.add("integrated");
+  });
+  expect(await measure()).toEqual({
+    display: "flex",
+    height: 708,
+    viewBottom: 740,
+  });
+});

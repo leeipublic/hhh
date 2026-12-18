@@ -96,6 +96,15 @@ test("independent recording, failure retry, selection and local byte report", as
   await tick("a").focus();
   await page.keyboard.press("Space");
   await tick("b").check();
+  // In a shorter window the project heading stays opaque over the list, and
+  // a focused checkbox scrolls out from under it.
+  await page.setViewportSize({ width: 1150, height: 810 });
+  await expect(page.locator(".projectHeading")).not.toHaveCSS(
+    "background-color",
+    "rgba(0, 0, 0, 0)",
+  );
+  await tick("a").focus();
+  await expect(tick("a")).toBeInViewport();
   await button("선택한 2개 기록 시작").click();
   await button("확인 필요 · 다시 시도").click();
   await expect(button("선택한 2개 일시정지")).toBeEnabled();

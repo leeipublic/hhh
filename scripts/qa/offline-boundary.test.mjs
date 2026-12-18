@@ -22,19 +22,35 @@ test("desktop ships only the local host and no online build switch", () => {
     /^(?:reqwest|local-integration|offline-only)\s*=/m,
   );
 });
+const online =
+  /\b(?:reqwest|publish_action|publish_session_apps|share_work|TcpListener|TcpStream|XMLHttpRequest|WebSocket|EventSource)\b|\bfetch\s*\(|\/v1\/(?:auth|sessions|app-catalog)|https:\/\/hhh\.zone(?:\/|["'])/;
+const sources = (dir, pattern) =>
+  readdirSync(dir, { recursive: true })
+    .filter((f) => pattern.test(f))
+    .map((name) => [join(dir, name), read(join(dir, name))]);
 test("no account, remote delivery or network catalog in app sources", () => {
   for (const dir of [join(native, "src"), join(desktop, "src")]) {
-    for (const name of readdirSync(dir, { recursive: true }).filter((f) =>
-      /\.(rs|tsx?|mjs)$/.test(f),
-    )) {
-      const source = read(join(dir, name));
-      const match =
-        /\b(?:reqwest|publish_action|publish_session_apps|share_work|TcpListener|TcpStream|XMLHttpRequest|WebSocket|EventSource)\b|\bfetch\s*\(|\/v1\/(?:auth|sessions|app-catalog)|https:\/\/hhh\.zone(?:\/|["'])/.exec(
-          source,
-        );
+    for (const [name, source] of sources(dir, /\.(rs|tsx?|mjs)$/)) {
+      assert.equal(online.exec(source)?.[0], undefined, name);
+    }
+  }
+});
+test("tests and fixtures call no online command, service or approval ID", () => {
+  // A regular expression handed to a negative assertion is a guard, not a
+  // use, so it is removed before the scan.
+  const guard =
+    /(\.not\.toMatch\(|\bdoesNotMatch\([^,()]*,)\s*\/(?:\\.|[^/\\\n])+\/[a-z]*/g;
+  let files = 0;
+  for (const dir of [join(root, "e2e"), join(root, "tests")]) {
+    for (const [name, source] of sources(dir, /\.(tsx?|m?js)$/)) {
+      files++;
+      const match = new RegExp(`${online.source}|\\bpreviewId\\b`).exec(
+        source.replace(guard, "$1"),
+      );
       assert.equal(match?.[0], undefined, name);
     }
   }
+  assert.ok(files > 0);
 });
 test("different installation and data roots, no remote webview connections", () => {
   const config = JSON.parse(read(join(native, "tauri.conf.json")));

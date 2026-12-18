@@ -81,3 +81,13 @@ html:not(:focus-within) #window-bar {
     }
   }
 }
+.appRoot {
+  display: flex;
+  flex-direction: column;
+  height: calc(100dvh - var(--caption, 0px));
+}
+.appRoot > div {
+  flex: 1;
+  min-height: 0;
+  height: auto;
+}

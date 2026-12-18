@@ -890,6 +890,16 @@ function Detail({
           </div>
           <div className="summaryLine">
             <strong>{timer(duration(s))}</strong>
+            {!!versions.length && (
+              <span>
+                {tr("파일 ", "")}
+                {quantity(
+                  new Set(versions.map(currentPath)).size,
+                  "개",
+                  "file",
+                )}
+              </span>
+            )}
             <span>
               {tr("휴식", "Break")} {seconds(duration(s, false))}
             </span>

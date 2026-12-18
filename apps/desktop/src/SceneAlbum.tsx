@@ -334,7 +334,7 @@ export function SceneAlbum({
             <p role="alert">
               {tr(
                 "그림을 읽지 못한 버전이 있습니다. 내보낸 이미지를 직접 추가할 수 있습니다.",
-                "Some versions could not be read. You can attach exported images manually.",
+                "Some images could not be read. You can add an exported image manually.",
               )}
             </p>
           )}
@@ -512,7 +512,7 @@ export function SceneAlbum({
                         retryImage((n) => n + 1);
                       }}
                     >
-                      {tr("다시 시도", "Try again")}
+                      {tr("다시 시도", "Retry")}
                     </button>
                     <button onClick={() => remove(d.id)}>
                       {tr("초안에서 빼기", "Remove from draft")}

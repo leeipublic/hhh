@@ -456,7 +456,7 @@ function App() {
       </div>
     );
   return (
-    <div className={"offlineApp" + (journal ? " v3" : "")}>
+    <div className={"appRoot" + (journal ? " v3" : "")}>
       {recording?.active
         .filter((id) => id !== current?.id)
         .map((id) => (
