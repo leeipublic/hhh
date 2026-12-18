@@ -37,7 +37,8 @@ test("polling keeps one session control next to the scene album", async ({
   await page.goto("/");
   const sessions = page.getByRole("button", { name: "작업 중 열려 있던 앱" });
   await expect.poll(() => count("state")).toBeGreaterThanOrEqual(4);
-  await expect(sessions).toHaveCount(1);
+  // Count once after the polls: a duplicate that appears and goes away fails.
+  expect(await sessions.count()).toBe(1);
   expect(count("scene_action")).toBe(1);
   expect(count("list_app_sessions")).toBe(0);
   await sessions.click();
