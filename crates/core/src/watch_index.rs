@@ -1022,6 +1022,140 @@ mod delayed_hints {
         assert_eq!(r["totals"]["unknown"], 1, "{r}");
     }
 
+    // An old file can carry a modification time in the future (clock skew,
+    // extracted archives). That time says nothing about when it was written,
+    // so a late create notification must not log the old file again.
+    #[test]
+    fn delayed_creation_with_future_mtime_records_only_added() {
+        let (_temp, scope, db) = project();
+        let soon = scope.root().join("soon.bin");
+        let far = scope.root().join("far.bin");
+        let fresh = scope.root().join("new.bin");
+        let year_2200 = std::time::UNIX_EPOCH + Duration::from_secs(7_258_118_400);
+        let hour = std::time::SystemTime::now() + Duration::from_secs(3600);
+        for (path, time) in [(&soon, hour), (&far, year_2200)] {
+            fs::write(path, vec![1; 1024 * 1024 + 1]).unwrap();
+            fs::File::options()
+                .write(true)
+                .open(path)
+                .unwrap()
+                .set_modified(time)
+                .unwrap();
+        }
+        std::thread::sleep(Duration::from_millis(30));
+        let guard = IO.lock().unwrap();
+        let mut worker = Worker::start(
+            &scope,
+            &db,
+            KEY,
+            Some("session".into()),
+            std::time::SystemTime::now(),
+        )
+        .unwrap();
+        std::thread::sleep(Duration::from_millis(30));
+        fs::write(&fresh, b"123").unwrap();
+        drop(guard);
+        finish_scan(&mut worker);
+        std::thread::sleep(Duration::from_millis(20));
+        let lost = AtomicBool::new(false);
+        for path in [&soon, &far, &fresh] {
+            worker.hint(
+                path,
+                EventKind::Create(CreateKind::File),
+                Instant::now(),
+                &lost,
+            );
+        }
+        settle(&worker);
+        let r = report(&db, &scope, KEY, Query::default()).unwrap();
+        assert_eq!(r["totals"], json!({"added":1}), "{r}");
+        assert_eq!(r["net"], "3");
+        // A later change to an old file with a future time is still logged:
+        // a new size, or the same size with another modification time.
+        let rows = |r: &serde_json::Value| -> u64 {
+            r["totals"]
+                .as_object()
+                .unwrap()
+                .values()
+                .map(|n| n.as_u64().unwrap())
+                .sum()
+        };
+        for (path, len, time) in [
+            (&soon, 1024 * 1024 + 7, hour + Duration::from_secs(3600)),
+            (
+                &far,
+                1024 * 1024 + 1,
+                year_2200 + Duration::from_secs(86_400),
+            ),
+        ] {
+            let before = rows(&report(&db, &scope, KEY, Query::default()).unwrap());
+            fs::write(path, vec![2; len]).unwrap();
+            fs::File::options()
+                .write(true)
+                .open(path)
+                .unwrap()
+                .set_modified(time)
+                .unwrap();
+            std::thread::sleep(Duration::from_millis(20));
+            worker.hint(
+                path,
+                EventKind::Create(CreateKind::File),
+                Instant::now(),
+                &lost,
+            );
+            settle(&worker);
+            let r = report(&db, &scope, KEY, Query::default()).unwrap();
+            assert_eq!(rows(&r), before + 1, "{r}");
+            assert_eq!(r["totals"]["added"], 1, "{r}");
+        }
+    }
+
+    // A copy that keeps an old creation time (as Finder and Explorer copies
+    // do) and has a future modification time, made while the first scan is
+    // running, is new: its create notification precedes its baseline.
+    #[test]
+    fn copy_with_old_creation_and_future_mtime_during_scan_is_added() {
+        #[cfg(target_os = "macos")]
+        use std::os::macos::fs::FileTimesExt;
+        #[cfg(windows)]
+        use std::os::windows::fs::FileTimesExt;
+        let (_temp, scope, db) = project();
+        let copy = scope.root().join("copy.bin");
+        let guard = IO.lock().unwrap();
+        let mut worker = Worker::start(
+            &scope,
+            &db,
+            KEY,
+            Some("session".into()),
+            std::time::SystemTime::now(),
+        )
+        .unwrap();
+        std::thread::sleep(Duration::from_millis(30));
+        fs::write(&copy, vec![1; 1024 * 1024 + 1]).unwrap();
+        let year_2020 = std::time::UNIX_EPOCH + Duration::from_secs(1_577_836_800);
+        let hour = std::time::SystemTime::now() + Duration::from_secs(3600);
+        fs::File::options()
+            .write(true)
+            .open(&copy)
+            .unwrap()
+            .set_times(
+                fs::FileTimes::new()
+                    .set_created(year_2020)
+                    .set_modified(hour),
+            )
+            .unwrap();
+        let received = Instant::now();
+        std::thread::sleep(Duration::from_millis(20));
+        drop(guard);
+        finish_scan(&mut worker);
+        let lost = AtomicBool::new(false);
+        worker.hint(&copy, EventKind::Create(CreateKind::File), received, &lost);
+        settle(&worker);
+        let r = report(&db, &scope, KEY, Query::default()).unwrap();
+        assert_eq!(r["totals"], json!({"added":1}), "{r}");
+        assert_eq!(r["net"], "1048577");
+    }
+
     #[test]
     fn missing_document_rename_does_not_block_preparation() {
         let (_temp, scope, db) = project();

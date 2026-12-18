@@ -133,6 +133,27 @@ pub(crate) enum Creation {
     DuringWatch,
     BeforeWatch,
 }
+impl Creation {
+    /// Classify a create notification from the file's creation (birth) and
+    /// modification times. A modification time later than `now` (clock skew,
+    /// extracted archives, a wrong camera clock) says nothing about when the
+    /// file was written, so only the creation time decides. `observe` then
+    /// skips a `BeforeWatch` notification only while the file still matches
+    /// its stored baseline (and, for a future time, only when the notification
+    /// arrives after that baseline); any difference is logged as before.
+    pub(crate) fn of(
+        birth: Option<std::time::SystemTime>,
+        modified: std::time::SystemTime,
+        started: std::time::SystemTime,
+        now: std::time::SystemTime,
+    ) -> Self {
+        match birth {
+            Some(t) if t >= started => Self::DuringWatch,
+            Some(_) if modified < started || modified > now => Self::BeforeWatch,
+            _ => Self::Hint,
+        }
+    }
+}
 
 pub(crate) struct Catalog {
     pub quiet: bool,
@@ -679,12 +700,8 @@ impl Catalog {
             Ok(file) => file,
             Err(err) => return (Err(err), Creation::Hint),
         };
-        let birth = file.file.metadata().and_then(|m| m.created());
-        let creation = match birth {
-            Ok(t) if t >= started => Creation::DuringWatch,
-            Ok(_) if file.modified < started => Creation::BeforeWatch,
-            _ => Creation::Hint,
-        };
+        let birth = file.file.metadata().and_then(|m| m.created()).ok();
+        let creation = Creation::of(birth, file.modified, started, std::time::SystemTime::now());
         let sample = Self::entry(&self.budget, scope, path, file, true, true, None);
         (sample, creation)
     }
@@ -939,12 +956,18 @@ impl Catalog {
             // digest) on a delayed notification for an unchanged old file.
             // Windows creation times can round down before watcher startup.
             // Its ordered create notification still wins over a later scan.
+            // A future modification time only proves an old file on a late
+            // notification: a copy that keeps an old creation time, made
+            // while the scan was running, is still recorded as added.
             if !(cfg!(windows) && cut >= at)
                 && creation == Creation::BeforeWatch
                 && previous.id == new.id
                 && previous.modified == new.modified
                 && previous.size == new.size
                 && previous.hash.zip(new.hash).is_none_or(|(a, b)| a == b)
+                && (cut < at
+                    || previous.modified
+                        <= std::time::UNIX_EPOCH + std::time::Duration::from_millis(at))
             {
                 return Ok(());
             }
@@ -1848,6 +1871,38 @@ mod file_time_tests {
                 b,
                 "unchanged pre-1970 entry was rewritten"
             );
+        }
+    }
+}
+
+#[cfg(test)]
+mod creation_tests {
+    use super::Creation;
+    use std::time::{Duration, UNIX_EPOCH};
+
+    #[test]
+    fn future_modification_time_is_judged_by_creation_time() {
+        let started = UNIX_EPOCH + Duration::from_secs(1_800_000_000);
+        let now = started + Duration::from_secs(60);
+        let before = started - Duration::from_secs(60);
+        let during = started + Duration::from_secs(1);
+        let hour = now + Duration::from_secs(3600);
+        let year_2200 = UNIX_EPOCH + Duration::from_secs(7_258_118_400);
+        let of = |birth, modified| Creation::of(birth, modified, started, now);
+        // An old file keeps its baseline, whatever its modification time.
+        for modified in [before, hour, year_2200] {
+            assert!(of(Some(before), modified) == Creation::BeforeWatch);
+        }
+        // A file created during the watch is new, even with a future time.
+        for modified in [during, hour, year_2200] {
+            assert!(of(Some(during), modified) == Creation::DuringWatch);
+        }
+        // An old file written during the watch, or a file without a
+        // creation time, stays uncertain.
+        assert!(of(Some(before), during) == Creation::Hint);
+        assert!(of(Some(before), now) == Creation::Hint);
+        for modified in [before, during, hour, year_2200] {
+            assert!(of(None, modified) == Creation::Hint);
         }
     }
 }
