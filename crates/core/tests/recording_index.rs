@@ -1311,3 +1311,74 @@ fn late_unreadable_document_does_not_block() {
     assert!(t.issues().is_empty(), "{:?}", t.issues());
     t.activate_recording().unwrap();
 }
+
+/// R3: a save followed at once by a rename reports the old name to FSEvents
+/// as created, renamed and modified. The trailing change notice queues a job
+/// for a name that is gone. That job must never block recording as
+/// "outside_scope", which the app shows as "select the folder again".
+/// `setup` runs on the project folder, which holds subfolders `a` and `b`,
+/// before the first document is written.
+fn moves_never_leave_outside_scope(setup: impl FnOnce(&Path), path: impl Fn(usize) -> String) {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("docs");
+    for folder in ["a", "b"] {
+        fs::create_dir_all(root.join(folder)).unwrap();
+    }
+    setup(&root);
+    let db = tmp.path().join("r.sqlite");
+    enable(&root, &db);
+    let mut current = root.join(path(0));
+    docx::write_docx(&current, "Draft 0", "Draft");
+    let mut t = prepare_inventory(&root, &db);
+    t.activate_recording().unwrap();
+    t.bind_session("one").unwrap();
+    for i in 1..=8 {
+        docx::write_docx(&current, &format!("Draft {i}"), "Draft");
+        let next = root.join(path(i));
+        fs::rename(&current, &next).unwrap();
+        current = next;
+        let end = Instant::now() + Duration::from_millis(1200);
+        while Instant::now() < end {
+            t.tick(Duration::from_millis(8)).unwrap();
+            assert!(
+                !t.issues().contains(&"outside_scope"),
+                "move {i}: {:?}",
+                t.issues()
+            );
+        }
+    }
+    let end = Instant::now() + Duration::from_secs(8);
+    while (!t.issues().is_empty() || t.pending() > 0) && Instant::now() < end {
+        t.tick(Duration::from_millis(8)).unwrap();
+    }
+    assert!(t.issues().is_empty(), "{:?}", t.issues());
+    let store = hhh_core::store::Store::open(&db, &root, KEY).unwrap();
+    assert!(store.head(&path(8)).unwrap().is_some());
+}
+
+#[test]
+fn rename_while_recording_never_leaves_outside_scope() {
+    moves_never_leave_outside_scope(|_| {}, |i| format!("draft-{i}.docx"));
+}
+
+/// The old name may only be proven gone by listing its folder. A link or
+/// other non-document entry beside it must not make that proof fail.
+#[cfg(unix)]
+#[test]
+fn rename_beside_a_link_never_leaves_outside_scope() {
+    moves_never_leave_outside_scope(
+        |root| {
+            let target = root.parent().unwrap().join("target.txt");
+            fs::write(&target, "outside").unwrap();
+            std::os::unix::fs::symlink(&target, root.join("link.txt")).unwrap();
+        },
+        |i| format!("draft-{i}.docx"),
+    );
+}
+
+/// Moving a document to another subfolder leaves the same stale notice in
+/// the folder it came from.
+#[test]
+fn move_across_folders_while_recording_never_leaves_outside_scope() {
+    moves_never_leave_outside_scope(|_| {}, |i| format!("{}/draft.docx", ["a", "b"][i % 2]));
+}

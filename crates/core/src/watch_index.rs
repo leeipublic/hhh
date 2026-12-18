@@ -777,6 +777,9 @@ impl Tracker {
                     self.next_scan = Instant::now() + INTERVAL;
                 }
                 self.finish_pass(candidates, page.partial);
+                if !page.partial && !page.incomplete {
+                    self.forget_gone_failures();
+                }
             }
             for p in add {
                 self.queue(p, source, None);

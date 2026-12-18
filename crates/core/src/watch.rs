@@ -724,6 +724,25 @@ impl Tracker {
         self.failed
             .retain(|p, e| !(Self::per_file(e) && unreadable.contains(p)));
     }
+    /// The name is missing from its parent folder, which is still the folder
+    /// the tracker knows at that path. Any doubt, such as a moved or replaced
+    /// folder, a path through a link or a failed listing, is never proof of
+    /// absence.
+    fn confirmed_gone(&self, path: &Path) -> bool {
+        self.scope
+            .parent_identity(path)
+            .and_then(|id| self.scope.confirmed_absent(path, &id))
+            == Ok(true)
+    }
+    /// After a complete pass, drop failures for names that are proven gone.
+    /// A gone name is never listed again, so nothing else would retry it.
+    fn forget_gone_failures(&mut self) {
+        let failed = std::mem::take(&mut self.failed);
+        self.failed = failed
+            .into_iter()
+            .filter(|(path, _)| !self.confirmed_gone(path))
+            .collect();
+    }
     fn known_unreadable(&self, path: &Path) -> bool {
         self.unreadable.contains(path) || self.scan_unreadable.contains(path)
     }
@@ -961,13 +980,7 @@ impl Tracker {
             self.network = page.network;
             self.finish_pass(page.counts.candidates, false);
             if !self.incomplete {
-                self.failed.retain(|path, _| {
-                    let absent = self
-                        .scope
-                        .parent_identity(path)
-                        .and_then(|id| self.scope.confirmed_absent(path, &id));
-                    absent != Ok(true)
-                });
+                self.forget_gone_failures();
             }
         }
         for path in changed {
@@ -1606,6 +1619,12 @@ impl Tracker {
                 } else if Self::per_file(e) && self.unreadable_document(&path)? {
                     // Counted as a document that cannot be opened. A change
                     // notice that still cannot open it adds no new block.
+                } else if Self::per_file(e) && self.confirmed_gone(&path) {
+                    // FSEvents can report stale metadata or content changes
+                    // for a name just after it was renamed or deleted. Opening
+                    // a missing name fails like a path outside the folder, so
+                    // only proven absence in the unchanged parent ends the job.
+                    // The rename or removal notice itself records the change.
                 } else {
                     self.failed.insert(path, e);
                 }
@@ -2347,6 +2366,85 @@ mod unreadable_tests {
         assert_eq!(unreadable.total, 1);
         assert_eq!(unreadable.files, [Path::new("late.tscn")]);
         assert!(!t.unopenable);
+    }
+
+    /// R3: only a name proven missing from its unchanged parent may end a
+    /// failed job quietly. A path through a link, an excluded folder and a
+    /// replaced root folder still keep "outside_scope".
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn only_a_proven_missing_name_ends_a_failed_job() {
+        let (_temp, base, root) = folder();
+        fs::write(root.join("draft.tscn"), SCENE).unwrap();
+        fs::create_dir(base.join("elsewhere")).unwrap();
+        fs::write(base.join("elsewhere/real.tscn"), SCENE).unwrap();
+        fs::create_dir(root.join("links")).unwrap();
+        let links = root.join("links");
+        std::os::unix::fs::symlink(base.join("elsewhere"), links.join("out")).unwrap();
+        std::os::unix::fs::symlink(base.join("elsewhere/real.tscn"), links.join("alias.tscn"))
+            .unwrap();
+        fs::create_dir(root.join("private")).unwrap();
+        let exclusions = [PathBuf::from("private")];
+        let mut t = Tracker::with_key(&root, &base.join("log"), &exclusions, [5; 32]).unwrap();
+        t.reconcile().unwrap();
+        let renamed = root.join("renamed.tscn");
+        let escaped = links.join("out/gone.tscn");
+        assert!(t.confirmed_gone(&renamed));
+        assert!(!t.confirmed_gone(&root.join("draft.tscn")));
+        assert!(!t.confirmed_gone(&escaped));
+        // A link holds its name, but does not hide other names beside it.
+        assert!(!t.confirmed_gone(&links.join("alias.tscn")));
+        assert!(!t.confirmed_gone(&links.join("ALIAS.tscn")));
+        assert!(t.confirmed_gone(&links.join("gone.tscn")));
+        assert!(!t.confirmed_gone(&root.join("private/gone.tscn")));
+
+        // A notice for a name that is gone ends quietly. A path behind a link
+        // that leads outside the folder still blocks with its own code.
+        for path in [&renamed, &escaped] {
+            t.queue(path.clone(), Source::Live, None);
+        }
+        pump_until(&mut t, |t| t.pending.jobs.is_empty());
+        assert_eq!(t.file_issues(), ["outside_scope"]);
+        assert!(t.failed.contains_key(&escaped));
+
+        // A replaced root folder is never taken as proof that a name is gone.
+        fs::rename(&root, base.join("old")).unwrap();
+        fs::create_dir(&root).unwrap();
+        assert!(!t.confirmed_gone(&renamed));
+    }
+
+    /// R3: the streaming index never lists a gone name again, so the end of
+    /// its complete pass must drop a failure for that name. A failure behind
+    /// a link that leads outside the folder stays.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn streaming_pass_forgets_failures_for_gone_names() {
+        let (_temp, base, root) = folder();
+        fs::write(root.join("draft.tscn"), SCENE).unwrap();
+        fs::create_dir(base.join("elsewhere")).unwrap();
+        std::os::unix::fs::symlink(base.join("elsewhere"), root.join("out")).unwrap();
+        let scope = Scope::new(&root, &[]).unwrap();
+        let mut t = Tracker::start_selected_using(
+            &root,
+            &base.join("index.sqlite"),
+            &[],
+            &scope.root_identity().unwrap(),
+            |_| Ok([6; 32]),
+        )
+        .unwrap();
+        t.prepare_recording().unwrap();
+        pump_until(&mut t, Tracker::prepared);
+        let gone = root.join("renamed.tscn");
+        let escaped = root.join("out/gone.tscn");
+        // Failures recorded while absence could not be proven yet.
+        t.failed.insert(gone.clone(), "outside_scope");
+        t.failed.insert(escaped.clone(), "outside_scope");
+        t.next_scan = Instant::now();
+        t.tick(Duration::ZERO).unwrap();
+        pump_until(&mut t, |t| !t.failed.contains_key(&gone));
+        pump_until(&mut t, |t| t.index.as_ref().is_some_and(|w| !w.scanning));
+        assert_eq!(t.file_issues(), ["outside_scope"]);
+        assert!(t.failed.contains_key(&escaped));
     }
 
     // Windows may refuse to move a folder while the tracker holds it open.

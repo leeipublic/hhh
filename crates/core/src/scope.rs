@@ -771,7 +771,9 @@ impl Scope {
         if name.to_str().is_none_or(|name| name.contains('~')) {
             return Ok(false);
         }
-        for (child, _) in platform::entries(&dir, true)? {
+        // Every entry counts, whatever its type: a link or special file with
+        // this name means the name is still taken.
+        for child in platform::names(&dir)? {
             if relative_key(Path::new(&child))? == key {
                 return Ok(false);
             }
@@ -1057,6 +1059,11 @@ mod platform {
             .map(|(n, d, _)| (n, d))
             .collect())
     }
+    // Reparse points and cloud placeholders still fail the listing here, so
+    // a folder holding one cannot prove a name absent.
+    pub(super) fn names(dir: &File) -> Checked<Vec<String>> {
+        Ok(entries(dir, true)?.into_iter().map(|(n, _)| n).collect())
+    }
     pub(super) fn sized_entries(
         dir: &File,
         require_complete: bool,
@@ -1268,7 +1275,9 @@ mod platform {
             }
             Ok(Self(stream))
         }
-        pub(super) fn next(&mut self, strict: bool) -> Checked<Option<(String, bool)>> {
+        /// The next entry other than "." and "..", of any type. The name is
+        /// None when it is not text.
+        fn entry(&mut self) -> Checked<Option<(Option<String>, u8)>> {
             // SAFETY: exclusive access to the stream. Copy d_name before
             // the next readdir, including on the interrupted-scan path.
             unsafe {
@@ -1284,20 +1293,39 @@ mod platform {
                     }
                     let kind = (*entry).d_type;
                     let decoded = CStr::from_ptr((*entry).d_name.as_ptr()).to_str();
-                    if strict && (!matches!(kind, libc::DT_DIR | libc::DT_REG) || decoded.is_err())
-                    {
-                        return Err(UNAVAILABLE);
+                    if matches!(decoded, Ok("." | "..")) {
+                        continue;
                     }
-                    if matches!(kind, libc::DT_DIR | libc::DT_REG)
-                        && let Ok(name) = decoded
-                        && name != "."
-                        && name != ".."
-                    {
-                        return Ok(Some((name.to_owned(), kind == libc::DT_DIR)));
-                    }
+                    return Ok(Some((decoded.ok().map(str::to_owned), kind)));
                 }
             }
         }
+        /// Folders and regular files only. A strict listing fails on any other
+        /// entry or on a name that is not text; otherwise those are skipped.
+        pub(super) fn next(&mut self, strict: bool) -> Checked<Option<(String, bool)>> {
+            while let Some((name, kind)) = self.entry()? {
+                match name {
+                    Some(name) if matches!(kind, libc::DT_DIR | libc::DT_REG) => {
+                        return Ok(Some((name, kind == libc::DT_DIR)));
+                    }
+                    _ if strict => return Err(UNAVAILABLE),
+                    _ => {}
+                }
+            }
+            Ok(None)
+        }
+    }
+
+    /// Every name in the folder, including links and special files, so that
+    /// an entry beside a name never prevents proving it absent. A name that
+    /// is not text cannot be compared, so it fails the listing.
+    pub(super) fn names(dir: &File) -> Checked<Vec<String>> {
+        let mut list = Listing::new(dir)?;
+        let mut names = Vec::new();
+        while let Some((name, _)) = list.entry()? {
+            names.push(name.ok_or(UNAVAILABLE)?);
+        }
+        Ok(names)
     }
 
     pub(super) fn bounded_entries(
@@ -1333,6 +1361,9 @@ mod platform {
         Err(DENIED)
     }
     pub(super) fn entries(_: &File, _: bool) -> Checked<Vec<(String, bool)>> {
+        Err(DENIED)
+    }
+    pub(super) fn names(_: &File) -> Checked<Vec<String>> {
         Err(DENIED)
     }
 }
