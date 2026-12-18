@@ -3,6 +3,7 @@ pub mod app_session;
 pub mod attribution;
 pub mod contract;
 pub mod docx;
+pub mod edition;
 pub mod export;
 pub mod hints;
 pub mod hwpx;

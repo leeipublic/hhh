@@ -1,6 +1,7 @@
 //! A single owner drains OS hints, reopens stable candidates and commits one version at a time.
 use crate::{
     contract::validate_record,
+    edition::Edition,
     export::digest,
     scope::{Scope, eligible},
     store::{Commit, Store},
@@ -2004,15 +2005,23 @@ impl Tracker {
         Ok(())
     }
 }
+/// The project database under the installed edition's records folder.
 pub fn database_path(root: &Path) -> Result<PathBuf> {
-    let home = if cfg!(windows) {
+    database_path_for(crate::edition::current()?, root)
+}
+/// [`database_path`] for an explicit edition instead of the installed one.
+pub fn database_path_for(edition: &Edition, root: &Path) -> Result<PathBuf> {
+    let base = if cfg!(windows) {
         std::env::var_os("LOCALAPPDATA").map(PathBuf::from)
     } else {
         std::env::var_os("HOME").map(|h| PathBuf::from(h).join("Library/Application Support"))
     }
     .ok_or("storage")?;
-    let folder = home.join("hhh-offline").join("records");
-    database_path_in(root, folder)
+    database_path_in(root, records_folder(&base, edition))
+}
+/// `<base>/<edition folder>/records`. Each caller keeps its own base directory.
+pub fn records_folder(base: &Path, edition: &Edition) -> PathBuf {
+    base.join(edition.records_folder).join("records")
 }
 pub fn database_path_in(root: &Path, folder: PathBuf) -> Result<PathBuf> {
     use sha2::{Digest, Sha256};
@@ -2034,11 +2043,12 @@ pub fn database_path_in(root: &Path, folder: PathBuf) -> Result<PathBuf> {
     Ok(folder.join(name).with_extension("sqlite"))
 }
 pub fn history(root: &Path) -> Result<Vec<Value>> {
-    let db = database_path(root)?;
+    let edition = crate::edition::current()?;
+    let db = database_path_for(edition, root)?;
     if !db.exists() {
         return Ok(vec![]);
     }
-    let key = crate::vault::project_key(&db)?;
+    let key = crate::vault::project_key_in(edition, &db)?;
     let scope = Scope::new(root, &[])?;
     Store::open(&db, scope.root(), key)?.rows()
 }

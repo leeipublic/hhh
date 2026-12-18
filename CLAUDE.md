@@ -6,7 +6,7 @@
 
 - 두 앱은 항상 같은 최신 코드를 공유한다. 기록 엔진(`crates/core`), CLI(`crates/cli`), 데스크톱 앱(`apps/desktop`)의 화면과 런타임, 규격(`contracts`), 시험이 모두 대상이다.
 - **유일한 차이는 hhh.zone 통신이다.** 이 오프라인판은 hhh.zone을 비롯한 어떤 서버와도 통신하지 않는다. 로그인, 게시, 피드, 원격 인증, 업데이트 확인 코드를 이 저장소에 넣지 않는다. [오프라인 경계 시험](scripts/qa/offline-boundary.test.mjs)이 이 규칙을 검사한다.
-- 이 밖의 차이는 두 설치본을 구분하는 식별자뿐이다. 앱 이름 `hhh Offline`, 번들 식별자 `zone.hhh.offline`, 실행 파일 `hhh-offline`, 키체인 서비스 `hhh.offline.project.v1`, 저장 경로 `hhh-offline`이 여기에 해당한다.
+- 이 밖의 차이는 두 설치본을 구분하는 식별자뿐이다. 앱 이름 `hhh Offline`, 번들 식별자 `zone.hhh.offline`, 실행 파일 `hhh-offline`, 키체인 서비스 `hhh.offline.project.v1`, 저장 경로 `hhh-offline`이 여기에 해당한다. 기록 엔진은 식별자를 직접 적지 않고, CLI와 데스크톱 앱이 시작할 때 [에디션 식별자](crates/edition/src/lib.rs)의 키체인 서비스와 저장 경로를 엔진에 설치한다.
 - 공통 변경은 이 저장소에서 먼저 고치고 시험한다. 온라인판에서 발견한 공통 버그도 여기서 고친 뒤 온라인판에 반영한다.
 - 온라인판에서 그대로 가져갈 수 있게 만든다. 네트워크가 없다는 점 말고는 두 에디션의 동작이 갈라지는 분기를 만들지 않는다.
 - 온라인판의 코드, 이력, 비밀값, 계정·배포 설정을 이 저장소로 가져오지 않는다.

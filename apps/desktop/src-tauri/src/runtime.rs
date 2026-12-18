@@ -338,9 +338,13 @@ impl Project {
 
 impl Project {
     fn new(root: PathBuf) -> Result<Self> {
+        Self::new_in(root, database_path)
+    }
+    /// [`Project::new`] with the database location chosen by `db_for`.
+    fn new_in(root: PathBuf, db_for: impl FnOnce(&Path) -> Result<PathBuf>) -> Result<Self> {
         // Validate the selected path via Scope before resolving links for overlap checks.
         let identity = Scope::new(&root, &[])?.root_identity()?;
-        let db = database_path(&root)?;
+        let db = db_for(&root)?;
         let canonical = root.canonicalize().map_err(|_| "scope")?;
         let id = db
             .file_stem()

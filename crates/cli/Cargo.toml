@@ -10,7 +10,8 @@ name = "hhh"
 path = "src/main.rs"
 
 [dependencies]
-hhh-core = { path = "../core" }
+hhh-core.workspace = true
+hhh-edition.workspace = true
 serde_json.workspace = true
 
 [dev-dependencies]

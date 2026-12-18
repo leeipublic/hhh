@@ -106,10 +106,12 @@ pub(super) fn classify_overlap(
 #[test]
 fn overlap_directions() {
     let tmp = tempfile::tempdir().unwrap();
+    let records = tempfile::tempdir().unwrap();
     let new = |path: &str| {
         let p = tmp.path().join(path);
         std::fs::create_dir_all(&p).unwrap();
-        Project::new(p).unwrap()
+        let folder = records.path().to_path_buf();
+        Project::new_in(p, |root| hhh_core::watch::database_path_in(root, folder)).unwrap()
     };
     let parent = new("test");
     let items = [new("test/book"), new("test/other")];

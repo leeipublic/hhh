@@ -386,8 +386,11 @@ fn split_restart_at_each_boundary() {
         let sub = root.join("book");
         std::fs::create_dir_all(&sub).unwrap();
         let key = [17; 32];
+        let records = tempfile::tempdir().unwrap();
         let select = |path: PathBuf| {
-            let mut p = Project::new(path)?;
+            let folder = records.path().to_path_buf();
+            let mut p =
+                Project::new_in(path, |root| hhh_core::watch::database_path_in(root, folder))?;
             p.db = dir.join(format!("{}.sqlite", p.view.id));
             Ok(p)
         };

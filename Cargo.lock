@@ -1602,6 +1602,7 @@ name = "hhh-cli"
 version = "0.1.0"
 dependencies = [
  "hhh-core",
+ "hhh-edition",
  "serde_json",
  "tempfile",
  "zip",
@@ -1645,6 +1646,7 @@ dependencies = [
  "core-foundation 0.10.1",
  "getrandom 0.4.4",
  "hhh-core",
+ "hhh-edition",
  "libc",
  "objc2",
  "objc2-app-kit",
@@ -1665,6 +1667,16 @@ dependencies = [
  "windows-sys 0.61.2",
  "zeroize",
  "zip",
+]
+
+[[package]]
+name = "hhh-edition"
+version = "0.1.0"
+dependencies = [
+ "hhh-core",
+ "serde_json",
+ "sha2",
+ "tempfile",
 ]
 
 [[package]]

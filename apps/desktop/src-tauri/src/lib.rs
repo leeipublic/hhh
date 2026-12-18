@@ -439,6 +439,25 @@ fn show(app: &AppHandle) {
     }
 }
 
+/// Tests resolve paths and credentials only under the test edition, and only
+/// in a process whose home and local data folders are temporary. The global
+/// edition would otherwise send every later path in this process to the real
+/// home directory.
+#[cfg(test)]
+fn test_edition() {
+    let temp = std::env::temp_dir().canonicalize().unwrap();
+    for name in ["HOME", "LOCALAPPDATA"] {
+        let dir = std::env::var_os(name).map(std::path::PathBuf::from);
+        let dir = dir.and_then(|dir| dir.canonicalize().ok());
+        assert!(
+            dir.is_some_and(|dir| dir.starts_with(&temp)),
+            "{name} must be a temporary folder"
+        );
+    }
+    hhh_core::edition::install(hhh_core::edition::TEST).unwrap();
+}
+
+/// `main` installs the edition before calling this.
 pub fn run() {
     tauri::Builder::default()
         .plugin(tauri_plugin_single_instance::init(|app, _, _| show(app)))
@@ -465,11 +484,10 @@ pub fn run() {
                     _ => (),
                 })
                 .build(app)?;
-            let directory = app
-                .path()
-                .local_data_dir()?
-                .join("hhh-offline")
-                .join("records");
+            let directory = hhh_core::watch::records_folder(
+                &app.path().local_data_dir()?,
+                hhh_core::edition::current()?,
+            );
             // No OS/build has passed the initial lock and continuity gates.
             // A frontend flag, environment value or user grant cannot override this.
             app.manage(activity_host::Host::new(

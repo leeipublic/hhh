@@ -1,5 +1,5 @@
 [workspace]
-members = ["crates/core", "crates/cli", "apps/desktop/src-tauri"]
+members = ["crates/core", "crates/edition", "crates/cli", "apps/desktop/src-tauri"]
 resolver = "3"
 
 [workspace.package]
@@ -12,3 +12,5 @@ license = "Apache-2.0"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 tempfile = "3"
+hhh-core = { path = "crates/core" }
+hhh-edition = { path = "crates/edition" }

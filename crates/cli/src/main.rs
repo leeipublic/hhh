@@ -22,6 +22,12 @@ const MAX_RECORD: usize = 128 * 1024;
 const READ_ERROR: &str = "cannot read local input";
 
 fn main() -> ExitCode {
+    // Before any thread or store access. The CLI and the desktop app of one
+    // edition share records and credentials.
+    if let Err(message) = hhh_core::edition::install(hhh_edition::edition!()) {
+        eprintln!("hhh: {message}");
+        return ExitCode::from(2);
+    }
     if let Some(exit) = hhh_core::reader::start() {
         return exit;
     }

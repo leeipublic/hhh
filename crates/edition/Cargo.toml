@@ -1,0 +1,14 @@
+[package]
+name = "hhh-edition"
+edition.workspace = true
+version.workspace = true
+publish = false
+license.workspace = true
+
+# Identifiers only: no normal dependencies, so every binary can read them first.
+
+[dev-dependencies]
+hhh-core.workspace = true
+serde_json.workspace = true
+sha2 = "0.11"
+tempfile.workspace = true

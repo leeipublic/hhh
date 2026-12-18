@@ -217,6 +217,7 @@ fn startup_uses_one_project_credential_for_restore_and_initial_album() {
         assert!(result.success());
         return;
     }
+    crate::test_edition();
     let base = std::env::current_dir().unwrap().canonicalize().unwrap();
     let root = base.join("book");
     fs::create_dir(&root).unwrap();

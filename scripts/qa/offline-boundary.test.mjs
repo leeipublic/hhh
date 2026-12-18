@@ -45,18 +45,89 @@ test("different installation and data roots, no remote webview connections", () 
     /connect-src 'self' ipc: http:\/\/ipc.localhost;/,
   );
   const src = read(join(native, "src/lib.rs"));
-  assert.match(src, /join\("hhh-offline"\)/);
-  assert.doesNotMatch(src, /join\("hhh"\)/);
+  // The records folder comes from the installed edition, never a literal,
+  // under the same local data folder as before.
+  assert.match(
+    src,
+    /hhh_core::watch::records_folder\(\s*&app\.path\(\)\.local_data_dir\(\)\?,\s*hhh_core::edition::current\(\)\?,?\s*\)/,
+  );
+  assert.doesNotMatch(src, /join\("hhh(?:-offline)?"\)/);
 });
 test("local session views have no destination or approval ID", () => {
   const src = read(join(native, "src/app_sessions/projection.rs"));
   assert.doesNotMatch(src, /target: &str|previewId/);
 });
 test("credential service and executable are separate from standard installations", () => {
+  const edition = read(join(root, "crates/edition/src/lib.rs"));
+  for (const [name, value] of [
+    ["APP_NAME", "hhh Offline"],
+    ["BUNDLE_ID", "zone.hhh.offline"],
+    ["KEYCHAIN_SERVICE", "hhh.offline.project.v1"],
+    ["RECORDS_FOLDER", "hhh-offline"],
+  ]) {
+    assert.ok(
+      edition.includes(`pub const ${name}: &str = "${value}";`),
+      name,
+    );
+  }
   assert.match(
-    read(join(root, "crates/core/src/vault.rs")),
-    /hhh\.offline\.project\.v1/,
+    edition,
+    /\bEdition \{\s*keychain_service: \$crate::KEYCHAIN_SERVICE,\s*records_folder: \$crate::RECORDS_FOLDER,\s*\}/,
   );
+  assert.doesNotMatch(
+    read(join(root, "crates/edition/Cargo.toml")),
+    /^\[(?:target\..*\.)?dependencies\]/m,
+  );
+  // Both binaries install this edition first, from the one macro. Only the
+  // desktop test helper installs another, the test edition.
+  for (const file of [
+    join(root, "crates/cli/src/main.rs"),
+    join(native, "src/main.rs"),
+  ]) {
+    assert.match(
+      read(file),
+      /fn main\(\) -> (?:std::process::)?ExitCode \{\s*(?:\/\/[^\n]*\s*)*if let Err\(message\) = hhh_core::edition::install\(hhh_edition::edition!\(\)\)/,
+      file,
+    );
+  }
+  const installs = [];
+  for (const dir of [join(root, "crates/cli/src"), join(native, "src")]) {
+    for (const name of readdirSync(dir, { recursive: true }).filter((f) =>
+      f.endsWith(".rs"),
+    )) {
+      const source = read(join(dir, name));
+      assert.doesNotMatch(source, /\bEdition\s*\{/, name);
+      const calls = source.split("edition::install").length - 1;
+      const args = [
+        ...source.matchAll(/edition::install\(([^()]*(?:\(\))?)\)/g),
+      ].map(([, arg]) => `${name}: ${arg}`);
+      assert.equal(args.length, calls, name);
+      installs.push(...args);
+    }
+  }
+  assert.deepEqual(installs.sort(), [
+    "lib.rs: hhh_core::edition::TEST",
+    "main.rs: hhh_edition::edition!()",
+    "main.rs: hhh_edition::edition!()",
+  ]);
+  // The engine takes both identifiers from the installed edition only. The
+  // test edition is the one value it may name.
+  const core = join(root, "crates/core/src");
+  for (const name of readdirSync(core, { recursive: true }).filter((f) =>
+    f.endsWith(".rs"),
+  )) {
+    let source = read(join(core, name));
+    if (name === "edition.rs") {
+      source = source
+        .replace('keychain_service: "hhh.test.project.v1"', "")
+        .replace('records_folder: "hhh-test"', "");
+    }
+    assert.doesNotMatch(
+      source,
+      /\.project\.v1|hhh[.-](?:offline|test)|join\("hhh|Application Support\/hhh/,
+      name,
+    );
+  }
   assert.match(read(join(native, "Cargo.toml")), /name = "hhh-offline"/);
 });
 test("the desktop host always uses bundled assets without a dev server", () => {
