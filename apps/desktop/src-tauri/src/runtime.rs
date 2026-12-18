@@ -1677,6 +1677,43 @@ mod tests {
             .unwrap();
         assert!(projects.items[1].index.queued);
     }
+    /// A mode change can be the first thing to open the store after a
+    /// declined keychain prompt. It does not read the journal itself; the
+    /// next service round does.
+    #[test]
+    fn a_store_first_opened_by_a_mode_change_loads_its_journal_on_the_next_round() {
+        use crate::journal::{Phase, Session, Settings};
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("app-sessions.sqlite");
+        let store = crate::app_sessions::store::Store::open(&path, [9; 32]).unwrap();
+        let saved = Settings {
+            enabled: false,
+            minutes: 30,
+            resume: false,
+        };
+        store.save_work("settings", &saved).unwrap();
+        let mut old = Session::new("p", 1);
+        old.transition(Phase::Ended, 2).unwrap();
+        store.save_work(&old.id, &old).unwrap();
+        drop(store);
+        let mut projects = Projects::default();
+        // The keychain refuses the key at launch.
+        projects.sessions.init(path);
+        projects.load_journal();
+        assert!(projects.journal.history.is_empty());
+        projects.sessions.test_keys(Some(|_| Ok([9; 32])));
+        projects.set_preference("always").unwrap();
+        assert!(projects.sessions.existing().is_some());
+        // The mode change alone has not read the journal.
+        assert!(projects.journal.history.is_empty());
+        let revision = projects.journal.revision;
+        projects.service_round();
+        assert_eq!(projects.journal.history.len(), 1);
+        assert_eq!(projects.journal.history[0].id, old.id);
+        assert_eq!(projects.journal.settings.minutes, 30);
+        assert!(projects.journal.revision > revision);
+        assert!(!projects.journal.error);
+    }
     #[test]
     fn a_store_opened_after_launch_keeps_the_saved_journal() {
         use crate::journal::{Phase, Session, Settings};

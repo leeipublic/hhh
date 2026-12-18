@@ -282,7 +282,7 @@ fn apps_stopped_for_a_session_stay_off_after_an_automatic_resume() {
     projects.set_preference("always").unwrap();
     start(&mut projects, &id, choice(true, false));
     assert!(projects.journal.active[&id].apps);
-    projects.stop_session_apps(&id);
+    projects.stop_session_apps(&id).unwrap();
     assert!(!recording_apps(&projects, &id) && projects.items[0].view.tracking);
     // Idle and back, or a sleep gap, keeps the person's stop.
     assert!(!auto_resume(&mut projects, &id));
@@ -366,4 +366,79 @@ fn a_batch_start_keeps_the_screens_answer_and_remembers_it() {
         assert!(projects.items[0].view.tracking);
         assert_eq!(recording_apps(&projects, &id), enabled);
     }
+}
+
+/// The `work_action` and `stop_session_apps` commands run these methods as
+/// they are. A resume passes the screen's answer on; a pause and a stop use
+/// the session the screen showed.
+#[test]
+fn the_work_commands_pass_the_screens_answer_to_a_resume() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut projects, id) = ready(&dir.path().canonicalize().unwrap());
+    start(&mut projects, &id, choice(false, false));
+    assert!(!recording_apps(&projects, &id));
+    let session = projects.journal.active[&id].id.clone();
+    let command = |projects: &mut Projects, kind: &str, session: &str, apps| {
+        projects.work_action(&id, kind, Some(session), None, None, apps)
+    };
+    assert_eq!(command(&mut projects, "pause", "old", None), Err("stale"));
+    command(&mut projects, "pause", &session, None).unwrap();
+    assert_eq!(projects.journal.active[&id].state, Phase::Manual);
+    assert!(!projects.items[0].view.tracking);
+    // "ask" would keep the earlier files-only answer; the screen's answer wins.
+    command(&mut projects, "resume", &session, choice(true, false)).unwrap();
+    projects.prepare_round();
+    assert_eq!(projects.journal.active[&id].state, Phase::Running);
+    assert!(projects.items[0].view.tracking && recording_apps(&projects, &id));
+    // The person stops apps for this session; files keep recording.
+    projects.stop_session_apps(&id).unwrap();
+    assert!(projects.journal.active[&id].apps_stopped);
+    assert!(projects.items[0].view.tracking && !recording_apps(&projects, &id));
+    command(&mut projects, "pause", &session, None).unwrap();
+    command(&mut projects, "resume", &session, None).unwrap();
+    projects.prepare_round();
+    assert!(projects.items[0].view.tracking && !recording_apps(&projects, &id));
+    // A screen still showing "ask" cannot turn apps on after "never".
+    projects.set_preference("never").unwrap();
+    command(&mut projects, "pause", &session, None).unwrap();
+    assert_eq!(
+        command(&mut projects, "resume", &session, choice(true, false)),
+        Err("consent_changed")
+    );
+    command(&mut projects, "stop", &session, None).unwrap();
+    assert!(projects.journal.active.is_empty());
+    assert_eq!(projects.journal.history[0].id, session);
+}
+
+/// The key was locked at launch, so the saved "never" was not read and the
+/// screen still shows "ask". A start after the key unlocks opens the store
+/// first and refuses an answer that would record apps.
+#[test]
+fn a_start_after_the_key_unlocks_follows_the_saved_never() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("app-sessions.sqlite");
+    let store = crate::app_sessions::store::Store::open(&path, [9; 32]).unwrap();
+    store.set_preference("never").unwrap();
+    drop(store);
+    let mut projects = Projects::default();
+    projects.sessions.init(path);
+    projects.load_journal();
+    assert_eq!(projects.sessions.mode(), "ask");
+    assert!(projects.sessions.existing().is_none());
+    let mut p = example_project(dir.path().join("p.sqlite"));
+    p.root = dir.path().join("missing");
+    let id = p.view.id.clone();
+    projects.items.push(p);
+    projects.sessions.test_keys(Some(|_| Ok([9; 32])));
+    assert_eq!(
+        projects.begin_checked(&id, &[], choice(true, false), |_| Ok(())),
+        Err("consent_changed")
+    );
+    assert_eq!(projects.sessions.mode(), "never");
+    assert!(projects.items[0].index.request.is_none());
+    // Files only still starts.
+    projects
+        .begin_checked(&id, &[], choice(false, false), |_| Ok(()))
+        .unwrap();
+    assert!(projects.items[0].index.request.is_some());
 }

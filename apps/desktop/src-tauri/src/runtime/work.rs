@@ -125,12 +125,14 @@ impl Projects {
         self.sessions.stop(id);
     }
     /// The person stopped app recording for one session. Only a resume the
-    /// person asks for with apps turns it back on.
-    pub(crate) fn stop_session_apps(&mut self, id: &str) {
+    /// person asks for with apps turns it back on. This is the whole
+    /// `stop_session_apps` command.
+    pub(crate) fn stop_session_apps(&mut self, id: &str) -> Result<()> {
         if let Some(s) = self.journal.active.get_mut(id) {
             s.apps_stopped = true;
         }
         self.stop_apps(id);
+        Ok(())
     }
     fn update_queued_choices(&mut self, mode: &str) {
         for p in &mut self.items {
@@ -350,6 +352,23 @@ impl Projects {
         }
         self.journal.revision += 1;
         result.and(saved)
+    }
+    /// The `work_action` command. A resume passes the screen's answer on;
+    /// other kinds have none.
+    pub(crate) fn work_action(
+        &mut self,
+        id: &str,
+        kind: &str,
+        session: Option<&str>,
+        title: Option<String>,
+        settings: Option<Settings>,
+        apps: Option<Choice>,
+    ) -> Result<()> {
+        if kind == "resume" {
+            self.resume(id, session, apps)
+        } else {
+            self.action(id, kind, session, title, settings)
+        }
     }
     pub fn action(
         &mut self,
