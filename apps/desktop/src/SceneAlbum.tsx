@@ -2,13 +2,12 @@ import { tr } from "./i18n.js";
 import { useCallback } from "react";
 import type { Panel } from "./ProjectPanel";
 import type { LocalAlbum } from "./activityRange";
-import { sceneError } from "./sceneError";
 import { Evidence } from "./Evidence";
 import { invoke } from "@tauri-apps/api/core";
 import { useEffect, useRef, useState } from "react";
 import { suggest, type Frame, type Draft } from "./story";
 import styles from "./album.module.css";
-import { useSlots, useText } from "./slots";
+import { useSceneError, useText, type SceneStep } from "./slots";
 
 type Album = { items: Frame[]; enabled: boolean; warning: string | null };
 const picture = (data: string) => "data:image/png;base64," + data;
@@ -85,6 +84,51 @@ async function shrink(file: File) {
     bitmap.close();
   }
 }
+type Failure = (error: unknown, step: SceneStep) => string | undefined;
+/**
+ * Loads the album, or gives the text for a failed load: a code's text for the
+ * load step, else general text.
+ */
+export async function loadAlbum<T>(
+  list: () => Promise<T>,
+  failure: Failure,
+): Promise<{ album: T } | { error: string }> {
+  try {
+    return { album: await list() };
+  } catch (e) {
+    return {
+      error:
+        failure(e, "load") ??
+        tr(
+          "장면 저장소 초기화에 실패했습니다. 잠시 후 다시 시도하세요.",
+          "Could not initialize scene storage. Try again shortly.",
+        ),
+    };
+  }
+}
+/**
+ * Runs an action on the album; "" when it worked, else the text for a failed
+ * action: a code's text for the action step, else general text.
+ */
+export async function albumAction(
+  task: () => Promise<void>,
+  failure: Failure,
+  wording: ReturnType<typeof useText>,
+) {
+  try {
+    await task();
+    return "";
+  } catch (e) {
+    return (
+      failure(e, "action") ??
+      wording(
+        "album.fallback",
+        "처리하지 못했습니다. 파일 형식과 저장 공간을 확인하세요.",
+        "Could not process. Check file type and storage.",
+      )
+    );
+  }
+}
 export function SceneAlbum({
   panel,
   id,
@@ -96,7 +140,7 @@ export function SceneAlbum({
   id: string;
   rows: number;
 }) {
-  const errors = useSlots().sceneErrors;
+  const failure = useSceneError();
   const wording = useText();
   const [album, set] = useState<Album>();
   const [loadError, setLoadError] = useState("");
@@ -151,24 +195,14 @@ export function SceneAlbum({
   useEffect(() => {
     let alive = true;
     const seq = ++sequence.current;
-    void api<Album>(id, "list")
-      .then((result) => {
-        if (alive && seq === sequence.current && result?.items) {
-          set(result);
-          setLoadError("");
-        }
-      })
-      .catch((e: unknown) => {
-        if (alive && seq === sequence.current) {
-          setLoadError(
-            sceneError(e, errors) ??
-              tr(
-                "장면 저장소 초기화에 실패했습니다. 잠시 후 다시 시도하세요.",
-                "Could not initialize scene storage. Try again shortly.",
-              ),
-          );
-        }
-      });
+    void loadAlbum(() => api<Album>(id, "list"), failure).then((result) => {
+      if (!alive || seq !== sequence.current) return;
+      if ("error" in result) setLoadError(result.error);
+      else if (result.album?.items) {
+        set(result.album);
+        setLoadError("");
+      }
+    });
     return () => {
       alive = false;
     };
@@ -208,16 +242,7 @@ export function SceneAlbum({
     wait(true);
     say("");
     try {
-      await task();
-    } catch (e) {
-      say(
-        sceneError(e, errors) ??
-          wording(
-            "album.fallback",
-            "처리하지 못했습니다. 파일 형식과 저장 공간을 확인하세요.",
-            "Could not process. Check file type and storage.",
-          ),
-      );
+      say(await albumAction(task, failure, wording));
     } finally {
       wait(false);
     }

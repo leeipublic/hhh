@@ -9,6 +9,7 @@
 import { createContext, useContext, type FC, type ReactNode } from "react";
 import { tr } from "./i18n.js";
 import type { Icon } from "./Icons";
+import { sceneError } from "./sceneError";
 import type { Panel, View } from "./ProjectPanel";
 import type { Journal, Project, Row, Session, Snapshot } from "./log";
 
@@ -102,6 +103,9 @@ export type PreferencePage = {
   Page: FC<{ data: Snapshot }>;
 };
 
+/** What failed in the scene album: loading it, or an action on it. */
+export type SceneStep = "load" | "action";
+
 export type Slots = {
   /**
    * Wraps the whole app, for example to provide `WorkAreaContext`. It sits
@@ -123,13 +127,19 @@ export type Slots = {
   workView?: (view: View, log: WorkView) => WorkView;
   /** Added screens that keep the scene album in view. */
   albumViews?: readonly string[];
-  /** Added settings pages, before About. */
-  preferencePages?: readonly PreferencePage[];
+  /** Added settings pages, before About, for the latest snapshot. */
+  preferencePages?: (data: Snapshot) => readonly PreferencePage[] | undefined;
   useJournal?: (place: JournalPlace) => JournalParts;
   useWorkLog?: (place: WorkLogPlace) => WorkLogParts;
   useCopy?: () => Partial<Record<CopyKey, Text>>;
-  /** More scene error codes and their text. */
-  sceneErrors?: Readonly<Record<string, Text>>;
+  /**
+   * More scene error codes and their text, for the latest snapshot and the
+   * step that failed. Codes this edition knows keep their own text.
+   */
+  sceneErrors?: (
+    data: Snapshot,
+    step: SceneStep,
+  ) => Readonly<Record<string, Text>> | undefined;
 };
 
 // Only `--mode online` keeps this lookup; in any other mode Vite replaces the
@@ -171,6 +181,17 @@ export function useText() {
     const text = words?.[key];
     return text ? tr(text[0], text[1]) : tr(ko, en);
   };
+}
+/**
+ * Text for a failed step of the scene album, with the codes a part adds for
+ * the latest snapshot; `undefined` for an unknown code. Outside the app frame
+ * there is no snapshot and no part is asked.
+ */
+export function useSceneError() {
+  const added = useSlots().sceneErrors;
+  const data = useSnapshot();
+  return (error: unknown, step: SceneStep) =>
+    sceneError(error, data && added?.(data, step));
 }
 const noJournal = (): JournalParts => ({});
 export const useJournalParts = (place: JournalPlace) =>

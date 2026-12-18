@@ -48,7 +48,7 @@ export function Preferences({
     };
   }, []);
   const [page, set] = useState(scopePage ? 1 : privacy ? 3 : 0);
-  const added = useSlots().preferencePages ?? [];
+  const added = useSlots().preferencePages?.(data) ?? [];
   const about = 5 + added.length;
   const wording = useText();
   const pref = j.settings;

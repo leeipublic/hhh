@@ -24,6 +24,7 @@ const { JournalView, Detail, SessionLine } = await load("Journal.tsx");
 const { AskApps } = await load("RecordingSettings.tsx");
 const { Inspection } = await load("Inspection.tsx");
 const { sceneError } = await load("sceneError.ts");
+const { loadAlbum, albumAction } = await load("SceneAlbum.tsx");
 
 // Components read the window size and page visibility while they render.
 function html(node: unknown, value?: object) {
@@ -245,9 +246,16 @@ test("settings: pages, the privacy start page and added pages before About", () 
     }),
   ).toBe(privacy.replace("작업 기록은 이 기기에만 저장돼요.", "다른 문장"));
   const Page = () => h("p", { id: "added" }, "추가 내용");
+  // A part decides its pages from the snapshot the dialog shows.
+  const seen: unknown[] = [];
   const withPage = html(prefs({ privacy: true }), {
-    preferencePages: [{ label: ["추가", "Added"], icon: "person", Page }],
+    preferencePages: (snapshot: unknown) => {
+      seen.push(snapshot);
+      return [{ label: ["추가", "Added"], icon: "person", Page }];
+    },
   });
+  expect(seen.length).toBeGreaterThan(0);
+  expect(seen.every((snapshot) => snapshot === data)).toBe(true);
   const names = [...withPage.matchAll(/<\/svg>([^<]+)<\/button>/g)].map(
     ([, name]) => name,
   );
@@ -261,6 +269,13 @@ test("settings: pages, the privacy start page and added pages before About", () 
     "앱 정보",
   ]);
   expect(withPage).not.toContain("추가 내용");
+  // Without pages for this snapshot the dialog is unchanged.
+  expect(
+    html(prefs({ privacy: true }), { preferencePages: () => undefined }),
+  ).toBe(privacy);
+  expect(html(prefs({ privacy: true }), { preferencePages: () => [] })).toBe(
+    privacy,
+  );
 });
 
 const entry = (id: number) => ({
@@ -595,4 +610,99 @@ test("scene errors: local codes win and added codes are translated", () => {
   expect(sceneError("added_code", more)).toBe("추가 오류");
   expect(sceneError("key_missing", more)).toBe(sceneError("key_missing"));
   expect(sceneError("other", more)).toBeUndefined();
+});
+
+test("scene album errors: a part gives codes for the snapshot and the failed step", () => {
+  // Renders inside the app frame's providers and returns the album's lookup.
+  const lookup = (value?: object, snapshot?: object) => {
+    let failure: any;
+    const Probe = () => {
+      failure = slots.useSceneError();
+      return null;
+    };
+    const node = snapshot
+      ? h(slots.SnapshotContext, { value: snapshot }, h(Probe))
+      : h(Probe);
+    html(node, value);
+    return failure as (error: unknown, step: string) => string | undefined;
+  };
+  // Without a part only this edition's codes have text, for either step.
+  for (const failure of [lookup(), lookup({}, data), lookup({})]) {
+    for (const step of ["load", "action"]) {
+      expect(failure("key_missing", step)).toBe(sceneError("key_missing"));
+      expect(failure("added_code", step)).toBeUndefined();
+    }
+  }
+  const seen: unknown[][] = [];
+  const sceneErrors = (snapshot: unknown, step: string) => {
+    seen.push([snapshot, step]);
+    return step === "load"
+      ? { added_code: ["불러오기 오류", "Load error"] }
+      : {
+          added_code: ["작업 오류", "Action error"],
+          action_code: ["다른 작업 오류", "Other action error"],
+          key_missing: ["x", "y"],
+        };
+  };
+  const failure = lookup({ sceneErrors }, data);
+  expect(seen).toEqual([]);
+  expect(failure("added_code", "load")).toBe("불러오기 오류");
+  expect(failure("action_code", "load")).toBeUndefined();
+  expect(failure("added_code", "action")).toBe("작업 오류");
+  expect(failure("action_code", "action")).toBe("다른 작업 오류");
+  expect(failure("key_missing", "action")).toBe(sceneError("key_missing"));
+  expect(seen.map(([, step]) => step)).toEqual([
+    "load",
+    "load",
+    "action",
+    "action",
+    "action",
+  ]);
+  expect(seen.every(([snapshot]) => snapshot === data)).toBe(true);
+  // A part may add nothing for a snapshot.
+  expect(
+    lookup({ sceneErrors: () => undefined }, data)("added_code", "load"),
+  ).toBeUndefined();
+  // Outside the app frame there is no snapshot, so no part is asked.
+  seen.length = 0;
+  expect(lookup({ sceneErrors })("added_code", "load")).toBeUndefined();
+  expect(seen).toEqual([]);
+});
+
+test("scene album: a failed load asks for load codes and a failed action for action codes", async () => {
+  let failure: any, wording: any;
+  const Probe = () => {
+    failure = slots.useSceneError();
+    wording = slots.useText();
+    return null;
+  };
+  const steps: unknown[] = [];
+  const sceneErrors = (_: unknown, step: string) => {
+    steps.push(step);
+    return step === "load"
+      ? { added_code: ["불러오기 오류", "Load error"] }
+      : { added_code: ["작업 오류", "Action error"] };
+  };
+  html(h(slots.SnapshotContext, { value: data }, h(Probe)), { sceneErrors });
+  const fail = (code: string) => () => Promise.reject(code);
+  expect(await loadAlbum(fail("added_code"), failure)).toEqual({
+    error: "불러오기 오류",
+  });
+  expect(steps).toEqual(["load"]);
+  expect(await albumAction(fail("added_code"), failure, wording)).toBe(
+    "작업 오류",
+  );
+  expect(steps).toEqual(["load", "action"]);
+  // An unknown code falls back to each step's general text.
+  const load = await loadAlbum(fail("other"), failure);
+  expect(load.error).toContain("장면 저장소 초기화에 실패했습니다.");
+  expect(await albumAction(fail("other"), failure, wording)).toBe(
+    "처리하지 못했습니다. 파일 형식과 저장 공간을 확인하세요.",
+  );
+  // A step that works asks for no text.
+  steps.length = 0;
+  const album = { items: [], enabled: true, warning: null };
+  expect(await loadAlbum(async () => album, failure)).toEqual({ album });
+  expect(await albumAction(async () => {}, failure, wording)).toBe("");
+  expect(steps).toEqual([]);
 });
