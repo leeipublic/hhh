@@ -404,4 +404,182 @@ mod tests {
             serde_json::json!({"scanning": false, "pending": false, "counts": {"checked": 7}})
         );
     }
+
+    // A paused registration whose folder check failed with `code`, as
+    // prepare_round leaves it: the observer is dropped, the inventory of the
+    // failed pass is kept and a paused marker exists. Root is `base/book`.
+    fn failed_registration(base: &Path, mut index: Preparation, code: &'static str) -> Projects {
+        let root = base.join("book");
+        index.fail();
+        assert!(index.warm.is_none() && index.kept().is_some());
+        let mut p = crate::runtime::tests::example_project(
+            base.join(format!("{}.sqlite", "ef".repeat(32))),
+        );
+        p.identity = Scope::new(&root, &[]).unwrap().root_identity().unwrap();
+        p.canonical = root.canonicalize().unwrap();
+        p.root = root;
+        p.view.id = "ef".repeat(32);
+        p.view.error = Some(code);
+        p.index = index;
+        File::create_new(p.db.with_extension("paused")).unwrap();
+        Projects {
+            items: vec![p],
+            ..Default::default()
+        }
+    }
+
+    // While the folder is still there, the recheck keeps the project with its
+    // code and the inventory of the failed pass.
+    fn assert_kept(projects: &Projects, code: &str) {
+        assert_eq!(projects.items.len(), 1, "{code}");
+        assert_eq!(projects.items[0].view.error, Some(code));
+        assert!(projects.unavailable.is_empty(), "{code}");
+        let (views, _) = projects.views();
+        assert_eq!(views[0].error, Some(code));
+        assert_eq!(
+            views[0].index.as_ref().unwrap()["state"],
+            "failed",
+            "{code}"
+        );
+        let inventory = views[0].inventory.clone().unwrap();
+        assert_eq!(inventory["scanning"], false, "{code}");
+        assert_eq!(inventory["counts"]["candidates"], 2, "{code}: {inventory}");
+    }
+
+    // Once the folder is gone, the recheck withdraws the project and keeps it
+    // paused so it can be reconnected.
+    fn assert_withdrawn(projects: &Projects, base: &Path, code: &str) {
+        assert!(projects.items.is_empty(), "{code}");
+        assert!(projects.unavailable.contains(&"ef".repeat(32)), "{code}");
+        let db = base.join(format!("{}.sqlite", "ef".repeat(32)));
+        assert!(db.with_extension("paused").exists(), "{code}");
+        assert!(!db.with_extension("tracking").exists(), "{code}");
+    }
+
+    #[test]
+    fn lost_folder_codes_recheck_a_paused_project_and_keep_its_inventory() {
+        // Each code comes from the inventory result as the folder check
+        // reports it: a folder gap after its one retry, or a network folder.
+        // The engine's network-folder hook exists only in its own tests, so
+        // network_folder is given as the check's result here. The root stays
+        // local, which is the case of a network folder found below it: the
+        // root still verifies and the project is kept. A network root fails
+        // verified_scope instead and is withdrawn on its first round, the
+        // same path the moved folder takes below.
+        for code in [FOLDER_UNAVAILABLE, hhh_core::scope::NETWORK] {
+            let tmp = tempfile::tempdir().unwrap();
+            let base = tmp.path().canonicalize().unwrap();
+            let mut index = Preparation {
+                warm: Some(unopenable(&base)),
+                ..Default::default()
+            };
+            if code == FOLDER_UNAVAILABLE {
+                index.inventory_result(&[code]).unwrap();
+                assert!(index.queued, "the first folder gap is retried");
+            }
+            assert_eq!(index.inventory_result(&[code]), Err(code));
+            let mut projects = failed_registration(&base, index, code);
+            // The ordinary round rechecks the folder of a paused project
+            // with this code. The folder is still there.
+            projects.withdraw_lost(false);
+            assert_kept(&projects, code);
+            // The folder moves away. The next ordinary round notices it.
+            std::fs::rename(base.join("book"), base.join("moved")).unwrap();
+            projects.withdraw_lost(false);
+            assert_withdrawn(&projects, &base, code);
+        }
+    }
+
+    #[test]
+    fn other_failure_codes_leave_a_paused_project_until_it_is_selected() {
+        // A paused registration does not poll its old filesystem for codes
+        // that a lost folder cannot explain.
+        for code in ["unopenable", "index", "locked"] {
+            let tmp = tempfile::tempdir().unwrap();
+            let base = tmp.path().canonicalize().unwrap();
+            let mut index = Preparation {
+                warm: Some(unopenable(&base)),
+                ..Default::default()
+            };
+            assert_eq!(index.inventory_result(&[code]), Err(code));
+            let mut projects = failed_registration(&base, index, code);
+            std::fs::rename(base.join("book"), base.join("moved")).unwrap();
+            projects.withdraw_lost(false);
+            assert_kept(&projects, code);
+            projects.withdraw_lost(true);
+            assert_withdrawn(&projects, &base, code);
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unlistable_subfolder_fails_as_folder_unavailable_and_is_rechecked() {
+        use std::os::unix::fs::PermissionsExt;
+        // Restore access wherever the folder is so the temporary folder can
+        // be removed.
+        struct Reopen(PathBuf);
+        impl Drop for Reopen {
+            fn drop(&mut self) {
+                for root in ["book", "moved"] {
+                    let closed = self.0.join(root).join("chapters");
+                    let _ =
+                        std::fs::set_permissions(closed, std::fs::Permissions::from_mode(0o755));
+                }
+            }
+        }
+        let tmp = tempfile::tempdir().unwrap();
+        let base = tmp.path().canonicalize().unwrap();
+        let root = base.join("book");
+        let closed = root.join("chapters");
+        std::fs::create_dir_all(&closed).unwrap();
+        let scene = "[gd_scene format=3]\n";
+        std::fs::write(root.join("one.tscn"), scene).unwrap();
+        std::fs::write(root.join("two.tscn"), scene).unwrap();
+        std::fs::write(closed.join("three.tscn"), scene).unwrap();
+        std::fs::set_permissions(&closed, std::fs::Permissions::from_mode(0o000)).unwrap();
+        let _reopen = Reopen(base.clone());
+        if std::fs::read_dir(&closed).is_ok() {
+            // Permission bits do not apply to this user (for example root).
+            return;
+        }
+        let scope = Scope::new(&root, &[]).unwrap();
+        let open = || {
+            let mut t = Tracker::start_selected_using(
+                &root,
+                &base.join("record.sqlite"),
+                &[],
+                &scope.root_identity().unwrap(),
+                |_| Ok([9; 32]),
+            )
+            .unwrap();
+            t.prepare_recording().unwrap();
+            let end = std::time::Instant::now() + Duration::from_secs(10);
+            while t.issues().is_empty() {
+                assert!(std::time::Instant::now() < end, "{:?}", t.inventory());
+                t.tick(Duration::from_millis(6)).unwrap();
+            }
+            t
+        };
+        // The first pass is retried once, the second fails with the code.
+        let mut index = Preparation {
+            warm: Some(open()),
+            ..Default::default()
+        };
+        let issues = index.warm.as_ref().unwrap().issues();
+        assert_eq!(issues, [FOLDER_UNAVAILABLE]);
+        index.inventory_result(&issues).unwrap();
+        index.warm = Some(open());
+        let issues = index.warm.as_ref().unwrap().issues();
+        assert_eq!(index.inventory_result(&issues), Err(FOLDER_UNAVAILABLE));
+        let mut projects = failed_registration(&base, index, FOLDER_UNAVAILABLE);
+        assert_eq!(
+            projects.views().0[0].inventory.as_ref().unwrap()["incomplete"],
+            true
+        );
+        projects.withdraw_lost(false);
+        assert_kept(&projects, FOLDER_UNAVAILABLE);
+        std::fs::rename(&root, base.join("moved")).unwrap();
+        projects.withdraw_lost(false);
+        assert_withdrawn(&projects, &base, FOLDER_UNAVAILABLE);
+    }
 }

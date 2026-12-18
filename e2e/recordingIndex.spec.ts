@@ -542,10 +542,15 @@ const failedState = () => {
         skipped: 0,
         byteTrackedSkipped: 0,
         unreadable,
-        unreadablePaths: ["원고/1장.docx", "표지.psd", "부록.hwpx"].slice(
-          0,
-          unreadable,
-        ),
+        // The engine sends at most three paths. "paths" sends more to
+        // check that the card still lists only three.
+        unreadablePaths: [
+          "원고/1장.docx",
+          "표지.psd",
+          "부록.hwpx",
+          "원고/2장.docx",
+          "원고/3장.docx",
+        ].slice(0, Number(query.get("paths") ?? Math.min(unreadable, 3))),
         counts: {
           candidates: Number(query.get("candidates") ?? 6),
           checked: 9,
@@ -610,6 +615,64 @@ test("index failure explains its cause", async ({ page }) => {
   ]);
 });
 
+// Follows the guidance for a stopped index the way a person would: reads the
+// section and the button it names, opens that section from the failed card
+// and uses the button. `names` takes the section and the button out of the
+// guidance text.
+async function followRebuildGuidance(
+  page: Page,
+  names: (guidance: string) => string[] | undefined,
+) {
+  await page.addInitScript({ path: "e2e/fixtures/local.js" });
+  await page.addInitScript(failedState);
+  await page.addInitScript(() => {
+    const ipc = Reflect.get(window, "__TAURI_INTERNALS__");
+    const orig = ipc.invoke;
+    ipc.invoke = async (cmd: string, args: any = {}) => {
+      if (cmd === "work_action" && args.kind === "rebuild_index") {
+        const sent = Reflect.get(window, "rebuilt") ?? [];
+        Reflect.set(window, "rebuilt", [...sent, args.id]);
+        return;
+      }
+      return orig(cmd, args);
+    };
+  });
+  for (const code of ["index", "encode"]) {
+    await page.goto("/?code=" + code);
+    const guidance = page.locator(".nowCard").getByRole("alert");
+    await expect(guidance).toBeVisible();
+    const named = names((await guidance.textContent()) ?? "");
+    expect(named, "the guidance names a section and a button").toHaveLength(2);
+    const [section, control] = named!;
+    // The named section is a closed disclosure on the same screen.
+    const summary = page.locator("details > summary", { hasText: section });
+    await expect(summary).toHaveCount(1);
+    await expect(summary).toHaveText(section);
+    await expect(summary).toBeVisible();
+    const details = summary.locator("xpath=..");
+    const button = details.getByRole("button", { name: control, exact: true });
+    await expect(button).toBeHidden();
+    // Opening it reveals the named button, which is enabled after a failure.
+    await summary.click();
+    await expect(details).toHaveJSProperty("open", true);
+    await expect(button).toBeVisible();
+    await expect(button).toBeEnabled();
+    await expect(
+      page.getByRole("button", { name: control, exact: true }),
+    ).toHaveCount(1);
+    await button.click();
+    await expect
+      .poll(() => page.evaluate(() => Reflect.get(window, "rebuilt")))
+      .toEqual(["p"]);
+  }
+}
+
+test("index failure guidance leads to the rebuild button", async ({ page }) => {
+  await followRebuildGuidance(page, (text) =>
+    text.match(/‘([^’]+)’에서 ‘([^’]+)’를 누르세요\.$/)?.slice(1),
+  );
+});
+
 test.describe("in English", () => {
   test.use({ locale: "en-US" });
   test("index failure explains its cause in English", async ({ page }) => {
@@ -643,6 +706,40 @@ test.describe("in English", () => {
       await expect(page.getByText(/still being changed/)).toHaveCount(0);
     }
   });
+  test("index failure guidance leads to the rebuild button in English", async ({
+    page,
+  }) => {
+    await followRebuildGuidance(page, (text) =>
+      text.match(/Open (.+) and use (.+)\.$/)?.slice(1),
+    );
+  });
+  test("unreadable files list at most three paths in English", async ({
+    page,
+  }) => {
+    await checkUnreadableList(page, [
+      [0, "", []],
+      [
+        1,
+        "Couldn’t open 1 supported file. Other files are still recorded.",
+        ["원고/1장.docx"],
+      ],
+      [
+        3,
+        "Couldn’t open 3 supported files. Other files are still recorded.",
+        ["원고/1장.docx", "표지.psd", "부록.hwpx"],
+      ],
+      [
+        4,
+        "Couldn’t open 4 supported files. Other files are still recorded.",
+        ["원고/1장.docx", "표지.psd", "부록.hwpx", "and 1 more"],
+      ],
+      [
+        12345,
+        "Couldn’t open 12,345 supported files. Other files are still recorded.",
+        ["원고/1장.docx", "표지.psd", "부록.hwpx", "and 12,342 more"],
+      ],
+    ]);
+  });
 });
 
 test("per-file partial coverage is shown without failing the project", async ({
@@ -670,4 +767,70 @@ test("per-file partial coverage is shown without failing the project", async ({
   await expect(
     page.getByRole("button", { name: "기록 시작", exact: true }),
   ).toBeEnabled();
+});
+
+// The unreadable notice for each count: [count, notice, list items]. The
+// engine sends up to three paths; "many" sends five to check the cap. Each
+// count is checked on a ready card and on a failed one. The failed card
+// lists the same paths but keeps only the first sentence, because nothing
+// else is being recorded.
+async function checkUnreadableList(
+  page: Page,
+  cases: [number, string, string[]][],
+) {
+  await page.addInitScript({ path: "e2e/fixtures/local.js" });
+  await page.addInitScript(failedState);
+  const card = page.locator(".nowCard");
+  const notice = card.locator(".unreadableNotice");
+  for (const [count, text, items] of cases) {
+    for (const code of ["", "unopenable"]) {
+      const label = `${count} ${code || "ready"}`;
+      const failed = code ? `&code=${code}` : "";
+      await page.goto(
+        `/?unreadable=${count}&paths=${Math.min(count, 5)}${failed}`,
+      );
+      // The inventory has arrived once the card shows its candidate count,
+      // or on a failed card its guidance; both come with the same state.
+      if (code) await expect(card.getByRole("alert")).toBeVisible();
+      else await expect(card).toContainText(/(지원 파일|Supported files) 6/);
+      if (!count) {
+        await expect(notice, label).toHaveCount(0);
+        continue;
+      }
+      const [first, rest] = text.split(/(?<=\.) /);
+      await expect(notice, label).toHaveRole("status");
+      await expect(notice, label).toContainText(first);
+      if (code) await expect(notice, label).not.toContainText(rest);
+      else await expect(notice, label).toContainText(rest);
+      await expect(notice.getByRole("listitem"), label).toHaveText(items);
+    }
+  }
+}
+
+test("unreadable files list at most three paths and count the rest", async ({
+  page,
+}) => {
+  await checkUnreadableList(page, [
+    [0, "", []],
+    [
+      1,
+      "지원 파일 1개를 열지 못했어요. 나머지 파일은 계속 기록돼요.",
+      ["원고/1장.docx"],
+    ],
+    [
+      3,
+      "지원 파일 3개를 열지 못했어요. 나머지 파일은 계속 기록돼요.",
+      ["원고/1장.docx", "표지.psd", "부록.hwpx"],
+    ],
+    [
+      4,
+      "지원 파일 4개를 열지 못했어요. 나머지 파일은 계속 기록돼요.",
+      ["원고/1장.docx", "표지.psd", "부록.hwpx", "외 1개"],
+    ],
+    [
+      12345,
+      "지원 파일 12,345개를 열지 못했어요. 나머지 파일은 계속 기록돼요.",
+      ["원고/1장.docx", "표지.psd", "부록.hwpx", "외 12,342개"],
+    ],
+  ]);
 });
