@@ -1,4 +1,4 @@
-import { expect, test } from "vitest";
+import { afterAll, beforeAll, expect, test, vi } from "vitest";
 import { readFileSync, readdirSync } from "node:fs";
 import { createRequire } from "node:module";
 import { fileURLToPath } from "node:url";
@@ -62,6 +62,14 @@ const nothing = () => {};
 // the day the test runs.
 const at = new Date(2020, 0, 6, 9).getTime();
 const minute = 60000;
+// The work log charts the last days before today, so fix today as well.
+beforeAll(() => {
+  vi.useFakeTimers({ toFake: ["Date"] });
+  vi.setSystemTime(new Date(2026, 11, 18, 12));
+});
+afterAll(() => {
+  vi.useRealTimers();
+});
 
 test("this build loads no parts and the work area is always in view", async () => {
   expect(await slots.loadSlots()).toEqual({});
