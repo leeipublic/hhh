@@ -8,6 +8,7 @@ import { invoke } from "@tauri-apps/api/core";
 import { useEffect, useRef, useState } from "react";
 import { suggest, type Frame, type Draft } from "./story";
 import styles from "./album.module.css";
+import { useSlots, useText } from "./slots";
 
 type Album = { items: Frame[]; enabled: boolean; warning: string | null };
 const picture = (data: string) => "data:image/png;base64," + data;
@@ -95,6 +96,8 @@ export function SceneAlbum({
   id: string;
   rows: number;
 }) {
+  const errors = useSlots().sceneErrors;
+  const wording = useText();
   const [album, set] = useState<Album>();
   const [loadError, setLoadError] = useState("");
   const [attempt, retry] = useState(0);
@@ -158,7 +161,7 @@ export function SceneAlbum({
       .catch((e: unknown) => {
         if (alive && seq === sequence.current) {
           setLoadError(
-            sceneError(e) ??
+            sceneError(e, errors) ??
               tr(
                 "장면 저장소 초기화에 실패했습니다. 잠시 후 다시 시도하세요.",
                 "Could not initialize scene storage. Try again shortly.",
@@ -208,8 +211,9 @@ export function SceneAlbum({
       await task();
     } catch (e) {
       say(
-        sceneError(e) ??
-          tr(
+        sceneError(e, errors) ??
+          wording(
+            "album.fallback",
             "처리하지 못했습니다. 파일 형식과 저장 공간을 확인하세요.",
             "Could not process. Check file type and storage.",
           ),
@@ -454,7 +458,8 @@ export function SceneAlbum({
                       onClick={() => {
                         if (
                           window.confirm(
-                            tr(
+                            wording(
+                              "album.delete",
                               "기기에서 이 장면을 삭제할까요? 이 작업은 되돌릴 수 없습니다.",
                               "Permanently delete this scene from this device?",
                             ),

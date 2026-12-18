@@ -2,11 +2,29 @@ import { tr } from "./i18n.js";
 import { useLayoutEffect, useRef, useState, type RefObject } from "react";
 import type { Session } from "./log";
 import { Icon } from "./Icons";
+import { useSlots } from "./slots";
 
+/**
+ * Screens another edition adds, by declaration merging: each property is a
+ * view with its own `screen` name. None here.
+ */
+export interface AddedViews {}
+const local = [
+  "record",
+  "sessions",
+  "files",
+  "stats",
+  "scenes",
+  "result",
+  "file",
+];
 export type View =
+  | AddedViews[keyof AddedViews]
   | { screen: "record" | "sessions" | "files" | "stats" | "scenes" }
   | { screen: "result"; session: string; finished?: boolean }
   | { screen: "file"; file: number };
+/** Whether a view is one of the added screens. */
+export const added = (view: View) => !local.includes(view.screen);
 
 type Entry = { view: View; scroll: number; focus?: string };
 const home: View = { screen: "record" };
@@ -91,6 +109,7 @@ export function ProjectNav({
 }) {
   const { view, move } = panel;
   const record = view.screen === "record";
+  const { ProjectNav: More } = useSlots();
   return (
     <nav
       className="projectNav"
@@ -104,12 +123,13 @@ export function ProjectNav({
         {tr("기록", "Record")}
       </button>
       <button
-        aria-current={!record ? "page" : undefined}
+        aria-current={!record && !added(view) ? "page" : undefined}
         onClick={() => move({ screen: "sessions" }, true)}
       >
         <Icon name="history" />
         {tr("탐색", "Explore")}
       </button>
+      {More && <More panel={panel} />}
       {live && !record && (
         <button
           className="returnLive"

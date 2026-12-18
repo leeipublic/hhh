@@ -25,6 +25,7 @@ import { Pending } from "./Pending";
 import { EditImport, EditLive } from "./Import";
 import { inspect, Inspection } from "./Inspection";
 import { Icon } from "./Icons";
+import { useWorkLogParts, type WorkLogParts } from "./slots";
 import s from "./work.module.css";
 import {
   ActivityOverview,
@@ -472,11 +473,12 @@ function PeriodLog(props: ScopedLog) {
     return duplicates;
   }, [rows, path, past]);
   const filter = selected ?? String(period);
+  const parts = useWorkLogParts({ project, byId });
   return (
     <>
       {props.page !== "all" && (
         <ActivityOverview
-          web={tr("기기 저장 전용", "Stored locally only")}
+          web={parts.status ?? tr("기기 저장 전용", "Stored locally only")}
           project={project}
           scope={
             typeof scope === "number"
@@ -512,6 +514,7 @@ function PeriodLog(props: ScopedLog) {
           {...props}
           key={filter}
           rows={shown}
+          parts={parts}
           duplicateNames={duplicateNames}
           byId={byId}
           days={filtered}
@@ -542,8 +545,10 @@ function Entries({
   days,
   filter,
   pinned,
+  parts,
 }: ScopedLog & {
   rows: Row[];
+  parts: WorkLogParts;
   duplicateNames: Set<string>;
   byId: Map<number, Row>;
   days: Day[];
@@ -934,6 +939,7 @@ function Entries({
               {tr("기기 전용 ·", "Local only ·")} {local}
             </span>
           )}
+          {!reference && parts.note?.(row)}
           {!reference && warning && (
             <Recovery
               limits={r.observation.limits!}
@@ -1031,6 +1037,7 @@ function Entries({
               </svg>
             </button>
           )}
+          {parts.action?.(row)}
           <button
             data-action="save"
             aria-label={tr("기록 내보내기", "Export record")}
@@ -1390,6 +1397,7 @@ function Entries({
             close={() => edit(undefined)}
           />
         ))}
+      {parts.after}
     </>
   );
 }

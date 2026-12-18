@@ -28,20 +28,26 @@ import {
 import type { Choice, Counts } from "./log";
 
 import type { Part, Session, Journal } from "./log";
+import {
+  useJournalParts,
+  useText,
+  type DetailParts,
+  type DetailPlace,
+} from "./slots";
 export type { Journal } from "./log";
 type Action = (name: string, args?: Record<string, unknown>) => void;
 // Must match hhh_core::registry::supported_formats.
 export const FORMATS =
   "AI, BLEND, CLIP, DOCX, DWG, HWPX, KRA, PPTX, PRPROJ, PSD, RPP, TSCN, XLSX";
-const began = (s: Session) => s.parts[0].at;
+export const began = (s: Session) => s.parts[0].at;
 const end = (s: Session) => s.parts.at(-1)!.to;
-const stamp = (t: number) =>
+export const stamp = (t: number) =>
   new Date(t).toLocaleTimeString(locale(), {
     hourCycle: "h23",
     hour: "2-digit",
     minute: "2-digit",
   });
-function date(t: number) {
+export function date(t: number) {
   const d = new Date(t);
   return [
     d.getFullYear(),
@@ -49,7 +55,7 @@ function date(t: number) {
     String(d.getDate()).padStart(2, "0"),
   ].join("-");
 }
-function day(t: number) {
+export function day(t: number) {
   const d = new Date();
   if (date(t) === date(+d)) return tr("오늘", "Today");
   d.setDate(d.getDate() - 1);
@@ -725,7 +731,8 @@ function AppDetail({ id, project }: { id: string; project: string }) {
   );
 }
 type Target = { session: string } | { file: number };
-function Detail({
+export function Detail({
+  parts,
   panel,
   pending,
   s,
@@ -738,6 +745,7 @@ function Detail({
   live,
   stale,
 }: {
+  parts?: (place: DetailPlace) => DetailParts;
   panel: Panel;
   pending: number;
   s?: Session;
@@ -766,6 +774,15 @@ function Detail({
     () => (row ? seriesFor(versions) : undefined),
     [versions, row?.id],
   );
+  const added =
+    parts?.({
+      panel,
+      session: s,
+      versions,
+      finished: !!finished,
+      stale,
+    }) ?? {};
+  const done = added.done ?? { label: tr("완료", "Done"), solid: true };
   const [chosen, choose] = useState<number>();
   const [hovered, preview] = useState<number>();
   const selected =
@@ -812,9 +829,12 @@ function Detail({
             </small>
           )}
         </div>
-        <button className={finished ? "solid" : "border"} onClick={back}>
+        <button
+          className={finished && done.solid ? "solid" : "border"}
+          onClick={back}
+        >
           {finished
-            ? tr("완료", "Done")
+            ? done.label
             : panel.previous?.screen === "sessions"
               ? tr("탐색으로", "Back to Explore")
               : tr("돌아가기", "Back")}
@@ -838,6 +858,7 @@ function Detail({
               }}
             />
           )}
+          {added.file}
         </>
       )}
       {s && (
@@ -887,6 +908,7 @@ function Detail({
                 </button>
               </form>
             )}
+            {added.actions}
           </div>
           <div className="summaryLine">
             <strong>{timer(duration(s))}</strong>
@@ -911,7 +933,9 @@ function Detail({
                   tr("건", "")}
             </span>
           </div>
+          {added.summary}
           <Strip s={s} />
+          {added.strip}
           {finished && (
             <small role="status">
               {tr("이 기기에 저장됨", "Saved on this device")}
@@ -1077,6 +1101,19 @@ function SessionChanges({
   ) : null;
 }
 
+/** Time, state, saves and breaks of a listed session. */
+export function SessionLine({ s, note }: { s: Session; note?: ReactNode }) {
+  return (
+    <small>
+      {s.title && stamp(began(s)) + " · "}
+      {labels()[s.state]} {note}
+      {tr("· 저장", "· Saves")} {s.rows.length}
+      {tr("건", "")}
+      {duration(s, false) > 0 &&
+        tr(" · 휴식 ", " · Break ") + seconds(duration(s, false))}
+    </small>
+  );
+}
 function LastApps({ session: s }: { session: Session }) {
   const id = s.captures.at(-1);
   const [items, set] = useState<{ name: string; iconKey?: string | null }[]>(
@@ -1433,6 +1470,21 @@ export function JournalView({
     screen = route.screen;
   const [loaded, mark] = useState<number>();
   const [tools, open] = useState(false);
+  const wording = useText();
+  const parts = useJournalParts({
+    panel,
+    journal: j,
+    project: p,
+    sessions: data,
+    loaded,
+    error,
+    stale,
+    scenes,
+    retry: () => again(retry + 1),
+    limit,
+    more,
+    log: children,
+  });
   useLayoutEffect(() => {
     if (screen === "sessions" || screen === "files" || screen === "stats") {
       tab(screen === "files" ? 1 : screen === "stats" ? 2 : 0);
@@ -1570,6 +1622,7 @@ export function JournalView({
     return (
       <Detail
         key={selected?.id ?? row?.id}
+        parts={parts.detail}
         panel={panel}
         pending={p.pending}
         s={selected}
@@ -1583,6 +1636,7 @@ export function JournalView({
       />
     );
   }
+  if (parts.screen !== undefined) return parts.screen;
   if (!browsing) return null;
   if (loaded === undefined && !error)
     return <p role="status">{tr("기록 불러오는 중…", "Loading records…")}</p>;
@@ -1641,7 +1695,7 @@ export function JournalView({
             aria-expanded={tools}
           >
             <Icon name="settings" />
-            {tr("저장본 분석", "Save analysis")}
+            {wording("journal.tools", "저장본 분석", "Save analysis")}
           </button>
         )}
       </div>
@@ -1799,15 +1853,7 @@ export function JournalView({
                           " – " +
                           (active === s ? tr("지금", "Now") : stamp(end(s)))}
                     </b>
-                    <small>
-                      {s.title && stamp(began(s)) + " · "}
-                      {labels()[s.state]} {tr("· 저장", "· Saves")}{" "}
-                      {s.rows.length}
-                      {tr("건", "")}
-                      {duration(s, false) > 0 &&
-                        tr(" · 휴식 ", " · Break ") +
-                          seconds(duration(s, false))}
-                    </small>
+                    <SessionLine s={s} note={parts.sessionNote?.(s)} />
                   </span>
                   <SessionChanges session={s} rows={indexedRows} />
                   {active === s &&

@@ -10,6 +10,7 @@ import {
 import { invoke } from "@tauri-apps/api/core";
 import { Icon } from "./Icons";
 import { acceptsWorkDay } from "./workDay.js";
+import { useText } from "./slots";
 import {
   currentPath,
   pastPaths,
@@ -975,6 +976,7 @@ export function EditImport({
   project: Project;
   close: () => void;
 }) {
+  const wording = useText();
   const observation = row.record.observation;
   const marks = observation.revision_marks;
   const [revision] = useState(row.history_revision ?? 0);
@@ -1330,7 +1332,8 @@ export function EditImport({
         </button>
       )}
       <p className={s.notice}>
-        {tr(
+        {wording(
+          "import.dates",
           "작업일과 연결을 수정해도 원본 파일은 그대로 유지됩니다.",
           "Editing dates or links leaves the original file unchanged.",
         )}
@@ -1353,6 +1356,7 @@ export function EditLive({
   project: Project;
   close: () => void;
 }) {
+  const wording = useText();
   const prior = pastPaths(row);
   const [choice, select] = useState("");
   const [busy, block] = useState(false);
@@ -1427,7 +1431,8 @@ export function EditLive({
         </p>
       </div>
       <p className={s.notice}>
-        {tr(
+        {wording(
+          "import.original",
           "저장 당시의 원본 기록은 그대로 유지됩니다. 정정한 기록의 비교값은 미상으로 표시하며, 새 미리보기와 내보내기에서 제외합니다.",
           "The original record is preserved. Corrected records show unknown comparisons and are excluded from new previews and exports.",
         )}

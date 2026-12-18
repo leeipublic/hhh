@@ -8,8 +8,10 @@ import { RecordingSettings } from "./RecordingSettings";
 import { HistoryStorage } from "./HistoryStorage";
 import type { Snapshot, Project } from "./log";
 import type { Journal } from "./Journal";
+import { useSlots, useText } from "./slots";
 export function Preferences({
   scopePage,
+  privacy,
   journal: j,
   act,
   data,
@@ -22,6 +24,7 @@ export function Preferences({
   error,
 }: {
   scopePage: boolean;
+  privacy?: boolean;
   journal: Journal;
   act: (name: string, args: Record<string, unknown>) => void;
   data: Snapshot;
@@ -44,7 +47,10 @@ export function Preferences({
         ?.focus({ preventScroll: true });
     };
   }, []);
-  const [page, set] = useState(scopePage ? 1 : 0);
+  const [page, set] = useState(scopePage ? 1 : privacy ? 3 : 0);
+  const added = useSlots().preferencePages ?? [];
+  const about = 5 + added.length;
+  const wording = useText();
   const pref = j.settings;
   const save = (v: Partial<typeof pref>) =>
     act("work_action", {
@@ -60,6 +66,7 @@ export function Preferences({
     tr("앱 활동", "App activity"),
     tr("개인정보", "Privacy"),
     tr("저장 공간", "Storage"),
+    ...added.map(({ label: [ko, en] }) => tr(ko, en)),
     tr("앱 정보", "About"),
   ];
   return (
@@ -95,6 +102,7 @@ export function Preferences({
                       "tile",
                       "lock",
                       "folder",
+                      ...added.map(({ icon }) => icon),
                       "studio",
                     ] as const
                   )[i]
@@ -243,7 +251,8 @@ export function Preferences({
           {page === 3 && (
             <>
               <p>
-                {tr(
+                {wording(
+                  "preferences.privacy",
                   "작업 기록은 이 기기에만 저장돼요.",
                   "Records stay on this device.",
                 )}
@@ -273,7 +282,10 @@ export function Preferences({
                 {tr("프로젝트 연결이 필요해요.", "Connect a project first.")}
               </small>
             ))}
-          {page === 5 && (
+          {added.map(
+            ({ Page }, i) => page === 5 + i && <Page key={i} data={data} />,
+          )}
+          {page === about && (
             <>
               <span className="logo" role="img" aria-label="hhh." />
               <small>{aboutLabel()}</small>

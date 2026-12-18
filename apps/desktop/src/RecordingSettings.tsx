@@ -4,6 +4,7 @@ import s from "./work.module.css";
 import { Icon } from "./Icons";
 import type { Mode, Status, Choice } from "./log";
 import { modeLabel, unavailableReason } from "./recordingChoice";
+import { useText } from "./slots";
 export type { Choice } from "./log";
 export function TrialNotice() {
   return (
@@ -72,6 +73,7 @@ export function AskApps({
   targets?: string[];
   choose: (choice?: Choice) => void;
 }) {
+  const wording = useText();
   const dialog = useRef<HTMLDialogElement>(null);
   const [remember, set] = useState(false);
   useEffect(() => {
@@ -110,7 +112,8 @@ export function AskApps({
         )}
       </p>
       <p>
-        {tr(
+        {wording(
+          "recording.apps",
           "화면과 창 제목, 입력한 내용은 수집하지 않아요.",
           "Screens, window titles and input contents are never collected.",
         )}

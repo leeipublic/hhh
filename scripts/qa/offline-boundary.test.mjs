@@ -1,6 +1,14 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { readFileSync, readdirSync, existsSync } from "node:fs";
+import { spawnSync } from "node:child_process";
+import {
+  existsSync,
+  mkdtempSync,
+  readFileSync,
+  readdirSync,
+  rmSync,
+} from "node:fs";
+import { tmpdir } from "node:os";
 import { join, posix } from "node:path";
 const root = process.env.HHH_SOURCE_ROOT || process.cwd();
 const desktop = join(root, "apps/desktop");
@@ -81,10 +89,7 @@ test("credential service and executable are separate from standard installations
     ["KEYCHAIN_SERVICE", "hhh.offline.project.v1"],
     ["RECORDS_FOLDER", "hhh-offline"],
   ]) {
-    assert.ok(
-      edition.includes(`pub const ${name}: &str = "${value}";`),
-      name,
-    );
+    assert.ok(edition.includes(`pub const ${name}: &str = "${value}";`), name);
   }
   assert.match(
     edition,
@@ -382,4 +387,136 @@ test("online extension points are absent here and pinned in shared sources", () 
     "src/runtime.rs: mod online_ext = src/online/runtime.rs",
   ]);
   assert.equal(defaults, 7);
+});
+test("interface slots stay empty here and their loader stays out of this build", () => {
+  // Another edition's parts load only in a `--mode online` build. The loader
+  // names one module, gated by the mode, and no part by its purpose.
+  const slots = read(join(desktop, "src/slots.tsx"));
+  assert.equal(slots.split("import.meta.glob").length - 1, 1);
+  assert.match(
+    slots,
+    /import\.meta\.env\.MODE === "online"\s*\?\s*import\.meta\.glob<[^>]*>\("\.\/online\/index\.tsx"\)\s*:\s*\{\}/,
+  );
+  assert.equal(online.exec(slots)?.[0], undefined);
+  assert.doesNotMatch(slots, /https?:/);
+  // The places are named after where they sit, and only these exist. A new
+  // place or reworded sentence is added here on purpose.
+  const block = (start) => slots.slice(slots.indexOf(start)).split("\n};")[0];
+  assert.deepEqual(
+    [...block("export type Slots = {").matchAll(/^ {2}(\w+)\?:/gm)].map(
+      ([, name]) => name,
+    ),
+    [
+      "Root",
+      "AppTop",
+      "AppBody",
+      "RailTop",
+      "RailEnd",
+      "ProjectNav",
+      "workView",
+      "albumViews",
+      "preferencePages",
+      "useJournal",
+      "useWorkLog",
+      "useCopy",
+      "sceneErrors",
+    ],
+  );
+  assert.deepEqual(
+    [
+      ...slots
+        .slice(slots.indexOf("export type CopyKey ="))
+        .split(";")[0]
+        .matchAll(/"([\w.]+)"/g),
+    ].map(([, key]) => key),
+    [
+      "header.storage",
+      "archive.summary",
+      "import.dates",
+      "import.original",
+      "inspection.excluded",
+      "recording.apps",
+      "preferences.privacy",
+      "sessionApps.delete",
+      "sessionApps.deleteFailed",
+      "journal.tools",
+      "album.fallback",
+      "album.delete",
+    ],
+  );
+  // Only the loader reads the mode, so shared code cannot grow a second
+  // switch that a default build would drop unseen.
+  for (const [name, source] of sources(join(desktop, "src"), /\.tsx?$/)) {
+    if (name.endsWith("slots.tsx")) continue;
+    assert.doesNotMatch(
+      source,
+      /import\.meta\.(?:glob|env)|\/online\/|\bonline\b/i,
+      name,
+    );
+  }
+  // A default build emits only its entry script, and nothing in it refers to
+  // that module.
+  const out = mkdtempSync(join(tmpdir(), "hhh-slots-"));
+  try {
+    const vite = join(desktop, "node_modules/vite/bin/vite.js");
+    const build = spawnSync(
+      process.execPath,
+      [vite, "build", "--outDir", out, "--emptyOutDir", "--logLevel", "error"],
+      { cwd: desktop, encoding: "utf8" },
+    );
+    assert.equal(build.status, 0, build.stderr);
+    const assets = readdirSync(join(out, "assets"));
+    const scripts = assets.filter((name) => name.endsWith(".js"));
+    assert.equal(scripts.length, 1, scripts.join(", "));
+    assert.match(scripts[0], /^index-[\w-]+\.js$/);
+    for (const name of assets) assert.doesNotMatch(name, /online/i, name);
+    const entry = read(join(out, "assets", scripts[0]));
+    assert.doesNotMatch(entry, /\bimport\(|online/);
+    assert.equal(names.exec(entry)?.[0], undefined);
+  } finally {
+    rmSync(out, { recursive: true, force: true });
+  }
+});
+
+// Identifiers of other installations and builds.
+const names =
+  /zone\.hhh|hhh\.zone|hhh\.official|HHH_TEST_|local-integration/i;
+test("shared screens and their slots hold no other edition's names or wording", () => {
+  // These sentences are about the device's own sign-in and user account.
+  const device = [
+    "로그인할 때 실행",
+    "Launch at sign-in",
+    "기록을 만든 Windows 또는 macOS 계정을 확인하세요.",
+    "Check the Windows or macOS account used to make these records.",
+    "기록을 만든 계정과 기기를 확인하세요.",
+    "Check the original account and device.",
+  ];
+  const words =
+    /\b(?:log[ -]?ins?|sign[ -]?(?:in|up)s?|publish\w*|shar(?:e|es|ed|ing)|feeds?|creators?|accounts?)\b|로그인|게시|공유|피드|크리에이터|계정/i;
+  const components = /\b(?:Account|RestoreSession|Feed|Zone|Creator)\w*/;
+  const screens = [
+    "main.tsx",
+    "App.tsx",
+    "slots.tsx",
+    "Journal.tsx",
+    "SceneAlbum.tsx",
+    "SessionApps.tsx",
+    "WorkLog.tsx",
+    "ProjectPanel.tsx",
+    "Preferences.tsx",
+    "Import.tsx",
+    "Inspection.tsx",
+    "RecordingSettings.tsx",
+    "sceneError.ts",
+    "log.ts",
+  ].map((name) => join(desktop, "src", name));
+  const tests = ["slots.test.ts", "__snapshots__/slots.test.ts.snap"].map(
+    (name) => join(root, "tests", name),
+  );
+  for (const path of [...screens, ...tests]) {
+    let source = read(path);
+    for (const sentence of device) source = source.replaceAll(sentence, "");
+    for (const pattern of [names, words, components])
+      assert.equal(pattern.exec(source)?.[0], undefined, path);
+  }
 });

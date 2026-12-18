@@ -6,8 +6,9 @@ import hhhLogo from "../src-tauri/icons/icon.png";
 import { useState, useEffect, useRef, useId } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import s from "./work.module.css";
+import { useText } from "./slots";
 type Span = [number, number];
-type Item = {
+export type Item = {
   count?: number;
   legacy?: boolean;
   top?: { name: string; iconKey?: string | null }[];
@@ -46,7 +47,7 @@ export type Preview = {
   icons?: Record<number, string | null>;
   payload: Payload;
 };
-const labels: () => Record<string, string> = () => ({
+export const labels: () => Record<string, string> = () => ({
   ai_native: tr("AI 중심", "AI-focused"),
   ai_infrastructure: tr("AI 실행 환경", "AI runtime"),
   ai_integrated: tr("AI 기능 포함", "Includes AI"),
@@ -72,7 +73,7 @@ export function seconds(v: number | null) {
     .filter(Boolean)
     .join(" ");
 }
-const stamp = (v: number) =>
+export const stamp = (v: number) =>
   new Date(v).toLocaleTimeString(locale(), {
     hour12: false,
     hour: "2-digit",
@@ -216,9 +217,9 @@ export function LiveTable({ live, stale }: { live: Live; stale: boolean }) {
     </div>
   );
 }
-const total = (list: Span[]) =>
+export const total = (list: Span[]) =>
   seconds(list.reduce((sum, [a, b]) => sum + b - a, 0));
-function spans(list: Span[]) {
+export function spans(list: Span[]) {
   return list.map(([a, b]) => seconds(a) + "–" + seconds(b)).join(", ");
 }
 const palette = ["#308368", "#667bc5", "#ce8842", "#ae6d9e", "#2d8ea6"];
@@ -511,6 +512,7 @@ export function SessionApps({
   expanded?: boolean;
   onExpand?: (value: boolean) => void;
 }) {
+  const wording = useText();
   const [items, list] = useState<Item[]>(),
     [selected, pick] = useState<Item>(),
     [view, set] = useState<Preview>(),
@@ -721,14 +723,16 @@ export function SessionApps({
                         {confirmErase ? (
                           <div>
                             <p>
-                              {tr(
+                              {wording(
+                                "sessionApps.delete",
                                 "이 기기에서 해당 세션의 앱 기록을 삭제합니다.",
                                 "Remove this session’s app records from this device.",
                               )}
                             </p>
                             {eraseError && (
                               <p role="alert">
-                                {tr(
+                                {wording(
+                                  "sessionApps.deleteFailed",
                                   "삭제하지 못했습니다. 다시 시도하세요.",
                                   "Could not delete. Try again.",
                                 )}

@@ -54,8 +54,10 @@ test("desktop copy has paired translations and no untranslated Korean literals",
       true,
     );
     function check(node: ts.Node) {
-      if (ts.isCallExpression(node) && node.expression.getText() === "tr") {
-        if (node.arguments.length !== 2)
+      if (ts.isCallExpression(node)) {
+        const call = node.expression.getText();
+        const count = { tr: 2, wording: 3 }[call];
+        if (count && node.arguments.length !== count)
           issues.push(name + " missing language");
       }
       if (
@@ -69,17 +71,17 @@ test("desktop copy has paired translations and no untranslated Korean literals",
           text !== "한국어" &&
           !pairedProperty(node)
         ) {
+          // Korean comes before its English: first in `tr`, after the unit
+          // in `quantity` and after the key in `wording`.
+          const korean = { tr: 0, quantity: 1, wording: 1 } as const;
           const pair = ts.findAncestor(
             node,
             (ancestor): ancestor is ts.CallExpression =>
               ts.isCallExpression(ancestor) &&
-              ["tr", "quantity"].includes(ancestor.expression.getText()),
+              Object.hasOwn(korean, ancestor.expression.getText()),
           );
-          if (
-            !pair ||
-            node.end >
-              pair.arguments[pair.expression.getText() === "tr" ? 0 : 1].end
-          )
+          const call = pair?.expression.getText() as keyof typeof korean;
+          if (!pair || node.end > pair.arguments[korean[call]].end)
             issues.push(name + " " + text);
         }
       }

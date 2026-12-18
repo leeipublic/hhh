@@ -4,7 +4,7 @@ import { appTitle } from "./editionText";
 import { language, selectLanguage, subscribe, tr } from "./i18n";
 
 export function useLanguage() {
-  return useSyncExternalStore(subscribe, language);
+  return useSyncExternalStore(subscribe, language, language);
 }
 
 export function useAppLanguage(page?: string) {

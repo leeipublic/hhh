@@ -41,7 +41,11 @@ const problem: () => Record<string, string> = () => ({
     "Could not open scene storage. Check free space and write permissions.",
   ),
 });
-export function sceneError(error: unknown) {
+// `more` adds codes and their Korean and English text; codes above win.
+export function sceneError(
+  error: unknown,
+  more: Readonly<Record<string, readonly [string, string]>> = {},
+) {
   const code = String(error);
   if (
     /not allowed|forbidden|denied|permissions?|command .*not found/i.test(code)
@@ -50,5 +54,8 @@ export function sceneError(error: unknown) {
       "앱에 장면 기능을 실행할 권한이 없습니다. 최신 실행본을 확인하세요.",
       "This app lacks permission to use scenes. Check the latest build.",
     );
-  return Object.hasOwn(problem(), code) ? problem()[code] : undefined;
+  if (Object.hasOwn(problem(), code)) return problem()[code];
+  if (!Object.hasOwn(more, code)) return undefined;
+  const [ko, en] = more[code];
+  return tr(ko, en);
 }

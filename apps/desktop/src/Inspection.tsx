@@ -2,6 +2,7 @@ import { tr, locale } from "./i18n.js";
 import { useLayoutEffect, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { Icon } from "./Icons";
+import { useText } from "./slots";
 import s from "./work.module.css";
 
 // The inspection result belongs to this dialog alone. Do not merge it into a row.
@@ -134,6 +135,7 @@ export function Inspection({
   filename: string;
   close: () => void;
 }) {
+  const wording = useText();
   const ref = useRef<HTMLDialogElement>(null);
   const [report, setReport] = useState<Report>();
   const [error, fail] = useState("");
@@ -197,7 +199,8 @@ export function Inspection({
       </header>
       <strong>{filename}</strong>
       <p className={s.notice}>
-        {tr(
+        {wording(
+          "inspection.excluded",
           "이 기기에서만 확인할 수 있습니다. 내보내기에는 포함되지 않습니다.",
           "Available locally only. Excluded from exports.",
         )}
