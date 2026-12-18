@@ -2386,6 +2386,12 @@ mod unreadable_tests {
         fs::create_dir(root.join("private")).unwrap();
         let exclusions = [PathBuf::from("private")];
         let mut t = Tracker::with_key(&root, &base.join("log"), &exclusions, [5; 32]).unwrap();
+        // Inject only the two notices below. macOS can deliver late events
+        // for the symlinks created during fixture setup.
+        let (_tx, rx) = mpsc::sync_channel(1);
+        t.rx = rx;
+        t.pairs = None;
+        t.lost = Arc::new(AtomicBool::new(false));
         t.reconcile().unwrap();
         let renamed = root.join("renamed.tscn");
         let escaped = links.join("out/gone.tscn");
