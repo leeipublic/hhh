@@ -1,20 +1,27 @@
-import { test, expect } from "@playwright/test";
+import { test, expect, openSettings } from "./fixtures/test.js";
 // The fixture mirrors runtime/work.rs. With "always", every resume adds apps,
 // except that a person's stop of app recording holds for the rest of that
 // session, through automatic resumes after idle. A new start clears it.
 test("apps stopped for a session stay off after an idle resume until a new start", async ({
   page,
+  boot,
+  sharing,
 }) => {
   await page.clock.install();
-  await page.addInitScript({ path: "e2e/fixtures/local.js" });
-  await page.goto("/");
+  await boot();
   const button = (name: string) =>
     page.getByRole("button", { name, exact: true });
   const card = page.locator(".nowCard");
   const stopApps = button("앱 기록만 중단");
   // Pause after one idle minute, resume on activity, and always record apps.
-  await button("설정").click();
-  await button("작업 기록").click();
+  await openSettings(page);
+  // Without sharing, this label is unique on the page. With sharing, another
+  // control may carry it, so the click names the settings section.
+  if (!sharing) await expect(button("작업 기록")).toHaveCount(1);
+  await page
+    .getByRole("navigation", { name: "설정 항목" })
+    .getByRole("button", { name: "작업 기록", exact: true })
+    .click();
   await page.getByRole("checkbox", { name: "자동 일시정지" }).check();
   await button("1분").click();
   await expect(button("1분")).toHaveAttribute("aria-pressed", "true");

@@ -1,18 +1,17 @@
-import { test, expect } from "@playwright/test";
+import { test, expect } from "./fixtures/test.js";
 
 for (const [width, height] of [
   [320, 480],
   [1024, 768],
   [1100, 740],
 ]) {
-  test("project navigation " + width, async ({ page }) => {
+  test("project navigation " + width, async ({ page, boot }) => {
     await page.setViewportSize({ width, height });
     await page.emulateMedia({
       reducedMotion: "reduce",
       colorScheme: width === 1024 ? "dark" : "light",
     });
-    await page.addInitScript({ path: "e2e/fixtures/local.js" });
-    await page.goto("/");
+    await boot();
     const button = (name: string) =>
       page.getByRole("button", { name, exact: true });
     const fits = async () =>

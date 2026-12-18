@@ -1,5 +1,9 @@
 // Synthetic data only. This host never calls native code or a server.
+// Options come from window.__hhhFixture, set by e2e/fixtures/test.ts before
+// this script runs. `sharing: true` adds the sharing flag to the state, as a
+// host built with sharing reports it; otherwise the field is absent.
 (() => {
+  const options = window.__hhhFixture ?? {};
   const base = new Date().setHours(15, 30, 0, 0);
   const large = location.search.includes("large");
   const rows = Array.from({ length: large ? 10000 : 4 }, (_, i) => {
@@ -115,6 +119,7 @@
             },
           ],
           apps,
+          ...(options.sharing === true ? { sharing: true } : {}),
           autostart: login,
           journal: {
             active: active ? { p: active } : {},
@@ -190,6 +195,8 @@
           title: "",
           state: "running",
           parts: [{ at: last, to: last, kind: "running" }],
+          // No saves while it runs; e2e/fixtures/test.ts says which specs
+          // rely on that.
           rows: [],
           captures: [],
           apps: !!v.apps?.enabled,

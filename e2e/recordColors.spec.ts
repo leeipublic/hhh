@@ -1,17 +1,16 @@
-import { test, expect } from "@playwright/test";
+import { test, expect } from "./fixtures/test.js";
 
 for (const colorScheme of ["light", "dark"] as const)
   test(
     "record colors, version selection and calendar drill-down in " +
       colorScheme,
-    async ({ page }) => {
+    async ({ page, boot }) => {
       await page.emulateMedia({
         colorScheme,
         reducedMotion: colorScheme === "dark" ? "no-preference" : "reduce",
       });
       await page.setViewportSize({ width: 1100, height: 740 });
-      await page.addInitScript({ path: "e2e/fixtures/local.js" });
-      await page.goto("/");
+      await boot();
       const button = (name: string) =>
         page.getByRole("button", { name, exact: true });
       await button("탐색").click();

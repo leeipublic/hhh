@@ -1,8 +1,10 @@
-import { test, expect, type Page } from "@playwright/test";
+import type { Page } from "@playwright/test";
+import { expect, test } from "./fixtures/test.js";
 test("independent recording, failure retry, selection and local byte report", async ({
   page,
+  host,
 }) => {
-  await page.addInitScript({ path: "e2e/fixtures/local.js" });
+  await host();
   await page.addInitScript(() => {
     const ipc = Reflect.get(window, "__TAURI_INTERNALS__");
     const orig = ipc.invoke;
@@ -143,9 +145,10 @@ test("independent recording, failure retry, selection and local byte report", as
 
 test("indexing is distinct from recording and cancellation is scoped", async ({
   page,
+  host,
 }) => {
   await page.emulateMedia({ reducedMotion: "reduce" });
-  await page.addInitScript({ path: "e2e/fixtures/local.js" });
+  await host();
   await page.addInitScript(() => {
     const ipc = Reflect.get(window, "__TAURI_INTERNALS__"),
       orig = ipc.invoke;
@@ -189,8 +192,9 @@ test("indexing is distinct from recording and cancellation is scoped", async ({
 
 test("skipped documents allow recording and recorded files use a compact history icon", async ({
   page,
+  host,
 }) => {
-  await page.addInitScript({ path: "e2e/fixtures/local.js" });
+  await host();
   await page.addInitScript(() => {
     const ipc = Reflect.get(window, "__TAURI_INTERNALS__");
     const orig = ipc.invoke;
@@ -231,8 +235,9 @@ test("skipped documents allow recording and recorded files use a compact history
 
 test("recovered nested projects stay accessible but cannot start together", async ({
   page,
+  host,
 }) => {
-  await page.addInitScript({ path: "e2e/fixtures/local.js" });
+  await host();
   await page.addInitScript(() => {
     const ipc = Reflect.get(window, "__TAURI_INTERNALS__");
     const original = ipc.invoke;
@@ -273,8 +278,9 @@ for (const mode of ["always", "ask", "never"] as const)
   for (const previous of [true, false])
     test(`batch resume follows ${mode} after ${previous ? "apps" : "files only"}`, async ({
       page,
+      host,
     }) => {
-      await page.addInitScript({ path: "e2e/fixtures/local.js" });
+      await host();
       await page.addInitScript(
         ([mode, previous]) => {
           const ipc = Reflect.get(window, "__TAURI_INTERNALS__"),
@@ -339,9 +345,13 @@ for (const mode of ["always", "ask", "never"] as const)
 // Setting window.changedScope or window.changedMode changes what the next
 // state reports, and window.hang holds state answers back. Each start request
 // is listed in body[data-sent]. A narrow page opens the file drawer first.
-async function batchPage(page: Page, narrow = false) {
+async function batchPage(
+  page: Page,
+  host: () => Promise<void>,
+  narrow = false,
+) {
   if (narrow) await page.setViewportSize({ width: 390, height: 800 });
-  await page.addInitScript({ path: "e2e/fixtures/local.js" });
+  await host();
   await page.addInitScript(() => {
     const ipc = Reflect.get(window, "__TAURI_INTERNALS__"),
       orig = ipc.invoke;
@@ -403,8 +413,10 @@ for (const [answer, remember] of [
 ] as const)
   test(`batch start asks like a single start: ${answer}${remember ? " remembered" : ""}`, async ({
     page,
+    host,
+    sharing,
   }) => {
-    const { start, dialog, sent } = await batchPage(page);
+    const { start, dialog, sent } = await batchPage(page, host);
     // Escape closes only the question; the selection stays open.
     await start.click();
     await expect(dialog).toBeVisible();
@@ -414,9 +426,11 @@ for (const [answer, remember] of [
     await expect(sent).not.toHaveAttribute("data-sent", /.*/);
     await start.click();
     await expect(dialog).toContainText("Folder a, Folder b");
-    await expect(dialog).toContainText(
-      "화면과 창 제목, 입력한 내용은 수집하지 않아요.",
-    );
+    // The local wording is checked only without sharing; with it, it may differ.
+    if (!sharing)
+      await expect(dialog).toContainText(
+        "화면과 창 제목, 입력한 내용은 수집하지 않아요.",
+      );
     const keep = dialog.getByRole("checkbox", {
       name: "다음에도 이 선택 사용하기",
     });
@@ -435,8 +449,9 @@ for (const [answer, remember] of [
 // not close the drawer too, and focus goes back to the start button.
 test("batch start question closes alone in the file drawer", async ({
   page,
+  host,
 }) => {
-  const { start, dialog, sent } = await batchPage(page, true);
+  const { start, dialog, sent } = await batchPage(page, host, true);
   const drawer = page.locator("aside.rail");
   await expect(drawer).toHaveAttribute("data-open", "true");
   await start.click();
@@ -450,8 +465,11 @@ test("batch start question closes alone in the file drawer", async ({
 
 // While the screen cannot trust its state, the answer buttons wait instead of
 // taking an answer that would then be lost.
-test("batch start answers wait while the state is stale", async ({ page }) => {
-  const { start, dialog, sent } = await batchPage(page);
+test("batch start answers wait while the state is stale", async ({
+  page,
+  host,
+}) => {
+  const { start, dialog, sent } = await batchPage(page, host);
   await start.click();
   const answers = ["파일만 기록", "파일과 앱 기록"].map((name) =>
     dialog.getByRole("button", { name, exact: true }),
@@ -472,8 +490,9 @@ test("batch start answers wait while the state is stale", async ({ page }) => {
 for (const change of ["scope", "mode"] as const)
   test(`batch start answer is dropped with a notice when the ${change} changes`, async ({
     page,
+    host,
   }) => {
-    const { start, dialog, sent, notice } = await batchPage(page);
+    const { start, dialog, sent, notice } = await batchPage(page, host);
     await start.click();
     await expect(dialog).toBeVisible();
     await page.evaluate((change) => {
@@ -562,8 +581,8 @@ const failedState = () => {
   };
 };
 
-test("index failure explains its cause", async ({ page }) => {
-  await page.addInitScript({ path: "e2e/fixtures/local.js" });
+test("index failure explains its cause", async ({ page, host }) => {
+  await host();
   await page.addInitScript(failedState);
   const card = page.locator(".nowCard");
   for (const [code, text] of failures) {
@@ -621,9 +640,10 @@ test("index failure explains its cause", async ({ page }) => {
 // guidance text.
 async function followRebuildGuidance(
   page: Page,
+  host: () => Promise<void>,
   names: (guidance: string) => string[] | undefined,
 ) {
-  await page.addInitScript({ path: "e2e/fixtures/local.js" });
+  await host();
   await page.addInitScript(failedState);
   await page.addInitScript(() => {
     const ipc = Reflect.get(window, "__TAURI_INTERNALS__");
@@ -667,16 +687,22 @@ async function followRebuildGuidance(
   }
 }
 
-test("index failure guidance leads to the rebuild button", async ({ page }) => {
-  await followRebuildGuidance(page, (text) =>
+test("index failure guidance leads to the rebuild button", async ({
+  page,
+  host,
+}) => {
+  await followRebuildGuidance(page, host, (text) =>
     text.match(/‘([^’]+)’에서 ‘([^’]+)’를 누르세요\.$/)?.slice(1),
   );
 });
 
 test.describe("in English", () => {
   test.use({ locale: "en-US" });
-  test("index failure explains its cause in English", async ({ page }) => {
-    await page.addInitScript({ path: "e2e/fixtures/local.js" });
+  test("index failure explains its cause in English", async ({
+    page,
+    host,
+  }) => {
+    await host();
     await page.addInitScript(failedState);
     const card = page.locator(".nowCard");
     for (const [code, text] of [
@@ -708,15 +734,17 @@ test.describe("in English", () => {
   });
   test("index failure guidance leads to the rebuild button in English", async ({
     page,
+    host,
   }) => {
-    await followRebuildGuidance(page, (text) =>
+    await followRebuildGuidance(page, host, (text) =>
       text.match(/Open (.+) and use (.+)\.$/)?.slice(1),
     );
   });
   test("unreadable files list at most three paths in English", async ({
     page,
+    host,
   }) => {
-    await checkUnreadableList(page, [
+    await checkUnreadableList(page, host, [
       [0, "", []],
       [
         1,
@@ -744,8 +772,9 @@ test.describe("in English", () => {
 
 test("per-file partial coverage is shown without failing the project", async ({
   page,
+  host,
 }) => {
-  await page.addInitScript({ path: "e2e/fixtures/local.js" });
+  await host();
   await page.addInitScript(failedState);
   await page.goto("/?unreadable=5");
   const card = page.locator(".nowCard");
@@ -776,9 +805,10 @@ test("per-file partial coverage is shown without failing the project", async ({
 // else is being recorded.
 async function checkUnreadableList(
   page: Page,
+  host: () => Promise<void>,
   cases: [number, string, string[]][],
 ) {
-  await page.addInitScript({ path: "e2e/fixtures/local.js" });
+  await host();
   await page.addInitScript(failedState);
   const card = page.locator(".nowCard");
   const notice = card.locator(".unreadableNotice");
@@ -809,8 +839,9 @@ async function checkUnreadableList(
 
 test("unreadable files list at most three paths and count the rest", async ({
   page,
+  host,
 }) => {
-  await checkUnreadableList(page, [
+  await checkUnreadableList(page, host, [
     [0, "", []],
     [
       1,

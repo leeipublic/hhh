@@ -1,6 +1,9 @@
-import { expect, test } from "@playwright/test";
-test("split requires confirmation and a native token", async ({ page }) => {
-  await page.addInitScript({ path: "e2e/fixtures/local.js" });
+import { expect, test } from "./fixtures/test.js";
+test("split requires confirmation and a native token", async ({
+  page,
+  host,
+}) => {
+  await host();
   await page.addInitScript(() => {
     const api = Reflect.get(window, "__TAURI_INTERNALS__"),
       orig = api.invoke;

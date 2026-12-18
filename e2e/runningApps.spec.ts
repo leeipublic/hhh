@@ -1,10 +1,10 @@
-import { expect, test, type Locator } from "@playwright/test";
+import { expect, openSettings, test } from "./fixtures/test.js";
+import type { Locator } from "@playwright/test";
 
 test.use({ locale: "en-US", viewport: { width: 1100, height: 740 } });
 
-test.beforeEach(async ({ page }) => {
-  await page.addInitScript({ path: "e2e/fixtures/local.js" });
-  await page.goto("/");
+test.beforeEach(async ({ boot }) => {
+  await boot();
 });
 
 async function aligned(help: Locator) {
@@ -103,7 +103,7 @@ test("work log, preferences and live timing help sit beside their labels", async
   const button = (name: string) =>
     page.getByRole("button", { name, exact: true });
   await aligned(button("Scope and supported formats help"));
-  await button("Settings").click();
+  await openSettings(page, "Settings");
   await page
     .getByRole("dialog")
     .getByRole("button", { name: "Work log" })

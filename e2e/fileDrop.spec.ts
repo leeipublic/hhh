@@ -1,12 +1,12 @@
-import { test, expect } from "@playwright/test";
+import { test, expect } from "./fixtures/test.js";
 // A file dropped anywhere outside an editor target must not make the webview
 // navigate to it, which would replace the app with the file.
 
 test("a file dropped outside an editor cannot navigate the window", async ({
   page,
+  boot,
 }) => {
-  await page.addInitScript({ path: "e2e/fixtures/local.js" });
-  await page.goto("/");
+  await boot();
   await expect(
     page.getByRole("button", { name: "기록 시작", exact: true }),
   ).toBeVisible();

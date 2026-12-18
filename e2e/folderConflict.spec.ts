@@ -1,7 +1,7 @@
-import { test, expect } from "@playwright/test";
+import { test, expect } from "./fixtures/test.js";
 for (const kind of ["inside", "contains"])
-  test("explain " + kind, async ({ page }) => {
-    await page.addInitScript({ path: "e2e/fixtures/local.js" });
+  test("explain " + kind, async ({ page, host }) => {
+    await host();
     await page.addInitScript((kind) => {
       const api = Reflect.get(window, "__TAURI_INTERNALS__"),
         orig = api.invoke;

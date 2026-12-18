@@ -1,12 +1,13 @@
-import { test, expect, type Page } from "@playwright/test";
+import type { Page } from "@playwright/test";
+import { expect, installHost, openSettings, test } from "./fixtures/test.js";
 
-// The work journal on the shared synthetic fixture. Settings open from the
-// single settings button.
+// The work journal on the shared synthetic fixture. Settings open through
+// openSettings, which works whichever control the rail ends with.
 const button = (p: Page, name: string) =>
   p.getByRole("button", { name, exact: true });
-async function boot(p: Page, large = false) {
+async function load(p: Page, sharing: boolean, large = false) {
   await p.setViewportSize({ width: 1100, height: 740 });
-  await p.addInitScript({ path: "e2e/fixtures/local.js" });
+  await installHost(p, { sharing });
   await p.goto(large ? "/?large" : "/");
   await expect(p.locator(".sessionRow")).toHaveCount(0);
   await expect(p.locator(".nowCard")).toContainText("지원 파일 2개");
@@ -50,12 +51,14 @@ function sameShare(p: Page, a: Buffer, b: Buffer) {
 }
 test("local session, pause, resume, stop, inspect and export", async ({
   page,
+  host,
+  sharing,
 }) => {
   const exported: { id: string; rowId: number }[] = [];
   await page.exposeFunction("savedRow", (r: { id: string; rowId: number }) =>
     exported.push(r),
   );
-  await page.addInitScript({ path: "e2e/fixtures/local.js" });
+  await host();
   const button = (name: string) =>
     page.getByRole("button", { name, exact: true });
   await page.goto("/");
@@ -76,12 +79,21 @@ test("local session, pause, resume, stop, inspect and export", async ({
   );
   await button("타임라인").click();
   await expect(page.locator(".trace")).toContainText("일시정지");
-  await expect(page.getByRole("button", { name: /게시|공유/ })).toHaveCount(0);
+  // Without sharing, nothing on the result offers to send it anywhere.
+  if (!sharing)
+    await expect(page.getByRole("button", { name: /게시|공유/ })).toHaveCount(
+      0,
+    );
   await button("완료").click();
   await expect(button("기록 시작")).toBeVisible();
   await button("탐색").click();
   await button("파일별").click();
-  await button("저장본 분석").click();
+  // The local label is checked only without sharing; with it, it may differ.
+  await (
+    sharing
+      ? page.getByRole("button", { name: /^저장본 분석/ })
+      : button("저장본 분석")
+  ).click();
   await expect(button("기록 내보내기")).toHaveCount(4);
   await page
     .locator('[data-observation="4"]')
@@ -92,8 +104,9 @@ test("local session, pause, resume, stop, inspect and export", async ({
 
 test("work period controls, a manual pause, rename and search", async ({
   page: p,
+  sharing,
 }) => {
-  await boot(p);
+  await load(p, sharing);
   await button(p, "기록 시작").click();
   await button(p, "파일만 기록").click();
   await button(p, "일시정지").click();
@@ -119,8 +132,9 @@ test("work period controls, a manual pause, rename and search", async ({
 
 test("help tip, idle settings, stopping apps and the stats calendar", async ({
   page: p,
+  sharing,
 }) => {
-  await boot(p);
+  await load(p, sharing);
   const help = button(p, "실행 중인 앱 도움말");
   const tip = p.getByRole("tooltip");
   await help.hover();
@@ -135,7 +149,7 @@ test("help tip, idle settings, stopping apps and the stats calendar", async ({
   await help.click();
   await p.keyboard.press("Escape");
   await expect(tip).toBeHidden();
-  await button(p, "설정").click();
+  await openSettings(p);
   await button(p, "자동 일시정지 설정").click();
   await p.getByRole("checkbox", { name: "자동 일시정지" }).check();
   await button(p, "1분").click();
@@ -154,8 +168,9 @@ test("help tip, idle settings, stopping apps and the stats calendar", async ({
 
 test("from a session to a file version and back, and its apps", async ({
   page: p,
+  sharing,
 }) => {
-  await boot(p);
+  await load(p, sharing);
   await button(p, "탐색").click();
   await p.locator(".sessionRow").first().click();
   // Four saves of two distinct files.
@@ -176,8 +191,11 @@ test("from a session to a file version and back, and its apps", async ({
   await expect(p.locator(".journal .entry")).toHaveCount(1);
 });
 
-test("a large project renders only the first files", async ({ page: p }) => {
-  await boot(p, true);
+test("a large project renders only the first files", async ({
+  page: p,
+  sharing,
+}) => {
+  await load(p, sharing, true);
   await button(p, "탐색").click();
   await button(p, "파일별").click();
   await expect(p.locator(".journal .entry")).toHaveCount(8);
@@ -185,9 +203,10 @@ test("a large project renders only the first files", async ({ page: p }) => {
 
 test("the record view looks the same after a round trip through explore", async ({
   page: p,
+  sharing,
 }) => {
   test.setTimeout(120000);
-  await boot(p);
+  await load(p, sharing);
   const sizes = [
     [1100, 740],
     [1280, 800],
@@ -233,6 +252,7 @@ test("the record view looks the same after a round trip through explore", async 
 test("the same steps render the same details, paused state and settings in two windows", async ({
   page: p,
   context,
+  sharing,
 }) => {
   test.setTimeout(90000);
   const other = await context.newPage();
@@ -241,13 +261,13 @@ test("the same steps render the same details, paused state and settings in two w
   const shots: Record<string, Buffer[]> = {};
   for (const t of [other, p]) {
     await t.clock.setFixedTime(time);
-    await boot(t);
+    await load(t, sharing);
     await t.emulateMedia({ reducedMotion: "reduce" });
     const capture = async (key: string) => {
       await settled(t);
       (shots[key] ??= []).push(await t.screenshot({ animations: "disabled" }));
     };
-    await button(t, "설정").click();
+    await openSettings(t);
     await button(t, "자동 일시정지 설정").click();
     await capture("settings");
     await button(t, "설정 닫기").click();

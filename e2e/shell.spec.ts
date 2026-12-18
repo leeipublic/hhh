@@ -1,4 +1,4 @@
-import { test, expect } from "@playwright/test";
+import { test, expect } from "./fixtures/test.js";
 
 test("scrollbar activity belongs only to the scrolled surface", async ({
   page,
@@ -29,10 +29,10 @@ test("scrollbar activity belongs only to the scrolled surface", async ({
 
 test("the app root fills the window, less the caption bar when there is one", async ({
   page,
+  boot,
 }) => {
   await page.setViewportSize({ width: 1100, height: 740 });
-  await page.addInitScript({ path: "e2e/fixtures/local.js" });
-  await page.goto("/");
+  await boot();
   const root = page.locator(".appRoot");
   await expect(root.locator(".nowCard")).toBeVisible();
   const measure = () =>

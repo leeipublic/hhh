@@ -1,4 +1,4 @@
-import { test, expect } from "@playwright/test";
+import { expect, openSettings, test } from "./fixtures/test.js";
 // "unsupported" is an older host without a reason. The others name one.
 const unsupported: Record<string, { mode: string; unavailable?: object }> = {
   unsupported: { mode: "ask" },
@@ -16,8 +16,8 @@ const reasons: Record<string, RegExp> = {
   "os changed always": /빌드 26B123 → 현재 26C5/,
 };
 for (const mode of ["ask", "always", "never", ...Object.keys(unsupported)])
-  test("start choice " + mode, async ({ page }) => {
-    await page.addInitScript({ path: "e2e/fixtures/local.js" });
+  test("start choice " + mode, async ({ page, host }) => {
+    await host();
     await page.addInitScript(
       ([mode, gate]) => {
         const api = Reflect.get(window, "__TAURI_INTERNALS__"),
@@ -74,8 +74,8 @@ for (const mode of ["ask", "always", "never", ...Object.keys(unsupported)])
 for (const available of [false, true]) {
   test(
     "settings persist app choices and respect capture support " + available,
-    async ({ page }) => {
-      await page.addInitScript({ path: "e2e/fixtures/local.js" });
+    async ({ page, host }) => {
+      await host();
       await page.addInitScript((available) => {
         const api = Reflect.get(window, "__TAURI_INTERNALS__"),
           orig = api.invoke;
@@ -98,7 +98,7 @@ for (const available of [false, true]) {
       const click = (name: string) =>
         page.getByRole("button", { name, exact: true }).click();
       const open = async () => {
-        await click("설정");
+        await openSettings(page);
         await click("앱 활동");
       };
       await open();
@@ -146,8 +146,9 @@ for (const mode of ["always", "ask", "never"] as const)
   for (const previous of [true, false])
     test(`resume follows ${mode} after ${previous ? "apps" : "files only"}`, async ({
       page,
+      host,
     }) => {
-      await page.addInitScript({ path: "e2e/fixtures/local.js" });
+      await host();
       await page.addInitScript(() => {
         const api = Reflect.get(window, "__TAURI_INTERNALS__"),
           orig = api.invoke;
@@ -166,7 +167,7 @@ for (const mode of ["always", "ask", "never"] as const)
       await button("기록 시작").click();
       await button(previous ? "파일과 앱 기록" : "파일만 기록").click();
       await recorded(previous);
-      await button("설정").click();
+      await openSettings(page);
       await button("앱 활동").click();
       await page.getByRole("radio", { name: modeNames[mode] }).click();
       await button("설정 닫기").click();
@@ -190,8 +191,9 @@ for (const available of [true, false])
   for (const mode of ["always", "ask", "never"] as const)
     test(`failed indexing explains when apps start ${mode} ${available ? "available" : "unavailable"}`, async ({
       page,
+      host,
     }) => {
-      await page.addInitScript({ path: "e2e/fixtures/local.js" });
+      await host();
       await page.addInitScript(
         ([mode, available]) => {
           const api = Reflect.get(window, "__TAURI_INTERNALS__"),
@@ -223,8 +225,9 @@ for (const available of [true, false])
 for (const change of ["scope", "mode"] as const)
   test(`start answer is dropped with a notice when the ${change} changes`, async ({
     page,
+    host,
   }) => {
-    await page.addInitScript({ path: "e2e/fixtures/local.js" });
+    await host();
     await page.addInitScript(() => {
       const api = Reflect.get(window, "__TAURI_INTERNALS__"),
         orig = api.invoke;
@@ -271,8 +274,8 @@ for (const change of ["scope", "mode"] as const)
 // While another command runs, the answer buttons wait, so an answer is not
 // taken and then lost. Here a folder choice started from the rail behind the
 // question holds until window.release is set.
-test("start answers wait while a command runs", async ({ page }) => {
-  await page.addInitScript({ path: "e2e/fixtures/local.js" });
+test("start answers wait while a command runs", async ({ page, host }) => {
+  await host();
   await page.addInitScript(() => {
     const api = Reflect.get(window, "__TAURI_INTERNALS__"),
       orig = api.invoke;
