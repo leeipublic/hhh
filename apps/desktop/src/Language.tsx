@@ -1,22 +1,26 @@
 import { useLayoutEffect, useState, useSyncExternalStore } from "react";
 import { invoke, isTauri } from "@tauri-apps/api/core";
+import { appTitle } from "./editionText";
 import { language, selectLanguage, subscribe, tr } from "./i18n";
 
 export function useLanguage() {
   return useSyncExternalStore(subscribe, language);
 }
 
-export function useAppLanguage() {
+export function useAppLanguage(page?: string) {
   const selected = useLanguage();
   useLayoutEffect(() => {
     document.documentElement.lang = selected;
-    document.title = "hhh Offline · " + tr("작업 기록", "Work log");
     if (isTauri()) {
       void invoke("set_language", { language: selected }).catch(() => {
         console.warn("Could not update native menu language.");
       });
     }
   }, [selected]);
+  // The default page name follows the language.
+  useLayoutEffect(() => {
+    document.title = appTitle(page);
+  }, [selected, page]);
 }
 
 export function Language() {

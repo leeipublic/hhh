@@ -26,6 +26,23 @@ test("format counts in the chosen language", () => {
   expect(quantity(1, "개", "file")).toBe("1개");
 });
 
+// `{ ko: "…", en: "…" }` pairs a label the same way `tr` does.
+function pairedProperty(node: ts.Node) {
+  const property = node.parent;
+  if (
+    !ts.isPropertyAssignment(property) ||
+    property.initializer !== node ||
+    property.name.getText() !== "ko"
+  )
+    return false;
+  return property.parent.properties.some(
+    (other) =>
+      ts.isPropertyAssignment(other) &&
+      other.name.getText() === "en" &&
+      ts.isStringLiteralLike(other.initializer),
+  );
+}
+
 test("desktop copy has paired translations and no untranslated Korean literals", () => {
   const folder = new URL("../apps/desktop/src/", import.meta.url);
   const issues: string[] = [];
@@ -47,7 +64,11 @@ test("desktop copy has paired translations and no untranslated Korean literals",
         ts.isJsxText(node)
       ) {
         const text = node.text.trim();
-        if (/[가-힣]/.test(text) && text !== "한국어") {
+        if (
+          /[가-힣]/.test(text) &&
+          text !== "한국어" &&
+          !pairedProperty(node)
+        ) {
           const pair = ts.findAncestor(
             node,
             (ancestor): ancestor is ts.CallExpression =>

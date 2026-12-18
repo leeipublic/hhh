@@ -1,5 +1,6 @@
+import { LANGUAGE_KEY } from "./edition.js";
+
 export type Language = "en" | "ko";
-const storageKey = "hhh-offline.language";
 
 export function preferredLanguage(
   saved: string | null,
@@ -14,7 +15,7 @@ function initialLanguage(): Language {
   if (typeof window === "undefined") return "ko";
   let saved = null;
   try {
-    saved = window.localStorage.getItem(storageKey);
+    saved = window.localStorage.getItem(LANGUAGE_KEY);
   } catch {
     // Storage may be disabled by the host.
   }
@@ -51,7 +52,7 @@ export function selectLanguage(value: Language) {
   current = value;
   listeners.forEach((notify) => notify());
   try {
-    window.localStorage.setItem(storageKey, value);
+    window.localStorage.setItem(LANGUAGE_KEY, value);
     return true;
   } catch {
     return false;

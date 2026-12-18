@@ -156,3 +156,55 @@ test("the desktop host always uses bundled assets without a dev server", () => {
     /^default\s*=\s*\["custom-protocol"\]/m,
   );
 });
+test("shared app code names the edition only through its identifier files", () => {
+  const edition = read(join(desktop, "src/edition.ts"));
+  for (const line of [
+    'export const APP_NAME = "hhh Offline";',
+    'export const LANGUAGE_KEY = "hhh-offline.language";',
+    'export const EDITION_LABEL = { ko: "오프라인", en: "Offline" } as const;',
+  ]) {
+    assert.ok(edition.includes(line), line);
+  }
+  assert.match(
+    read(join(root, "crates/edition/src/lib.rs")),
+    /pub fn accepts_identifier\(id: &str\) -> bool \{\s*id == BUNDLE_ID\s*\}/,
+  );
+  const literal =
+    /hhh Offline|hhh[.-]offline|zone\.hhh|오프라인|\bOffline\b|"hhh"/;
+  for (const file of [
+    join(desktop, "src/i18n.ts"),
+    join(desktop, "src/Language.tsx"),
+    join(desktop, "src/Preferences.tsx"),
+    join(native, "src/shell.rs"),
+    join(native, "src/lib.rs"),
+  ]) {
+    assert.doesNotMatch(read(file), literal, file);
+  }
+  assert.match(
+    read(join(desktop, "src/i18n.ts")),
+    /import \{ LANGUAGE_KEY \} from "\.\/edition\.js";/,
+  );
+  // The desktop app refuses a build whose bundled identity is another
+  // edition's, before any plugin or store opens, from the one embedded config.
+  const lib = read(join(native, "src/lib.rs"));
+  assert.match(
+    lib,
+    /pub fn run\(\) \{\s*let context = tauri::generate_context!\(\);\s*if let Some\(message\) = edition_mismatch\(&context\.config\(\)\.identifier\) \{\s*refuse_to_start\(message\);\s*\}\s*tauri::Builder::default\(\)/,
+  );
+  assert.equal(lib.split("generate_context!").length - 1, 1);
+  assert.match(lib, /\.build\(context\)/);
+  assert.match(
+    lib,
+    /fn edition_mismatch\(identifier: &str\) -> Option<String> \{\s*if hhh_edition::accepts_identifier\(identifier\) \{\s*return None;\s*\}/,
+  );
+  // A GUI build has no console: the reason shows in a native dialog first.
+  const refuse = lib.slice(lib.indexOf("fn refuse_to_start("));
+  assert.match(
+    refuse.slice(0, refuse.indexOf("\n}\n") + 2),
+    /^fn refuse_to_start\(message: String\) -> ! \{[\s\S]*rfd::MessageDialog::new\(\)[\s\S]*\.set_description\(message\)[\s\S]*\.show\(\);\s*std::process::exit\(EDITION_MISMATCH\);\s*\}$/,
+  );
+  assert.match(lib, /const EDITION_MISMATCH: i32 = 78;/);
+  // The tray starts in Korean, like the window, and names the app.
+  assert.match(lib, /shell::tray_text\("ko"\)/);
+  assert.match(lib, /\.tooltip\(hhh_edition::APP_NAME\)/);
+});

@@ -1,3 +1,4 @@
+import { aboutLabel } from "./editionText";
 import { tr } from "./i18n.js";
 import { Language } from "./Language";
 import { useState, useEffect, useRef } from "react";
@@ -275,7 +276,7 @@ export function Preferences({
           {page === 5 && (
             <>
               <span className="logo" role="img" aria-label="hhh." />
-              <small>{tr("오프라인 · v0.1.0", "Offline · v0.1.0")}</small>
+              <small>{aboutLabel()}</small>
             </>
           )}
           {error && <p role="alert">{error}</p>}

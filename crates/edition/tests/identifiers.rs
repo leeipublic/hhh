@@ -16,6 +16,23 @@ fn identifiers_are_unchanged() {
 }
 
 #[test]
+fn desktop_accepts_only_its_own_bundle_identifier() {
+    assert!(hhh_edition::accepts_identifier("zone.hhh.offline"));
+    for other in [
+        "",
+        "zone.hhh",
+        "zone.hhh.offline.",
+        "zone.hhh.offline.extra",
+        "Zone.hhh.offline",
+        " zone.hhh.offline",
+        "zone.hhh.offline\n",
+        "com.example.app",
+    ] {
+        assert!(!hhh_edition::accepts_identifier(other), "{other:?}");
+    }
+}
+
+#[test]
 fn binaries_install_each_identifier_in_its_own_field() {
     // Both fields are plain strings, so a swap would compile and move
     // existing records and credentials out of reach.
@@ -35,6 +52,9 @@ fn desktop_config_uses_the_same_identity() {
     let config: serde_json::Value = serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
     assert_eq!(config["productName"], APP_NAME);
     assert_eq!(config["identifier"], BUNDLE_ID);
+    assert!(hhh_edition::accepts_identifier(
+        config["identifier"].as_str().unwrap()
+    ));
 }
 
 /// The credential name as the engine built it before the edition existed,

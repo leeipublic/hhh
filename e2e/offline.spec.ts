@@ -88,6 +88,7 @@ for (const journal of [false, true]) {
         }),
       );
       await page.goto("/");
+      await expect(page).toHaveTitle("hhh Offline · 작업 기록");
       const button = (name: string) =>
         page.getByRole("button", { name, exact: true });
       if (journal) {

@@ -4,21 +4,32 @@ use tauri::{WebviewWindow, Wry, menu::MenuItem};
 pub struct TrayText(pub MenuItem<Wry>, pub MenuItem<Wry>);
 static ENGLISH: AtomicBool = AtomicBool::new(false);
 
+/// Whether the app last switched its display language to English.
+pub fn english() -> bool {
+    ENGLISH.load(Ordering::Relaxed)
+}
+
 pub fn file_label() -> &'static str {
-    if ENGLISH.load(Ordering::Relaxed) {
+    if english() {
         "Work files"
     } else {
         "작업 파일"
     }
 }
 
+/// Tray menu text in a display language: the open item, then the quit item.
+pub fn tray_text(language: &str) -> Option<(String, &'static str)> {
+    use hhh_edition::APP_NAME;
+    match language {
+        "ko" => Some((format!("{APP_NAME} 열기"), "종료")),
+        "en" => Some((format!("Open {APP_NAME}"), "Quit")),
+        _ => None,
+    }
+}
+
 #[tauri::command]
 pub fn set_language(state: tauri::State<'_, TrayText>, language: &str) -> Result<(), &'static str> {
-    let (open, quit) = match language {
-        "ko" => ("hhh Offline 열기", "종료"),
-        "en" => ("Open hhh Offline", "Quit"),
-        _ => return Err("language"),
-    };
+    let (open, quit) = tray_text(language).ok_or("language")?;
     ENGLISH.store(language == "en", Ordering::Relaxed);
     state
         .0
@@ -89,4 +100,26 @@ fn always_visible() -> bool {
 #[cfg(not(windows))]
 fn always_visible() -> bool {
     false
+}
+
+#[cfg(test)]
+mod tests {
+    use super::tray_text;
+    use hhh_edition::APP_NAME;
+
+    // The boundary test of each edition pins `APP_NAME`; this pins the text
+    // around it, as the tray showed it before the name moved.
+    #[test]
+    fn tray_text_names_the_app_in_each_language() {
+        assert_eq!(
+            tray_text("ko"),
+            Some((APP_NAME.to_owned() + " 열기", "종료"))
+        );
+        assert_eq!(
+            tray_text("en"),
+            Some(("Open ".to_owned() + APP_NAME, "Quit"))
+        );
+        assert_eq!(tray_text("ja"), None);
+        assert_eq!(tray_text(""), None);
+    }
 }

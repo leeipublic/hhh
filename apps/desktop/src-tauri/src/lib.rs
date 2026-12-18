@@ -457,15 +457,54 @@ fn test_edition() {
     hhh_core::edition::install(hhh_core::edition::TEST).unwrap();
 }
 
+/// Exit status of a build whose bundle identifier is another edition's
+/// (`EX_CONFIG` in sysexits.h).
+const EDITION_MISMATCH: i32 = 78;
+
+/// The message for a bundle identifier this edition does not accept, or
+/// `None` when the build may start. The language preference is not known
+/// before the window opens, so the message carries both languages.
+fn edition_mismatch(identifier: &str) -> Option<String> {
+    if hhh_edition::accepts_identifier(identifier) {
+        return None;
+    }
+    let name = hhh_edition::APP_NAME;
+    Some(format!(
+        "이 빌드의 번들 식별자 {identifier:?}는 {name}의 것이 아니어서 실행할 수 없어요. \
+         다른 설치본의 기록과 자격 증명을 건드리지 않도록 종료해요.\n\n\
+         This build's bundle identifier {identifier:?} does not belong to {name}, \
+         so it quits without touching another installation's records or credentials."
+    ))
+}
+
+/// Stops a build that carries another edition's identity, before any window,
+/// plugin or store opens.
+fn refuse_to_start(message: String) -> ! {
+    eprintln!("hhh: edition_mismatch: {message}");
+    // A GUI build has no console, so the user sees the reason here.
+    rfd::MessageDialog::new()
+        .set_level(rfd::MessageLevel::Error)
+        .set_title(hhh_edition::APP_NAME)
+        .set_description(message)
+        .set_buttons(rfd::MessageButtons::Ok)
+        .show();
+    std::process::exit(EDITION_MISMATCH);
+}
+
 /// `main` installs the edition before calling this.
 pub fn run() {
+    let context = tauri::generate_context!();
+    if let Some(message) = edition_mismatch(&context.config().identifier) {
+        refuse_to_start(message);
+    }
     tauri::Builder::default()
         .plugin(tauri_plugin_single_instance::init(|app, _, _| show(app)))
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_autostart::Builder::new().build())
         .setup(|app| {
-            let open = MenuItem::with_id(app, "open", "hhh Offline 열기", true, None::<&str>)?;
-            let quit = MenuItem::with_id(app, "quit", "종료", true, None::<&str>)?;
+            let (open, quit) = shell::tray_text("ko").ok_or("tray text")?;
+            let open = MenuItem::with_id(app, "open", open, true, None::<&str>)?;
+            let quit = MenuItem::with_id(app, "quit", quit, true, None::<&str>)?;
             let menu = Menu::with_items(app, &[&open, &quit])?;
             app.manage(shell::TrayText(open, quit));
             let icon = app
@@ -474,7 +513,7 @@ pub fn run() {
                 .clone();
             TrayIconBuilder::new()
                 .icon(icon)
-                .tooltip("hhh Offline")
+                .tooltip(hhh_edition::APP_NAME)
                 .menu(&menu)
                 .on_menu_event(|app, event| match event.id().as_ref() {
                     "open" => show(app),
@@ -542,7 +581,7 @@ pub fn run() {
             export_record,
             import_history,
         ])
-        .build(tauri::generate_context!())
+        .build(context)
         .expect("failed to launch hhh")
         .run(|app, event| {
             if matches!(event, tauri::RunEvent::Exit)
@@ -556,3 +595,30 @@ pub fn run() {
 #[cfg(test)]
 #[path = "windows/signals.rs"]
 mod windows_signal_replay;
+
+#[cfg(test)]
+mod edition_check {
+    use super::edition_mismatch;
+
+    #[test]
+    fn the_bundled_identity_starts() {
+        // Each edition checks its own config file against `BUNDLE_ID` in
+        // crates/edition/tests/identifiers.rs.
+        assert_eq!(edition_mismatch(hhh_edition::BUNDLE_ID), None);
+    }
+
+    #[test]
+    fn another_identity_is_refused_with_a_reason_in_both_languages() {
+        let other = "com.example.other";
+        let message = edition_mismatch(other).unwrap();
+        assert!(message.contains(&format!("{other:?}")), "{message}");
+        assert_eq!(
+            message.matches(hhh_edition::APP_NAME).count(),
+            2,
+            "{message}"
+        );
+        assert!(message.contains("실행할 수 없어요"), "{message}");
+        assert!(message.contains("does not belong to"), "{message}");
+        assert!(edition_mismatch(&format!("{}.", hhh_edition::BUNDLE_ID)).is_some());
+    }
+}
