@@ -3,6 +3,7 @@ import { useLayoutEffect } from "react";
 import type { Panel } from "./ProjectPanel";
 import { useEffect, useState, useMemo, useRef, type ReactNode } from "react";
 import { invoke } from "@tauri-apps/api/core";
+import { useUnsavedEdit } from "./dirty";
 import { Icon } from "./Icons";
 import { Help, AppTile } from "./RunningApps";
 import { Breakdown, seconds, type Preview, LiveTable } from "./SessionApps";
@@ -763,6 +764,7 @@ export function Detail({
     [limit, more] = useState(30),
     [editing, edit] = useState(false);
   const [title, rename] = useState(s?.title ?? "");
+  useUnsavedEdit(editing && !!s && title !== s.title);
   const finished = panel.view.screen === "result" && panel.view.finished;
   useEffect(() => {
     if (s?.title === title) edit(false);

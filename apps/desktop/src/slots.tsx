@@ -106,6 +106,12 @@ export type PreferencePage = {
 /** What failed in the scene album: loading it, or an action on it. */
 export type SceneStep = "load" | "action";
 
+/** A start or resume of recording the screen is about to send. */
+export type StartRequest = {
+  projectIds: readonly string[];
+  kind: "start" | "resume";
+};
+
 export type Slots = {
   /**
    * Wraps the whole app, for example to provide `WorkAreaContext`. It sits
@@ -140,6 +146,13 @@ export type Slots = {
     data: Snapshot,
     step: SceneStep,
   ) => Readonly<Record<string, Text>> | undefined;
+  /**
+   * Asked before every start or resume the screens send. It goes ahead only
+   * if this resolves to `true`; without it, it goes ahead at once.
+   */
+  beforeStart?: (request: StartRequest) => Promise<boolean>;
+  /** After a project's name in the project list and in the title. */
+  projectBadge?: (projectId: string) => ReactNode;
 };
 
 // Only `--mode online` keeps this lookup; in any other mode Vite replaces the

@@ -3,6 +3,7 @@ import { useEffect, useState, useMemo, useLayoutEffect, useRef } from "react";
 import { currentPath, pastPaths, validLocation, type Project } from "./log";
 import { invoke } from "@tauri-apps/api/core";
 import { Icon } from "./Icons";
+import { useSlots } from "./slots";
 import s from "./work.module.css";
 
 const pageSize = 64;
@@ -425,6 +426,7 @@ export function Tree({
     [project.rows],
   );
   const disk = project.scopeRevision !== undefined;
+  const badge = useSlots().projectBadge?.(project.id);
   return (
     <div>
       <div className="folder row" data-selected={active}>
@@ -464,6 +466,7 @@ export function Tree({
             </button>
           </>
         )}
+        {badge}
         {signal}
       </div>
       {state}

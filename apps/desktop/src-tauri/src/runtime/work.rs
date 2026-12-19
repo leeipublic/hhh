@@ -248,6 +248,10 @@ impl Projects {
         if self.journal.active.contains_key(id) {
             return Err("stale");
         }
+        self.allow(Start::Request {
+            project: id,
+            session: None,
+        })?;
         let p = self
             .items
             .iter_mut()
@@ -283,6 +287,15 @@ impl Projects {
         }
         let resume = r.session.is_some();
         let apps = r.apps;
+        let session = r
+            .session
+            .clone()
+            .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
+        self.allow(Start::Run {
+            project: id,
+            session: &session,
+            at: crate::now_ms(),
+        })?;
         self.tracking(id, true)?;
         if let Some(p) = self.items.iter_mut().find(|p| p.view.id == id) {
             p.index = Preparation::default();
@@ -296,7 +309,8 @@ impl Projects {
             .find(|p| p.view.id == id)
             .and_then(|p| p.view.started_at)
             .ok_or("stale")?;
-        let s = Session::new(id, now);
+        let mut s = Session::new(id, now);
+        s.id = session;
         if self.journal.active.is_empty() {
             self.journal.last = None;
         }
@@ -350,6 +364,18 @@ impl Projects {
         let s = self.journal.active.get(id).ok_or("stale")?;
         if next == Running {
             self.check_recording_peers(id)?;
+            // Running with folders recording comes only from
+            // `activate_pending`, which asked the gate before they started.
+            if !self
+                .items
+                .iter()
+                .any(|p| p.view.id == id && p.view.tracking)
+            {
+                self.allow(Start::Request {
+                    project: id,
+                    session: Some(&s.id),
+                })?;
+            }
         }
         let mut changed = s.clone();
         let running = s.state == Running;

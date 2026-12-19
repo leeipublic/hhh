@@ -497,6 +497,33 @@ impl Project {
     }
 }
 
+/// What the start gate decides on. Stopping, pausing, saving and recovery
+/// never ask it.
+// Only another edition and the tests read the fields.
+#[allow(dead_code)]
+pub(crate) enum Start<'a> {
+    /// A start, or a resume of the paused `session`, is asked for. It waits
+    /// for the index, and the gate is asked again before it runs.
+    Request {
+        project: &'a str,
+        session: Option<&'a str>,
+    },
+    /// `session` of `project` begins or returns to running from about `at`
+    /// as soon as the gate allows it. Nothing records before this.
+    Run {
+        project: &'a str,
+        session: &'a str,
+        at: u64,
+    },
+    /// An import of past files is about to begin.
+    Import { project: &'a str },
+}
+
+/// Decides on the host thread, right before the change, whether a [`Start`]
+/// goes ahead; an error is the reason it does not and goes back to the
+/// screen as is. Without a gate every start goes ahead.
+pub(crate) type StartGate = Box<dyn Fn(&Projects, &Start<'_>) -> Result<()> + Send>;
+
 #[derive(Default)]
 pub(crate) struct Projects {
     pub(crate) journal: crate::journal::Journal,
@@ -508,9 +535,18 @@ pub(crate) struct Projects {
     requests: std::collections::VecDeque<(String, String, Result<()>)>,
     cursor: usize,
     unavailable: std::collections::BTreeSet<String>,
+    gate: Option<StartGate>,
 }
 
 impl Projects {
+    /// Sets the gate every start asks. Another edition sets one.
+    #[allow(dead_code)]
+    pub(crate) fn set_start_gate(&mut self, gate: StartGate) {
+        self.gate = Some(gate);
+    }
+    fn allow(&self, start: Start<'_>) -> Result<()> {
+        self.gate.as_ref().map_or(Ok(()), |gate| gate(self, &start))
+    }
     /// Reads the journal saved in the app session store once the store opens,
     /// at launch or later, for example after a declined keychain prompt.
     pub(crate) fn load_journal(&mut self) {
@@ -924,6 +960,9 @@ impl Projects {
     pub(crate) fn import(&mut self, input: HistoryCommand) -> Result<Value> {
         if matches!(input.kind.as_str(), "start" | "pick") {
             self.check_recording_peers(&input.project)?;
+            self.allow(Start::Import {
+                project: &input.project,
+            })?;
         }
         if self.splitting.as_ref() == Some(&input.project) {
             return Err("busy");

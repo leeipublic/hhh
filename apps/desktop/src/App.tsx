@@ -39,6 +39,7 @@ import { ActivitySupport, RunningApps } from "./RunningApps";
 import type { LocalAlbum } from "./activityRange";
 import { SceneAlbum } from "./SceneAlbum";
 import { Tree } from "./Tree";
+import { useEditsFrozen } from "./dirty";
 import { WorkLog, type ScrollPositions } from "./WorkLog";
 import {
   SnapshotContext,
@@ -102,6 +103,7 @@ export function App({ snapshot }: { snapshot?: Snapshot }) {
     blockedBy ??
     data.projects.find((p) => current?.recordingPeers?.includes(p.id));
   const flow = usePanel(current?.id, work);
+  const frozen = useEditsFrozen();
   const screen = flow.view.screen;
   const activeSession = current && data.journal?.active[current.id];
   const recordingScreen = !data.journal || screen === "record";
@@ -262,6 +264,19 @@ export function App({ snapshot }: { snapshot?: Snapshot }) {
     importing = false,
   ) {
     if (commanding.current) return;
+    const kind =
+      name === "start_tracking"
+        ? "start"
+        : name === "work_action" && args?.kind === "resume"
+          ? "resume"
+          : undefined;
+    const before = kind && slots.beforeStart;
+    if (
+      before &&
+      (!(await before({ projectIds: [String(args?.id)], kind })) ||
+        commanding.current)
+    )
+      return;
     commanding.current = true;
     request.current++;
     if (name === "set_autostart" && typeof args?.enabled === "boolean")
@@ -664,7 +679,7 @@ export function App({ snapshot }: { snapshot?: Snapshot }) {
                 {tr("메뉴", "Menu")}
               </button>
             )}
-            <main ref={work} hidden={!area.shown} inert={drawer}>
+            <main ref={work} hidden={!area.shown} inert={drawer || frozen}>
               <header className="deskHeader">
                 <div className="row">
                   <button
@@ -694,6 +709,7 @@ export function App({ snapshot }: { snapshot?: Snapshot }) {
                               : "") +
                             path.split("/").at(-1)}
                       </h1>
+                      {slots.projectBadge?.(current.id)}
                       <span id="project-recording-scope" hidden>
                         {tr(
                           "선택한 파일과 관계없이 프로젝트 전체의 저장을 기록합니다. 제외한 경로는 기록하지 않습니다.",

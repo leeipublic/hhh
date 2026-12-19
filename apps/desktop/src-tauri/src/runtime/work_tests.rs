@@ -1,6 +1,10 @@
 use super::*;
 use crate::app_sessions::consent::Consent;
 use crate::runtime::tests::example_project;
+use std::sync::{
+    Arc, Mutex,
+    atomic::{AtomicBool, Ordering},
+};
 
 const KEY: [u8; 32] = [12; 32];
 fn choice(enabled: bool, remember: bool) -> Option<Choice> {
@@ -441,4 +445,244 @@ fn a_start_after_the_key_unlocks_follows_the_saved_never() {
         .begin_checked(&id, &[], choice(false, false), |_| Ok(()))
         .unwrap();
     assert!(projects.items[0].index.request.is_some());
+}
+
+/// Sets a start gate that allows starts while `open` holds. Each question is
+/// noted with whether the project recorded and whether the session ran when
+/// the gate was asked.
+fn gate(projects: &mut Projects, open: &Arc<AtomicBool>) -> Arc<Mutex<Vec<String>>> {
+    let asked = Arc::new(Mutex::new(Vec::new()));
+    let (open, notes) = (open.clone(), asked.clone());
+    projects.set_start_gate(Box::new(move |p, start| {
+        let recording = |id: &str| {
+            p.items
+                .iter()
+                .any(|i| i.view.id == id && (i.view.tracking || i.tracker.is_some()))
+        };
+        let note = match *start {
+            Start::Request { project, session } => {
+                format!("request {} {}", recording(project), session.is_some())
+            }
+            Start::Run {
+                project, session, ..
+            } => {
+                let running = p.journal.active.contains_key(project);
+                format!("run {} {running} {session}", recording(project))
+            }
+            Start::Import { project } => format!("import {}", recording(project)),
+        };
+        notes.lock().unwrap().push(note);
+        if open.load(Ordering::SeqCst) {
+            Ok(())
+        } else {
+            Err("closed")
+        }
+    }));
+    asked
+}
+fn taken(asked: &Mutex<Vec<String>>) -> Vec<String> {
+    std::mem::take(&mut asked.lock().unwrap())
+}
+/// Nothing records for the project: no folder, running session, apps or
+/// window recording.
+fn idle(projects: &Projects, id: &str) {
+    let p = &projects.items[0];
+    assert!(!p.view.tracking && p.tracker.is_none() && p.importing.batch.is_none());
+    assert!(
+        projects
+            .journal
+            .active
+            .get(id)
+            .is_none_or(|s| s.state != Phase::Running)
+    );
+    assert!(!recording_apps(projects, id));
+    let session = projects.journal.active.get(id).map(|s| s.id.clone());
+    assert_eq!(
+        projects.media_check(id, session.as_deref().unwrap_or(""), None),
+        Err("session")
+    );
+}
+fn batch_item(projects: &Projects, id: &str, kind: &str) -> Item {
+    Item {
+        request: uuid::Uuid::new_v4().to_string(),
+        id: id.into(),
+        revision: projects.items[0].view.scope_revision,
+        session: projects.journal.active.get(id).map(|s| s.id.clone()),
+        kind: kind.into(),
+        apps: choice(false, false),
+        exclusions: vec![],
+    }
+}
+
+/// The gate is asked when a start or resume is requested and again right
+/// before it runs, with the session that then runs. Nothing records before
+/// that second answer.
+#[test]
+fn an_open_gate_is_asked_before_anything_records() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut projects, id) = ready(&dir.path().canonicalize().unwrap());
+    let asked = gate(&mut projects, &Arc::new(AtomicBool::new(true)));
+    start(&mut projects, &id, choice(true, false));
+    let session = projects.journal.active[&id].id.clone();
+    assert!(recording_apps(&projects, &id));
+    assert_eq!(
+        taken(&asked),
+        ["request false false", &format!("run false false {session}")]
+    );
+    let resumed = [
+        "request false true".to_owned(),
+        format!("run false true {session}"),
+    ];
+    assert!(pause_and_resume(&mut projects, &id, None));
+    assert_eq!(taken(&asked), resumed);
+    assert!(auto_resume(&mut projects, &id));
+    assert_eq!(taken(&asked), resumed);
+    assert_eq!(batch_resume(&mut projects, &id, None), Ok(true));
+    assert_eq!(taken(&asked), resumed);
+    // Stopping, pausing and saving never ask.
+    projects
+        .action(&id, "pause", Some(&session), None, None)
+        .unwrap();
+    projects
+        .action(&id, "stop", Some(&session), None, None)
+        .unwrap();
+    assert!(taken(&asked).is_empty());
+    assert_eq!(projects.journal.history[0].id, session);
+}
+
+/// A closed gate refuses every way to start with its own reason, and nothing
+/// starts recording: no folder, session, apps or window recording.
+#[test]
+fn a_closed_gate_starts_nothing() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut projects, id) = ready(&dir.path().canonicalize().unwrap());
+    let asked = gate(&mut projects, &Arc::new(AtomicBool::new(false)));
+    assert_eq!(
+        projects.begin_checked(&id, &[], choice(true, true), |_| Ok(())),
+        Err("closed")
+    );
+    // A remembered answer is not saved for a refused start.
+    assert_eq!(projects.sessions.mode(), "ask");
+    let item = batch_item(&projects, &id, "start");
+    assert_eq!(projects.batch_checked(item, |_| Ok(())), Err("closed"));
+    let import = |kind: &str| -> HistoryCommand {
+        serde_json::from_value(serde_json::json!({ "project": id, "kind": kind })).unwrap()
+    };
+    assert_eq!(projects.import(import("start")).err(), Some("closed"));
+    assert_eq!(
+        taken(&asked),
+        ["request false false", "request false false", "import false"]
+    );
+    assert!(projects.items[0].index.request.is_none());
+    projects.prepare_round();
+    idle(&projects, &id);
+    assert!(projects.journal.active.is_empty() && taken(&asked).is_empty());
+    // Reading the import status is not a start.
+    projects.import(import("status")).unwrap();
+}
+
+/// The gate closes while a start or resume waits for the index: it does not
+/// run, and the screen gets the gate's reason.
+#[test]
+fn a_gate_closed_while_a_start_waits_keeps_it_from_running() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut projects, id) = ready(&dir.path().canonicalize().unwrap());
+    let open = Arc::new(AtomicBool::new(true));
+    let asked = gate(&mut projects, &open);
+    projects
+        .begin_checked(&id, &[], choice(true, false), |_| Ok(()))
+        .unwrap();
+    open.store(false, Ordering::SeqCst);
+    projects.prepare_round();
+    idle(&projects, &id);
+    assert!(projects.journal.active.is_empty());
+    assert!(projects.items[0].index.request.is_none());
+    assert_eq!(projects.items[0].view.error, Some("closed"));
+    let [_, run] = &taken(&asked)[..] else {
+        panic!("asked twice")
+    };
+    assert!(run.starts_with("run false false "));
+    // A queued resume of a paused session stays paused.
+    let dir = tempfile::tempdir().unwrap();
+    let (mut projects, id) = ready(&dir.path().canonicalize().unwrap());
+    gate(&mut projects, &open);
+    open.store(true, Ordering::SeqCst);
+    start(&mut projects, &id, choice(false, false));
+    let session = projects.journal.active[&id].id.clone();
+    projects
+        .action(&id, "pause", Some(&session), None, None)
+        .unwrap();
+    projects.resume(&id, Some(&session), None).unwrap();
+    open.store(false, Ordering::SeqCst);
+    projects.prepare_round();
+    idle(&projects, &id);
+    assert_eq!(projects.journal.active[&id].state, Phase::Manual);
+    assert_eq!(projects.items[0].view.error, Some("closed"));
+}
+
+/// A closed gate never holds up a session that already runs: it keeps
+/// recording, pauses, idles out and stops. Only returning to running is
+/// refused, the automatic resume included.
+#[test]
+fn a_closed_gate_never_blocks_pause_stop_or_saving() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut projects, id) = ready(&dir.path().canonicalize().unwrap());
+    let open = Arc::new(AtomicBool::new(true));
+    let asked = gate(&mut projects, &open);
+    start(&mut projects, &id, choice(true, false));
+    let session = projects.journal.active[&id].id.clone();
+    open.store(false, Ordering::SeqCst);
+    taken(&asked);
+    projects.media_check(&id, &session, None).unwrap();
+    projects.save(&id).unwrap();
+    // Idle out, then the automatic resume is refused and, as the journal
+    // tick does, falls back to a pause.
+    projects
+        .change(&id, Phase::Auto, crate::now_ms(), false)
+        .unwrap();
+    assert_eq!(
+        projects.change(&id, Phase::Running, crate::now_ms(), false),
+        Err("closed")
+    );
+    assert_eq!(projects.journal.active[&id].state, Phase::Auto);
+    projects
+        .change(&id, Phase::Manual, crate::now_ms(), false)
+        .unwrap();
+    idle(&projects, &id);
+    assert_eq!(
+        projects.resume(&id, Some(&session), choice(true, false)),
+        Err("closed")
+    );
+    assert_eq!(
+        projects.work_action(&id, "resume", Some(&session), None, None, None),
+        Err("closed")
+    );
+    let item = batch_item(&projects, &id, "resume");
+    assert_eq!(projects.batch(item), Err("closed"));
+    projects.prepare_round();
+    idle(&projects, &id);
+    assert_eq!(taken(&asked).len(), 4);
+    // Back to running with the gate open; with it closed again, a pause and
+    // a stop that settles still end the span and the session.
+    open.store(true, Ordering::SeqCst);
+    projects.resume(&id, Some(&session), None).unwrap();
+    projects.prepare_round();
+    assert_eq!(projects.journal.active[&id].state, Phase::Running);
+    open.store(false, Ordering::SeqCst);
+    projects
+        .action(&id, "pause", Some(&session), None, None)
+        .unwrap();
+    assert_eq!(projects.journal.active[&id].state, Phase::Manual);
+    idle(&projects, &id);
+    open.store(true, Ordering::SeqCst);
+    projects.resume(&id, Some(&session), None).unwrap();
+    projects.prepare_round();
+    assert_eq!(projects.journal.active[&id].state, Phase::Running);
+    open.store(false, Ordering::SeqCst);
+    projects
+        .action(&id, "stop", Some(&session), None, None)
+        .unwrap();
+    assert!(projects.journal.active.is_empty());
+    assert_eq!(projects.journal.history[0].id, session);
+    idle(&projects, &id);
 }

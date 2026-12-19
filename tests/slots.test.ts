@@ -25,6 +25,8 @@ const { AskApps } = await load("RecordingSettings.tsx");
 const { Inspection } = await load("Inspection.tsx");
 const { sceneError } = await load("sceneError.ts");
 const { loadAlbum, albumAction } = await load("SceneAlbum.tsx");
+const { Tree } = await load("Tree.tsx");
+const edits = await load("dirty.ts");
 
 // Components read the window size and page visibility while they render.
 function html(node: unknown, value?: object) {
@@ -579,6 +581,61 @@ test("app frame: the rail end, album screens and a hidden work area", () => {
   expect(hidden).toContain('class="mobile backMenu"');
   expect(plain).not.toContain("<main hidden=");
   expect(frame(local, {}, away)).not.toContain('class="studio"');
+});
+
+test("app frame: a project badge follows the name in the list and the title", () => {
+  const plain = frame(local);
+  const badge = '<i id="badge" data-project="p"></i>';
+  const projectBadge = (id: string) =>
+    h("i", { id: "badge", "data-project": id });
+  const filled = frame(local, { projectBadge });
+  expect(filled.split(badge)).toHaveLength(3);
+  expect(filled.replaceAll(badge, "")).toBe(plain);
+  const at = (text: string) => filled.indexOf(text);
+  expect(at(badge)).toBeGreaterThan(at('<div class="folder row"'));
+  expect(at(badge)).toBeLessThan(at("<main"));
+  expect(filled.lastIndexOf(badge)).toBeGreaterThan(at("</h1>"));
+  // A row in selection mode keeps its checkbox label and shows the badge
+  // after it.
+  const row = (value?: object) =>
+    html(
+      h(Tree, {
+        tick: h("input", { type: "checkbox" }),
+        project,
+        refresh: 0,
+        active: false,
+        past: false,
+        selected: "",
+        onSelect: nothing,
+      }),
+      value,
+    );
+  const ticked = row({ projectBadge });
+  expect(ticked.replace(badge, "")).toBe(row());
+  expect(ticked).toContain("</label>" + badge);
+});
+
+test("unsaved edits: screens report them and nothing holds edits off here", () => {
+  expect(edits.hasUnsavedEdits()).toEqual({ count: 0 });
+  let unsaved = true;
+  const untrack = edits.trackEdits(() => unsaved);
+  const other = edits.trackEdits(() => true);
+  expect(edits.hasUnsavedEdits()).toEqual({ count: 2 });
+  unsaved = false;
+  expect(edits.hasUnsavedEdits()).toEqual({ count: 1 });
+  untrack();
+  other();
+  expect(edits.hasUnsavedEdits()).toEqual({ count: 0 });
+  // Holding edits off makes the work area inert until it is let go.
+  const plain = frame(local);
+  expect(plain).not.toContain("inert");
+  edits.freezeEdits(true);
+  try {
+    expect(frame(local)).toBe(plain.replace("<main>", '<main inert="">'));
+  } finally {
+    edits.freezeEdits(false);
+  }
+  expect(frame(local)).toBe(plain);
 });
 
 test("dialogs keep their local notices unless a part rewords them", () => {

@@ -420,6 +420,8 @@ test("interface slots stay empty here and their loader stays out of this build",
       "useWorkLog",
       "useCopy",
       "sceneErrors",
+      "beforeStart",
+      "projectBadge",
     ],
   );
   assert.deepEqual(

@@ -11,6 +11,7 @@ import {
   unavailableReason,
 } from "./recordingChoice";
 import { unionMs } from "./log";
+import { useSlots } from "./slots";
 type Kind = "start" | "resume" | "pause" | "stop";
 export function occupiedPeer(p: Project, projects: Project[]) {
   return p.recordingPeers?.length
@@ -30,6 +31,7 @@ export function useBatch(
   clear: (ids: string[]) => void,
   notify: (code?: string) => void,
 ) {
+  const { beforeStart } = useSlots();
   const [selection, choose] = useState<string[] | null>(null),
     [running, setRunning] = useState(""),
     [failures, errors] = useState<Record<string, Kind>>({});
@@ -98,6 +100,12 @@ export function useBatch(
     ask(undefined);
     const request = crypto.randomUUID();
     try {
+      const before = (kind === "start" || kind === "resume") && beforeStart;
+      if (
+        before &&
+        !(await before({ projectIds: list.map((p) => p.id), kind }))
+      )
+        return;
       for (const p of list) {
         setRunning(p.id);
         try {

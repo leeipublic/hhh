@@ -1,5 +1,12 @@
 import { tr } from "./i18n.js";
-import { useLayoutEffect, useRef, useState, type RefObject } from "react";
+import {
+  useEffect,
+  useLayoutEffect,
+  useRef,
+  useState,
+  type RefObject,
+} from "react";
+import { trackEdits } from "./dirty";
 import type { Session } from "./log";
 import { Icon } from "./Icons";
 import { useSlots } from "./slots";
@@ -42,6 +49,7 @@ export function usePanel(
   const restore = useRef<Entry | null>(null);
   const moving = useRef(false);
   const hasDraft = useRef(false);
+  useEffect(() => trackEdits(() => hasDraft.current), []);
   function leaveProject() {
     return (
       !hasDraft.current ||
