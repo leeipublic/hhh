@@ -180,6 +180,20 @@ pub(crate) struct Catalog {
     pub bytes: u128,
     local: Option<Local>,
 }
+/// The catalog version a local basis belongs to: identity, size and time.
+fn version(e: &Entry) -> [u8; 32] {
+    let (after, t) = match e.modified.duration_since(std::time::UNIX_EPOCH) {
+        Ok(d) => (1u8, d),
+        Err(before) => (0, before.duration()),
+    };
+    let mut h = Sha256::new();
+    h.update((e.id.len() as u64).to_le_bytes());
+    h.update(e.id.as_bytes());
+    h.update(e.size.to_le_bytes());
+    h.update([after]);
+    h.update(t.as_nanos().to_le_bytes());
+    h.finalize().into()
+}
 fn shared_budget() -> std::sync::Arc<std::sync::atomic::AtomicU64> {
     use std::sync::{Arc, Weak, atomic::AtomicU64};
     static POOL: Mutex<Weak<AtomicU64>> = Mutex::new(Weak::new());
@@ -680,14 +694,17 @@ impl Catalog {
                 encode(&self.key, k, e)?
             ])
             .map_err(storage)?;
-        // Keep only the basis of this version. Any other outcome leaves none.
-        if let Some(l) = &self.local {
+        // Keep only the basis of this version. A sample that was not read
+        // (a pass over its size or budget) keeps the basis while identity,
+        // size and time still match. Any other outcome leaves none.
+        if let Some(l) = &self.local
+            && crate::registry::local_format(Path::new(&e.path)).is_some()
+        {
             match &e.local {
-                Some(Ok(basis)) => local_formats::store(&self.db, &l.key, k, basis)?,
-                _ if crate::registry::local_format(Path::new(&e.path)).is_some() => {
-                    local_formats::forget(&self.db, k)?
-                }
-                _ => (),
+                Some(Ok(basis)) => local_formats::store(&self.db, &l.key, k, basis, version(e))?,
+                None if local_formats::made(&self.db, &l.key, k)?
+                    .is_some_and(|m| m.version == version(e)) => {}
+                _ => local_formats::forget(&self.db, k)?,
             }
         }
         Ok(())
@@ -946,10 +963,10 @@ impl Catalog {
                     .map_err(storage)?;
                 // An unchanged file can still gain its first local basis here.
                 if let (Some(l), Some(Ok(basis))) = (&self.local, &e.local)
-                    && local_formats::load(&self.db, &l.key, &k)?
-                        .is_none_or(|b| b.content != basis.content)
+                    && local_formats::made(&self.db, &l.key, &k)?
+                        .is_none_or(|m| m.content != basis.content || m.version != version(&e))
                 {
-                    local_formats::store(&self.db, &l.key, &k, basis)?;
+                    local_formats::store(&self.db, &l.key, &k, basis, version(&e))?;
                 }
                 return Ok(());
             }
@@ -1146,10 +1163,14 @@ impl Catalog {
         let detail = match (&self.local, &new.local) {
             (Some(l), Some(result)) => {
                 let source = moved_from.as_deref().unwrap_or(&k);
-                let previous = local_formats::load(&self.db, &l.key, source)?;
+                let previous = match &old {
+                    Some(e) => {
+                        local_formats::previous(&self.db, &l.key, source, e.hash, version(e))?
+                    }
+                    None => None,
+                };
                 let format = crate::registry::local_format(Path::new(&new.path)).unwrap_or("");
-                let before = old.as_ref().and_then(|e| e.hash);
-                Some(local_formats::detail(format, result, previous, before))
+                Some(local_formats::detail(format, result, previous))
             }
             _ => None,
         };
