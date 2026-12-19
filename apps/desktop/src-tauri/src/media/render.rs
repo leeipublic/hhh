@@ -395,9 +395,20 @@ pub struct Plan {
     pub skipped: Vec<Skip>,
     /// Footage time left after exclusions and shortened waits.
     pub usable_us: Us,
-    /// A shorter length to offer when the footage is shorter than the
-    /// target, so no still picture is stretched to fill time.
+    /// Set when the footage is shorter than the target: the shorter length
+    /// the outputs were planned at instead, so no still picture is
+    /// stretched to fill time. Asking for that length plans the same.
     pub suggest_us: Option<Us>,
+}
+
+/// The longest offered length within `footage`, or the footage itself.
+fn shorter(footage: Us) -> Us {
+    LENGTHS
+        .iter()
+        .rev()
+        .copied()
+        .find(|&len| len <= footage)
+        .unwrap_or(footage)
 }
 
 /// One piece of footage time and the tracks shown in it.
@@ -504,7 +515,31 @@ pub fn plan(input: &Input, settings: &Settings) -> Result<Plan, Skip> {
     let mut skipped = Vec::new();
     let mut usable_us = 0;
     for (id, cells, parts) in groups {
-        match build(input, settings, (width, height), cells, &parts) {
+        // Footage shorter than the target makes a shorter result, never a
+        // slowed-down one that holds each picture longer than it was shown.
+        let footage: Us = parts.iter().map(|p| p.span.len()).sum();
+        let target = if footage < settings.target_us {
+            shorter(footage)
+        } else {
+            settings.target_us
+        };
+        let built = match build(
+            input,
+            settings,
+            target,
+            (width, height),
+            cells.clone(),
+            &parts,
+        ) {
+            // Kept scenes may need more frames than the shorter length has.
+            Err(Skip::TooManyPinned { needed_us, .. })
+                if target < settings.target_us && needed_us <= settings.target_us =>
+            {
+                build(input, settings, needed_us, (width, height), cells, &parts)
+            }
+            other => other,
+        };
+        match built {
             Ok(output) => {
                 usable_us = usable_us.max(parts.iter().map(|p| p.span.len()).sum());
                 outputs.push((id, output));
@@ -518,14 +553,7 @@ pub fn plan(input: &Input, settings: &Settings) -> Result<Plan, Skip> {
     if outputs.is_empty() {
         return Err(skipped.into_iter().next().unwrap_or(Skip::NoFootage));
     }
-    let suggest_us = (usable_us < settings.target_us).then(|| {
-        LENGTHS
-            .iter()
-            .rev()
-            .copied()
-            .find(|&len| len <= usable_us)
-            .unwrap_or(usable_us)
-    });
+    let suggest_us = (usable_us < settings.target_us).then(|| shorter(usable_us));
     Ok(Plan {
         version: PLAN_VERSION,
         revision: input.revision,
@@ -548,6 +576,7 @@ fn since(footage: &[Span], at: Us) -> Us {
 fn build(
     input: &Input,
     settings: &Settings,
+    target_us: Us,
     (width, height): (u32, u32),
     cells: Vec<Rect>,
     parts: &[Part],
@@ -660,7 +689,7 @@ fn build(
             }
         })
         .collect();
-    let counts = edit::allocate(settings.target_us, settings.fps, &pieces).map_err(
+    let counts = edit::allocate(target_us, settings.fps, &pieces).map_err(
         |Allocation::TooManyPinned { needed, .. }| Skip::TooManyPinned {
             frames: needed,
             needed_us: (u64::from(needed) * 1_000_000).div_ceil(u64::from(settings.fps)) as Us,

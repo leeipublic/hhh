@@ -441,10 +441,22 @@ fn split_plan_shows_every_window_on_one_axis() {
     // Footage is 20 s against a 15 s target: no suggestion.
     assert_eq!(plan.suggest_us, None);
     let long = Settings::new(60_000_000, Layout::Split);
-    assert_eq!(
-        super::plan(&input, &long).unwrap().suggest_us,
-        Some(15_000_000)
-    );
+    let longer = super::plan(&input, &long).unwrap();
+    assert_eq!(longer.suggest_us, Some(15_000_000));
+    // 20 s of footage never makes a 60 s video of stretched pictures: the
+    // result is the suggested length, as if that had been asked for.
+    assert_eq!(longer.outputs[0].1.frames, 450);
+    let mut asked = long;
+    asked.target_us = 15_000_000;
+    assert_eq!(longer.outputs, super::plan(&input, &asked).unwrap().outputs);
+    // Less than the shortest offered length plays in real time.
+    let input = Input {
+        tracks: vec![track(1, span(0, 9_000), vec![])],
+        ..Input::default()
+    };
+    let short = super::plan(&input, &long).unwrap();
+    assert_eq!(short.suggest_us, Some(9_000_000));
+    assert_eq!(short.outputs[0].1.frames, 270);
 }
 
 #[test]
