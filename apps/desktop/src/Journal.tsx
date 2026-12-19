@@ -20,6 +20,7 @@ import {
 } from "./log";
 import { rowTime } from "./workSummary";
 import { importResult } from "./Import";
+import { WorkTimeline } from "./WorkTimeline";
 import {
   indexFailureHint,
   moreUnreadable,
@@ -936,6 +937,14 @@ export function Detail({
           {added.summary}
           <Strip s={s} />
           {added.strip}
+          {s.media && (
+            <WorkTimeline
+              key={s.id}
+              s={s}
+              rows={versions}
+              go={(file) => go({ file })}
+            />
+          )}
           {finished && (
             <small role="status">
               {tr("이 기기에 저장됨", "Saved on this device")}
