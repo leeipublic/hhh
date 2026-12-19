@@ -396,13 +396,6 @@ pub fn launch(records: &Path) -> std::io::Result<Service> {
         if !macos_supported() {
             return Ok(Service::inert("unsupported"));
         }
-        let renderer = Renderer {
-            engine: |output| {
-                Ok(Box::new(super::macos_render::Native::new(output)?)
-                    as Box<dyn super::render::Engine>)
-            },
-            probe: || Box::new(super::macos_render::NativeProbe::default()),
-        };
         Service::launch(Setup {
             records: records.to_path_buf(),
             // Never creates a key: a project without one records nothing.
@@ -410,7 +403,7 @@ pub fn launch(records: &Path) -> std::io::Result<Service> {
                 Store::open(dir, hhh_core::vault::existing_project_key(db)?, project)
             }),
             capture: Some(Arc::new(super::macos::Mac)),
-            renderer: Some(renderer),
+            renderer: Some(native_renderer()),
             reason: None,
         })
     }
@@ -418,6 +411,18 @@ pub fn launch(records: &Path) -> std::io::Result<Service> {
     {
         let _ = records;
         Ok(Service::inert("unsupported"))
+    }
+}
+
+/// VideoToolbox rendering and verification, as the app runs them.
+#[cfg(all(target_os = "macos", feature = "screen-recording"))]
+pub(super) fn native_renderer() -> Renderer {
+    Renderer {
+        engine: |output| {
+            Ok(Box::new(super::macos_render::Native::new(output)?)
+                as Box<dyn super::render::Engine>)
+        },
+        probe: || Box::new(super::macos_render::NativeProbe::default()),
     }
 }
 

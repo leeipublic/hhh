@@ -32,6 +32,8 @@ pub mod macos_render;
 /// Whether this build can record windows at all.
 pub const BUILT: bool = cfg!(feature = "screen-recording");
 
+#[cfg(all(test, target_os = "macos", feature = "screen-recording"))]
+mod demo_tests;
 #[cfg(test)]
 mod store_tests;
 #[cfg(test)]

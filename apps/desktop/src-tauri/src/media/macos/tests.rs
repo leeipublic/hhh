@@ -438,7 +438,116 @@ impl Drop for Helper {
     }
 }
 
-fn token(window: u32) -> Token {
+/// One helper window: where it opens and its colour. A text window shows a
+/// page of text whose green and counter change every 250 ms; a solid one
+/// keeps its colour.
+pub(crate) struct Win {
+    pub(crate) rect: [u32; 4],
+    pub(crate) rgb: [f32; 3],
+    pub(crate) text: bool,
+}
+
+/// Several windows owned by one helper process. Window `k` closes, while
+/// the others go on, once a file named `close-k` appears in `control`.
+pub(crate) struct App {
+    child: std::process::Child,
+    pub(crate) windows: Vec<u32>,
+}
+
+impl App {
+    pub(crate) fn spawn(seconds: u32, wins: &[Win], control: &std::path::Path) -> Self {
+        use std::io::{BufRead, BufReader};
+        let specs: Vec<String> = wins
+            .iter()
+            .map(|w| {
+                format!(
+                    "{{x:{},y:{},w:{},h:{},r:{},g:{},b:{},text:{}}}",
+                    w.rect[0],
+                    w.rect[1],
+                    w.rect[2],
+                    w.rect[3],
+                    w.rgb[0],
+                    w.rgb[1],
+                    w.rgb[2],
+                    w.text
+                )
+            })
+            .collect();
+        let script = format!(
+            "ObjC.import('Cocoa');
+             var app = $.NSApplication.sharedApplication;
+             app.setActivationPolicy($.NSApplicationActivationPolicyAccessory);
+             var fm = $.NSFileManager.defaultManager;
+             var specs = [{specs}];
+             var control = {control:?};
+             var line = 'The quick brown fox jumps over the lazy dog 0123456789 ';
+             var page = '';
+             for (var k = 0; k < 40; k++) page += k + ' ' + line + line + '\\n';
+             var wins = [];
+             for (var k = 0; k < specs.length; k++) {{
+               var s = specs[k];
+               var w = $.NSWindow.alloc.initWithContentRectStyleMaskBackingDefer(
+                 $.NSMakeRect(s.x, s.y, s.w, s.h),
+                 s.text ? $.NSWindowStyleMaskTitled : $.NSWindowStyleMaskBorderless,
+                 $.NSBackingStoreBuffered, false);
+               var view = $.NSTextView.alloc.initWithFrame($.NSMakeRect(0, 0, s.w, s.h));
+               w.contentView = view;
+               w.orderFrontRegardless;
+               wins.push({{w: w, view: view, s: s, open: true}});
+               console.log(w.windowNumber);
+             }}
+             for (var i = 0; i < {steps}; i++) {{
+               for (var k = 0; k < wins.length; k++) {{
+                 var x = wins[k];
+                 if (!x.open) continue;
+                 if (fm.fileExistsAtPath(control + '/close-' + k)) {{
+                   // Released on close: the window server drops it.
+                   x.w.close;
+                   x.w = null;
+                   x.view = null;
+                   x.open = false;
+                   continue;
+                 }}
+                 var g = x.s.text ? (i % 4) / 4 : x.s.g;
+                 x.view.backgroundColor = $.NSColor.colorWithSRGBRedGreenBlueAlpha(x.s.r, g, x.s.b, 1);
+                 if (x.s.text) x.view.string = 'frame ' + i + '\\n' + page;
+                 x.w.display;
+               }}
+               $.NSRunLoop.currentRunLoop.runUntilDate($.NSDate.dateWithTimeIntervalSinceNow(0.25));
+             }}",
+            specs = specs.join(","),
+            control = control.to_str().unwrap(),
+            steps = seconds * 4,
+        );
+        let mut child = std::process::Command::new("/usr/bin/osascript")
+            .args(["-l", "JavaScript", "-e", &script])
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        // JXA's console.log writes to stderr, one window number a line.
+        let mut reader = BufReader::new(child.stderr.take().unwrap());
+        let windows = wins
+            .iter()
+            .map(|_| {
+                let mut line = String::new();
+                reader.read_line(&mut line).unwrap();
+                line.trim()
+                    .parse()
+                    .unwrap_or_else(|_| panic!("helper said {line:?}"))
+            })
+            .collect();
+        Self { child, windows }
+    }
+}
+
+impl Drop for App {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+pub(crate) fn token(window: u32) -> Token {
     let mut token = 0;
     // SAFETY: writes one u64.
     let status = unsafe { hhh_media_test_token(window, &mut token) };

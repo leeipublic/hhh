@@ -274,4 +274,4 @@ impl Capture for Mac {
 }
 
 #[cfg(test)]
-mod tests;
+pub(super) mod tests;
