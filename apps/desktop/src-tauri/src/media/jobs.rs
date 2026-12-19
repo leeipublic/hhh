@@ -507,6 +507,8 @@ pub struct Task {
     pub input: Planned,
     pub reader: Store,
     pub cancel: Arc<AtomicBool>,
+    /// Which queueing of the job this is; its notes carry it back.
+    pub task: u64,
 }
 
 pub enum NoteKind {
@@ -526,6 +528,8 @@ pub struct Note {
     pub project: String,
     pub job: i64,
     pub job_work: String,
+    /// The [`Task::task`] that sent it.
+    pub task: u64,
     pub kind: NoteKind,
 }
 
@@ -587,6 +591,7 @@ fn run(task: Task, tx: &SyncSender<Msg>, renderer: Option<Renderer>) {
             project: task.project.clone(),
             job: task.job,
             job_work: session.clone(),
+            task: task.task,
             kind,
         })
     };

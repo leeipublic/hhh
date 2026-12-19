@@ -411,12 +411,13 @@ async fn work_history(app: AppHandle, id: String) -> Result<Vec<serde_json::Valu
         })?;
         let media = app.state::<media::service::Service>();
         // A build that records windows lists each session's runs, so the
-        // screen shows the timeline even for file-only sessions.
+        // screen shows the timeline even for file-only sessions. A busy
+        // media thread never holds up the list: it comes without media.
         let runs = match db {
             Some(db) if media.running() => {
                 let ids: Vec<String> = sessions.iter().map(|s| s.id.clone()).collect();
                 media
-                    .call(move |m| {
+                    .call_timeout(std::time::Duration::from_millis(500), move |m| {
                         Ok(ids
                             .iter()
                             .map(|s| m.runs(&project, s, &db))
@@ -718,9 +719,10 @@ pub fn run() {
             if !matches!(event, tauri::RunEvent::Exit) {
                 return;
             }
-            // Windows stop first: their gates close before anything waits.
+            // Windows stop first: their gates close before anything waits,
+            // and no timelapse starts while the app quits.
             if let Some(media) = app.try_state::<media::service::Service>() {
-                media.stop_all();
+                media.stop_for_exit();
             }
             if let Some(host) = app.try_state::<Host>() {
                 host.shutdown_sessions();

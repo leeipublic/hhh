@@ -6,6 +6,8 @@ use crate::media::capture::fake::Fake;
 use crate::media::store::RunState;
 
 const PROJECT: &str = "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc";
+/// A second project, after [`PROJECT`] in map order.
+const OTHER: &str = "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd";
 const SESSION: &str = "session-1";
 const KEY: [u8; 32] = [9; 32];
 const SERVICE: &str = "hhh.test.project.v1";
@@ -43,17 +45,31 @@ impl Rig {
     }
 
     fn pick(&self, session: &str) -> String {
+        self.pick_in(PROJECT, session)
+    }
+
+    fn pick_in(&self, project: &str, session: &str) -> String {
         let picked = self.fake.pick(&[]).unwrap();
-        let (db, session) = (self.db(), session.to_owned());
+        let (db, project, session) = (self.db(), project.to_owned(), session.to_owned());
         self.svc
-            .call(move |m| m.register(picked, PROJECT.into(), session, 3, db))
+            .call(move |m| m.register(picked, project, session, 3, db))
             .unwrap()
             .token
     }
 
     fn start(&self, token: String, request: &str) -> Result<Started> {
+        self.start_in(PROJECT, token, request)
+    }
+
+    fn start_in(&self, project: &str, token: String, request: &str) -> Result<Started> {
+        let epoch = self.svc.link().unwrap().epoch(project);
+        self.start_at(project, token, request, epoch)
+    }
+
+    /// A start checked by the tracking thread at `epoch`.
+    fn start_at(&self, project: &str, token: String, request: &str, epoch: u64) -> Result<Started> {
         let start = Start {
-            project: PROJECT.into(),
+            project: project.into(),
             session: SESSION.into(),
             token,
             consent: CONSENT,
@@ -66,8 +82,40 @@ impl Rig {
             },
             request: request.into(),
         };
-        let epoch = self.svc.link().unwrap().epoch(PROJECT);
         self.svc.call(move |m| m.start(start, epoch))
+    }
+
+    fn delete(
+        &self,
+        project: &str,
+        track: &str,
+        confirm: Option<String>,
+    ) -> Result<(Affected, bool)> {
+        self.delete_where(project, None, Some(track), confirm)
+    }
+
+    fn delete_where(
+        &self,
+        project: &str,
+        run: Option<&str>,
+        track: Option<&str>,
+        confirm: Option<String>,
+    ) -> Result<(Affected, bool)> {
+        let request = DeleteRequest {
+            project: project.into(),
+            db: self.db(),
+            run: run.map(str::to_owned),
+            track: track.map(str::to_owned),
+            render: None,
+            confirm,
+        };
+        self.svc.call(move |m| m.delete(request))
+    }
+
+    fn gate(&self, project: &'static str, i: usize) -> Arc<Gate> {
+        self.svc
+            .call(move |m| Ok(m.runs[project].tracks[i].gate.clone()))
+            .unwrap()
     }
 
     fn status(&self) -> MediaStatus {
@@ -449,6 +497,326 @@ fn delete_previews_then_revokes_and_removes() {
 }
 
 #[test]
+fn deleting_a_track_never_touches_another_projects_window() {
+    let rig = rig();
+    let a = rig
+        .start_in(PROJECT, rig.pick_in(PROJECT, SESSION), "a")
+        .unwrap();
+    let b = rig
+        .start_in(OTHER, rig.pick_in(OTHER, SESSION), "b")
+        .unwrap();
+    // Each project's store numbers its tracks from 1.
+    assert_eq!(
+        parse_id(&a.track, 't').unwrap().1,
+        parse_id(&b.track, 't').unwrap().1
+    );
+    rig.frames(generation(&a), 10, 0, 20);
+    rig.frames(generation(&b), 90, 0, 20);
+    std::thread::sleep(Duration::from_millis(300));
+    let (gate_a, gate_b) = (rig.gate(PROJECT, 0), rig.gate(OTHER, 0));
+    let (affected, _) = rig.delete(OTHER, &b.track, None).unwrap();
+    let (_, done) = rig.delete(OTHER, &b.track, Some(affected.version)).unwrap();
+    assert!(done);
+    assert_eq!(gate_b.snapshot().generation, super::super::gate::REVOKED);
+    assert!(
+        gate_a.is_open(),
+        "the same track number in another project goes on"
+    );
+    let status = rig.status();
+    assert_eq!(status.tracks.len(), 1);
+    assert_eq!(status.tracks[0].ended_at, None);
+}
+
+#[test]
+fn a_recording_windows_next_segment_does_not_stale_its_delete_preview() {
+    let rig = rig();
+    let first = rig.start(rig.pick(SESSION), "r1").unwrap();
+    rig.frames(generation(&first), 10, 0, 30);
+    std::thread::sleep(Duration::from_millis(300));
+    let preview = |rig: &Rig| {
+        rig.delete_where(PROJECT, Some(&first.run), None, None)
+            .unwrap()
+            .0
+    };
+    let before = preview(&rig);
+    // The window flushes a segment while the person reads the preview.
+    rig.svc
+        .call(|m| {
+            m.flush(PROJECT, 0, None);
+            Ok(())
+        })
+        .unwrap();
+    let after = preview(&rig);
+    assert!(
+        after.bytes > before.bytes,
+        "{} {}",
+        after.bytes,
+        before.bytes
+    );
+    assert_eq!(after.version, before.version);
+    // A new window in the run does change it.
+    let token = rig.pick(SESSION);
+    let (run, epoch) = (first.run.clone(), rig.svc.link().unwrap().epoch(PROJECT));
+    rig.svc
+        .call(move |m| m.add(PROJECT, &run, &token, Vec::new(), "r2".into(), epoch))
+        .unwrap();
+    let grown = preview(&rig);
+    assert_eq!(grown.tracks, 2);
+    assert_ne!(grown.version, before.version);
+    assert_eq!(
+        rig.delete_where(PROJECT, Some(&first.run), None, Some(before.version))
+            .unwrap_err(),
+        "stale"
+    );
+    let (_, done) = rig
+        .delete_where(PROJECT, Some(&first.run), None, Some(grown.version))
+        .unwrap();
+    assert!(done);
+}
+
+#[test]
+fn an_emergency_stop_refuses_a_start_checked_before_it() {
+    let rig = rig();
+    // Checked by the tracking thread, then queued behind other work.
+    let token = rig.pick(SESSION);
+    let epoch = rig.svc.link().unwrap().epoch(PROJECT);
+    // The project has no gate or open run yet; the stop still counts.
+    rig.svc.stop_all();
+    assert_eq!(
+        rig.start_at(PROJECT, token, "late", epoch).unwrap_err(),
+        "stale"
+    );
+    assert!(rig.status().tracks.is_empty());
+    // A start checked after the stop goes ahead.
+    rig.start(rig.pick(SESSION), "after").unwrap();
+}
+
+#[test]
+fn a_cancelled_tasks_late_note_does_not_end_the_next_one() {
+    let rig = rig();
+    let first = rig.start(rig.pick(SESSION), "r1").unwrap();
+    rig.frames(generation(&first), 10, 0, 5);
+    rig.svc.link().unwrap().block(PROJECT, GapReason::Paused);
+    rig.wait(|s| s.state == "off");
+    rig.svc
+        .call(|m| {
+            let store = m.existing(PROJECT)?;
+            let job = store.create_job(SESSION, b"{}", super::super::render::PLAN_VERSION)?;
+            store.set_job(job, JobState::Queued, 0)?;
+            // The job was cancelled and queued again: task 2 is current.
+            m.rendering.insert(
+                (PROJECT.into(), job),
+                Running {
+                    cancel: Arc::new(AtomicBool::new(false)),
+                    state: "queued",
+                    progress: 0.0,
+                    task: 2,
+                },
+            );
+            let note = |task: u64, kind: jobs::NoteKind| jobs::Note {
+                project: PROJECT.into(),
+                job,
+                job_work: SESSION.into(),
+                task,
+                kind,
+            };
+            m.note(note(1, jobs::NoteKind::Failed("cancelled")));
+            assert!(m.rendering.contains_key(&(PROJECT.into(), job)));
+            let state = m.existing(PROJECT)?.job(job)?.unwrap().state;
+            assert_eq!(state, JobState::Queued);
+            m.note(note(2, jobs::NoteKind::State(JobState::Planning, 0)));
+            assert_eq!(m.rendering[&(PROJECT.into(), job)].state, "planning");
+            m.note(note(2, jobs::NoteKind::Failed("encoder")));
+            assert!(!m.rendering.contains_key(&(PROJECT.into(), job)));
+            Ok(())
+        })
+        .unwrap();
+}
+
+#[test]
+fn exit_seals_runs_without_a_timelapse_and_leaves_no_job_queued() {
+    let rig = rig();
+    let first = rig.start(rig.pick(SESSION), "r1").unwrap();
+    rig.frames(generation(&first), 10, 0, 30);
+    std::thread::sleep(Duration::from_millis(300));
+    // A render the person queued earlier is still waiting.
+    let queued = rig
+        .svc
+        .call(|m| {
+            let store = m.existing(PROJECT)?;
+            let job = store.create_job(SESSION, b"{}", super::super::render::PLAN_VERSION)?;
+            store.set_job(job, JobState::Queued, 0)?;
+            m.rendering.insert(
+                (PROJECT.into(), job),
+                Running {
+                    cancel: Arc::new(AtomicBool::new(false)),
+                    state: "queued",
+                    progress: 0.0,
+                    task: 0,
+                },
+            );
+            Ok(job)
+        })
+        .unwrap();
+    // As on Exit: gates first, then the sessions stop, then the writer.
+    rig.svc.stop_for_exit();
+    std::thread::sleep(Duration::from_millis(400));
+    rig.svc.shutdown();
+    let media = store::media_dir(&rig.root.join("records"), PROJECT).unwrap();
+    let store = Store::open_as(&media, KEY, PROJECT, SERVICE).unwrap();
+    let runs = store.runs_for(SESSION).unwrap();
+    assert_eq!(runs[0].state, RunState::Stopped);
+    let jobs: Vec<(i64, JobState)> = store
+        .jobs_for(SESSION)
+        .unwrap()
+        .iter()
+        .map(|j| (j.id, j.state))
+        .collect();
+    assert_eq!(
+        jobs,
+        vec![(queued, JobState::Cancelled)],
+        "no auto timelapse"
+    );
+    let segments: u32 = store
+        .tracks_for_work(SESSION)
+        .unwrap()
+        .iter()
+        .map(|t| {
+            store
+                .segments_in(
+                    t.id,
+                    Span {
+                        start: 0,
+                        end: Us::MAX,
+                    },
+                )
+                .unwrap()
+                .iter()
+                .map(|s| s.samples)
+                .sum::<u32>()
+        })
+        .sum();
+    assert!(segments > 0, "the last buffer was written");
+}
+
+#[test]
+fn shutdown_is_not_lost_when_the_channel_is_full() {
+    let rig = rig();
+    let first = rig.start(rig.pick(SESSION), "r1").unwrap();
+    rig.frames(generation(&first), 10, 0, 20);
+    std::thread::sleep(Duration::from_millis(300));
+    let (hold, release) = mpsc::channel::<()>();
+    let svc = &rig.svc;
+    let link = svc.link().unwrap();
+    std::thread::scope(|scope| {
+        scope.spawn(|| {
+            svc.call(move |_| {
+                let _ = release.recv_timeout(Duration::from_secs(5));
+                Ok(())
+            })
+        });
+        std::thread::sleep(Duration::from_millis(50));
+        let mut queued = 0;
+        while link.tx.try_send(Msg::Call(Box::new(|_| {}))).is_ok() {
+            queued += 1;
+        }
+        assert!(queued > 0);
+        let stopping = scope.spawn(|| {
+            let at = Instant::now();
+            svc.shutdown();
+            (at.elapsed(), svc.statuses())
+        });
+        std::thread::sleep(Duration::from_millis(100));
+        hold.send(()).unwrap();
+        let (took, statuses) = stopping.join().unwrap();
+        assert!(took < Duration::from_secs(3), "{took:?}");
+        assert!(statuses.is_empty(), "sealed before shutdown returned");
+    });
+}
+
+#[test]
+fn a_delete_queued_before_quitting_still_runs() {
+    let rig = rig();
+    let first = rig.start(rig.pick(SESSION), "r1").unwrap();
+    rig.frames(generation(&first), 10, 0, 20);
+    std::thread::sleep(Duration::from_millis(300));
+    let (affected, _) = rig.delete(PROJECT, &first.track, None).unwrap();
+    let (hold, release) = mpsc::channel::<()>();
+    let svc = &rig.svc;
+    std::thread::scope(|scope| {
+        scope.spawn(|| {
+            svc.call(move |_| {
+                let _ = release.recv_timeout(Duration::from_secs(5));
+                Ok(())
+            })
+        });
+        std::thread::sleep(Duration::from_millis(50));
+        let deleting = scope.spawn(|| rig.delete(PROJECT, &first.track, Some(affected.version)));
+        std::thread::sleep(Duration::from_millis(50));
+        let stopping = scope.spawn(|| svc.shutdown());
+        std::thread::sleep(Duration::from_millis(100));
+        hold.send(()).unwrap();
+        stopping.join().unwrap();
+        let (_, done) = deleting.join().unwrap().unwrap();
+        assert!(done, "the confirmed delete ran before the seal");
+    });
+    let media = store::media_dir(&rig.root.join("records"), PROJECT).unwrap();
+    let store = Store::open_as(&media, KEY, PROJECT, SERVICE).unwrap();
+    assert!(
+        store.tracks_for_work(SESSION).unwrap().is_empty(),
+        "nothing of the deleted window was written by the seal"
+    );
+}
+
+#[test]
+fn shutdown_does_not_wait_for_a_writer_that_is_gone() {
+    let rig = rig();
+    let _ = rig.svc.call::<()>(|_| panic!("the writer fails"));
+    let at = Instant::now();
+    while !lock(&rig.svc.thread)
+        .as_ref()
+        .is_some_and(|t| t.is_finished())
+    {
+        assert!(at.elapsed() < Duration::from_secs(2), "the writer exited");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let at = Instant::now();
+    rig.svc.shutdown();
+    assert!(at.elapsed() < Duration::from_secs(1), "{:?}", at.elapsed());
+    assert!(lock(&rig.svc.thread).is_none());
+}
+
+#[test]
+fn a_busy_media_thread_does_not_hold_up_optional_reads() {
+    let rig = rig();
+    let (hold, release) = mpsc::channel::<()>();
+    let svc = &rig.svc;
+    std::thread::scope(|scope| {
+        scope.spawn(|| {
+            svc.call(move |_| {
+                let _ = release.recv_timeout(Duration::from_secs(5));
+                Ok(())
+            })
+        });
+        std::thread::sleep(Duration::from_millis(50));
+        let at = Instant::now();
+        assert_eq!(
+            svc.call_timeout(Duration::from_millis(100), |_| Ok(1))
+                .unwrap_err(),
+            "busy"
+        );
+        assert!(at.elapsed() < Duration::from_secs(1));
+        hold.send(()).unwrap();
+    });
+    assert_eq!(
+        rig.svc
+            .call_timeout(Duration::from_secs(2), |_| Ok(2))
+            .unwrap(),
+        2
+    );
+}
+
+#[test]
 fn result_frames_are_bounded_and_keep_span_ends() {
     let span = |output_start: u32, output_end: u32, start: i64| store::EditSpan {
         output_start,
@@ -462,10 +830,10 @@ fn result_frames_are_bounded_and_keep_span_ends() {
         },
     };
     // A short result keeps every frame.
-    assert_eq!(sampled_frames(&[span(0, 30, 0)]).len(), 30);
+    assert_eq!(sampled_frames(&[span(0, 30, 0)], PAGE_FRAMES).len(), 30);
     // An hour at 30 fps is thinned, and both spans keep their ends.
     let spans = [span(0, 54_000, 0), span(54_000, 108_000, 9_000_000)];
-    let frames = sampled_frames(&spans);
+    let frames = sampled_frames(&spans, PAGE_FRAMES);
     assert!(frames.len() <= PAGE_FRAMES as usize + spans.len());
     for s in &spans {
         assert!(
@@ -476,6 +844,66 @@ fn result_frames_are_bounded_and_keep_span_ends() {
         assert!(frames.iter().any(|f| f.0 == s.output_end - 1));
     }
     assert!(frames.windows(2).all(|w| w[0].0 < w[1].0));
+}
+
+#[test]
+fn result_frames_stay_bounded_with_many_short_spans() {
+    // An hour at 30 fps whose length is not a whole number of frames: the
+    // plan breaks into spans of about three frames.
+    let span = |lane: u32, i: u32| store::EditSpan {
+        output_start: i * 3,
+        output_end: i * 3 + 3,
+        lane,
+        track: i64::from(lane) + 1,
+        segment: None,
+        source: Span {
+            start: i64::from(i) * 200_001,
+            end: i64::from(i) * 200_001 + 200_000,
+        },
+    };
+    let spans: Vec<_> = (0..36_001).map(|i| span(0, i)).collect();
+    let frames = sampled_frames(&spans, PAGE_FRAMES);
+    assert!(frames.len() <= PAGE_FRAMES as usize + 1, "{}", frames.len());
+    assert!(frames.len() >= PAGE_FRAMES as usize / 2, "{}", frames.len());
+    assert_eq!(frames[0].0, 0);
+    assert_eq!(frames.last().unwrap().0, 36_001 * 3 - 1, "the final frame");
+    assert!(frames.windows(2).all(|w| w[0].0 < w[1].0));
+    // Four cells of the split layout share one page too.
+    let split: Vec<_> = (0..36_001)
+        .flat_map(|i| (0..4).map(move |lane| span(lane, i)))
+        .collect();
+    assert!(sampled_frames(&split, PAGE_FRAMES).len() <= PAGE_FRAMES as usize + 1);
+}
+
+#[test]
+fn result_frames_stay_bounded_over_many_renders_on_one_page() {
+    let span = |i: u32| store::EditSpan {
+        output_start: i * 3,
+        output_end: i * 3 + 3,
+        lane: 0,
+        track: 1,
+        segment: None,
+        source: Span {
+            start: i64::from(i) * 200_001,
+            end: i64::from(i) * 200_001 + 200_000,
+        },
+    };
+    let spans: Vec<_> = (0..36_001).map(span).collect();
+    assert_eq!(render_budget(0), PAGE_FRAMES);
+    assert_eq!(render_budget(4), PAGE_FRAMES);
+    for ready in [1, 5, 40, 20_000] {
+        let budget = render_budget(ready);
+        assert!(budget >= 1);
+        let each = sampled_frames(&spans, budget).len();
+        assert!(each as u64 <= budget + 1, "{ready}: {each}");
+        // Every render still shows something, and the page stays bounded.
+        assert!(each >= 1);
+        let page = ready as u64 * each as u64;
+        assert!(
+            page <= PAGE_RENDER_FRAMES + 2 * ready as u64,
+            "{ready}: {page}"
+        );
+    }
 }
 
 #[test]
