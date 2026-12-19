@@ -232,6 +232,15 @@ pub struct EditSpan {
     pub source: Span,
 }
 
+/// One stored segment's picture size and the change score of each sample
+/// the sampler measured, as `(pts, change 0–1)`.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct SegmentIndex {
+    pub width: u32,
+    pub height: u32,
+    pub changes: Vec<(Us, f32)>,
+}
+
 /// What a deletion removes, shown before the user confirms it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Target {
@@ -427,7 +436,39 @@ impl Store {
             }
             SCHEMA => Ok(()),
             _ => Err("schema"),
-        }
+        }?;
+        // Added within schema 1 before any release; stores made earlier
+        // gain it here.
+        self.db.execute_batch(INDEXES).map_err(db)
+    }
+
+    /// A second connection to the same store for reading while the owner
+    /// keeps writing: no migration and no recovery, so nothing on disk
+    /// changes when it opens. Used by the render and playback workers.
+    pub fn reader(&self) -> Result<Store> {
+        let conn = Connection::open_with_flags(
+            self.dir.join(INDEX),
+            OpenFlags::default() | OpenFlags::SQLITE_OPEN_NOFOLLOW,
+        )
+        .map_err(db)?;
+        conn.execute_batch(
+            "PRAGMA trusted_schema=OFF; PRAGMA foreign_keys=ON; PRAGMA busy_timeout=2000;",
+        )
+        .map_err(db)?;
+        Ok(Store {
+            db: conn,
+            cipher: self.cipher.clone(),
+            mac_key: self.mac_key,
+            dir: self.dir.clone(),
+            project: self.project.clone(),
+            service: self.service.clone(),
+            limits: self.limits,
+            probe: Box::new(free_space),
+            reserved: self.reserved.clone(),
+            recovered: Recovery::default(),
+            #[cfg(test)]
+            crash: None,
+        })
     }
 
     fn check_key(&mut self) -> Result<()> {
@@ -1290,6 +1331,77 @@ impl Store {
         if changed == 0 { Err("job") } else { Ok(()) }
     }
 
+    /// The run a track belongs to.
+    pub fn track_run(&self, track: i64) -> Result<Option<RunInfo>> {
+        let run: Option<(i64, String)> = self
+            .db
+            .query_row(
+                "SELECT r.id,r.work FROM media_track t JOIN media_run r ON r.id=t.run WHERE t.id=?1",
+                [track],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()
+            .map_err(db)?;
+        let Some((run, work)) = run else {
+            return Ok(None);
+        };
+        Ok(self.runs_for(&work)?.into_iter().find(|r| r.id == run))
+    }
+
+    /// The tracks of one run.
+    pub fn run_tracks(&self, run: i64) -> Result<Vec<i64>> {
+        self.all(
+            "SELECT id FROM media_track WHERE run=?1 ORDER BY ordinal",
+            [run],
+            |r| r.get(0),
+        )
+    }
+
+    /// Every edit job of a work session, oldest first.
+    pub fn jobs_for(&self, work: &str) -> Result<Vec<JobInfo>> {
+        let ids: Vec<i64> = self.all(
+            "SELECT id FROM edit_job WHERE work=?1 ORDER BY id",
+            [work],
+            |r| r.get(0),
+        )?;
+        let mut out = Vec::with_capacity(ids.len());
+        for id in ids {
+            out.extend(self.job(id)?);
+        }
+        Ok(out)
+    }
+
+    /// Keeps the small change index and picture size of one stored segment,
+    /// sealed, so timelapses can be planned without decoding footage.
+    pub fn add_index(&mut self, track: i64, seq: u64, index: &SegmentIndex) -> Result<()> {
+        let sealed = self.seal_row("index", &[&track.to_le_bytes(), &seq.to_le_bytes()], index)?;
+        self.db
+            .execute(
+                "INSERT OR REPLACE INTO media_index(track,seq,data) VALUES(?1,?2,?3)",
+                params![track, int(seq)?, sealed],
+            )
+            .map_err(db)?;
+        Ok(())
+    }
+
+    /// The change index of a track, in segment order.
+    pub fn index_for(&self, track: i64) -> Result<Vec<SegmentIndex>> {
+        let rows: Vec<(i64, Vec<u8>)> = self.all(
+            "SELECT seq,data FROM media_index WHERE track=?1 ORDER BY seq",
+            [track],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )?;
+        rows.into_iter()
+            .map(|(seq, sealed)| {
+                self.unseal_row(
+                    "index",
+                    &[&track.to_le_bytes(), &uint(seq)?.to_le_bytes()],
+                    &sealed,
+                )
+            })
+            .collect()
+    }
+
     /// Replaces a job's output-to-source mapping.
     pub fn set_spans(&mut self, job: i64, spans: &[EditSpan]) -> Result<()> {
         let tx = self.db.transaction().map_err(db)?;
@@ -1969,6 +2081,12 @@ impl<'a> Cursor<'a> {
         ))
     }
 }
+
+const INDEXES: &str = "
+CREATE TABLE IF NOT EXISTS media_index(
+  track INTEGER NOT NULL REFERENCES media_track ON DELETE CASCADE,
+  seq INTEGER NOT NULL, data BLOB NOT NULL, PRIMARY KEY(track, seq));
+";
 
 const TABLES: &str = "
 CREATE TABLE media_meta(key TEXT PRIMARY KEY, value BLOB NOT NULL);

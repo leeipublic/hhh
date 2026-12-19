@@ -105,6 +105,14 @@ impl RunClock {
         i64::try_from(instant.saturating_duration_since(self.origin).as_micros()).unwrap_or(Us::MAX)
     }
 
+    /// Converts a monotonic instant taken on or after the origin; an
+    /// earlier instant has no place on this run's axis.
+    pub fn since(&self, instant: std::time::Instant) -> Option<Us> {
+        instant
+            .checked_duration_since(self.origin)
+            .and_then(|d| i64::try_from(d.as_micros()).ok())
+    }
+
     /// Whether the wall clock has moved away from the monotonic clock by more
     /// than the limit (sleep, a clock reset, or a jump), so the run's range
     /// should close and exact linking pause until a new run re-anchors.
