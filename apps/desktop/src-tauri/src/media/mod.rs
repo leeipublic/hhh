@@ -16,10 +16,15 @@ pub mod hub;
 #[cfg(all(target_os = "macos", feature = "screen-recording"))]
 pub mod macos;
 pub mod recovery;
+pub mod player;
+pub mod render;
 pub mod run;
 pub mod sampler;
 pub mod store;
 pub mod timeline;
+
+#[cfg(all(target_os = "macos", feature = "screen-recording"))]
+pub mod macos_render;
 
 /// Whether this build can record windows at all.
 pub const BUILT: bool = cfg!(feature = "screen-recording");

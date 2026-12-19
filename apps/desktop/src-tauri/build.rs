@@ -122,6 +122,16 @@ fn main() {
                 .flag("-mmacosx-version-min=14.0")
                 .flag("-Werror=unguarded-availability-new")
                 .compile("hhh_media");
+            // Timelapse rendering, export and the player. Its symbols are only
+            // linked, with their frameworks, by the screen-recording build.
+            println!("cargo:rerun-if-changed=src/media/macos/render.m");
+            println!("cargo:rerun-if-changed=src/media/macos/render.h");
+            cc::Build::new()
+                .file("src/media/macos/render.m")
+                .flag("-fobjc-arc")
+                .flag("-mmacosx-version-min=14.0")
+                .flag("-Werror=unguarded-availability-new")
+                .compile("hhh_render");
         }
         Ok("windows") => {
             println!("cargo:rerun-if-changed=src/icon.c");
