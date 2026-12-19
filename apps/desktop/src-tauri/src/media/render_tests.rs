@@ -28,11 +28,12 @@ impl SampleSource for Memory {
             .iter()
             .find(|(info, _)| info.id == track)
             .ok_or("no track")?;
-        let first = samples
+        // Samples are in time order: search, as the store's index does.
+        let at = samples.partition_point(|s| s.pts_us <= span.start);
+        let first = samples[..at]
             .iter()
-            .rposition(|s| s.key && s.pts_us <= span.start)
-            .or_else(|| samples.iter().position(|s| s.pts_us >= span.start))
-            .unwrap_or(samples.len());
+            .rposition(|s| s.key)
+            .unwrap_or(at.min(samples.partition_point(|s| s.pts_us < span.start)));
         Ok(samples[first..]
             .iter()
             .take_while(|s| s.pts_us < span.end)
@@ -597,7 +598,7 @@ fn progress_is_coalesced_to_four_a_second() {
 #[derive(Default)]
 struct Fake {
     decoded: Vec<(usize, Us, bool)>,
-    shown: Vec<Option<Us>>,
+    shown: Vec<Vec<Us>>,
     frames: Vec<Vec<(usize, Option<Us>)>>,
     last: Vec<Option<Us>>,
 }
@@ -605,7 +606,7 @@ struct Fake {
 impl Engine for Fake {
     fn open_lane(&mut self, lane: usize, _avcc: &[u8]) -> Result<(), String> {
         if self.shown.len() <= lane {
-            self.shown.resize(lane + 1, None);
+            self.shown.resize(lane + 1, Vec::new());
             self.last.resize(lane + 1, None);
         }
         Ok(())
@@ -621,26 +622,26 @@ impl Engine for Fake {
         self.last[lane] = Some(sample.pts_us);
         self.decoded.push((lane, sample.pts_us, show));
         if show {
-            self.shown[lane] = Some(sample.pts_us);
+            self.shown[lane].push(sample.pts_us);
         }
         Ok(())
-    }
-    fn clear(&mut self, lane: usize) {
-        self.shown[lane] = None;
     }
     fn frame(
         &mut self,
         pts_us: Us,
         duration_us: Us,
-        layers: &[(usize, Placement)],
+        layers: &[Layer],
         out: &mut dyn FnMut(EncodedSample) -> Result<(), String>,
     ) -> Result<(), String> {
-        self.frames.push(
-            layers
-                .iter()
-                .map(|&(lane, _)| (lane, self.shown[lane]))
-                .collect(),
-        );
+        let drawn = layers
+            .iter()
+            .map(|l| {
+                // A layer names a picture its lane was asked to show.
+                let kept = self.shown[l.lane].contains(&l.picture);
+                (l.lane, kept.then_some(l.picture))
+            })
+            .collect();
+        self.frames.push(drawn);
         out(EncodedSample {
             pts_us,
             duration_us,
@@ -833,4 +834,73 @@ fn verify_checks_count_times_and_keyframes() {
     stored.tracks[0].1 = sink.samples.clone();
     stored.tracks[0].1[0].key = false;
     assert!(verify(&stored, 1000, output, &mut Probe).is_err());
+}
+
+#[test]
+fn export_names_are_clean_and_never_replace_a_file() {
+    assert_eq!(export_stem("작업: 1/2.mp4"), "작업- 1-2");
+    assert_eq!(export_stem("  ..hidden"), "hidden");
+    assert_eq!(export_stem("/"), "-");
+    assert_eq!(export_stem(" . "), "timelapse");
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("clip.mp4"), b"mine").unwrap();
+    let temp = export_temp(dir.path(), "clip");
+    assert!(
+        temp.file_name()
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .starts_with(".clip.")
+    );
+    std::fs::write(&temp, b"new").unwrap();
+    let path = publish(&temp, dir.path(), "clip").unwrap();
+    assert_eq!(path, dir.path().join("clip (2).mp4"));
+    assert_eq!(std::fs::read(dir.path().join("clip.mp4")).unwrap(), b"mine");
+    assert_eq!(std::fs::read(&path).unwrap(), b"new");
+    assert!(!temp.exists());
+}
+
+fn mp4_box(kind: &[u8; 4], body: &[u8]) -> Vec<u8> {
+    let mut out = ((body.len() + 8) as u32).to_be_bytes().to_vec();
+    out.extend_from_slice(kind);
+    out.extend_from_slice(body);
+    out
+}
+
+#[test]
+fn metadata_boxes_are_found_inside_the_movie() {
+    let dir = tempfile::tempdir().unwrap();
+    let clean = dir.path().join("clean.mp4");
+    let trak = mp4_box(b"trak", &mp4_box(b"tkhd", &[0; 4]));
+    let moov = mp4_box(b"moov", &[mp4_box(b"mvhd", &[0; 8]), trak.clone()].concat());
+    let file = [mp4_box(b"ftyp", b"isom"), mp4_box(b"mdat", &[1; 32]), moov].concat();
+    std::fs::write(&clean, &file).unwrap();
+    let boxes = mp4_boxes(&clean).unwrap();
+    assert_eq!(
+        boxes,
+        [
+            "ftyp",
+            "mdat",
+            "moov/mvhd",
+            "moov/trak/tkhd",
+            "moov/trak",
+            "moov"
+        ]
+    );
+    assert!(private_boxes(&boxes).is_empty());
+    let tagged = dir.path().join("tagged.mp4");
+    let udta = mp4_box(
+        b"udta",
+        &mp4_box(&[0xA9, b'x', b'y', b'z'], b"+37.5+127.0/"),
+    );
+    let moov = mp4_box(b"moov", &[trak, udta].concat());
+    std::fs::write(&tagged, [mp4_box(b"ftyp", b"isom"), moov].concat()).unwrap();
+    let boxes = mp4_boxes(&tagged).unwrap();
+    assert_eq!(
+        private_boxes(&boxes),
+        [&"moov/udta/?xyz".to_owned(), &"moov/udta".to_owned()]
+    );
+    // A truncated file is refused rather than passed.
+    std::fs::write(&tagged, &file[..file.len() - 3]).unwrap();
+    assert!(mp4_boxes(&tagged).is_err());
 }

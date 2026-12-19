@@ -757,19 +757,20 @@ impl Throttle {
 }
 
 /// Decodes, composites and encodes. One lane per track of the output.
+/// Decoding may run ahead: the render queues the next frame's samples
+/// before it asks for the current frame, so a lane keeps the pictures it
+/// was asked to show until a frame names a later one.
 pub trait Engine {
     fn open_lane(&mut self, lane: usize, avcc: &[u8]) -> Result<(), String>;
-    /// Decodes one sample; `show` makes its picture the lane's current one.
+    /// Queues one sample; `show` keeps its picture for a coming frame.
     fn decode(&mut self, lane: usize, sample: &EncodedSample, show: bool) -> Result<(), String>;
-    /// The lane shows nothing until a picture is shown again.
-    fn clear(&mut self, lane: usize);
-    /// Draws the lanes' current pictures over a neutral background and
-    /// encodes the frame at `pts_us`.
+    /// Draws, over a neutral background, each layer's picture (the lane's
+    /// shown picture at the given instant) and encodes the frame.
     fn frame(
         &mut self,
         pts_us: Us,
         duration_us: Us,
-        layers: &[(usize, Placement)],
+        layers: &[Layer],
         out: &mut dyn FnMut(EncodedSample) -> Result<(), String>,
     ) -> Result<(), String>;
     /// Flushes the encoder and returns the result's `avcC`.
@@ -777,6 +778,14 @@ pub trait Engine {
         &mut self,
         out: &mut dyn FnMut(EncodedSample) -> Result<(), String>,
     ) -> Result<Vec<u8>, String>;
+}
+
+/// One picture of a frame: lane, where it goes, and which shown picture.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Layer {
+    pub lane: usize,
+    pub place: Placement,
+    pub picture: Us,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -853,7 +862,6 @@ impl Feed {
         }
         // A picture from before a gap never stands in for later footage.
         if self.shown.is_some_and(|pts| pts < since) {
-            engine.clear(lane);
             self.shown = None;
         }
         Ok(())
@@ -901,22 +909,26 @@ fn render_inner(
     let mut feeds: Vec<Feed> = lanes.iter().map(|_| Feed::default()).collect();
     let mut write = |sample: EncodedSample| sink.put(sample);
     let mut first = 0;
-    for frame in 0..output.frames {
+    // The frame whose samples are queued and that is drawn once the next
+    // frame's samples are queued too, so decoding overlaps drawing.
+    let mut ready: Option<(u32, Vec<Layer>)> = None;
+    for frame in 0..=output.frames {
         if cancel.load(Ordering::Acquire) {
             return Err(RenderError::Cancelled);
         }
-        while output.spans.get(first).is_some_and(|s| s.out_end <= frame) {
-            first += 1;
-        }
         let mut layers = Vec::new();
-        for span in output.spans[first..]
-            .iter()
-            .take_while(|s| s.out_start <= frame)
-            .filter(|s| frame < s.out_end)
-        {
-            let lane = lane_of(span.track);
-            feeds[lane]
-                .advance(
+        if frame < output.frames {
+            while output.spans.get(first).is_some_and(|s| s.out_end <= frame) {
+                first += 1;
+            }
+            for span in output.spans[first..]
+                .iter()
+                .take_while(|s| s.out_start <= frame)
+                .filter(|s| frame < s.out_end)
+            {
+                let lane = lane_of(span.track);
+                let feed = &mut feeds[lane];
+                feed.advance(
                     source,
                     engine,
                     (lane, span.track),
@@ -924,17 +936,25 @@ fn render_inner(
                     span.since,
                 )
                 .map_err(fail)?;
-            if feeds[lane].shown.is_some()
-                && let Some(place) = output.place(span.cell, span.track)
-            {
-                layers.push((lane, place));
+                if let (Some(picture), Some(place)) =
+                    (feed.shown, output.place(span.cell, span.track))
+                {
+                    layers.push(Layer {
+                        lane,
+                        place,
+                        picture,
+                    });
+                }
             }
         }
-        let pts = output.pts(frame);
-        engine
-            .frame(pts, output.pts(frame + 1) - pts, &layers, &mut write)
-            .map_err(fail)?;
-        progress(frame + 1, output.frames);
+        if let Some((done, layers)) = ready.take() {
+            let pts = output.pts(done);
+            engine
+                .frame(pts, output.pts(done + 1) - pts, &layers, &mut write)
+                .map_err(fail)?;
+            progress(done + 1, output.frames);
+        }
+        ready = Some((frame, layers));
     }
     let avcc = engine.finish(&mut write).map_err(fail)?;
     sink.finish(&avcc, output.width, output.height)
@@ -1029,6 +1049,148 @@ pub fn verify(
     })
 }
 
+/// A file name for an export: the user's name without separators or
+/// control characters, never empty or hidden.
+pub fn export_stem(name: &str) -> String {
+    let name = name.strip_suffix(".mp4").unwrap_or(name);
+    let clean: String = name
+        .chars()
+        .map(|c| {
+            if c.is_control() || matches!(c, '/' | '\\' | ':') {
+                '-'
+            } else {
+                c
+            }
+        })
+        .collect();
+    let clean = clean.trim().trim_start_matches('.').trim();
+    if clean.is_empty() {
+        "timelapse".to_owned()
+    } else {
+        clean.chars().take(120).collect()
+    }
+}
+
+/// The hidden temporary name a new export is written to, next to where it
+/// will end up, so no plaintext copy is ever made elsewhere.
+pub fn export_temp(dir: &std::path::Path, stem: &str) -> std::path::PathBuf {
+    dir.join(format!(
+        ".{stem}.{}.partial.mp4",
+        uuid::Uuid::new_v4().simple()
+    ))
+}
+
+/// Gives a finished temporary file its final name without replacing any
+/// existing file: `name.mp4`, then `name (2).mp4` and so on. A hard link
+/// claims the name atomically; volumes without links fall back to a rename
+/// after checking the name is free.
+pub fn publish(
+    temp: &std::path::Path,
+    dir: &std::path::Path,
+    stem: &str,
+) -> std::io::Result<std::path::PathBuf> {
+    use std::io::ErrorKind;
+    for n in 1..1000 {
+        let name = if n == 1 {
+            format!("{stem}.mp4")
+        } else {
+            format!("{stem} ({n}).mp4")
+        };
+        let path = dir.join(name);
+        match std::fs::hard_link(temp, &path) {
+            Ok(()) => {
+                std::fs::remove_file(temp)?;
+                return Ok(path);
+            }
+            Err(e) if e.kind() == ErrorKind::AlreadyExists => continue,
+            Err(_) if !path.exists() => {
+                std::fs::rename(temp, &path)?;
+                return Ok(path);
+            }
+            Err(_) => continue,
+        }
+    }
+    Err(ErrorKind::AlreadyExists.into())
+}
+
+/// Every box of an MP4 as a path such as `moov/trak/mdia`, reading only box
+/// headers outside `moov`.
+pub fn mp4_boxes(path: &std::path::Path) -> std::io::Result<Vec<String>> {
+    use std::io::{Read, Seek, SeekFrom};
+    let mut file = std::fs::File::open(path)?;
+    let len = file.metadata()?.len();
+    let mut out = Vec::new();
+    let mut at = 0u64;
+    while at + 8 <= len {
+        file.seek(SeekFrom::Start(at))?;
+        let mut head = [0u8; 16];
+        file.read_exact(&mut head[..8])?;
+        let mut size = u64::from(u32::from_be_bytes([head[0], head[1], head[2], head[3]]));
+        let mut header = 8;
+        if size == 1 {
+            file.read_exact(&mut head[8..])?;
+            size = u64::from_be_bytes(head[8..16].try_into().unwrap_or_default());
+            header = 16;
+        } else if size == 0 {
+            size = len - at;
+        }
+        if size < header || at + size > len {
+            return Err(std::io::ErrorKind::InvalidData.into());
+        }
+        let name = box_name(&head[4..8]);
+        if name == "moov" {
+            let mut body = vec![0; usize::try_from(size - header).unwrap_or(0)];
+            file.read_exact(&mut body)?;
+            children(&body, &name, &mut out);
+        }
+        out.push(name);
+        at += size;
+    }
+    Ok(out)
+}
+
+fn box_name(kind: &[u8]) -> String {
+    kind.iter()
+        .map(|&b| if b.is_ascii_graphic() { b as char } else { '?' })
+        .collect()
+}
+
+/// Boxes that hold only other boxes.
+const CONTAINERS: [&str; 8] = [
+    "moov", "trak", "mdia", "minf", "stbl", "edts", "dinf", "udta",
+];
+
+fn children(body: &[u8], parent: &str, out: &mut Vec<String>) {
+    let mut at = 0;
+    while at + 8 <= body.len() {
+        let size =
+            u32::from_be_bytes([body[at], body[at + 1], body[at + 2], body[at + 3]]) as usize;
+        if size < 8 || at + size > body.len() {
+            out.push(format!("{parent}/?"));
+            return;
+        }
+        let name = format!("{parent}/{}", box_name(&body[at + 4..at + 8]));
+        let kind = &name[name.len() - 4..];
+        if CONTAINERS.contains(&kind) {
+            children(&body[at + 8..at + size], &name, out);
+        }
+        out.push(name);
+        at += size;
+    }
+}
+
+/// Boxes that would carry location, device, user or tool metadata.
+pub fn private_boxes(boxes: &[String]) -> Vec<&String> {
+    boxes
+        .iter()
+        .filter(|path| {
+            let kind = &path[path.len().saturating_sub(4)..];
+            matches!(kind, "udta" | "meta" | "loci" | "ilst" | "uuid" | "xml ")
+                || kind.starts_with('?')
+        })
+        .collect()
+}
+
 #[cfg(test)]
 #[path = "render_tests.rs"]
-mod tests;
+pub(crate) mod tests;

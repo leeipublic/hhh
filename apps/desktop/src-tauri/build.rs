@@ -111,6 +111,14 @@ fn main() {
                 .file("src/icon.m")
                 .flag("-fobjc-arc")
                 .compile("hhh_icons");
+            // Timelapse rendering, export and the player. Its symbols are only
+            // linked, with their frameworks, by the screen-recording build.
+            println!("cargo:rerun-if-changed=src/media/macos/render.m");
+            println!("cargo:rerun-if-changed=src/media/macos/render.h");
+            cc::Build::new()
+                .file("src/media/macos/render.m")
+                .flag("-fobjc-arc")
+                .compile("hhh_render");
         }
         Ok("windows") => {
             println!("cargo:rerun-if-changed=src/icon.c");
