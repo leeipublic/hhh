@@ -11,26 +11,33 @@ const LIMIT: Duration = Duration::from_millis(2000);
 const GRACE: Duration = Duration::from_millis(400);
 
 impl Projects {
-    /// Link a committed save to the project's running work session.
-    pub(super) fn link_row(&mut self, index: usize, row: i64) {
+    /// Link a committed save to the project's running work session. Only a
+    /// live snapshot joins it; a recheck has no moment in the session.
+    pub(super) fn link_row(&mut self, index: usize, saved: hhh_core::watch::Saved) {
         let p = &self.items[index];
+        let row = saved.row;
         self.sessions.link(&p.view.id, row);
         if let Some(s) = self.journal.active.get_mut(&p.view.id)
             && s.state == crate::journal::Phase::Running
             && !s.rows.contains(&row)
-            && p.view.rows.iter().any(|v| {
-                v["id"].as_i64() == Some(row)
-                    && v["record"]["observation"]["source"] == "local_snapshot"
-            })
+            && saved.source == "local_snapshot"
         {
             s.rows.push(row);
-            if self
+            match self
                 .sessions
                 .storage()
                 .and_then(|store| store.save_work(&s.id, s))
-                .is_err()
             {
-                self.journal.error = true
+                // The marker follows the stored row and never affects it.
+                Ok(()) => self.media.saved(crate::media::hub::Saved {
+                    project: p.view.id.clone(),
+                    session: s.id.clone(),
+                    row,
+                    received: saved.received,
+                    generation: saved.generation,
+                    source: crate::media::timeline::MarkerSource::LocalSnapshot,
+                }),
+                Err(_) => self.journal.error = true,
             }
         }
     }
@@ -53,8 +60,8 @@ impl Projects {
                     self.items[index].stop(Some(error));
                     return;
                 }
-                Ok(Some(row)) => {
-                    self.link_row(index, row);
+                Ok(Some(saved)) => {
+                    self.link_row(index, saved);
                     continue;
                 }
                 Ok(None) => {}
@@ -125,6 +132,42 @@ mod tests {
         saved.rows
     }
 
+    /// One marker per linked live save, first observed between the write and
+    /// the moment the row was linked.
+    fn marked(projects: &Projects, session: &str, rows: &[i64], written: Instant, linked: Instant) {
+        let saves = projects.media.saves();
+        assert_eq!(saves.iter().map(|s| s.row).collect::<Vec<_>>(), rows);
+        for saved in saves {
+            assert_eq!(saved.session, session);
+            assert_eq!(saved.project, projects.items[0].view.id);
+            assert_eq!(
+                saved.source,
+                crate::media::timeline::MarkerSource::LocalSnapshot
+            );
+            assert!(saved.generation.is_some());
+            let at = saved.received.unwrap();
+            assert!(written <= at && at <= linked);
+        }
+    }
+
+    #[test]
+    fn a_recheck_joins_neither_the_session_nor_the_timeline() {
+        let tmp = tempfile::tempdir().unwrap();
+        let base = tmp.path().canonicalize().unwrap();
+        let (mut projects, id, _) = recording(&base);
+        let row = projects.items[0].view.rows[0]["id"].as_i64().unwrap();
+        let rescan = hhh_core::watch::Saved {
+            row: row + 1,
+            received: None,
+            generation: Some(1),
+            source: "rescan",
+        };
+        projects.link_row(0, rescan);
+        assert!(projects.journal.active[&id].rows.is_empty());
+        assert!(projects.media.saves().is_empty());
+        assert!(!projects.journal.error);
+    }
+
     #[test]
     fn a_save_just_before_stop_belongs_to_the_session() {
         let tmp = tempfile::tempdir().unwrap();
@@ -136,6 +179,7 @@ mod tests {
             projects.service_round();
             std::thread::sleep(Duration::from_millis(10));
         }
+        let written = Instant::now();
         crate::fixture::write_docx(&file, "second draft with more words", "draft");
         projects
             .action(&id, "stop", Some(&session), None, None)
@@ -146,6 +190,7 @@ mod tests {
         assert_eq!(ended.rows.len(), 1, "the save before stop is linked");
         let rows = ended.rows.clone();
         assert_eq!(saved_rows(&mut projects, &session), rows);
+        marked(&projects, &session, &rows, written, Instant::now());
     }
 
     #[test]
@@ -157,16 +202,20 @@ mod tests {
             projects.service_round();
             std::thread::sleep(Duration::from_millis(10));
         }
+        assert!(projects.media.saves().is_empty(), "the baseline is no save");
+        let written = Instant::now();
         crate::fixture::write_docx(&file, "saved while recording", "draft");
         let until = Instant::now() + Duration::from_secs(8);
         while projects.journal.active[&id].rows.is_empty() && Instant::now() < until {
             projects.service_round();
             std::thread::sleep(Duration::from_millis(10));
         }
+        let committed = Instant::now();
         let rows = projects.journal.active[&id].rows.clone();
         assert_eq!(rows.len(), 1);
         let session = projects.journal.active[&id].id.clone();
         assert_eq!(saved_rows(&mut projects, &session), rows);
+        marked(&projects, &session, &rows, written, committed);
         let started = Instant::now();
         projects
             .action(&id, "stop", Some(&session), None, None)
@@ -186,6 +235,7 @@ mod tests {
             projects.service_round();
             std::thread::sleep(Duration::from_millis(10));
         }
+        let written = Instant::now();
         crate::fixture::write_docx(&file, "paused after this save", "draft");
         projects
             .action(&id, "pause", Some(&session), None, None)
@@ -193,6 +243,8 @@ mod tests {
         let paused = &projects.journal.active[&id];
         assert_eq!(paused.state, Phase::Manual);
         assert_eq!(paused.rows.len(), 1);
+        let rows = paused.rows.clone();
+        marked(&projects, &session, &rows, written, Instant::now());
         assert!(!projects.items[0].view.tracking);
     }
 }

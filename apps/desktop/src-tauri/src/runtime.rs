@@ -478,20 +478,22 @@ impl Project {
         }
     }
 
-    fn tick(&mut self) -> Result<Option<i64>> {
+    /// One tracker step. Returns the version it committed, if any.
+    fn tick(&mut self) -> Result<Option<hhh_core::watch::Saved>> {
         self.expire_startup();
-        let mut inserted = None;
+        let mut saved = None;
         if let Some(tracker) = &mut self.tracker {
             tracker.tick(Duration::ZERO)?;
             let relocated = tracker.location_changed();
-            inserted = tracker.last_insert.take();
-            if inserted.is_some() || relocated {
+            tracker.last_insert = None;
+            saved = tracker.take_saved();
+            if saved.is_some() || relocated {
                 self.view.rows = tracker.rows()?;
             }
             self.view.pending = tracker.pending();
             self.view.error = tracker.issues().first().copied();
         }
-        Ok(inserted)
+        Ok(saved)
     }
 }
 
@@ -499,8 +501,6 @@ impl Project {
 pub(crate) struct Projects {
     pub(crate) journal: crate::journal::Journal,
     pub(crate) sessions: crate::app_sessions::consent::Consent,
-    // Saves and stops reach it as the next steps wire them in.
-    #[allow(dead_code)]
     pub(crate) media: crate::media::hub::Hub,
     items: Vec<Project>,
     offer: Option<split::Offer>,
@@ -552,7 +552,7 @@ impl Projects {
             let p = &mut self.items[index];
             match p.tick() {
                 Err(error) => p.stop(Some(error)),
-                Ok(Some(row)) => self.link_row(index, row),
+                Ok(Some(saved)) => self.link_row(index, saved),
                 Ok(None) => {}
             }
         }
