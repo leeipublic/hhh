@@ -1217,3 +1217,54 @@ fn finishing_a_session_deletion_touches_only_what_it_marked() {
     assert_eq!(rows, [2]);
     assert!(files(f.dir.path(), "blob").is_empty());
 }
+
+/// A render that finishes after a track it read was deleted cannot store
+/// spans or a result from that footage.
+#[test]
+fn a_render_finishing_after_its_track_was_deleted_is_refused() {
+    let (mut f, second, done) = deletion_fixture();
+    f.store.set_job(done, JobState::Ready, 1000).unwrap();
+    // Under way, holding the first track's footage, no spans recorded yet.
+    let running = f.store.create_job(WORK, b"timelapse", 1).unwrap();
+    f.store.set_job(running, JobState::Rendering, 500).unwrap();
+    // Finished from the second track only.
+    let other = f.store.create_job(WORK, b"other", 1).unwrap();
+    let from = |track| EditSpan {
+        output_start: 0,
+        output_end: 10,
+        lane: 0,
+        track,
+        segment: None,
+        source: span(0, 1000),
+    };
+    f.store.set_spans(other, &[from(second)]).unwrap();
+    f.store.set_job(other, JobState::Ready, 1000).unwrap();
+    let impact = f.store.deletion_impact(&Target::Track(f.track)).unwrap();
+    assert_eq!(impact.jobs, [done, running]);
+    f.store.delete(&Target::Track(f.track)).unwrap();
+    assert!(f.store.job(running).unwrap().is_none());
+    assert!(f.store.job(other).unwrap().is_some());
+    assert_eq!(
+        f.store.set_spans(running, &[from(f.track)]).err(),
+        Some("job")
+    );
+    assert_eq!(f.store.write_output(running, b"late").err(), Some("job"));
+    // A job planned with the deleted track's ID cannot map frames from it.
+    let late = f.store.create_job(WORK, b"timelapse", 1).unwrap();
+    assert_eq!(
+        f.store.set_spans(late, &[from(f.track)]).err(),
+        Some("stale")
+    );
+    assert!(f.store.spans(late).unwrap().is_empty());
+    f.store.set_spans(late, &[from(second)]).unwrap();
+    // While a deletion in the session is unfinished, nothing is stored.
+    let kept = f.store.create_job(WORK, b"kept", 1).unwrap();
+    f.store.set_job(kept, JobState::Ready, 1000).unwrap();
+    f.store.crash_at(Some(Step::Removed));
+    assert_eq!(f.store.delete(&Target::Track(second)).err(), Some("crash"));
+    f.store.crash_at(None);
+    assert!(f.store.job(kept).unwrap().is_some());
+    assert_eq!(f.store.write_output(kept, b"late").err(), Some("stale"));
+    // The second track's files went before the stop; no result was added.
+    assert!(files(f.dir.path(), "blob").is_empty());
+}

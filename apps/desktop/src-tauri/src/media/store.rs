@@ -1301,11 +1301,13 @@ impl Store {
         if changed == 0 { Err("job") } else { Ok(()) }
     }
 
-    /// Replaces a job's output-to-source mapping.
+    /// Replaces a job's output-to-source mapping. Refused with `job` once
+    /// the job is gone and with `stale` once its inputs were deleted.
     pub fn set_spans(&mut self, job: i64, spans: &[EditSpan]) -> Result<()> {
         let tx = self.db.transaction().map_err(db)?;
         tx.execute("DELETE FROM edit_span WHERE job=?1", [job])
             .map_err(db)?;
+        check_job(&tx, job)?;
         for span in spans {
             if span.output_start >= span.output_end {
                 return Err("span");
@@ -1326,6 +1328,8 @@ impl Store {
             )
             .map_err(db)?;
         }
+        // Now also every new span's track.
+        check_job(&tx, job)?;
         tx.commit().map_err(db)
     }
 
@@ -1361,15 +1365,10 @@ impl Store {
 
     /// Stores a job's encrypted result and points the job at it. A previous
     /// result of the same job is removed only after the new one commits.
+    /// Refused like [`Self::set_spans`] when a render finishes after its job
+    /// or its footage was deleted.
     pub fn write_output(&mut self, job: i64, data: &[u8]) -> Result<i64> {
-        let previous: Option<Option<i64>> = self
-            .db
-            .query_row("SELECT output FROM edit_job WHERE id=?1", [job], |r| {
-                r.get(0)
-            })
-            .optional()
-            .map_err(db)?;
-        let previous = previous.ok_or("job")?;
+        let previous = check_job(&self.db, job)?;
         let (name, len, _reservation) = self.store_blob(Owner::Output { job }, &[], &[data])?;
         let committed = (|| {
             let tx = self.db.transaction().map_err(db)?;
@@ -1608,14 +1607,21 @@ impl Store {
     }
 
     /// Jobs whose results use the target: every job of a deleted session,
-    /// or the jobs that map frames from a deleted track.
+    /// or the jobs that map frames from a deleted track or are unfinished.
     fn target_jobs(&self, work: &str, target: &Target, tracks: &[i64]) -> Result<Vec<i64>> {
         let mut jobs: Vec<i64> = match target {
             Target::Work(_) => self.all("SELECT id FROM edit_job WHERE work=?1", [work], |r| {
                 r.get(0)
             })?,
+            // A render still under way may hold the track's footage before
+            // it records any span, so it goes too.
             Target::Track(_) => {
-                let mut jobs = Vec::new();
+                let mut jobs = self.all(
+                    "SELECT id FROM edit_job WHERE work=?1
+                     AND state IN ('queued','planning','rendering','verifying')",
+                    [work],
+                    |r| r.get::<_, i64>(0),
+                )?;
                 for track in tracks {
                     jobs.extend(self.all(
                         "SELECT DISTINCT job FROM edit_span WHERE track=?1",
@@ -2073,6 +2079,31 @@ pub(super) fn insert_gap(
     let id = tx.last_insert_rowid();
     bump(tx, &work)?;
     Ok(id)
+}
+
+/// A job's result may be stored only while the job exists, nothing in its
+/// session is being deleted and every span names a live track of that
+/// session. Returns the job's current result.
+fn check_job(tx: &Connection, job: i64) -> Result<Option<i64>> {
+    let row: Option<(String, Option<i64>)> = tx
+        .query_row("SELECT work,output FROM edit_job WHERE id=?1", [job], |r| {
+            Ok((r.get(0)?, r.get(1)?))
+        })
+        .optional()
+        .map_err(db)?;
+    let (work, output) = row.ok_or("job")?;
+    let stale: bool = tx
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM media_deletion WHERE work=?2)
+                 OR EXISTS(SELECT 1 FROM edit_span s WHERE s.job=?1 AND NOT EXISTS(
+                      SELECT 1 FROM media_track t JOIN media_run r ON r.id=t.run
+                      WHERE t.id=s.track AND t.state='live'
+                        AND r.work=?2 AND r.state<>'deleting'))",
+            params![job, work],
+            |r| r.get(0),
+        )
+        .map_err(db)?;
+    if stale { Err("stale") } else { Ok(output) }
 }
 
 pub(super) fn bump(tx: &Connection, work: &str) -> Result<()> {
