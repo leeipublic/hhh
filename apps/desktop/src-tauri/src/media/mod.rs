@@ -8,12 +8,16 @@
 // Parts are wired in step by step; the pure rules are tested first.
 #![allow(dead_code)]
 
+pub mod capture;
 pub mod clock;
 pub mod edit;
 pub mod gate;
 pub mod hub;
+#[cfg(all(target_os = "macos", feature = "screen-recording"))]
+pub mod macos;
 pub mod recovery;
 pub mod run;
+pub mod sampler;
 pub mod store;
 pub mod timeline;
 
