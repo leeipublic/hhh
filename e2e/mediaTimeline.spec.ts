@@ -1,0 +1,460 @@
+import { AxeBuilder } from "@axe-core/playwright";
+import type { Page } from "@playwright/test";
+import { expect, test } from "./fixtures/test.js";
+
+// Window recording, the work timeline and timelapses on the synthetic host,
+// with the media commands answered here. Nothing is captured: the host only
+// keeps the states the native side would report.
+const button = (page: Page, name: string) =>
+  page.getByRole("button", { name, exact: true });
+
+async function checkAccessibility(page: Page, include: string) {
+  const { violations } = await new AxeBuilder({ page })
+    .include(include)
+    .withTags(["wcag2a", "wcag2aa", "wcag21a", "wcag21aa", "wcag22aa"])
+    .analyze();
+  expect(
+    violations.map(({ id, nodes }) => ({
+      id,
+      failures: nodes.map(({ target, failureSummary }) => ({
+        target,
+        failureSummary,
+      })),
+    })),
+  ).toEqual([]);
+}
+
+/** Opens the synthetic history's first session, which recorded windows. */
+async function openSession(page: Page) {
+  await button(page, "탐색").click();
+  await page
+    .locator(".sessionRow")
+    .filter({ hasText: "봄 여행 원고 다듬기" })
+    .click();
+}
+
+/** Installs a media host. `available: false` reports a build whose capture
+ * is not connected; `built: false` leaves every media command unanswered. */
+async function mediaHost(
+  page: Page,
+  options: { built: boolean; available: boolean },
+) {
+  await page.addInitScript((options) => {
+    const ipc = Reflect.get(window, "__TAURI_INTERNALS__");
+    const orig = ipc.invoke;
+    const base = new Date().setHours(15, 30, 0, 0);
+    const at = base - 3600000;
+    const media: any = {
+      calls: [] as string[],
+      deny: false,
+      status: undefined as any,
+      render: undefined as any,
+      progress: 0,
+      linked: null as string | null,
+      revision: 1,
+      deleted: false,
+    };
+    Reflect.set(window, "__media", media);
+    const page = () => ({
+      markers: [
+        {
+          row: 1,
+          at,
+          source: "local_snapshot",
+          candidates: ["t1"],
+          revision: 1,
+        },
+        {
+          row: 2,
+          at: at + 80000,
+          source: "local_snapshot",
+          candidates: ["t1", "t2"],
+          linked: media.linked,
+          revision: media.revision,
+        },
+        {
+          row: 4,
+          at: at + 240000,
+          source: "rescan",
+          // A rescan never makes candidates, whatever the host says.
+          candidates: ["t1"],
+          revision: 1,
+        },
+      ],
+      tracks: media.deleted
+        ? []
+        : [
+            {
+              id: "t1",
+              alias: "창 1",
+              run: "run1",
+              spans: [{ start: at, end: at + 920000 }],
+              gaps: [
+                { start: at + 100000, end: at + 130000, reason: "signal" },
+              ],
+            },
+            {
+              id: "t2",
+              alias: "창 2",
+              run: "run1",
+              spans: [{ start: at + 60000, end: at + 300000 }],
+              gaps: [],
+            },
+          ],
+      renders:
+        media.render?.state === "ready" && !media.deleted
+          ? [
+              {
+                job: "job1",
+                state: "ready",
+                seconds: 60,
+                layout: "split",
+                frames: [0, 30000, 60000, 90000, 600000, 630000].map(
+                  (d, i) => ({ output: i * 300, at: at + d, track: "t1" }),
+                ),
+              },
+            ]
+          : [],
+    });
+    const track = (n: number) => ({
+      id: "w" + n,
+      alias: "창 " + n,
+      ordinal: n,
+      state: "recording",
+      startedAt: Date.now(),
+      frames: 0,
+      bytes: 1500000,
+      masks: n === 1 ? 1 : 0,
+    });
+    ipc.invoke = async (cmd: string, args: any = {}) => {
+      if (cmd.startsWith("media_") || cmd.startsWith("timel")) {
+        if (!options.built) throw "offline";
+        media.calls.push(cmd);
+      }
+      if (cmd === "media_support")
+        return {
+          built: true,
+          available: options.available,
+          ...(options.available ? {} : { reason: "not_connected" }),
+          modes: ["smart", "interval", "normal"],
+          maxWindows: 4,
+          intervals: [1, 2, 5, 10],
+        };
+      if (cmd === "media_pick") {
+        if (media.deny) throw "permission";
+        const n = (media.status?.tracks.length ?? 0) + 1;
+        return {
+          token: "token" + n,
+          alias: "창 " + n,
+          expiresAt: Date.now() + 60000,
+        };
+      }
+      if (cmd === "media_start") {
+        media.started = args;
+        media.status = {
+          project: args.project,
+          session: args.session,
+          run: "run1",
+          mode: args.mode,
+          state: "recording",
+          tracks: [track(1)],
+          usedBytes: 1500000,
+          limitBytes: 10000000000,
+          remainingBytes: 9998500000,
+          autoTimelapse: args.autoTimelapse,
+        };
+        return { run: "run1", track: "w1", generation: 1 };
+      }
+      if (cmd === "media_add") {
+        media.status.tracks.push(track(media.status.tracks.length + 1));
+        return { run: "run1", track: "w2", generation: 2 };
+      }
+      if (cmd === "media_stop" || cmd === "media_stop_all") {
+        for (const t of media.status?.tracks ?? [])
+          if (!args.track || t.id === args.track) {
+            t.state = "stopped";
+            t.endedAt = Date.now();
+          }
+        return cmd === "media_stop"
+          ? { stoppedAt: Date.now(), state: "stopped" }
+          : {};
+      }
+      if (cmd === "media_status") {
+        if (media.render && media.render.state !== "ready") {
+          media.progress = Math.min(1, media.progress + 0.5);
+          media.render = {
+            job: "job1",
+            state: media.progress >= 1 ? "ready" : "rendering",
+            progress: media.progress,
+          };
+        }
+        return {
+          ...(media.status ?? {
+            project: args.project,
+            mode: "smart",
+            state: "off",
+            tracks: [],
+            usedBytes: 0,
+            limitBytes: 10000000000,
+            autoTimelapse: { enabled: true, seconds: 60 },
+          }),
+          render: media.render,
+        };
+      }
+      if (cmd === "timeline_page") return page();
+      if (cmd === "timeline_link") {
+        media.linked = args.track;
+        media.revision++;
+        return { revision: media.revision };
+      }
+      if (cmd === "media_seek")
+        return { at: args.at, seq: args.seq, state: "paused" };
+      if (cmd === "timelapse_build") {
+        media.build = args;
+        media.render = { job: "job1", state: "queued", progress: 0 };
+        return { job: "job1" };
+      }
+      if (cmd === "timelapse_cancel") return {};
+      if (cmd === "media_export") return { state: "saved" };
+      if (cmd === "media_delete") {
+        if (args.confirm) media.deleted = true;
+        return {
+          affected: { tracks: 2, renders: 1, bytes: 3000000 },
+          done: !!args.confirm,
+        };
+      }
+      const v = await orig(cmd, args);
+      if (cmd === "state" && media.status)
+        v.media = { [media.status.project]: media.status };
+      if (cmd === "work_history" && options.built)
+        for (const s of v) if (s.id === "s0") s.media = ["run1"];
+      return v;
+    };
+  }, options);
+}
+
+test("a build without window recording shows nothing extra", async ({
+  page,
+  host,
+}) => {
+  await host();
+  await mediaHost(page, { built: false, available: false });
+  await page.goto("/");
+  await button(page, "기록 시작").click();
+  await button(page, "파일만 기록").click();
+  await expect(page.locator(".nowCard")).toContainText("기록 중");
+  await expect(page.locator(".windowCapture")).toHaveCount(0);
+  await button(page, "기록 중지").click();
+  await expect(page.locator(".resultPage")).toBeVisible();
+  await button(page, "완료").click();
+  await openSession(page);
+  await expect(page.locator(".resultPage")).toContainText(
+    "봄 여행 원고 다듬기",
+  );
+  await expect(page.locator(".workTimeline")).toHaveCount(0);
+});
+
+test("a build whose capture is not connected explains why", async ({
+  page,
+  host,
+}) => {
+  await host();
+  await mediaHost(page, { built: true, available: false });
+  await page.goto("/");
+  const panel = page.locator(".windowCapture");
+  await expect(panel).toContainText("창 녹화가 아직 준비되지 않았어요");
+  await expect(button(page, "창 추가")).toBeDisabled();
+});
+
+test("windows are added, stopped one by one and all at once", async ({
+  page,
+  host,
+}) => {
+  await host();
+  await mediaHost(page, { built: true, available: true });
+  await page.goto("/");
+  const panel = page.locator(".windowCapture");
+  await expect(panel).toContainText(
+    "파일 기록을 시작하면 창을 추가할 수 있어요",
+  );
+  await expect(button(page, "창 추가")).toBeDisabled();
+  await button(page, "기록 시작").click();
+  await button(page, "파일만 기록").click();
+  await button(page, "창 추가").click();
+  const dialog = page.getByRole("dialog", { name: "이 창을 녹화할까요?" });
+  await expect(dialog).toContainText("창 1");
+  await expect(dialog).toContainText(
+    "이 창에서 다른 문서를 열면 그 내용도 함께 녹화돼요",
+  );
+  // The app-recording promise is not reused for window recording.
+  await expect(dialog).not.toContainText("화면과 창 제목");
+  await expect(dialog.getByRole("radio", { name: /스마트/ })).toBeChecked();
+  await expect(dialog).toContainText("종료 후 자동 생성 · 60초");
+  await expect(dialog).toContainText("예상 저장량");
+  await dialog.getByRole("checkbox", { name: /위쪽 띠/ }).check();
+  await checkAccessibility(page, ".windowConfirm");
+  await button(page, "선택한 창 녹화 시작").click();
+  await expect(dialog).toHaveCount(0);
+  await expect(panel).toContainText("창 1개 녹화 중");
+  await expect(panel).toContainText("제외 영역 1");
+  await expect(panel).toContainText("남은 공간");
+  const started = await page.evaluate(
+    () => Reflect.get(window, "__media").started,
+  );
+  expect(started).toMatchObject({
+    mode: "smart",
+    consent: 1,
+    masks: [{ x: 0, y: 0, w: 1, h: 0.1 }],
+    autoTimelapse: { enabled: true, seconds: 60 },
+  });
+  // A second window joins the run: no mode choice, same consent text.
+  await button(page, "창 추가").click();
+  await expect(dialog).toContainText("창 2");
+  await expect(dialog.getByRole("radio")).toHaveCount(0);
+  await button(page, "선택한 창 녹화 시작").click();
+  await expect(panel).toContainText("창 2개 녹화 중");
+  await checkAccessibility(page, ".windowCapture");
+  // Stopping one window leaves the other recording.
+  await button(page, "창 1 중지").click();
+  await expect(panel.locator("li").first()).toContainText("중지됨");
+  await expect(panel.locator("li").nth(1)).toContainText("녹화 중");
+  await expect(panel).toContainText("창 1개 녹화 중");
+  // A denied pick keeps what is recording.
+  await page.evaluate(() => (Reflect.get(window, "__media").deny = true));
+  await button(page, "창 추가").click();
+  await expect(panel.getByRole("alert")).toContainText(
+    "화면 기록 권한이 없어요",
+  );
+  await expect(panel.locator("li").nth(1)).toContainText("녹화 중");
+  await button(page, "모든 창 녹화 즉시 정지").click();
+  await expect(panel).toContainText("꺼짐");
+  // File recording goes on.
+  await expect(page.locator(".nowCard")).toContainText("기록 중");
+  const calls = await page.evaluate(() => Reflect.get(window, "__media").calls);
+  expect(calls).toContain("media_stop_all");
+});
+
+test("the work timeline links saves and windows and builds a timelapse", async ({
+  page,
+  host,
+}) => {
+  await host();
+  await mediaHost(page, { built: true, available: true });
+  await page.setViewportSize({ width: 1100, height: 900 });
+  await page.goto("/");
+  await openSession(page);
+  const fold = page.getByRole("button", { name: /작업 타임라인/ });
+  await expect(fold).toHaveAttribute("aria-expanded", "false");
+  // The existing tab keeps its exact name.
+  await expect(button(page, "타임라인")).toHaveCount(1);
+  await fold.click();
+  const panel = page.locator(".workTimeline");
+  // App activity shows because this session recorded apps.
+  await expect(panel.locator(".laneName")).toHaveText([
+    "작업 상태",
+    "저장",
+    "실행 앱",
+    "창 1",
+    "창 2",
+  ]);
+  await expect(panel.locator(".laneRail .gap")).toHaveCount(1);
+  // Work time stays the union of running parts, not the sum of windows.
+  await expect(fold).toContainText("작업 시간 43:40");
+  await expect(fold).toContainText("창 녹화 15:20");
+  const list = panel.getByRole("list", { name: "시간순 목록" });
+  await expect(list).toContainText("창 1 · 공백");
+  await expect(list).toContainText("최소화됐거나 신호가 끊김");
+  // Keyboard: arrows move between saves; Escape clears and stays here.
+  const lanes = panel.getByRole("group", { name: /작업 타임라인/ });
+  await lanes.focus();
+  await page.keyboard.press("ArrowRight");
+  await page.keyboard.press("ArrowRight");
+  const moment = panel.getByRole("region", { name: "선택한 시각" });
+  await expect(moment).toContainText("봄의 표지.psd");
+  await expect(moment).toContainText("이 창에서 저장했다는 뜻은 아니에요");
+  await expect(moment.getByRole("button", { name: "창 1 연결" })).toBeVisible();
+  await expect(moment.getByRole("button", { name: "창 2 연결" })).toBeVisible();
+  await moment.getByRole("button", { name: "창 2 연결" }).click();
+  await expect(moment).toContainText("직접 연결한 창: 창 2");
+  await moment.getByRole("button", { name: "창 2 연결 해제" }).click();
+  await expect(moment).not.toContainText("직접 연결한 창");
+  await lanes.focus();
+  await page.keyboard.press("End");
+  await expect(moment).toContainText("직접 연결만 할 수 있어요");
+  await expect(moment.getByRole("button", { name: "창 1 연결" })).toBeVisible();
+  await page.keyboard.press("Escape");
+  await expect(moment).toHaveCount(0);
+  await expect(page.locator(".resultPage")).toBeVisible();
+  // A moment in a video finds the saves around it.
+  await list.getByRole("button", { name: /창 1 · 공백/ }).click();
+  await expect(moment).toContainText("창 2");
+  await expect(moment).toContainText(/이전 저장 · .* 전/);
+  const seeks = await page.evaluate(() =>
+    Reflect.get(window, "__media").calls.filter(
+      (c: string) => c === "media_seek",
+    ),
+  );
+  expect(seeks.length).toBeGreaterThan(0);
+  await checkAccessibility(page, ".workTimeline");
+
+  // Timelapse: estimate, build with progress, then export.
+  const lapse = panel.getByRole("region", { name: "타임랩스" });
+  await button(page, "30초").click();
+  await expect(lapse).toContainText("예상 길이 약 0:30");
+  await expect(lapse).toContainText("창 1에는 녹화 공백이 있어요");
+  await button(page, "타임랩스 만들기").click();
+  await expect(lapse.locator("progress")).toBeVisible();
+  await expect(lapse).toContainText("준비됨");
+  const build = await page.evaluate(() => Reflect.get(window, "__media").build);
+  expect(build).toMatchObject({ seconds: 30, layout: "split", aspect: "16:9" });
+  await expect(panel.locator(".laneRail .kept").first()).toBeVisible();
+  await lapse.getByRole("slider", { name: "결과 위치" }).fill("900");
+  await expect(lapse).toContainText("원래 시각");
+  await button(page, "MP4로 내보내기…").click();
+  await expect(lapse).toContainText("MP4로 내보냈어요");
+  // Selecting a skipped moment says it is not in the timelapse.
+  await list.getByRole("button", { name: /창 2 · 녹화 끝/ }).click();
+  await expect(moment).toContainText("타임랩스에 포함되지 않음");
+  await checkAccessibility(page, ".workTimeline");
+
+  // Delete shows what goes with it before anything is removed.
+  await button(page, "타임랩스 삭제").click();
+  await expect(lapse).toContainText("창 녹화 2개와 타임랩스 1개");
+  await expect(lapse).toContainText("내보낸 MP4 파일은 앱 밖에 남아요");
+  let deleted = await page.evaluate(
+    () => Reflect.get(window, "__media").deleted,
+  );
+  expect(deleted).toBe(false);
+  await lapse.getByRole("button", { name: "삭제", exact: true }).click();
+  deleted = await page.evaluate(() => Reflect.get(window, "__media").deleted);
+  expect(deleted).toBe(true);
+  await expect(panel.locator(".laneName")).toHaveText([
+    "작업 상태",
+    "저장",
+    "실행 앱",
+  ]);
+});
+
+test("a narrow window keeps the time list without the lanes", async ({
+  page,
+  host,
+}) => {
+  await host();
+  await mediaHost(page, { built: true, available: true });
+  await page.setViewportSize({ width: 420, height: 900 });
+  await page.goto("/");
+  await openSession(page);
+  await page.getByRole("button", { name: /작업 타임라인/ }).click();
+  const panel = page.locator(".workTimeline");
+  await expect(panel.locator(".lanes")).toBeHidden();
+  const list = panel.getByRole("list", { name: "시간순 목록" });
+  await expect(list).toBeVisible();
+  await expect(panel.getByRole("slider", { name: "재생 위치" })).toBeVisible();
+  await list
+    .getByRole("button", { name: /여행 원고/ })
+    .first()
+    .click();
+  await expect(
+    panel.getByRole("region", { name: "선택한 시각" }),
+  ).toBeVisible();
+});
