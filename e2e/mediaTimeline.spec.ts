@@ -535,3 +535,40 @@ test("a sent start can't be cancelled, and a pause discards the chosen window", 
   await expect(dialog).toHaveCount(0);
   await expect(panel).toContainText("창 1개 녹화 중");
 });
+
+test("a save on a later page loads before linking, and paging waits for a reload", async ({
+  page,
+  host,
+}) => {
+  await host();
+  await mediaHost(page, { built: true, available: true, paged: true });
+  await page.setViewportSize({ width: 1100, height: 900 });
+  await page.goto("/");
+  await openSession(page);
+  await page.getByRole("button", { name: /작업 타임라인/ }).click();
+  const panel = page.locator(".workTimeline");
+  const lanes = panel.getByRole("group", { name: /작업 타임라인/ });
+  const moment = panel.getByRole("region", { name: "선택한 시각" });
+  const more = panel.getByRole("button", { name: "이전 기록 더 보기" });
+  await expect(more).toBeEnabled();
+  await lanes.focus();
+  await page.keyboard.press("ArrowRight");
+  await page.keyboard.press("ArrowRight");
+  await expect(moment).toContainText("봄의 표지.psd");
+  // Linking reloads the first page; paging waits so that answer is kept.
+  await page.evaluate(() => (Reflect.get(window, "__media").hold = true));
+  await moment.getByRole("button", { name: "창 2 연결" }).click();
+  await expect(more).toBeDisabled();
+  await page.evaluate(() => Reflect.get(window, "__media").release());
+  await expect(more).toBeEnabled();
+  await expect(moment).toContainText("직접 연결한 창: 창 2");
+  // Row 3 is on the second page: no claim that nothing was recording.
+  await lanes.focus();
+  await page.keyboard.press("ArrowRight");
+  await expect(moment).toContainText("아직 불러오지 않았어요");
+  await expect(moment).not.toContainText("녹화 중이던 창이 없어요");
+  await moment.getByRole("button", { name: "이전 기록 더 보기" }).click();
+  await expect(moment).toContainText("이 창에서 저장했다는 뜻은 아니에요");
+  await expect(moment.getByRole("button", { name: "창 1 연결" })).toBeVisible();
+  await expect(more).toHaveCount(0);
+});
