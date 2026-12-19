@@ -28,7 +28,7 @@ use super::store::{
 use super::timeline::{self, MarkerSource, TrackRange};
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, SyncSender};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
@@ -72,6 +72,9 @@ fn now_ms() -> u64 {
 struct Registry {
     /// Raised by every block, so a start checked before it is refused.
     epochs: BTreeMap<String, u64>,
+    /// Raised by every emergency stop, for every project at once, so a
+    /// start checked before it is refused even if its run was not open yet.
+    stops: u64,
     /// Open gates with the clock of their run, closed at "now" on a block.
     gates: BTreeMap<String, Vec<(Arc<Gate>, RunClock)>>,
     /// Projects with a run the writer still has open.
@@ -85,15 +88,25 @@ struct Registry {
 pub struct Shared {
     registry: Mutex<Registry>,
     statuses: Mutex<BTreeMap<String, MediaStatus>>,
+    /// The app is quitting: runs are sealed without starting a timelapse.
+    exiting: AtomicBool,
+    /// Set by [`Service::shutdown`]; the writer checks it every turn, so a
+    /// full channel cannot lose it.
+    quit: Mutex<Option<mpsc::Sender<()>>>,
+}
+
+impl Registry {
+    /// Both counts only grow, so their sum is unchanged only while
+    /// neither changed.
+    fn epoch(&self, project: &str) -> u64 {
+        self.epochs.get(project).copied().unwrap_or(0) + self.stops
+    }
 }
 
 impl Shared {
+    /// The project's block count together with the emergency stops.
     pub fn epoch(&self, project: &str) -> u64 {
-        lock(&self.registry)
-            .epochs
-            .get(project)
-            .copied()
-            .unwrap_or(0)
+        lock(&self.registry).epoch(project)
     }
 
     /// Closes every gate of a project at once. Returns whether a run was
@@ -119,9 +132,7 @@ impl Shared {
             .collect::<BTreeSet<_>>()
             .into_iter()
             .collect();
-        for project in &projects {
-            *registry.epochs.entry(project.clone()).or_default() += 1;
-        }
+        registry.stops += 1;
         for (_, gates) in std::mem::take(&mut registry.gates) {
             for (gate, clock) in gates {
                 gate.close(clock.now_us());
@@ -154,7 +165,7 @@ impl Shared {
         clock: RunClock,
     ) -> bool {
         let mut registry = lock(&self.registry);
-        if registry.epochs.get(project).copied().unwrap_or(0) != epoch {
+        if registry.epoch(project) != epoch {
             return false;
         }
         registry.open.insert(project.to_owned());
@@ -202,7 +213,8 @@ pub enum Msg {
     Finalize(String, GapReason),
     Saved(Saved),
     Render(jobs::Note),
-    Shutdown(mpsc::Sender<()>),
+    /// Wakes the writer to see [`Shared::quit`].
+    Shutdown,
 }
 
 /// What the tracking thread holds: the gates and a way to wake the writer.
@@ -296,6 +308,7 @@ impl Service {
             requests: VecDeque::new(),
             render: None,
             rendering: BTreeMap::new(),
+            tasks: 0,
             last_render: BTreeMap::new(),
             player: None,
             published: Instant::now(),
@@ -352,6 +365,23 @@ impl Service {
         &self,
         action: impl FnOnce(&mut Media) -> Result<T> + Send + 'static,
     ) -> Result<T> {
+        self.send(action)?.recv().map_err(|_| "worker")?
+    }
+
+    /// [`Self::call`] that waits at most `wait`, for optional reads that
+    /// must not hold up their caller. A late answer is dropped.
+    pub fn call_timeout<T: Send + 'static>(
+        &self,
+        wait: Duration,
+        action: impl FnOnce(&mut Media) -> Result<T> + Send + 'static,
+    ) -> Result<T> {
+        self.send(action)?.recv_timeout(wait).map_err(|_| "busy")?
+    }
+
+    fn send<T: Send + 'static>(
+        &self,
+        action: impl FnOnce(&mut Media) -> Result<T> + Send + 'static,
+    ) -> Result<Receiver<Result<T>>> {
         let link = self
             .link
             .as_ref()
@@ -362,7 +392,7 @@ impl Service {
                 let _ = tx.send(action(media));
             })))
             .map_err(|_| "busy")?;
-        rx.recv().map_err(|_| "worker")?
+        Ok(rx)
     }
 
     /// Closes every gate at once, then lets the writer seal what it has.
@@ -372,17 +402,27 @@ impl Service {
         }
     }
 
+    /// The first step at exit: every gate closes, and the runs are sealed
+    /// without starting a timelapse.
+    pub fn stop_for_exit(&self) {
+        self.shared.exiting.store(true, Ordering::Release);
+        self.stop_all();
+    }
+
     /// At exit: stop every window and wait briefly for the writer.
     pub fn shutdown(&self) {
-        self.stop_all();
+        self.stop_for_exit();
         let Some(link) = &self.link else { return };
+        let Some(thread) = lock(&self.thread).take() else {
+            return;
+        };
         let (tx, rx) = mpsc::channel();
-        if link.tx.try_send(Msg::Shutdown(tx)).is_ok() {
-            let _ = rx.recv_timeout(Duration::from_secs(3));
-        }
-        if let Some(thread) = lock(&self.thread).take()
-            && thread.is_finished()
-        {
+        *lock(&self.shared.quit) = Some(tx);
+        // Only a wake-up: when the channel is full the writer is busy and
+        // sees the request on its next turn anyway.
+        let _ = link.tx.try_send(Msg::Shutdown);
+        let _ = rx.recv_timeout(Duration::from_secs(3));
+        if thread.is_finished() {
             let _ = thread.join();
         }
     }
@@ -545,6 +585,8 @@ pub struct Media {
     render: Option<jobs::Worker>,
     /// Jobs queued or running in this process: `(project, job) → cancel`.
     rendering: BTreeMap<(String, i64), Running>,
+    /// Render tasks queued so far, numbering each one.
+    tasks: u64,
     /// The last finished render by project, shown until the next one.
     last_render: BTreeMap<String, RenderStatus>,
     player: Option<jobs::PlayerLink>,
@@ -593,17 +635,25 @@ pub fn pick_error(error: CaptureError) -> &'static str {
 impl Media {
     fn serve(&mut self, rx: Receiver<Msg>) {
         loop {
+            let quit = lock(&self.shared.quit).take();
+            if let Some(done) = quit {
+                // Saves confirmed while sessions stopped still get markers;
+                // other queued work is dropped and its callers answered.
+                while let Ok(msg) = rx.try_recv() {
+                    if let Msg::Saved(saved) = msg {
+                        self.marker(saved);
+                    }
+                }
+                self.shutdown();
+                let _ = done.send(());
+                return;
+            }
             let wait = if self.runs.is_empty() {
                 Duration::from_millis(500)
             } else {
                 Duration::from_millis(20)
             };
             match rx.recv_timeout(wait) {
-                Ok(Msg::Shutdown(done)) => {
-                    self.shutdown();
-                    let _ = done.send(());
-                    return;
-                }
                 Ok(msg) => self.handle(msg),
                 Err(RecvTimeoutError::Timeout) => {}
                 Err(RecvTimeoutError::Disconnected) => {
@@ -622,7 +672,7 @@ impl Media {
             Msg::Finalize(project, reason) => self.finalize(&project, reason),
             Msg::Saved(saved) => self.marker(saved),
             Msg::Render(note) => self.note(note),
-            Msg::Shutdown(_) => {}
+            Msg::Shutdown => {}
         }
     }
 
@@ -679,10 +729,14 @@ impl Media {
         for project in projects {
             self.finalize_inner(&project, false);
         }
-        for running in self.rendering.values() {
-            running
-                .cancel
-                .store(true, std::sync::atomic::Ordering::Release);
+        // Cancelled in the store too, so no job stays queued or planning.
+        let jobs: Vec<String> = self
+            .rendering
+            .keys()
+            .map(|(project, job)| id_of(project, 'j', *job))
+            .collect();
+        for job in jobs {
+            let _ = self.cancel(&job);
         }
         self.player = None;
         self.publish();
@@ -1099,8 +1153,10 @@ impl Media {
 
     /// Seals a run: every gate is closed already or now, streams are
     /// released, what came before the stop is written and the run is
-    /// marked stopped. Never resumes; a new start makes a new run.
+    /// marked stopped. Never resumes; a new start makes a new run. No
+    /// timelapse starts once the app is quitting.
     fn finalize_inner(&mut self, project: &str, auto: bool) {
+        let auto = auto && !self.shared.exiting.load(Ordering::Acquire);
         self.shared.close_run(project);
         let Some(live) = self.runs.get_mut(project) else {
             return;
@@ -1802,24 +1858,41 @@ impl Media {
         if tracks.is_empty() && jobs.is_empty() {
             return Err("invalid");
         }
+        // Windows of this project still recording. Track IDs repeat across
+        // projects' stores, so only this project's run is looked at.
+        let live: BTreeSet<i64> = self.runs.get(project).map_or_else(BTreeSet::new, |l| {
+            l.tracks
+                .iter()
+                .filter(|w| w.ended_ms.is_none() && tracks.contains(&w.id))
+                .map(|w| w.id)
+                .collect()
+        });
         let store = self.existing(project)?;
         let mut affected = Affected::default();
         let mut all_jobs = jobs.clone();
+        // Bytes of a recording window grow with every segment; they are
+        // shown but left out of the version.
+        let mut sealed = 0;
         for &track in &tracks {
             let impact = store.deletion_impact(&store::Target::Track(track))?;
             affected.tracks += 1;
             affected.bytes += impact.bytes;
+            if !live.contains(&track) {
+                sealed += impact.bytes;
+            }
             all_jobs.extend(impact.jobs);
         }
         for &job in &all_jobs {
             if let Some(info) = store.job(job)?
                 && let Some(output) = info.output
             {
-                affected.bytes += store.output_len(output).unwrap_or(0);
+                let bytes = store.output_len(output).unwrap_or(0);
+                affected.bytes += bytes;
+                sealed += bytes;
             }
         }
         affected.renders = all_jobs.len() as u32;
-        affected.version = impact_version(&tracks, &all_jobs, affected.bytes);
+        affected.version = impact_version(&tracks, &live, &all_jobs, sealed);
         match &request.confirm {
             None => return Ok((affected, false)),
             // More was recorded or rendered since the preview.
@@ -1827,19 +1900,8 @@ impl Media {
             Some(_) => {}
         }
         // Revoke first: nothing pending of these windows may be written.
-        for &track in &tracks {
-            let live = self
-                .runs
-                .iter()
-                .find(|(_, l)| {
-                    l.tracks
-                        .iter()
-                        .any(|w| w.id == track && w.ended_ms.is_none())
-                })
-                .map(|(p, _)| p.clone());
-            if let Some(owner) = live {
-                let _ = self.stop_track(&owner, track, None, true);
-            }
+        for &track in &live {
+            let _ = self.stop_track(project, track, None, true);
         }
         for &job in &all_jobs {
             if let Some(running) = self.rendering.remove(&(project.to_owned(), job)) {
@@ -1924,6 +1986,8 @@ impl Media {
         let input = jobs::input(store, session, &settings, info.input_revision)?;
         let reader = store.reader()?;
         let cancel = Arc::new(AtomicBool::new(false));
+        self.tasks += 1;
+        let task = self.tasks;
         let worker = match &self.render {
             Some(worker) => worker,
             None => self
@@ -1937,6 +2001,7 @@ impl Media {
             input,
             reader,
             cancel: cancel.clone(),
+            task,
         })?;
         self.rendering.insert(
             key,
@@ -1944,6 +2009,7 @@ impl Media {
                 cancel,
                 state: "queued",
                 progress: 0.0,
+                task,
             },
         );
         self.dirty = true;
@@ -1978,7 +2044,9 @@ impl Media {
 
     fn note(&mut self, note: jobs::Note) {
         let key = (note.project.clone(), note.job);
-        if !self.rendering.contains_key(&key) {
+        // A cancelled task of the same job may still report; only the
+        // latest queueing counts.
+        if self.rendering.get(&key).is_none_or(|r| r.task != note.task) {
             return;
         }
         let Some(store) = self.stores.get_mut(&note.project) else {
@@ -2102,6 +2170,8 @@ struct Running {
     cancel: Arc<AtomicBool>,
     state: &'static str,
     progress: f32,
+    /// The task queued for it; notes of earlier tasks are ignored.
+    task: u64,
 }
 
 /// The alias windows get on screen, in pick order.
@@ -2159,32 +2229,52 @@ pub struct LinkRequest {
 const PAGE_FRAMES: u64 = 2_400;
 
 /// A rendered result's frames as `(output frame, source time, track)`,
-/// at most about [`PAGE_FRAMES`] of them. A long result has one per output
-/// frame, so the list is thinned evenly; each span keeps its first and last
-/// frame, so the included source ranges stay exact.
+/// at most [`PAGE_FRAMES`] of them plus the final one, however many spans
+/// there are. A long result has one per output frame, so the list is
+/// thinned evenly over all spans together. While they fit in half the page,
+/// each span also keeps its first and last frame, so the included source
+/// ranges stay exact.
 fn sampled_frames(spans: &[store::EditSpan]) -> Vec<(u32, i64, i64)> {
     let count = |s: &store::EditSpan| s.output_end.saturating_sub(s.output_start).max(1);
     let total: u64 = spans.iter().map(|s| u64::from(count(s))).sum();
-    let stride = u32::try_from(total.div_ceil(PAGE_FRAMES))
-        .unwrap_or(u32::MAX)
-        .max(1);
+    let ends = spans.len() as u64 * 2;
+    let keep_ends = ends <= PAGE_FRAMES / 2;
+    let budget = if keep_ends {
+        PAGE_FRAMES - ends
+    } else {
+        PAGE_FRAMES
+    };
+    let stride = total.div_ceil(budget).max(1);
     let mut out = Vec::new();
+    // Each frame's place across all spans.
+    let mut first = 0u64;
     for span in spans {
         let n = count(span);
-        for k in (0..n).filter(|k| k % stride == 0 || *k == n - 1) {
+        let kept = |k: &u32| {
+            let at = first + u64::from(*k);
+            at.is_multiple_of(stride) || at + 1 == total || (keep_ends && (*k == 0 || *k == n - 1))
+        };
+        for k in (0..n).filter(kept) {
             let at = span.source.start + span.source.len() * i64::from(k) / i64::from(n);
             out.push((span.output_start + k, at, span.track));
         }
+        first += u64::from(n);
     }
     out
 }
 
-/// A short digest of what a deletion covers: the windows, results and
-/// bytes. Any new frame or render changes it.
-fn impact_version(tracks: &BTreeSet<i64>, jobs: &BTreeSet<i64>, bytes: u64) -> String {
+/// A short digest of what a deletion covers: the windows, which of them
+/// still record, the results and the sealed bytes. A new window, render or
+/// sealed footage changes it; a recording window's next segment does not.
+fn impact_version(
+    tracks: &BTreeSet<i64>,
+    live: &BTreeSet<i64>,
+    jobs: &BTreeSet<i64>,
+    sealed: u64,
+) -> String {
     use std::hash::{Hash, Hasher};
     let mut h = std::collections::hash_map::DefaultHasher::new();
-    (tracks, jobs, bytes).hash(&mut h);
+    (tracks, live, jobs, sealed).hash(&mut h);
     format!("{:016x}", h.finish())
 }
 
