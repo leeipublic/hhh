@@ -1002,3 +1002,41 @@ fn open_scan() {
         times[4] * 1e3
     );
 }
+
+/// A blob that opens with the indexed size but cannot be read is the
+/// device's failure, not damage: recovery stops and keeps the segment.
+#[cfg(unix)]
+#[test]
+fn a_read_error_stops_recovery_instead_of_discarding_footage() {
+    let mut f = fixture();
+    let id = f.store.write_segment(f.write(1, 0, 1000)).unwrap();
+    // A directory in the blob's place opens, but every read fails.
+    let path = blob_of(&f.store, id);
+    std::fs::remove_file(&path).unwrap();
+    std::fs::create_dir(&path).unwrap();
+    let len = std::fs::metadata(&path).unwrap().len() as i64;
+    f.store
+        .db
+        .execute(
+            "UPDATE media_segment SET byte_len=?2 WHERE id=?1",
+            [id, len],
+        )
+        .unwrap();
+    assert_eq!(f.store.verify_segment(id).err(), Some("storage"));
+    let Fixture { dir, store, .. } = f;
+    drop(store);
+    assert_eq!(
+        Store::open_as(dir.path(), KEY, PROJECT, SERVICE).err(),
+        Some("storage")
+    );
+    let index = rusqlite::Connection::open(dir.path().join("index.sqlite")).unwrap();
+    let (segments, gaps): (i64, i64) = index
+        .query_row(
+            "SELECT (SELECT COUNT(*) FROM media_segment),(SELECT COUNT(*) FROM media_gap)",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .unwrap();
+    assert_eq!((segments, gaps), (1, 0));
+    assert!(path.is_dir());
+}

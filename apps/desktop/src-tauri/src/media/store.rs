@@ -1753,7 +1753,8 @@ impl Store {
     }
 
     /// Opens a blob and authenticates its header. A size that differs from
-    /// the index, a foreign owner or a bad tag is `damaged`.
+    /// the index, a foreign owner or a bad tag is `damaged`; a failing read
+    /// is `storage`, never `damaged`.
     pub(super) fn open_blob(&self, name: &str, owner: Owner, expected: u64) -> Result<Blob> {
         let mut file = match File::open(self.blob_path(name, BLOB)?) {
             Ok(file) => file,
@@ -1765,7 +1766,7 @@ impl Store {
             return Err("damaged");
         }
         let mut lead = [0u8; 12];
-        file.read_exact(&mut lead).map_err(|_| "damaged")?;
+        file.read_exact(&mut lead).map_err(read_err)?;
         if &lead[..8] != MAGIC {
             return Err("damaged");
         }
@@ -1774,7 +1775,7 @@ impl Store {
             return Err("damaged");
         }
         let mut sealed = vec![0u8; sealed_len];
-        file.read_exact(&mut sealed).map_err(|_| "damaged")?;
+        file.read_exact(&mut sealed).map_err(read_err)?;
         let data_start = 12 + sealed_len as u64;
         let has_data = len > data_start;
         let header = unseal(&self.cipher, &self.chunk_aad(owner, 0, !has_data), &sealed)?;
@@ -1827,9 +1828,9 @@ impl Store {
                 .seek(SeekFrom::Start(
                     blob.data_start + index * (blob.chunk + (NONCE + TAG) as u64),
                 ))
-                .map_err(|_| "damaged")?;
+                .map_err(io)?;
             sealed.resize((size as usize) + NONCE + TAG, 0);
-            blob.file.read_exact(&mut sealed).map_err(|_| "damaged")?;
+            blob.file.read_exact(&mut sealed).map_err(read_err)?;
             let index32 = u32::try_from(index + 1).map_err(|_| "damaged")?;
             let plain = unseal(
                 &self.cipher,
@@ -2140,6 +2141,16 @@ fn io(err: std::io::Error) -> &'static str {
     match err.kind() {
         std::io::ErrorKind::StorageFull => "disk",
         _ => "storage",
+    }
+}
+
+/// A blob shorter than its checked size is damaged; any other read failure
+/// is the device's, so recovery stops instead of discarding the footage.
+fn read_err(err: std::io::Error) -> &'static str {
+    if err.kind() == std::io::ErrorKind::UnexpectedEof {
+        "damaged"
+    } else {
+        io(err)
     }
 }
 
