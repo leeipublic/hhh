@@ -696,7 +696,7 @@ pub(crate) async fn media_export(
 
 /// Writes a stored result to a new MP4; an existing file is never replaced.
 #[cfg(all(target_os = "macos", feature = "screen-recording"))]
-fn export(
+pub(super) fn export(
     reader: super::store::Store,
     output: i64,
     dir: &std::path::Path,
