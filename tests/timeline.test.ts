@@ -10,6 +10,7 @@ import {
   estimate,
   frameAt,
   included,
+  lengthOf,
   merge,
   nearby,
   nextScene,
@@ -264,6 +265,17 @@ test("expected length never stretches short footage", () => {
   expect(estimate(60, 3_600_000)).toBe(60);
   expect(estimate(60, 20_500)).toBe(20);
   expect(estimate(60, 1_999)).toBe(0);
+});
+
+test("a typed timelapse length is read whole and kept in range", () => {
+  expect(lengthOf("120")).toBe(120);
+  expect(lengthOf("12.6")).toBe(13);
+  // Half-typed or cleared entries are not rewritten; they read as 5 s.
+  expect(lengthOf("1")).toBe(5);
+  expect(lengthOf("")).toBe(5);
+  expect(lengthOf("abc")).toBe(5);
+  expect(lengthOf("-30")).toBe(5);
+  expect(lengthOf("99999")).toBe(3600);
 });
 
 test("zoom stays inside the session and the list is in time order", () => {

@@ -81,6 +81,11 @@ export function estimate(target: number, usableMs: number) {
   return footageSeconds < 2 ? 0 : Math.min(target, footageSeconds);
 }
 
+/** A typed custom timelapse length in whole seconds, from 5 s to an hour.
+ * An empty or unreadable entry counts as the shortest. */
+export const lengthOf = (text: string) =>
+  Math.min(3600, Math.max(5, Math.round(Number(text)) || 5));
+
 const byTime = (a: Marker, b: Marker) => a.at - b.at || a.row - b.row;
 
 /** One marker per row, the newest revision winning, in time order. */

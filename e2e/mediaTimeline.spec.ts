@@ -572,3 +572,31 @@ test("a save on a later page loads before linking, and paging waits for a reload
   await expect(moment.getByRole("button", { name: "창 1 연결" })).toBeVisible();
   await expect(more).toHaveCount(0);
 });
+
+test("a typed length is kept and a render the status drops still finishes", async ({
+  page,
+  host,
+}) => {
+  await host();
+  await mediaHost(page, { built: true, available: true, forget: true });
+  await page.setViewportSize({ width: 1100, height: 900 });
+  await page.goto("/");
+  await openSession(page);
+  await page.getByRole("button", { name: /작업 타임라인/ }).click();
+  const lapse = page
+    .locator(".workTimeline")
+    .getByRole("region", { name: "타임랩스" });
+  await button(page, "직접 입력").click();
+  const field = lapse.getByRole("spinbutton", { name: "길이(초)" });
+  await field.fill("");
+  await field.pressSequentially("120");
+  await expect(field).toHaveValue("120");
+  await expect(lapse).toContainText("예상 길이 약 2:00");
+  await button(page, "타임랩스 만들기").click();
+  const build = await page.evaluate(() => Reflect.get(window, "__media").build);
+  expect(build).toMatchObject({ seconds: 120 });
+  // The status forgets the finished job; the reloaded page reports it.
+  await expect(lapse).toContainText("준비됨");
+  await expect(lapse.locator("progress")).toHaveCount(0);
+  await expect(button(page, "타임랩스 만들기")).toBeEnabled();
+});
