@@ -17,29 +17,55 @@ pub fn count(input: &str) -> Option<usize> {
 }
 
 pub(crate) fn tokens(input: &str, key: &[u8; 32], deadline: Instant) -> Option<Tokens> {
+    let mut output = Vec::new();
+    each_token(input, key, deadline, |token| output.push(token))?;
+    Some(output)
+}
+
+/// The first eight bytes of each keyed token. For local-only bases where a
+/// full token per grapheme would cost four times the space.
+pub(crate) fn short_tokens(input: &str, key: &[u8; 32], deadline: Instant) -> Option<Vec<u64>> {
+    let mut output = Vec::new();
+    each_token(input, key, deadline, |token: [u8; 32]| {
+        output.push(u64::from_le_bytes(
+            token[..8].try_into().expect("eight bytes"),
+        ))
+    })?;
+    Some(output)
+}
+
+fn each_token(
+    input: &str,
+    key: &[u8; 32],
+    deadline: Instant,
+    mut push: impl FnMut([u8; 32]),
+) -> Option<()> {
     if crate::reader::cancelled() {
         return None;
     }
     let mac = Hmac::<Sha256>::new_from_slice(key).ok()?;
-    let mut output = Vec::new();
     let mut normalized = String::new();
-    for g in input.graphemes(true) {
+    for (n, g) in input.graphemes(true).enumerate() {
         // A single degenerate combining sequence must not allocate an
         // unbounded normalization buffer before the next cancellation check.
-        if output.len() == MAX_GRAPHEMES
+        if n == MAX_GRAPHEMES
             || g.len() > 64 * 1024
-            || crate::reader::cancelled()
-            || Instant::now() >= deadline
+            || n.is_multiple_of(256) && (crate::reader::cancelled() || Instant::now() >= deadline)
         {
             return None;
         }
-        normalized.clear();
-        normalized.extend(g.nfc());
         let mut state = mac.clone();
-        state.update(normalized.as_bytes());
-        output.push(state.finalize().into_bytes().into());
+        if g.is_ascii() {
+            // ASCII is already in NFC.
+            state.update(g.as_bytes());
+        } else {
+            normalized.clear();
+            normalized.extend(g.nfc());
+            state.update(normalized.as_bytes());
+        }
+        push(state.finalize().into_bytes().into());
     }
-    Some(output)
+    Some(())
 }
 pub fn delta(old: &str, new: &str) -> Option<(u32, u32)> {
     if old.is_empty() {
@@ -59,7 +85,11 @@ pub fn delta(old: &str, new: &str) -> Option<(u32, u32)> {
 }
 /// Myers frontier. Bound memory by the input length, not the number of edits squared.
 /// A timeout means "unknown", never an approximate or zero count.
-pub(crate) fn compare_text(old: &Tokens, new: &Tokens, deadline: Instant) -> Option<(u32, u32)> {
+pub(crate) fn compare_text<T: PartialEq>(
+    old: &[T],
+    new: &[T],
+    deadline: Instant,
+) -> Option<(u32, u32)> {
     if crate::reader::cancelled() || old.len().max(new.len()) > MAX_GRAPHEMES {
         return None;
     }
@@ -116,7 +146,7 @@ mod tests {
         let read = |text: &str| tokens(text, &[0; 32], deadline);
         crate::reader::with_cancellation(&stop, || {
             assert!(read("ab").is_none());
-            assert!(compare_text(&vec![], &vec![], deadline).is_none());
+            assert!(compare_text::<u64>(&[], &[], deadline).is_none());
             crate::reader::with_cancellation(&run, || assert_eq!(read("ab").unwrap().len(), 2));
             assert!(read("ab").is_none());
             assert!(

@@ -21,7 +21,8 @@ fn ordinal(path: &Path) -> Option<(&str, u32)> {
 }
 
 fn edited_position(a: &(Tag, Vec<Tag>), b: &(Tag, Vec<Tag>)) -> Option<usize> {
-    if a.1.len() < 5 || paragraphs::align(a, b)? != (1, 0) {
+    let found = paragraphs::align(a, b)?;
+    if a.1.len() < 5 || (found.edits, found.moves, found.added, found.removed) != (1, 0, 0, 0) {
         return None;
     }
     a.1.iter().zip(&b.1).position(|(x, y)| x != y)

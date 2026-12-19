@@ -1,8 +1,11 @@
 import { expect, test } from "vitest";
 import {
+  localDetailText,
+  localFileText,
   summarize,
   type Observation,
 } from "../apps/desktop/src/workSummary.js";
+import type { Row } from "../apps/desktop/src/log.js";
 
 function row(
   id: number,
@@ -169,4 +172,98 @@ test("a mixed-rule day never adds separately confirmed incompatible deltas", () 
     changes: 2,
     changedFiles: 2,
   });
+});
+
+// Local-only detail of other files. Moves stay apart from edits, regions are
+// counts only, and unexpected values render nothing.
+test("local file detail keeps moves, edits and regions apart", () => {
+  const compared = (changes: Record<string, unknown>) =>
+    localFileText({
+      format: "txt",
+      state: "compared",
+      changes: changes as never,
+    });
+  expect(
+    compared({
+      characters_added: 0,
+      characters_removed: 0,
+      paragraph_moves: 1,
+      paragraph_edits: 0,
+    }),
+  ).toBe("상세 비교 · 글자 +0 −0 · 문단 이동 1");
+  expect(
+    compared({
+      text_identical: true,
+      line_endings_changed: true,
+      characters_added: 0,
+      characters_removed: 0,
+    }),
+  ).toBe("상세 비교 · 줄바꿈만 변경");
+  expect(compared({ identical: true, paragraph_moves: 0 })).toBe(
+    "상세 비교 · 내용 동일",
+  );
+  expect(compared({ formatting_only: true, link_targets_changed: 1 })).toBe(
+    "상세 비교 · 서식만 변경 · 링크 대상 변경 1",
+  );
+  expect(
+    compared({ pixels_identical: false, tiles_changed: 3, tiles_total: 64 }),
+  ).toBe("상세 비교 · 64개 구역 중 3개 변경");
+  expect(
+    compared({ pixels_identical: true, tiles_changed: 0, tiles_total: 64 }),
+  ).toBe("상세 비교 · 픽셀 동일");
+  expect(compared({ size_changed: true, pixels_identical: false })).toBe(
+    "상세 비교 · 캔버스 크기 변경",
+  );
+  expect(compared({ paragraph_moves: -1, tiles_changed: "3" })).toBe("");
+  expect(localFileText({ format: "md", state: "baseline", metrics: {} })).toBe(
+    "상세 비교 · 기준 저장",
+  );
+  expect(
+    localFileText({
+      format: "png",
+      state: "unavailable",
+      reason: "animated_png",
+    }),
+  ).toBe("상세 비교 · 움직이는 PNG예요");
+  expect(
+    localFileText({ format: "svg", state: "unavailable", reason: "script" }),
+  ).toBe("상세 비교 · 허용하지 않는 구성이 있어요");
+  expect(localFileText(undefined)).toBe("");
+});
+
+test("image detail names changed regions but never marks a zero as changed", () => {
+  const image = (format: string, local_changes: Row["local_changes"]) =>
+    ({
+      id: 1,
+      relative: "a." + format,
+      record: { observation: { format, source: "local_snapshot" } },
+      local_changes,
+    }) as unknown as Row;
+  expect(
+    localDetailText(
+      image("psd", {
+        composite_changed: true,
+        tiles_changed: 3,
+        tiles_total: 64,
+      }),
+    ),
+  ).toBe("합성 이미지 변경 · 64개 구역 중 3개 변경");
+  expect(
+    localDetailText(
+      image("psd", {
+        composite_changed: false,
+        tiles_changed: 0,
+        tiles_total: 64,
+      }),
+    ),
+  ).toBe("합성 이미지 동일");
+  expect(
+    localDetailText(image("kra", { tiles_changed: 1, tiles_total: 4 })),
+  ).toBe("4개 구역 중 1개 변경");
+  expect(
+    localDetailText(image("kra", { tiles_changed: 0, tiles_total: 4 })),
+  ).toBe("");
+  expect(
+    localDetailText(image("kra", { tiles_changed: 5, tiles_total: 4 })),
+  ).toBe("");
 });

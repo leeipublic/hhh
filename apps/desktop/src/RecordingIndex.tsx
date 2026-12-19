@@ -349,6 +349,11 @@ export function useBatch(
   return { tools, footer, checkbox, status, signal, busy: !!running };
 }
 import { mergeReport, type Report, type Policy } from "./changeReport";
+import type { LocalChoice, LocalFileDetail } from "./log";
+import { localFileText } from "./workSummary";
+// Formats that may get a local-only comparison, never on by default.
+const LOCAL_FORMATS = ["txt", "md", "png", "svg"];
+type Detailed = Report & { local?: LocalChoice };
 export function OtherFiles({
   p,
   active,
@@ -370,7 +375,8 @@ export function OtherFiles({
   }, []);
   const [retire, confirmRetire] = useState(false),
     [reinclude, include] = useState(false);
-  const [report, set] = useState<Report>(),
+  const [report, set] = useState<Detailed>(),
+    [candidates, count] = useState<LocalChoice["candidates"]>(),
     [open, expand] = useState(false),
     [error, fail] = useState(false),
     [busy, block] = useState(false);
@@ -484,7 +490,28 @@ export function OtherFiles({
     revision,
     checked === undefined,
   ]);
-  const update = async (query: { reset?: boolean; policy?: Policy }) => {
+  // Per-folder candidates read the whole index once, so not on every poll.
+  const tracking = report?.policy.enabled === true;
+  useEffect(() => {
+    if (!open || !tracking) return;
+    let disposed = false;
+    void invoke<Detailed>("index_report", {
+      ...args,
+      query: { summaryOnly: true, localCandidates: true },
+    })
+      .then((v) => {
+        if (!disposed) count(v?.local?.candidates);
+      })
+      .catch(() => {});
+    return () => {
+      disposed = true;
+    };
+  }, [p.id, p.scopeRevision, open, tracking, revision]);
+  const update = async (query: {
+    reset?: boolean;
+    policy?: Policy;
+    local?: { formats: string[] };
+  }) => {
     block(true);
     try {
       await queue.current;
@@ -504,6 +531,7 @@ export function OtherFiles({
     }
   };
   const policy = report?.policy ?? { enabled: false, skip: true };
+  const formats = report?.local?.formats ?? [];
   const summary = report?.summary;
   const locked = !!p.index?.ticket || p.tracking;
   const unavailable = p.inventory?.untrackedOther ?? 0;
@@ -618,6 +646,69 @@ export function OtherFiles({
             node_modules, .cache, __pycache__{" "}
             {summary && "(" + summary.suggested + " · " + summary.bytes + " B)"}
           </label>
+        )}
+        {policy.enabled && report?.local && (
+          <div
+            className="localFormats"
+            role="group"
+            aria-label={tr(
+              "이 기기에서만 자세히 비교",
+              "Closer comparison on this device",
+            )}
+          >
+            <strong>
+              {tr(
+                "이 기기에서만 자세히 비교",
+                "Closer comparison on this device",
+              )}
+            </strong>
+            <small>
+              {tr(
+                "선택한 형식은 문단·구역·요소 단위 변화까지 비교해요. 결과는 이 기기의 색인에만 남고 기록 파일·내보내기·게시물에는 들어가지 않아요.",
+                "Selected formats are compared by paragraph, region or element. Results stay in this device’s index and never enter record files, exports or posts.",
+              )}
+            </small>
+            {LOCAL_FORMATS.map((f) => {
+              const found = (candidates ?? []).reduce(
+                (n, c) => n + (c.counts[f] ?? 0),
+                0,
+              );
+              return (
+                <label key={f}>
+                  <input
+                    type="checkbox"
+                    disabled={busy || locked}
+                    checked={formats.includes(f)}
+                    onChange={() =>
+                      update({
+                        local: {
+                          formats: formats.includes(f)
+                            ? formats.filter((x) => x !== f)
+                            : [...formats, f],
+                        },
+                      })
+                    }
+                  />
+                  .{f}
+                  {candidates && " · " + found.toLocaleString()}
+                </label>
+              );
+            })}
+            {!!candidates?.length && (
+              <div>
+                {candidates.map((c) => (
+                  <small key={c.folder}>
+                    {c.folder || tr("프로젝트 폴더", "Project folder")} ·{" "}
+                    {Object.entries(c.counts)
+                      .map(([f, n]) => "." + f + " " + n.toLocaleString())
+                      .join(" · ")}
+                    {c.examples.length > 0 &&
+                      " · " + tr("예: ", "e.g. ") + c.examples.join(", ")}
+                  </small>
+                ))}
+              </div>
+            )}
+          </div>
         )}
         {summary && (
           <small>
@@ -786,6 +877,11 @@ export function OtherFiles({
                   {r.from && r.from + " → "}
                   {r.path}
                 </span>
+                {localFileText((r as { local?: LocalFileDetail }).local) && (
+                  <small>
+                    {localFileText((r as { local?: LocalFileDetail }).local)}
+                  </small>
+                )}
                 <span>
                   {r.before ?? "—"} → {r.after ?? "—"} B ·{" "}
                   {r.delta == null ? (

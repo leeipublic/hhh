@@ -50,6 +50,9 @@ impl Basis {
             ChildReader::Psd => {
                 let mut data = psd::read_psd(file)?;
                 data.rgb = details::rgb_digest(file);
+                if data.rgb.is_some() {
+                    data.tiles = details::raw_rgb(file);
+                }
                 Ok(Self::Psd(data))
             }
         }
@@ -94,7 +97,8 @@ impl Basis {
             // Manually linked imports use only the v1 metrics.
             match self {
                 Self::Office(data) => *self = Self::total(data),
-                Self::Psd(p) => p.rgb = None,
+                Self::Psd(p) => (p.rgb, p.tiles) = (None, None),
+                Self::Kra(k) => k.tiles = None,
                 _ => (),
             }
             return;
@@ -113,6 +117,14 @@ impl Basis {
                 if let Some((_, _, digest)) = &mut p.rgb {
                     protect(digest);
                 }
+                if let Some(tiles) = &mut p.tiles {
+                    tiles.protect(protect);
+                }
+            }
+            Self::Kra(k) => {
+                if let Some(tiles) = &mut k.tiles {
+                    tiles.protect(protect);
+                }
             }
             _ => (),
         }
@@ -129,8 +141,19 @@ impl Basis {
             }
             (Self::Psd(a), Self::Psd(b)) => match (a.rgb, b.rgb) {
                 (Some((w, h, x)), Some((width, height, y))) if (w, h) == (width, height) => {
-                    Some(json!({"composite_changed":x!=y}))
+                    let mut local = json!({"composite_changed":x!=y});
+                    if let (Some(p), Some(q)) = (&a.tiles, &b.tiles)
+                        && let Some(Value::Object(tiles)) = crate::raster::tile_changes(p, q)
+                    {
+                        local.as_object_mut().expect("object").extend(tiles);
+                    }
+                    Some(local)
                 }
+                _ => None,
+            },
+            // Regions only. The composite flag itself stays in the public changes.
+            (Self::Kra(a), Self::Kra(b)) => match (&a.tiles, &b.tiles) {
+                (Some(p), Some(q)) => crate::raster::tile_changes(p, q),
                 _ => None,
             },
             _ => None,

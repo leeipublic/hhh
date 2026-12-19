@@ -498,7 +498,7 @@ pub(crate) fn compare(a: &Contents, b: &Contents, out: &mut BTreeMap<&'static st
                 .enumerate()
                 .map(|(i, (id, text, objects))| (id, (i, text, objects)))
                 .collect();
-            let mut tails = Vec::new();
+            let mut order = Vec::with_capacity(y.len());
             let mut edits = 0;
             let mut changed_objects = 0;
             for (id, text, objects) in y {
@@ -507,14 +507,10 @@ pub(crate) fn compare(a: &Contents, b: &Contents, out: &mut BTreeMap<&'static st
                 };
                 edits += i64::from(before != text);
                 changed_objects += i64::from(previous_objects != objects);
-                let k = tails.partition_point(|&n| n < index);
-                if k == tails.len() {
-                    tails.push(index);
-                } else {
-                    tails[k] = index;
-                }
+                order.push(index);
             }
-            out.insert("slide_moves", (y.len() - tails.len()) as i64);
+            let kept = super::paragraphs::increasing(order).len();
+            out.insert("slide_moves", (y.len() - kept) as i64);
             out.insert("slides_with_changed_text_runs", edits);
             out.insert("slides_with_changed_object_counts", changed_objects);
         }
