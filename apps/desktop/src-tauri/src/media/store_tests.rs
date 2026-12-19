@@ -1040,3 +1040,38 @@ fn a_read_error_stops_recovery_instead_of_discarding_footage() {
     assert_eq!((segments, gaps), (1, 0));
     assert!(path.is_dir());
 }
+
+/// A damaged result and its job's failure commit together: a crash before
+/// the file goes leaves a failed job without a result, never a ready one.
+#[test]
+fn a_damaged_result_fails_its_job_in_the_same_commit() {
+    let mut f = fixture();
+    f.store.write_segment(f.write(1, 0, 1000)).unwrap();
+    let job = f.store.create_job(WORK, b"split", 1).unwrap();
+    let output = f.store.write_output(job, b"rendered").unwrap();
+    f.store.set_job(job, JobState::Ready, 1000).unwrap();
+    let name: String = f
+        .store
+        .db
+        .query_row("SELECT blob FROM media_output WHERE id=?1", [output], |r| {
+            r.get(0)
+        })
+        .unwrap();
+    let path = f.store.blob_path(&name, "blob").unwrap();
+    let mut bytes = std::fs::read(&path).unwrap();
+    bytes[20] ^= 0x40;
+    std::fs::write(&path, &bytes).unwrap();
+    f.store.crash_at(Some(Step::Committed));
+    assert_eq!(super::recovery::recover(&mut f.store).err(), Some("crash"));
+    let info = f.store.job(job).unwrap().unwrap();
+    assert_eq!((info.state, info.output), (JobState::Failed, None));
+    assert!(path.exists());
+    let f = f.reopen();
+    assert_eq!(
+        (f.store.recovered().orphans, f.store.recovered().damaged),
+        (1, 0)
+    );
+    assert!(!path.exists());
+    let info = f.store.job(job).unwrap().unwrap();
+    assert_eq!((info.state, info.output), (JobState::Failed, None));
+}
