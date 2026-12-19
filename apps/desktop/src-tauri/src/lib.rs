@@ -19,6 +19,7 @@ mod fixture;
 mod journal;
 #[cfg(target_os = "macos")]
 mod macos;
+mod media;
 mod native_icons;
 mod running;
 mod shell;

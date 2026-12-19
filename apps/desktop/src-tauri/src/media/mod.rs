@@ -1,0 +1,21 @@
+//! Window recording, the session timeline and timelapses.
+//!
+//! The modules here are plain Rust with no platform calls, so both OSes run
+//! the same admission, timing and editing rules and the unit tests need no
+//! screen access. Capture itself is built only with the `screen-recording`
+//! feature; without it nothing here asks for a permission or starts work.
+
+// Parts are wired in step by step; the pure rules are tested first.
+#![allow(dead_code)]
+
+pub mod clock;
+pub mod edit;
+pub mod gate;
+pub mod run;
+pub mod timeline;
+
+/// Whether this build can record windows at all.
+pub const BUILT: bool = cfg!(feature = "screen-recording");
+
+#[cfg(test)]
+mod tests;

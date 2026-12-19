@@ -48,6 +48,9 @@ windows-session-recording = []
 default = ["custom-protocol"]
 mac-session-recording= []
 local-inspection= []
+# Records windows the user picks, one by one. Off by default: without it no
+# screen permission is asked for and no capture work starts.
+screen-recording = []
 custom-protocol = ["tauri/custom-protocol"]
 
 [dev-dependencies]
