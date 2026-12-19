@@ -304,7 +304,7 @@ pub fn report(path: &Path, scope: &Scope, key: [u8; 32], q: Query) -> Result<Val
                 let pruned = db
                     .execute_batch(local_formats::TABLE)
                     .map_err(storage)
-                    .and_then(|()| local_formats::prune(&db, &l.known()));
+                    .and_then(|()| local_formats::prune(&db, &key, &l.known()));
                 db.execute_batch("DETACH DATABASE idx").map_err(storage)?;
                 pruned?;
             }
@@ -455,7 +455,7 @@ impl Catalog {
             &key,
         );
         db.execute_batch(local_formats::TABLE).map_err(storage)?;
-        local_formats::prune(&db, local.as_ref().map_or(&[][..], |l| &l.formats))?;
+        local_formats::prune(&db, &key, local.as_ref().map_or(&[][..], |l| &l.formats))?;
         // Only this connection can promote old rows to the current scan.
         // Keep the new observation time separate from the authenticated snapshot.
         // No paths or file contents go into the transient membership table.

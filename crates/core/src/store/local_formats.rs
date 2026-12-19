@@ -32,12 +32,15 @@ pub(crate) struct Local {
     pub formats: Vec<&'static str>,
     pub key: [u8; 32],
 }
+fn key(project: &[u8; 32]) -> [u8; 32] {
+    mac(project, b"hhh:local:formats:1")
+}
 impl Local {
     pub(crate) fn new(policy: &LocalPolicy, project: &[u8; 32]) -> Option<Self> {
         let formats = policy.known();
         (!formats.is_empty()).then(|| Self {
             formats,
-            key: mac(project, b"hhh:local:formats:1"),
+            key: key(project),
         })
     }
     pub(crate) fn wants(&self, path: &Path) -> Option<&'static str> {
@@ -45,11 +48,31 @@ impl Local {
     }
 }
 
+/// `k` is the keyed path token of `idx.files`. `f` and `v` are sealed: the
+/// format only to prune by, padded so its length is the same for every format,
+/// and the basis. Nothing here is readable without the key.
 pub(crate) const TABLE: &str =
-    "CREATE TABLE IF NOT EXISTS idx.local(k BLOB PRIMARY KEY,f TEXT NOT NULL,v BLOB NOT NULL)";
+    "CREATE TABLE IF NOT EXISTS idx.local(k BLOB PRIMARY KEY,f BLOB NOT NULL,v BLOB NOT NULL)";
+const FORMAT: usize = 8;
 
 fn tag(k: &[u8]) -> Vec<u8> {
     [b"local:".as_slice(), k].concat()
+}
+fn format_tag(k: &[u8]) -> Vec<u8> {
+    [b"local-format:".as_slice(), k].concat()
+}
+fn seal_format(key: &[u8; 32], k: &[u8], format: &str) -> Result<Vec<u8>> {
+    let mut padded = [0u8; FORMAT];
+    padded
+        .get_mut(..format.len())
+        .ok_or("encode")?
+        .copy_from_slice(format.as_bytes());
+    seal(&cipher(key), &format_tag(k), &padded)
+}
+fn unseal_format(key: &[u8; 32], k: &[u8], blob: &[u8]) -> Option<String> {
+    let padded = unseal(&cipher(key), &format_tag(k), blob).ok()?;
+    (padded.len() == FORMAT).then_some(())?;
+    String::from_utf8(padded.into_iter().filter(|b| *b != 0).collect()).ok()
 }
 pub(crate) fn load(db: &Connection, key: &[u8; 32], k: &[u8]) -> Result<Option<Basis>> {
     let Some(blob) = db
@@ -68,9 +91,10 @@ pub(crate) fn load(db: &Connection, key: &[u8; 32], k: &[u8]) -> Result<Option<B
 }
 pub(crate) fn store(db: &Connection, key: &[u8; 32], k: &[u8], basis: &Basis) -> Result<()> {
     let blob = seal(&cipher(key), &tag(k), &basis.encode()?)?;
+    let format = seal_format(key, k, &basis.format)?;
     db.prepare_cached("INSERT OR REPLACE INTO idx.local VALUES(?,?,?)")
         .map_err(storage)?
-        .execute(params![k, basis.format, blob])
+        .execute(params![k, format, blob])
         .map_err(storage)?;
     Ok(())
 }
@@ -81,11 +105,32 @@ pub(crate) fn forget(db: &Connection, k: &[u8]) -> Result<()> {
         .map_err(storage)?;
     Ok(())
 }
-/// Drop every basis of a format that is no longer enabled.
-pub(crate) fn prune(db: &Connection, enabled: &[&str]) -> Result<()> {
-    for f in local_formats().iter().filter(|f| !enabled.contains(f)) {
-        db.execute("DELETE FROM idx.local WHERE f=?", [f])
-            .map_err(storage)?;
+/// Drop every basis of a format that is no longer enabled, and any row that
+/// cannot be read with this project's key.
+pub(crate) fn prune(db: &Connection, project: &[u8; 32], enabled: &[&str]) -> Result<()> {
+    if enabled.is_empty() {
+        db.execute("DELETE FROM idx.local", []).map_err(storage)?;
+        return Ok(());
+    }
+    let key = key(project);
+    let mut stale = vec![];
+    {
+        let mut stmt = db.prepare("SELECT k,f FROM idx.local").map_err(storage)?;
+        let mut rows = stmt.query([]).map_err(storage)?;
+        while let Some(row) = rows.next().map_err(storage)? {
+            let k: Vec<u8> = row.get(0).map_err(storage)?;
+            let keep = row
+                .get::<_, Vec<u8>>(1)
+                .ok()
+                .and_then(|f| unseal_format(&key, &k, &f))
+                .is_some_and(|f| enabled.contains(&f.as_str()));
+            if !keep {
+                stale.push(k);
+            }
+        }
+    }
+    for k in stale {
+        forget(db, &k)?;
     }
     Ok(())
 }
@@ -323,6 +368,34 @@ mod tests {
         );
         let r = p.query(Query::default());
         assert_eq!(r["totals"], json!({"added":1,"changed":4}), "{r}");
+    }
+
+    #[test]
+    fn the_inventory_shows_no_format_and_still_prunes_by_it() {
+        let p = Project::new(&["txt", "md"]);
+        let mut cat = p.open();
+        p.save(&mut cat, "a.txt", b"one\n");
+        p.save(&mut cat, "b.md", b"# B\n\nx\n");
+        drop(cat);
+        assert_eq!(p.stored(), 2);
+        let rows: Vec<(String, i64)> = Connection::open(p.db.with_extension("inventory"))
+            .unwrap()
+            .prepare("SELECT typeof(f),length(f) FROM local")
+            .unwrap()
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+            .unwrap()
+            .map(|r| r.unwrap())
+            .collect();
+        // Sealed, and the same length for every format.
+        assert_eq!(rows[0].0, "blob", "{rows:?}");
+        assert_eq!(rows[0], rows[1], "{rows:?}");
+        // Turning one format off drops only its basis.
+        p.choose(&["md"]);
+        assert_eq!(p.stored(), 1);
+        let mut cat = p.open();
+        p.save(&mut cat, "b.md", b"# B\n\ny\n");
+        drop(cat);
+        assert_eq!(p.rows().last().unwrap()["local"]["state"], "compared");
     }
 
     #[test]
