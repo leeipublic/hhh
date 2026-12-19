@@ -5,6 +5,12 @@
 //! flushes the surface and enqueues from the keyframe before the target,
 //! with the earlier pictures decoded but not shown. Requests carry a rising
 //! sequence number, so an answer to an older seek never moves the player.
+//!
+//! A player lives as long as its panel, longer than any one timeline in the
+//! webview, so the numbers must rise for its whole life: the webview takes
+//! them from one page-wide counter that starts at the clock in microseconds
+//! (`sequence` in timeline.ts), which keeps rising when a timeline is opened
+//! again or the page reloads.
 
 use super::clock::{Span, Us};
 use super::render::{EncodedSample, Run, SampleSource, TrackInfo, avcc_size};
@@ -63,6 +69,7 @@ impl<S: Surface> Player<S> {
         &self.surface
     }
 
+    /// Whether `seq` is newer than every request answered so far.
     fn fresh(&mut self, seq: u64) -> bool {
         if seq <= self.seq {
             return false;

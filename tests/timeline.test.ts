@@ -191,8 +191,19 @@ test("an older request's answer is stale once a newer one is sent", () => {
   const second = seq.next();
   expect(seq.current(first)).toBe(false);
   expect(seq.current(second)).toBe(true);
-  // Each counter is separate.
-  expect(sequence().next()).toBe(1);
+  // Each counter keeps its own newest, but numbers rise across counters:
+  // a timeline opened again never numbers below the one before it, which
+  // the player would ignore.
+  const again = sequence();
+  const third = again.next();
+  expect(third).toBeGreaterThan(second);
+  expect(seq.current(second)).toBe(true);
+  expect(again.current(third)).toBe(true);
+});
+
+test("request numbers start from the clock, so a reload keeps them rising", () => {
+  const before = Date.now() * 1000;
+  expect(sequence().next()).toBeGreaterThanOrEqual(before);
 });
 
 test("pages merge by row, track and job", () => {
