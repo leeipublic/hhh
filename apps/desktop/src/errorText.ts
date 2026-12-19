@@ -276,3 +276,75 @@ export const message = (key: unknown) =>
     "작업을 완료하지 못했습니다. 폴더 권한을 확인하고 다시 시도하세요.",
     "Could not complete the operation. Check folder access and try again.",
   );
+
+/** Why a window could not be chosen, started or stopped. Every sentence
+ * also holds while file recording goes on. */
+const mediaText = () => ({
+  cancelled: tr(
+    "창 선택을 취소했어요. 기존 녹화와 파일 기록은 그대로예요.",
+    "Window selection cancelled. Other recordings and file recording continue.",
+  ),
+  unsupported: tr(
+    "이 빌드에서는 창 녹화를 지원하지 않아요. 파일 기록은 계속돼요.",
+    "This build doesn’t support window recording. File recording continues.",
+  ),
+  not_connected: tr(
+    "창 녹화가 아직 준비되지 않았어요. 파일 기록은 계속돼요.",
+    "Window recording isn’t ready yet. File recording continues.",
+  ),
+  permission: tr(
+    "화면 기록 권한이 없어요. 시스템 설정에서 권한을 허용한 뒤 창을 다시 선택하세요.",
+    "Screen recording permission is missing. Allow it in System Settings, then choose the window again.",
+  ),
+  excluded: tr(
+    "녹화에서 제외한 앱의 창이에요. 다른 창을 선택하세요.",
+    "This app is excluded from recording. Choose another window.",
+  ),
+  expired: tr(
+    "선택한 지 오래되어 창 선택이 만료됐어요. 창을 다시 선택하세요.",
+    "The window selection expired. Choose the window again.",
+  ),
+  limit: tr(
+    "동시에 녹화할 수 있는 창 수를 넘었어요. 다른 창을 먼저 중지하세요.",
+    "Too many windows are recording. Stop one first.",
+  ),
+  session: tr(
+    "작업 세션이 바뀌었어요. 기록 상태를 확인하고 창을 다시 선택하세요.",
+    "The work session changed. Check recording status and choose the window again.",
+  ),
+  stale: tr(
+    "녹화 상태가 바뀌었어요. 현재 상태를 확인해 주세요.",
+    "Recording status changed. Check the current status.",
+  ),
+  space: tr(
+    "녹화 저장 공간이 부족해요. 지난 녹화를 정리하거나 한도를 늘리세요. 파일 기록은 계속돼요.",
+    "Recording storage is full. Delete earlier recordings or raise the limit. File recording continues.",
+  ),
+  no_scenes: tr(
+    "사용할 장면이 없어요. 녹화된 구간이 너무 짧거나 모두 제외됐어요.",
+    "No scenes to use. The recording is too short or fully excluded.",
+  ),
+});
+/** The sentence for a media error code. */
+export const mediaMessage = (code: unknown) =>
+  own(mediaText(), code) ??
+  tr(
+    "창 녹화 작업을 완료하지 못했어요. 파일 기록은 계속돼요.",
+    "Couldn’t complete the window recording task. File recording continues.",
+  );
+
+/** Why a window has no footage for a while. */
+export const gapText = (reason: unknown) =>
+  own(
+    {
+      paused: tr("일시정지", "Paused"),
+      signal: tr("창이 최소화됐거나 신호가 끊김", "Minimized or no signal"),
+      permission: tr("권한 철회", "Permission withdrawn"),
+      target: tr("창이 닫혔거나 확인할 수 없음", "Window closed or unknown"),
+      space: tr("저장 공간 부족", "Out of storage"),
+      encoder: tr("인코더 오류", "Encoder error"),
+      damaged: tr("손상되어 복구하지 못함", "Damaged, not recovered"),
+      clock: tr("시간 오차가 커서 제외", "Clock drift, left out"),
+    },
+    reason,
+  ) ?? tr("녹화 공백", "Recording gap");
