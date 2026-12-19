@@ -1075,3 +1075,30 @@ fn a_damaged_result_fails_its_job_in_the_same_commit() {
     let info = f.store.job(job).unwrap().unwrap();
     assert_eq!((info.state, info.output), (JobState::Failed, None));
 }
+
+/// IDs of deleted rows never come back, even after a reopen, so a stale
+/// confirmation or a late render cannot reach newer footage or results.
+#[test]
+fn deleted_ids_are_never_reused() {
+    let mut f = fixture();
+    let newest = f
+        .store
+        .add_track(f.run, f.generation, 0, &TrackDetail::default())
+        .unwrap();
+    f.store.delete(&Target::Track(newest)).unwrap();
+    let job = f.store.create_job(WORK, b"split", 1).unwrap();
+    f.store.discard_job(job).unwrap();
+    let mut f = f.reopen();
+    let run = f.store.start_run(WORK, &RunDetail::default()).unwrap();
+    let track = f
+        .store
+        .add_track(run, f.generation, 0, &TrackDetail::default())
+        .unwrap();
+    assert!(track > newest, "{track} after {newest}");
+    assert_eq!(f.store.delete(&Target::Track(newest)).err(), Some("track"));
+    let again = f.store.create_job(WORK, b"split", 1).unwrap();
+    assert!(again > job, "{again} after {job}");
+    // A render of the discarded job cannot store under the new one.
+    assert_eq!(f.store.write_output(job, b"stale").err(), Some("job"));
+    assert!(f.store.job(again).unwrap().unwrap().output.is_none());
+}

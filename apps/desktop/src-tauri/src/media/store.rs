@@ -1971,27 +1971,30 @@ impl<'a> Cursor<'a> {
     }
 }
 
+/// Every ID is `AUTOINCREMENT`: a deleted row's ID never comes back, so a
+/// blob's owner in its chunk binding, a stale confirmation or a late render
+/// can never name a newer track, job or result.
 const TABLES: &str = "
 CREATE TABLE media_meta(key TEXT PRIMARY KEY, value BLOB NOT NULL);
-CREATE TABLE media_run(id INTEGER PRIMARY KEY, work TEXT NOT NULL, run_order INTEGER NOT NULL,
+CREATE TABLE media_run(id INTEGER PRIMARY KEY AUTOINCREMENT, work TEXT NOT NULL, run_order INTEGER NOT NULL,
   state TEXT NOT NULL, detail BLOB NOT NULL, UNIQUE(work, run_order));
-CREATE TABLE media_track(id INTEGER PRIMARY KEY,
+CREATE TABLE media_track(id INTEGER PRIMARY KEY AUTOINCREMENT,
   run INTEGER NOT NULL REFERENCES media_run ON DELETE CASCADE,
   generation INTEGER NOT NULL, ordinal INTEGER NOT NULL, start_us INTEGER NOT NULL,
   end_us INTEGER, state TEXT NOT NULL, detail BLOB NOT NULL, UNIQUE(run, ordinal));
-CREATE TABLE media_segment(id INTEGER PRIMARY KEY,
+CREATE TABLE media_segment(id INTEGER PRIMARY KEY AUTOINCREMENT,
   track INTEGER NOT NULL REFERENCES media_track ON DELETE CASCADE,
   generation INTEGER NOT NULL, seq INTEGER NOT NULL,
   start_us INTEGER NOT NULL, end_us INTEGER NOT NULL, blob TEXT NOT NULL UNIQUE,
   byte_len INTEGER NOT NULL, codec TEXT NOT NULL, timebase INTEGER NOT NULL,
   samples INTEGER NOT NULL, UNIQUE(track, generation, seq));
 CREATE INDEX media_segment_time ON media_segment(track, generation, start_us);
-CREATE TABLE media_gap(id INTEGER PRIMARY KEY,
+CREATE TABLE media_gap(id INTEGER PRIMARY KEY AUTOINCREMENT,
   run INTEGER NOT NULL REFERENCES media_run ON DELETE CASCADE,
   track INTEGER REFERENCES media_track ON DELETE CASCADE,
   start_us INTEGER NOT NULL, end_us INTEGER NOT NULL, reason TEXT NOT NULL);
 CREATE INDEX media_gap_run ON media_gap(run, track, start_us);
-CREATE TABLE work_marker(id INTEGER PRIMARY KEY, work TEXT NOT NULL, row INTEGER NOT NULL,
+CREATE TABLE work_marker(id INTEGER PRIMARY KEY AUTOINCREMENT, work TEXT NOT NULL, row INTEGER NOT NULL,
   run INTEGER REFERENCES media_run ON DELETE SET NULL, observed_us INTEGER,
   committed_at INTEGER NOT NULL, source TEXT NOT NULL, basis TEXT NOT NULL,
   UNIQUE(work, row));
@@ -2000,7 +2003,7 @@ CREATE TABLE media_link(marker INTEGER NOT NULL REFERENCES work_marker ON DELETE
   basis TEXT, revision INTEGER NOT NULL, PRIMARY KEY(marker, track));
 CREATE INDEX media_link_track ON media_link(track);
 CREATE TABLE work_revision(work TEXT PRIMARY KEY, revision INTEGER NOT NULL);
-CREATE TABLE edit_job(id INTEGER PRIMARY KEY, work TEXT NOT NULL,
+CREATE TABLE edit_job(id INTEGER PRIMARY KEY AUTOINCREMENT, work TEXT NOT NULL,
   input_revision INTEGER NOT NULL, plan_version INTEGER NOT NULL,
   settings_mac BLOB NOT NULL, settings BLOB NOT NULL, state TEXT NOT NULL,
   progress INTEGER NOT NULL, output INTEGER,
@@ -2011,9 +2014,9 @@ CREATE TABLE edit_span(job INTEGER NOT NULL REFERENCES edit_job ON DELETE CASCAD
   source_start_us INTEGER NOT NULL, source_end_us INTEGER NOT NULL,
   PRIMARY KEY(job, output_start, lane));
 CREATE INDEX edit_span_track ON edit_span(track);
-CREATE TABLE media_output(id INTEGER PRIMARY KEY, job INTEGER NOT NULL,
+CREATE TABLE media_output(id INTEGER PRIMARY KEY AUTOINCREMENT, job INTEGER NOT NULL,
   blob TEXT NOT NULL UNIQUE, byte_len INTEGER NOT NULL);
-CREATE TABLE media_deletion(id INTEGER PRIMARY KEY, work TEXT NOT NULL, track INTEGER);
+CREATE TABLE media_deletion(id INTEGER PRIMARY KEY AUTOINCREMENT, work TEXT NOT NULL, track INTEGER);
 ";
 
 pub(super) fn insert_gap(
