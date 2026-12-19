@@ -1,0 +1,1034 @@
+//! Timelapse planning, the render job and its orchestration.
+//!
+//! Planning is plain arithmetic over track ranges, gaps and the small change
+//! index, so the same inputs give the same frames on every OS and retry.
+//! Rendering pulls only the samples the plan needs, in source order, from a
+//! [`SampleSource`], hands them to an [`Engine`] (VideoToolbox on macOS) and
+//! writes the encoded result to a [`SampleSink`]. Nothing here touches the
+//! tracking thread or the webview.
+
+use super::clock::{Span, Us};
+use super::edit::{
+    self, Allocation, Aspect, Fit, Mark, Pick, Piece, Placement, Rect, RenderCheck, Why,
+};
+use super::run::subtract;
+use super::timeline::coverage;
+use std::collections::{HashMap, VecDeque};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant};
+
+/// One encoded H.264 sample in AVCC form (length-prefixed NAL units). Times
+/// are on the run's axis; the stream has no B-frames, so decode order is
+/// presentation order.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct EncodedSample {
+    pub pts_us: Us,
+    pub duration_us: Us,
+    pub key: bool,
+    pub data: Vec<u8>,
+}
+
+/// A stored stream: a window track or a rendered result.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TrackInfo {
+    pub id: u64,
+    pub span: Span,
+    pub width: u32,
+    pub height: u32,
+    /// The `avcC` record (SPS and PPS) the samples decode with.
+    pub avcc: Vec<u8>,
+}
+
+/// Read access to stored streams, implemented by the media store.
+pub trait SampleSource {
+    fn tracks(&self) -> Vec<TrackInfo>;
+    /// Samples with a presentation time in `span`, starting at the keyframe
+    /// at or before `span.start`, in decode order.
+    fn samples(&self, track: u64, span: Span) -> Result<Vec<EncodedSample>, String>;
+}
+
+/// Where a render writes its samples, implemented by the media store (which
+/// seals them). Nothing written is kept unless `finish` succeeds.
+pub trait SampleSink {
+    fn put(&mut self, sample: EncodedSample) -> Result<(), String>;
+    fn finish(&mut self, avcc: &[u8], width: u32, height: u32) -> Result<(), String>;
+    fn abort(&mut self);
+}
+
+/// Timelapse lengths offered in the editor; any other length is allowed.
+pub const LENGTHS: [Us; 5] = [15_000_000, 30_000_000, 60_000_000, 180_000_000, 300_000_000];
+pub const FPS: u32 = 30;
+/// Raises plan and render rules; a stored result of another version is stale.
+pub const PLAN_VERSION: u32 = 1;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Layout {
+    /// One result per window.
+    PerWindow,
+    /// All windows side by side on one time axis.
+    Split,
+    /// The trusted front window at each moment.
+    Active,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
+pub struct Settings {
+    pub target_us: Us,
+    pub fps: u32,
+    pub layout: Layout,
+    pub aspect: Aspect,
+    pub fit: Fit,
+    /// Short edge of the canvas in pixels.
+    pub short_edge: u32,
+}
+
+impl Settings {
+    pub fn new(target_us: Us, layout: Layout) -> Self {
+        Self {
+            target_us,
+            fps: FPS,
+            layout,
+            aspect: Aspect::Wide,
+            fit: Fit::Letterbox,
+            short_edge: 1080,
+        }
+    }
+}
+
+/// One window's stored footage as planning sees it.
+#[derive(Clone, Debug, PartialEq)]
+pub struct TrackInput {
+    pub id: u64,
+    pub span: Span,
+    pub width: u32,
+    pub height: u32,
+    /// Gaps, locked, damaged and deleted ranges.
+    pub holes: Vec<Span>,
+    /// The change index, in time order.
+    pub marks: Vec<Mark>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Input {
+    /// Raised by every edit, deletion or new footage in the session.
+    pub revision: u64,
+    pub tracks: Vec<TrackInput>,
+    /// Ranges the user left out. They win over everything.
+    pub excluded: Vec<Span>,
+    pub pins: Vec<Us>,
+    /// First observations of confirmed file saves.
+    pub saves: Vec<Us>,
+    /// A separately consented, trusted front-window signal: `(instant,
+    /// track)` in time order, `None` for a window that is not recorded.
+    pub focus: Option<Vec<(Us, Option<u64>)>>,
+}
+
+/// Why a plan made no video.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "snake_case", tag = "reason")]
+pub enum Skip {
+    /// Fewer than two different pictures are left.
+    TooFewScenes {
+        track: Option<u64>,
+        found: usize,
+    },
+    /// Kept scenes need a longer result.
+    TooManyPinned {
+        frames: u32,
+        needed_us: Us,
+    },
+    /// Active layout needs a trusted front-window signal.
+    NoActiveSignal,
+    NoFootage,
+    BadSettings,
+}
+
+/// A run of output frames that shows one track in one cell. Frame
+/// `out_start + k` shows the source picture at `source + k × step`, and
+/// only a picture from `since` on (the start of that unbroken footage).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct EditSpan {
+    pub out_start: u32,
+    pub out_end: u32,
+    pub cell: usize,
+    pub track: u64,
+    pub source: Us,
+    pub step: Us,
+    pub since: Us,
+}
+
+impl EditSpan {
+    fn time(&self, frame: u32) -> Us {
+        self.source + i64::from(frame - self.out_start) * self.step
+    }
+}
+
+/// One video to render.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Output {
+    pub width: u32,
+    pub height: u32,
+    pub fps: u32,
+    pub frames: u32,
+    pub cells: Vec<Rect>,
+    /// Where each track is drawn, per cell.
+    pub places: Vec<(usize, u64, Placement)>,
+    /// Sorted by `out_start`, then cell.
+    pub spans: Vec<EditSpan>,
+}
+
+impl Output {
+    /// What frame `frame` shows: `(cell, track, source instant)`.
+    pub fn at(&self, frame: u32) -> Vec<(usize, u64, Us)> {
+        self.spans
+            .iter()
+            .filter(|s| s.out_start <= frame && frame < s.out_end)
+            .map(|s| (s.cell, s.track, s.time(frame)))
+            .collect()
+    }
+
+    /// The last frame showing `track` at or before the source instant `at`.
+    pub fn frame_of(&self, track: u64, at: Us) -> Option<u32> {
+        self.spans
+            .iter()
+            .filter(|s| s.track == track && s.source <= at)
+            .map(|s| {
+                let k = if s.step > 0 {
+                    ((at - s.source) / s.step).min(i64::from(s.out_end - s.out_start - 1))
+                } else {
+                    0
+                };
+                (s.time(s.out_start + k as u32), s.out_start + k as u32)
+            })
+            .max()
+            .map(|(_, frame)| frame)
+    }
+
+    /// Presentation time of an output frame, exact at whole seconds.
+    pub fn pts(&self, frame: u32) -> Us {
+        (i64::from(frame) * 1_000_000 + i64::from(self.fps) / 2) / i64::from(self.fps)
+    }
+
+    pub fn duration_us(&self) -> Us {
+        self.pts(self.frames)
+    }
+
+    fn place(&self, cell: usize, track: u64) -> Option<Placement> {
+        self.places
+            .iter()
+            .find(|(c, t, _)| *c == cell && *t == track)
+            .map(|(_, _, p)| *p)
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Plan {
+    pub version: u32,
+    pub revision: u64,
+    pub settings: Settings,
+    /// One per window for [`Layout::PerWindow`], otherwise one.
+    pub outputs: Vec<(Option<u64>, Output)>,
+    /// Windows left out of a per-window plan, with the reason.
+    pub skipped: Vec<Skip>,
+    /// Footage time left after exclusions and shortened waits.
+    pub usable_us: Us,
+    /// A shorter length to offer when the footage is shorter than the
+    /// target, so no still picture is stretched to fill time.
+    pub suggest_us: Option<Us>,
+}
+
+/// One piece of footage time and the tracks shown in it.
+struct Part {
+    span: Span,
+    /// `(cell, track index, start of its unbroken footage)`.
+    lanes: Vec<(usize, usize, Us)>,
+}
+
+/// Builds the plan. Deterministic: the same input and settings give the
+/// same frames.
+pub fn plan(input: &Input, settings: &Settings) -> Result<Plan, Skip> {
+    if settings.fps == 0 || settings.target_us <= 0 || settings.short_edge < 16 {
+        return Err(Skip::BadSettings);
+    }
+    let usable: Vec<Vec<Span>> = input
+        .tracks
+        .iter()
+        .map(|t| subtract(t.span, t.holes.iter().chain(&input.excluded).copied()))
+        .collect();
+    let idle: Vec<Vec<Span>> = input
+        .tracks
+        .iter()
+        .zip(&usable)
+        .map(|(t, footage)| edit::idle_cuts(&t.marks, footage))
+        .collect();
+    let (width, height) = edit::canvas(settings.aspect, settings.short_edge);
+    let full = Rect {
+        x: 0,
+        y: 0,
+        w: width,
+        h: height,
+    };
+    let mut groups: Vec<(Option<u64>, Vec<Rect>, Vec<Part>)> = Vec::new();
+    match settings.layout {
+        Layout::PerWindow => {
+            for (i, t) in input.tracks.iter().enumerate() {
+                let parts = usable[i]
+                    .iter()
+                    .flat_map(|span| {
+                        subtract(*span, idle[i].iter().copied())
+                            .into_iter()
+                            .map(move |piece| Part {
+                                span: piece,
+                                lanes: vec![(0, i, span.start)],
+                            })
+                    })
+                    .collect();
+                groups.push((Some(t.id), vec![full], parts));
+            }
+        }
+        Layout::Split => {
+            let cells = edit::grid(input.tracks.len(), width, height);
+            let mut parts = Vec::new();
+            for cover in coverage(&usable) {
+                // Shorten a wait only where every shown window waits.
+                let mut still = vec![cover.span];
+                for &lane in &cover.lanes {
+                    still = still
+                        .iter()
+                        .flat_map(|s| idle[lane].iter().filter_map(|c| c.intersect(s)))
+                        .collect();
+                }
+                for piece in subtract(cover.span, still) {
+                    let lanes = cover
+                        .lanes
+                        .iter()
+                        .map(|&lane| (lane, lane, since(&usable[lane], piece.start)))
+                        .collect();
+                    parts.push(Part { span: piece, lanes });
+                }
+            }
+            groups.push((None, cells, parts));
+        }
+        Layout::Active => {
+            let Some(focus) = &input.focus else {
+                return Err(Skip::NoActiveSignal);
+            };
+            let lane_of = |id: u64| input.tracks.iter().position(|t| t.id == id);
+            let focus: Vec<(Us, Option<usize>)> = focus
+                .iter()
+                .map(|&(at, id)| (at, id.and_then(lane_of)))
+                .collect();
+            let end = input.tracks.iter().map(|t| t.span.end).max().unwrap_or(0);
+            let mut parts = Vec::new();
+            for (cut, lane) in edit::active_cuts(&focus, end) {
+                for span in &usable[lane] {
+                    let Some(shown) = span.intersect(&cut) else {
+                        continue;
+                    };
+                    for piece in subtract(shown, idle[lane].iter().copied()) {
+                        parts.push(Part {
+                            span: piece,
+                            lanes: vec![(0, lane, span.start)],
+                        });
+                    }
+                }
+            }
+            groups.push((None, vec![full], parts));
+        }
+    }
+
+    let mut outputs = Vec::new();
+    let mut skipped = Vec::new();
+    let mut usable_us = 0;
+    for (id, cells, parts) in groups {
+        match build(input, settings, (width, height), cells, &parts) {
+            Ok(output) => {
+                usable_us = usable_us.max(parts.iter().map(|p| p.span.len()).sum());
+                outputs.push((id, output));
+            }
+            Err(Skip::TooFewScenes { found, .. }) => {
+                skipped.push(Skip::TooFewScenes { track: id, found });
+            }
+            Err(other) => skipped.push(other),
+        }
+    }
+    if outputs.is_empty() {
+        return Err(skipped.into_iter().next().unwrap_or(Skip::NoFootage));
+    }
+    let suggest_us = (usable_us < settings.target_us).then(|| {
+        LENGTHS
+            .iter()
+            .rev()
+            .copied()
+            .find(|&len| len <= usable_us)
+            .unwrap_or(usable_us)
+    });
+    Ok(Plan {
+        version: PLAN_VERSION,
+        revision: input.revision,
+        settings: *settings,
+        outputs,
+        skipped,
+        usable_us,
+        suggest_us,
+    })
+}
+
+/// The start of the footage piece of `lane` that holds `at`.
+fn since(footage: &[Span], at: Us) -> Us {
+    footage
+        .iter()
+        .find(|s| s.contains(at))
+        .map_or(at, |s| s.start)
+}
+
+fn build(
+    input: &Input,
+    settings: &Settings,
+    (width, height): (u32, u32),
+    cells: Vec<Rect>,
+    parts: &[Part],
+) -> Result<Output, Skip> {
+    let (Some(first), Some(last)) = (parts.first(), parts.last()) else {
+        return Err(Skip::NoFootage);
+    };
+    let inside = |at: Us| parts.iter().any(|p| p.span.contains(at));
+    let shown: Vec<usize> = {
+        let mut lanes: Vec<usize> = parts
+            .iter()
+            .flat_map(|p| p.lanes.iter().map(|l| l.1))
+            .collect();
+        lanes.sort_unstable();
+        lanes.dedup();
+        lanes
+    };
+    // Different pictures still left.
+    let mut scenes: Vec<u64> = shown
+        .iter()
+        .flat_map(|&lane| {
+            input.tracks[lane]
+                .marks
+                .iter()
+                .filter(|m| parts.iter().any(|p| p.span.contains(m.at)))
+                .map(|m| m.scene)
+        })
+        .collect();
+    scenes.sort_unstable();
+    scenes.dedup();
+    if scenes.len() < 2 {
+        return Err(Skip::TooFewScenes {
+            track: None,
+            found: scenes.len(),
+        });
+    }
+
+    let range = Span {
+        start: first.span.start,
+        end: last.span.end,
+    };
+    let mut picks = vec![
+        Pick {
+            at: first.span.start,
+            why: Why::First,
+        },
+        Pick {
+            at: last.span.end - 1,
+            why: Why::Last,
+        },
+    ];
+    let pins = edit::usable_pins(range, &input.excluded, &input.pins);
+    picks.extend(
+        pins.into_iter()
+            .filter(|&at| inside(at))
+            .map(|at| Pick { at, why: Why::Pin }),
+    );
+    picks.extend(
+        input
+            .saves
+            .iter()
+            .copied()
+            .filter(|&at| inside(at))
+            .map(|at| Pick { at, why: Why::Save }),
+    );
+    for &lane in &shown {
+        let marks = &input.tracks[lane].marks;
+        picks.extend(
+            edit::returns(marks)
+                .into_iter()
+                .filter(|&at| inside(at))
+                .map(|at| Pick {
+                    at,
+                    why: Why::Return,
+                }),
+        );
+        picks.extend(
+            marks
+                .iter()
+                .filter(|m| m.change >= edit::CHANGE_PICK && inside(m.at))
+                .map(|m| Pick {
+                    at: m.at,
+                    why: Why::Change,
+                }),
+        );
+    }
+    let picks = edit::merge_near(picks, edit::NEAR);
+
+    let pieces: Vec<Piece> = parts
+        .iter()
+        .map(|part| {
+            let within = |at: Us| part.span.contains(at);
+            // Side by side, a piece counts its busiest window only.
+            let change = part
+                .lanes
+                .iter()
+                .flat_map(|l| input.tracks[l.1].marks.iter())
+                .filter(|m| within(m.at))
+                .map(|m| m.change)
+                .fold(0.0, f64::max);
+            let saves = input.saves.iter().filter(|&&at| within(at)).count();
+            Piece {
+                duration_us: part.span.len(),
+                pinned: picks
+                    .iter()
+                    .filter(|p| p.why.kept() && within(p.at))
+                    .count() as u32,
+                change,
+                marker: (saves as f64 / 2.0).min(1.0),
+            }
+        })
+        .collect();
+    let counts = edit::allocate(settings.target_us, settings.fps, &pieces).map_err(
+        |Allocation::TooManyPinned { needed, .. }| Skip::TooManyPinned {
+            frames: needed,
+            needed_us: (u64::from(needed) * 1_000_000).div_ceil(u64::from(settings.fps)) as Us,
+        },
+    )?;
+
+    let mut places = Vec::new();
+    for part in parts {
+        for &(cell, lane, _) in &part.lanes {
+            let track = &input.tracks[lane];
+            if !places.iter().any(|&(c, t, _)| c == cell && t == track.id) {
+                let place = edit::place(track.width, track.height, cells[cell], settings.fit);
+                places.push((cell, track.id, place));
+            }
+        }
+    }
+
+    let mut spans: Vec<EditSpan> = Vec::new();
+    let mut frame = 0u32;
+    for (part, &count) in parts.iter().zip(&counts) {
+        if count == 0 {
+            continue;
+        }
+        let times = edit::frame_times(part.span, count, &picks);
+        for at in times {
+            for &(cell, lane, since) in &part.lanes {
+                let track = input.tracks[lane].id;
+                push(&mut spans, frame, cell, track, at, since);
+            }
+            frame += 1;
+        }
+    }
+    spans.sort_by_key(|s| (s.out_start, s.cell));
+    Ok(Output {
+        width,
+        height,
+        fps: settings.fps,
+        frames: frame,
+        cells,
+        places,
+        spans,
+    })
+}
+
+/// Adds one frame, extending the cell's last span when the step stays even.
+fn push(spans: &mut Vec<EditSpan>, frame: u32, cell: usize, track: u64, at: Us, since: Us) {
+    if let Some(last) = spans.iter_mut().rev().find(|s| s.cell == cell)
+        && last.out_end == frame
+        && last.track == track
+        && last.since == since
+    {
+        let frames = last.out_end - last.out_start;
+        let step = at - last.time(last.out_end - 1);
+        if step > 0 && (frames == 1 || step == last.step) {
+            last.step = step;
+            last.out_end += 1;
+            return;
+        }
+    }
+    spans.push(EditSpan {
+        out_start: frame,
+        out_end: frame + 1,
+        cell,
+        track,
+        source: at,
+        step: 0,
+        since,
+    });
+}
+
+/// Job states. `Cancelled`, `Failed` and `Invalidated` can follow any
+/// state before `Ready`.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "snake_case", tag = "state")]
+pub enum JobState {
+    Queued,
+    Planning,
+    Rendering { done: u32, total: u32 },
+    Verifying,
+    Ready,
+    Cancelled,
+    Failed { reason: String },
+    Invalidated,
+    Skipped { skip: Skip },
+}
+
+impl JobState {
+    pub fn finished(&self) -> bool {
+        matches!(
+            self,
+            JobState::Ready
+                | JobState::Cancelled
+                | JobState::Failed { .. }
+                | JobState::Invalidated
+                | JobState::Skipped { .. }
+        )
+    }
+
+    fn rank(&self) -> u8 {
+        match self {
+            JobState::Queued => 0,
+            JobState::Planning => 1,
+            JobState::Rendering { .. } => 2,
+            JobState::Verifying => 3,
+            _ => 4,
+        }
+    }
+
+    /// Whether `next` may follow: forward through the main path (rendering
+    /// may report progress repeatedly), or to any end before ready.
+    pub fn allows(&self, next: &JobState) -> bool {
+        if self.finished() {
+            return false;
+        }
+        match next {
+            JobState::Queued => false,
+            JobState::Planning | JobState::Verifying => next.rank() == self.rank() + 1,
+            JobState::Rendering { .. } => {
+                matches!(self, JobState::Planning | JobState::Rendering { .. })
+            }
+            JobState::Ready => matches!(self, JobState::Verifying),
+            JobState::Skipped { .. } => matches!(self, JobState::Planning),
+            JobState::Cancelled | JobState::Failed { .. } | JobState::Invalidated => true,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct JobKey {
+    pub work: u64,
+    pub revision: u64,
+    pub settings: Settings,
+}
+
+#[derive(Debug)]
+pub struct Job {
+    pub id: u64,
+    pub key: JobKey,
+    pub state: JobState,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub struct BadTransition;
+
+/// The render jobs of the process. A request for the same work, revision
+/// and settings returns the job already queued, running or ready, so a
+/// retried session end or a restart never builds the same result twice.
+#[derive(Debug, Default)]
+pub struct Jobs {
+    jobs: Vec<Job>,
+    next: u64,
+}
+
+impl Jobs {
+    /// Returns the job for `key` and whether it was created now.
+    pub fn request(&mut self, key: JobKey) -> (u64, bool) {
+        if let Some(job) = self.jobs.iter().find(|j| {
+            j.key == key
+                && matches!(
+                    j.state,
+                    JobState::Queued
+                        | JobState::Planning
+                        | JobState::Rendering { .. }
+                        | JobState::Verifying
+                        | JobState::Ready
+                )
+        }) {
+            return (job.id, false);
+        }
+        self.next += 1;
+        self.jobs.push(Job {
+            id: self.next,
+            key,
+            state: JobState::Queued,
+        });
+        (self.next, true)
+    }
+
+    pub fn get(&self, id: u64) -> Option<&Job> {
+        self.jobs.iter().find(|j| j.id == id)
+    }
+
+    pub fn set(&mut self, id: u64, next: JobState) -> Result<(), BadTransition> {
+        let job = self
+            .jobs
+            .iter_mut()
+            .find(|j| j.id == id)
+            .ok_or(BadTransition)?;
+        if !job.state.allows(&next) {
+            return Err(BadTransition);
+        }
+        job.state = next;
+        Ok(())
+    }
+
+    /// A work's input changed: every unfinished job of an older revision
+    /// stops, and ready results of an older revision are no longer current.
+    /// Returns the jobs whose state changed.
+    pub fn invalidate(&mut self, work: u64, revision: u64) -> Vec<u64> {
+        let mut changed = Vec::new();
+        for job in &mut self.jobs {
+            let old = job.key.work == work && job.key.revision < revision;
+            if old && (!job.state.finished() || job.state == JobState::Ready) {
+                job.state = JobState::Invalidated;
+                changed.push(job.id);
+            }
+        }
+        changed
+    }
+
+    /// Moves a verified job to ready only if [`edit::accept_render`] agrees.
+    pub fn accept(&mut self, id: u64, current_revision: u64, deleted: bool) -> bool {
+        let Some(job) = self.jobs.iter_mut().find(|j| j.id == id) else {
+            return false;
+        };
+        let check = RenderCheck {
+            job_revision: job.key.revision,
+            current_revision,
+            deleted,
+            cancelled: job.state == JobState::Cancelled,
+            verified: job.state == JobState::Verifying,
+        };
+        if edit::accept_render(check) {
+            job.state = JobState::Ready;
+            true
+        } else {
+            if !job.state.finished() {
+                job.state = JobState::Invalidated;
+            }
+            false
+        }
+    }
+}
+
+/// Lets numeric progress through at most four times a second; state
+/// changes always pass.
+#[derive(Debug, Default)]
+pub struct Throttle {
+    last: Option<Instant>,
+}
+
+pub const PROGRESS_EVERY: Duration = Duration::from_millis(250);
+
+impl Throttle {
+    pub fn pass(&mut self, now: Instant, state_change: bool) -> bool {
+        let due = self
+            .last
+            .is_none_or(|last| now.saturating_duration_since(last) >= PROGRESS_EVERY);
+        if state_change || due {
+            self.last = Some(now);
+            true
+        } else {
+            false
+        }
+    }
+}
+
+/// Decodes, composites and encodes. One lane per track of the output.
+pub trait Engine {
+    fn open_lane(&mut self, lane: usize, avcc: &[u8]) -> Result<(), String>;
+    /// Decodes one sample; `show` makes its picture the lane's current one.
+    fn decode(&mut self, lane: usize, sample: &EncodedSample, show: bool) -> Result<(), String>;
+    /// The lane shows nothing until a picture is shown again.
+    fn clear(&mut self, lane: usize);
+    /// Draws the lanes' current pictures over a neutral background and
+    /// encodes the frame at `pts_us`.
+    fn frame(
+        &mut self,
+        pts_us: Us,
+        duration_us: Us,
+        layers: &[(usize, Placement)],
+        out: &mut dyn FnMut(EncodedSample) -> Result<(), String>,
+    ) -> Result<(), String>;
+    /// Flushes the encoder and returns the result's `avcC`.
+    fn finish(
+        &mut self,
+        out: &mut dyn FnMut(EncodedSample) -> Result<(), String>,
+    ) -> Result<Vec<u8>, String>;
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum RenderError {
+    Cancelled,
+    Failed(String),
+}
+
+/// How far ahead a lane reads in one call.
+const AHEAD: Us = 4_000_000;
+
+/// Samples of one lane already read but not decoded.
+#[derive(Default)]
+struct Feed {
+    buffer: VecDeque<EncodedSample>,
+    /// Everything before this instant has been read.
+    until: Us,
+    /// Presentation time of the last sample read.
+    last: Option<Us>,
+    /// The last shown picture.
+    shown: Option<Us>,
+}
+
+impl Feed {
+    /// Decodes up to the picture at `at` and shows it if it belongs to the
+    /// footage that started at `since`.
+    fn advance(
+        &mut self,
+        source: &dyn SampleSource,
+        engine: &mut dyn Engine,
+        (lane, track): (usize, u64),
+        at: Us,
+        since: Us,
+    ) -> Result<(), String> {
+        if self.last.is_none() || at >= self.until {
+            let jump = self.last.is_none() || at - self.until > AHEAD;
+            let from = if jump { at } else { self.until };
+            let span = Span {
+                start: from,
+                end: (at + 1).max(from + AHEAD),
+            };
+            let got = source.samples(track, span)?;
+            if jump {
+                self.buffer = got.into();
+                // A fresh read starts at a keyframe; anything before one
+                // cannot be decoded on its own.
+                while self.buffer.front().is_some_and(|s| !s.key) {
+                    self.buffer.pop_front();
+                }
+            } else {
+                let last = self.last.unwrap_or(Us::MIN);
+                self.buffer
+                    .extend(got.into_iter().filter(|s| s.pts_us > last));
+            }
+            self.last = self.buffer.back().map(|s| s.pts_us).or(self.last);
+            self.until = span.end;
+        }
+        // Decode what is due; skip whole groups before the last keyframe.
+        let due = self.buffer.iter().take_while(|s| s.pts_us <= at).count();
+        let restart = self
+            .buffer
+            .iter()
+            .take(due)
+            .rposition(|s| s.key)
+            .unwrap_or(0);
+        self.buffer.drain(..restart);
+        for k in restart..due {
+            let sample = self.buffer.pop_front().ok_or("feed")?;
+            let show = k + 1 == due;
+            engine.decode(lane, &sample, show)?;
+            if show {
+                self.shown = Some(sample.pts_us);
+            }
+        }
+        // A picture from before a gap never stands in for later footage.
+        if self.shown.is_some_and(|pts| pts < since) {
+            engine.clear(lane);
+            self.shown = None;
+        }
+        Ok(())
+    }
+}
+
+/// Renders one output: reads only the samples the plan needs, in source
+/// order, and checks for cancellation before every frame. On cancel or
+/// failure the sink is aborted, so nothing partial is kept.
+pub fn render(
+    source: &dyn SampleSource,
+    output: &Output,
+    engine: &mut dyn Engine,
+    sink: &mut dyn SampleSink,
+    cancel: &AtomicBool,
+    progress: &mut dyn FnMut(u32, u32),
+) -> Result<Vec<u8>, RenderError> {
+    let result = render_inner(source, output, engine, sink, cancel, progress);
+    if result.is_err() {
+        sink.abort();
+    }
+    result
+}
+
+fn render_inner(
+    source: &dyn SampleSource,
+    output: &Output,
+    engine: &mut dyn Engine,
+    sink: &mut dyn SampleSink,
+    cancel: &AtomicBool,
+    progress: &mut dyn FnMut(u32, u32),
+) -> Result<Vec<u8>, RenderError> {
+    let fail = RenderError::Failed;
+    let infos: HashMap<u64, TrackInfo> = source.tracks().into_iter().map(|t| (t.id, t)).collect();
+    let mut lanes: Vec<u64> = output.spans.iter().map(|s| s.track).collect();
+    lanes.sort_unstable();
+    lanes.dedup();
+    for (lane, track) in lanes.iter().enumerate() {
+        let info = infos
+            .get(track)
+            .ok_or_else(|| fail(format!("track {track} is missing")))?;
+        engine.open_lane(lane, &info.avcc).map_err(fail)?;
+    }
+    let lane_of = |track: u64| lanes.iter().position(|&t| t == track).unwrap_or(0);
+    let mut feeds: Vec<Feed> = lanes.iter().map(|_| Feed::default()).collect();
+    let mut write = |sample: EncodedSample| sink.put(sample);
+    let mut first = 0;
+    for frame in 0..output.frames {
+        if cancel.load(Ordering::Acquire) {
+            return Err(RenderError::Cancelled);
+        }
+        while output.spans.get(first).is_some_and(|s| s.out_end <= frame) {
+            first += 1;
+        }
+        let mut layers = Vec::new();
+        for span in output.spans[first..]
+            .iter()
+            .take_while(|s| s.out_start <= frame)
+            .filter(|s| frame < s.out_end)
+        {
+            let lane = lane_of(span.track);
+            feeds[lane]
+                .advance(
+                    source,
+                    engine,
+                    (lane, span.track),
+                    span.time(frame),
+                    span.since,
+                )
+                .map_err(fail)?;
+            if feeds[lane].shown.is_some()
+                && let Some(place) = output.place(span.cell, span.track)
+            {
+                layers.push((lane, place));
+            }
+        }
+        let pts = output.pts(frame);
+        engine
+            .frame(pts, output.pts(frame + 1) - pts, &layers, &mut write)
+            .map_err(fail)?;
+        progress(frame + 1, output.frames);
+    }
+    let avcc = engine.finish(&mut write).map_err(fail)?;
+    sink.finish(&avcc, output.width, output.height)
+        .map_err(fail)?;
+    Ok(avcc)
+}
+
+/// What [`verify`] found.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Verified {
+    pub frames: u32,
+    pub duration_us: Us,
+}
+
+/// Decodes one sample at a time; used to check results.
+pub trait Probe {
+    fn open(&mut self, avcc: &[u8]) -> Result<(), String>;
+    /// Decodes a sample and says whether a picture came out when `show`.
+    fn decode(&mut self, sample: &EncodedSample, show: bool) -> Result<bool, String>;
+}
+
+/// Checks a stored result: exact frame count and times, a keyframe first,
+/// and that the first, middle and last frames decode. Reads in chunks so a
+/// long result is never held in memory at once.
+pub fn verify(
+    source: &dyn SampleSource,
+    track: u64,
+    output: &Output,
+    probe: &mut dyn Probe,
+) -> Result<Verified, String> {
+    const CHUNK: Us = 10_000_000;
+    let info = source
+        .tracks()
+        .into_iter()
+        .find(|t| t.id == track)
+        .ok_or("result is missing")?;
+    let end = output.duration_us();
+    let mut frames = 0u32;
+    let mut duration_us = 0;
+    let mut from = 0;
+    while from < end {
+        let span = Span {
+            start: from,
+            end: (from + CHUNK).min(end),
+        };
+        for sample in source.samples(track, span)? {
+            if sample.pts_us < span.start {
+                continue;
+            }
+            let i = frames;
+            if i == 0 && !sample.key {
+                return Err("result does not start with a keyframe".into());
+            }
+            if sample.pts_us != output.pts(i)
+                || sample.duration_us != output.pts(i + 1) - output.pts(i)
+            {
+                return Err(format!("frame {i} has the wrong time"));
+            }
+            frames += 1;
+            duration_us = sample.pts_us + sample.duration_us;
+        }
+        from = span.end;
+    }
+    if frames != output.frames {
+        return Err(format!("{frames} frames, expected {}", output.frames));
+    }
+    for target in [0, frames / 2, frames.saturating_sub(1)] {
+        let at = output.pts(target);
+        let samples = source.samples(
+            track,
+            Span {
+                start: at,
+                end: at + 1,
+            },
+        )?;
+        if !samples.first().is_some_and(|s| s.key) || samples.last().map(|s| s.pts_us) != Some(at) {
+            return Err(format!("frame {target} cannot be reached"));
+        }
+        probe.open(&info.avcc)?;
+        let mut shown = false;
+        let last = samples.len() - 1;
+        for (k, sample) in samples.iter().enumerate() {
+            shown = probe.decode(sample, k == last)?;
+        }
+        if !shown {
+            return Err(format!("frame {target} does not decode"));
+        }
+    }
+    Ok(Verified {
+        frames,
+        duration_us,
+    })
+}
+
+#[cfg(test)]
+#[path = "render_tests.rs"]
+mod tests;

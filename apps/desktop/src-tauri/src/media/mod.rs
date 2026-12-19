@@ -12,6 +12,8 @@ pub mod clock;
 pub mod edit;
 pub mod gate;
 pub mod hub;
+pub mod player;
+pub mod render;
 pub mod run;
 pub mod timeline;
 
