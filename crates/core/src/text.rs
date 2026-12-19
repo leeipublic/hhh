@@ -22,6 +22,18 @@ pub(crate) fn tokens(input: &str, key: &[u8; 32], deadline: Instant) -> Option<T
     Some(output)
 }
 
+/// The first eight bytes of each keyed token. For local-only bases where a
+/// full token per grapheme would cost four times the space.
+pub(crate) fn short_tokens(input: &str, key: &[u8; 32], deadline: Instant) -> Option<Vec<u64>> {
+    let mut output = Vec::new();
+    each_token(input, key, deadline, |token: [u8; 32]| {
+        output.push(u64::from_le_bytes(
+            token[..8].try_into().expect("eight bytes"),
+        ))
+    })?;
+    Some(output)
+}
+
 fn each_token(
     input: &str,
     key: &[u8; 32],

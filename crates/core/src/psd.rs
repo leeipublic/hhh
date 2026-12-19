@@ -29,6 +29,9 @@ pub struct Snapshot {
     masks: BTreeMap<u32, Mask>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) rgb: Option<(u32, u32, [u8; 32])>,
+    /// Local-only 64x64 regions of a raw RGB composite. Older caches have none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) tiles: Option<crate::reader::details::tiles::TileSet>,
 }
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 enum Mask {
@@ -113,6 +116,7 @@ fn inspect(mut file: &File) -> Result<Snapshot> {
     }
     let mut result = Snapshot {
         rgb: None,
+        tiles: None,
         layers: 0,
         history,
         masks: BTreeMap::new(),

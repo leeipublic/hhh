@@ -71,3 +71,21 @@ pub fn reader_route(format: &str) -> Option<ReaderRoute> {
         .find(|rule| rule.extension == format)
         .map(|rule| rule.route)
 }
+
+/// Experimental local-only formats. They stay "other files" for discovery,
+/// records, exports and publication. A project opts in per format before any
+/// of them is read beyond the other-file fingerprint.
+const LOCAL: &[&str] = &["txt", "md", "png", "svg"];
+
+pub fn local_formats() -> &'static [&'static str] {
+    LOCAL
+}
+
+/// Extension selection only, like [`format`]. Never true for a supported format.
+pub fn local_format(path: &Path) -> Option<&'static str> {
+    let extension = path.extension()?.to_str()?;
+    LOCAL
+        .iter()
+        .find(|name| name.eq_ignore_ascii_case(extension))
+        .copied()
+}

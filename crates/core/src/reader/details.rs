@@ -20,8 +20,8 @@ pub use candidates::suggest;
 mod geometry;
 mod paragraphs;
 pub(crate) mod sheets;
-mod tiles;
-pub(crate) use paragraphs::Layout;
+pub(crate) mod tiles;
+pub(crate) use paragraphs::{Layout, alignment};
 type Tag = [u8; 32];
 fn tag(key: &Tag, domain: u8, value: &str) -> Tag {
     use hmac::{Hmac, KeyInit, Mac};
@@ -193,18 +193,8 @@ fn read(file: &File, ext: &str, key: &[u8; 32]) -> Result<Snapshot> {
         "docx" | "hwpx" => paragraphs::read(file, ext, key, &mut result)?,
         "kra" | "psd" => {
             if ext == "kra" {
-                let data = crate::kra::inspect(file, |w, h, channels, pixels| {
-                    if channels != 4 {
-                        return;
-                    }
-                    result.samples = tiles::tiles(
-                        w as usize,
-                        h as usize,
-                        1,
-                        pixels.chunks(w as usize * 4),
-                        || false,
-                    );
-                })?;
+                let data = crate::kra::read_kra(file)?;
+                result.samples = data.tiles;
                 if let Some(time) = data.editor_seconds {
                     result.count("editor_seconds", time);
                 }
@@ -254,7 +244,7 @@ mod music;
 
 // Adobe PSD v1, raw RGB8. Additional channels may be spot colors, not alpha.
 // Compare encoded channel samples, without inferring rendered color or edits.
-fn raw_rgb(file: &File) -> Option<tiles::TileSet> {
+pub(super) fn raw_rgb(file: &File) -> Option<tiles::TileSet> {
     let (width, height, rgba) = rgb_pixels(file)?;
     tiles::tiles(width, height, 2, rgba.chunks_exact(width * 4), || false)
 }

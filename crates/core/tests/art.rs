@@ -314,7 +314,7 @@ fn tracked_flat_rgb_changes_stay_local_and_require_two_complete_composites() {
     assert!(rows[0].get("local_changes").is_none());
     assert_eq!(
         rows[1]["local_changes"],
-        serde_json::json!({"composite_changed":true})
+        serde_json::json!({"composite_changed":true,"tiles_changed":1,"tiles_total":1})
     );
     assert!(rows[2].get("local_changes").is_none());
 }

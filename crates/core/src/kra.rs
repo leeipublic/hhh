@@ -1,7 +1,6 @@
 //! Local Krita archive reader. Only documentinfo.xml and mergedimage.png
 //! supply measurements. The main document and MIME declaration are validated. Layer content, author fields and thumbnails are not saved.
 //! https://docs.krita.org/en/general_concepts/file_formats/file_kra.html
-use png::{BitDepth, ColorType, Decoder, Limits, Transformations};
 use quick_xml::{
     NsReader,
     events::Event,
@@ -11,10 +10,9 @@ use quick_xml::{
     },
 };
 use serde::{Deserialize, Serialize};
-use sha2::{Digest, Sha256};
 use std::{
     fs::File,
-    io::{BufReader, Cursor, Read, Seek, SeekFrom},
+    io::{BufReader, Read, Seek, SeekFrom},
     time::{Duration, Instant},
 };
 use zip::unstable::read::ZipIterable;
@@ -24,7 +22,6 @@ const LIMIT: &str = "limited";
 const MIB: usize = 1024 * 1024;
 const MAX_INFO: usize = 2 * MIB;
 const MAX_PNG: usize = 128 * MIB;
-const MAX_PIXELS: u64 = 40_000_000;
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Snapshot {
@@ -32,19 +29,28 @@ pub struct Snapshot {
     pub editor_seconds: Option<u32>,
     /// Local comparison cache only. The digest does not identify a file.
     pub composite: Option<[u8; 32]>,
+    /// Local-only 64x64 regions of the composite. Older caches have none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) tiles: Option<crate::reader::details::tiles::TileSet>,
 }
 
 pub fn read_kra(mut file: &File) -> Result<Snapshot, &'static str> {
     let original = file.stream_position().map_err(|_| BAD)?;
-    let result = inspect(file, |_, _, _, _| {});
+    let result = read(file, None);
     file.seek(SeekFrom::Start(original)).map_err(|_| BAD)?;
     result
 }
 
+/// Also hands the whole decoded 8-bit RGB or RGBA composite to `samples`.
 pub(crate) fn inspect(
-    mut file: &File,
+    file: &File,
     mut samples: impl FnMut(u32, u32, usize, &[u8]),
 ) -> Result<Snapshot, &'static str> {
+    read(file, Some(&mut samples))
+}
+
+type Samples<'a> = Option<&'a mut dyn FnMut(u32, u32, usize, &[u8])>;
+fn read(mut file: &File, mut samples: Samples) -> Result<Snapshot, &'static str> {
     let deadline = Instant::now() + Duration::from_secs(30);
     file.rewind().map_err(|_| BAD)?;
     let mut archive = ZipIterable::try_new(BufReader::new(file), Default::default())
@@ -124,6 +130,7 @@ pub(crate) fn inspect(
     let mut result = Snapshot {
         editor_seconds: None,
         composite: None,
+        tiles: None,
     };
     for (entry, cap) in [(info, MAX_INFO), (picture, MAX_PNG)] {
         if Instant::now() >= deadline {
@@ -146,7 +153,19 @@ pub(crate) fn inspect(
             continue;
         }
         if image {
-            result.composite = composite(&bytes, deadline, raw, &mut samples);
+            // The decoded frame may use what remains of the reader budget.
+            let budget = 256 * MIB - MAX_INFO - bytes.len() - 8 * MIB - raw;
+            let options = crate::raster::Options {
+                legacy: true,
+                tiles: true,
+                frame: budget,
+                buffer: budget,
+                color: false,
+            };
+            if let Ok(image) = crate::raster::decode(&bytes, &options, deadline, samples.take()) {
+                result.composite = Some(image.pixels);
+                result.tiles = image.tiles;
+            }
         } else {
             result.editor_seconds = editor_seconds(&bytes);
         }
@@ -274,78 +293,4 @@ fn editor_seconds(bytes: &[u8]) -> Option<u32> {
         }
     }
     None
-}
-
-fn composite(
-    bytes: &[u8],
-    deadline: Instant,
-    main_size: usize,
-    samples: &mut impl FnMut(u32, u32, usize, &[u8]),
-) -> Option<[u8; 32]> {
-    let mut decoder = Decoder::new_with_limits(Cursor::new(bytes), Limits { bytes: 8 * MIB });
-    decoder.set_ignore_text_chunk(true);
-    decoder.set_ignore_iccp_chunk(true);
-    decoder.set_transformations(Transformations::EXPAND);
-    let info = decoder.read_header_info().ok()?;
-    let (width, height) = info.size();
-    if width > 100_000 || height > 100_000 || u64::from(width) * u64::from(height) > MAX_PIXELS {
-        return None;
-    }
-    let mut reader = decoder.read_info().ok()?;
-    if reader.info().animation_control.is_some() {
-        return None;
-    }
-    let length = reader.output_buffer_size()?;
-    if length > 256 * MIB - MAX_INFO - bytes.len() - 8 * MIB - main_size {
-        return None;
-    }
-    let mut decoded = vec![0; length];
-    let output = reader.next_frame(&mut decoded).ok()?;
-    reader.finish().ok()?;
-    if output.width != width || output.height != height || output.buffer_size() != length {
-        return None;
-    }
-    let stride = match output.bit_depth {
-        BitDepth::Eight => 1,
-        BitDepth::Sixteen => 2,
-        _ => return None,
-    };
-    let channels = output.color_type.samples();
-    if output.line_size != width as usize * stride * channels {
-        return None;
-    }
-
-    if matches!(output.color_type, ColorType::Rgba | ColorType::Rgb) && stride == 1 {
-        samples(width, height, channels, &decoded);
-    }
-    // Normalize palette, RGB and grayscale to unpremultiplied RGBA16 in
-    // network order. Replicate 8-bit samples rather than dropping low bits
-    // from 16-bit channels. Never fingerprint compressed PNG data.
-    let mut hash = Sha256::new();
-    hash.update(width.to_be_bytes());
-    hash.update(height.to_be_bytes());
-    let mut line = Vec::with_capacity(width as usize * 8);
-    for row in decoded.chunks_exact(output.line_size) {
-        if Instant::now() >= deadline {
-            return None;
-        }
-        line.clear();
-        for pixel in row.chunks_exact(channels * stride) {
-            let sample = |index: usize| {
-                let i = index * stride;
-                [pixel[i], pixel[i + stride - 1]]
-            };
-            let opaque = [255, 255];
-            let rgba = match output.color_type {
-                ColorType::Rgba => [sample(0), sample(1), sample(2), sample(3)],
-                ColorType::Rgb => [sample(0), sample(1), sample(2), opaque],
-                ColorType::Grayscale => [sample(0), sample(0), sample(0), opaque],
-                ColorType::GrayscaleAlpha => [sample(0), sample(0), sample(0), sample(1)],
-                ColorType::Indexed => return None,
-            };
-            line.extend_from_slice(rgba.as_flattened());
-        }
-        hash.update(&line);
-    }
-    Some(hash.finalize().into())
 }

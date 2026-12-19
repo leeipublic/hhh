@@ -13,6 +13,11 @@ use std::{
     sync::Mutex,
 };
 
+#[path = "local_formats.rs"]
+mod local_formats;
+use local_formats::Local;
+pub use local_formats::LocalPolicy;
+
 pub(crate) static IO: Mutex<()> = Mutex::new(());
 #[derive(Clone, Serialize, Deserialize)]
 pub struct Policy {
@@ -37,6 +42,9 @@ pub(crate) struct Entry {
     #[serde(with = "file_time")]
     modified: std::time::SystemTime,
     hash: Option<[u8; 32]>,
+    /// Local detail read from the same bytes as `hash`. Never serialized.
+    #[serde(skip)]
+    local: Option<Result<crate::local::Basis>>,
 }
 /// File times before 1970 (old archives, FAT/ZIP defaults, time zone shifts)
 /// are valid on every supported file system. serde's own `SystemTime` format
@@ -170,6 +178,7 @@ pub(crate) struct Catalog {
     budget: std::sync::Arc<std::sync::atomic::AtomicU64>,
     pub suggested: u64,
     pub bytes: u128,
+    local: Option<Local>,
 }
 fn shared_budget() -> std::sync::Arc<std::sync::atomic::AtomicU64> {
     use std::sync::{Arc, Weak, atomic::AtomicU64};
@@ -258,10 +267,15 @@ pub struct Query {
     pub until: Option<u64>,
     pub session: Option<String>,
     pub kind: Option<String>,
+    /// Replace the per-project choice of local formats.
+    pub local: Option<LocalPolicy>,
+    /// Count local-format candidates per folder from the inventory.
+    #[serde(rename = "localCandidates")]
+    pub local_candidates: Option<bool>,
 }
 impl Query {
     pub fn writes(&self) -> bool {
-        self.policy.is_some() || self.reset == Some(true)
+        self.policy.is_some() || self.local.is_some() || self.reset == Some(true)
     }
 }
 pub fn report(path: &Path, scope: &Scope, key: [u8; 32], q: Query) -> Result<Value> {
@@ -277,8 +291,35 @@ pub fn report(path: &Path, scope: &Scope, key: [u8; 32], q: Query) -> Result<Val
         if let Some(p) = q.policy {
             put(&db, &key, "policy", &p)?;
         }
+        if let Some(l) = &q.local {
+            put(&db, &key, "local", l)?;
+            // Turning a format off deletes its stored bases at once.
+            let inventory = resolved(path)?.with_extension("inventory");
+            if inventory.try_exists().map_err(|_| "index")? {
+                db.execute(
+                    "ATTACH DATABASE ? AS idx",
+                    [inventory.to_str().ok_or("index")?],
+                )
+                .map_err(storage)?;
+                let pruned = db
+                    .execute_batch(local_formats::TABLE)
+                    .map_err(storage)
+                    .and_then(|()| local_formats::prune(&db, &l.known()));
+                db.execute_batch("DETACH DATABASE idx").map_err(storage)?;
+                pruned?;
+            }
+        }
     }
     let policy = get::<Policy>(&db, &key, "policy")?.unwrap_or_default();
+    let local = get::<LocalPolicy>(&db, &key, "local")?.unwrap_or_default();
+    let mut local = json!({"formats":local.known()});
+    if q.local_candidates == Some(true) {
+        local["candidates"] = local_formats::candidates(
+            &resolved(path)?.with_extension("inventory"),
+            &key,
+            policy.skip,
+        )?;
+    }
     let id = scope_key(scope, &key, &policy)?;
     let summary = get::<([u8; 32], Value)>(&db, &key, "summary")?
         .filter(|(s, _)| s == &id)
@@ -288,7 +329,7 @@ pub fn report(path: &Path, scope: &Scope, key: [u8; 32], q: Query) -> Result<Val
     let (mut plus, mut minus) = (0i128, 0i128);
     if q.summary_only == Some(true) {
         return Ok(
-            json!({"policy":policy,"summary":summary,"rows":[],"totals":{},"net":"0","plus":"0","minus":"0"}),
+            json!({"policy":policy,"local":local,"summary":summary,"rows":[],"totals":{},"net":"0","plus":"0","minus":"0"}),
         );
     }
     let tx = db.unchecked_transaction().map_err(storage)?;
@@ -358,7 +399,7 @@ pub fn report(path: &Path, scope: &Scope, key: [u8; 32], q: Query) -> Result<Val
         }
     }
     Ok(
-        json!({"through":through,"mode":mode,"policy":policy,"summary":summary,"rows":rows,"totals":totals,"plus":plus.to_string(),"minus":minus.to_string(),"net":(plus-minus).to_string()}),
+        json!({"through":through,"mode":mode,"policy":policy,"local":local,"summary":summary,"rows":rows,"totals":totals,"plus":plus.to_string(),"minus":minus.to_string(),"net":(plus-minus).to_string()}),
     )
 }
 pub(crate) fn suggested(path: &Path) -> bool {
@@ -409,6 +450,12 @@ impl Catalog {
         // mid-batch. Keep rollback journals and synchronous commits on both DBs.
         db.execute_batch("PRAGMA idx.cache_size=-8192")
             .map_err(storage)?;
+        let local = Local::new(
+            &get::<LocalPolicy>(&db, &key, "local")?.unwrap_or_default(),
+            &key,
+        );
+        db.execute_batch(local_formats::TABLE).map_err(storage)?;
+        local_formats::prune(&db, local.as_ref().map_or(&[][..], |l| &l.formats))?;
         // Only this connection can promote old rows to the current scan.
         // Keep the new observation time separate from the authenticated snapshot.
         // No paths or file contents go into the transient membership table.
@@ -430,6 +477,7 @@ impl Catalog {
             budget: shared_budget(),
             suggested: 0,
             bytes: 0,
+            local,
         })
     }
     // Only give the first page a head start. Never skip verification based on a cache hit.
@@ -467,6 +515,12 @@ impl Catalog {
                 .map_err(storage)?;
         }
         if complete {
+            self.db
+                .execute(
+                    "DELETE FROM idx.local WHERE k NOT IN (SELECT k FROM idx.files)",
+                    [],
+                )
+                .map_err(storage)?;
             put(&self.db, &self.key, "warm", &(self.scope_id, &self.warm))?;
         }
         put(
@@ -513,6 +567,7 @@ impl Catalog {
         }
         Ok(Some(e))
     }
+    #[allow(clippy::too_many_arguments)]
     fn entry(
         budget: &std::sync::atomic::AtomicU64,
         scope: &Scope,
@@ -521,8 +576,10 @@ impl Catalog {
         live: bool,
         hash: bool,
         mut directory: Option<&mut crate::scope::PageDirectory>,
+        local: Option<&Local>,
     ) -> Result<Entry> {
         let mut fingerprint = None;
+        let mut detail = None;
         if hash
             && file.size <= if live { 16 * 1024 * 1024 } else { 1024 * 1024 }
             && (live
@@ -538,13 +595,20 @@ impl Catalog {
                 match crate::watch::hashing::Permit::reserve(true) {
                     Ok(p) => Some(p),
                     Err(_) => {
-                        return Self::entry(budget, scope, path, file, live, false, directory);
+                        return Self::entry(
+                            budget, scope, path, file, live, false, directory, local,
+                        );
                     }
                 }
             } else {
                 None
             };
             let mut sha = Sha256::new();
+            // Opted-in local formats are analysed from the same bytes.
+            let wanted = local.and_then(|l| Some((l, l.wants(path)?)));
+            let mut kept = wanted
+                .filter(|_| file.size <= crate::local::MAX_BYTES)
+                .map(|_| Vec::with_capacity(file.size as usize));
             if file.size != 0 || directory.is_none() {
                 let mut input = (&mut file.file).take(file.size + 1);
                 let mut bytes = [0u8; 64 * 1024];
@@ -555,6 +619,9 @@ impl Catalog {
                         break;
                     }
                     sha.update(&bytes[..got]);
+                    if let Some(k) = &mut kept {
+                        k.extend_from_slice(&bytes[..got]);
+                    }
                     n += got as u64;
                 }
                 if n != file.size {
@@ -577,6 +644,12 @@ impl Catalog {
                 }
             }
             fingerprint = Some(sha.finalize().into());
+            if let Some((l, format)) = wanted {
+                detail = Some(match kept {
+                    Some(bytes) => crate::local::analyze(format, &bytes, &l.key),
+                    None => Err("limited"),
+                });
+            }
         }
         Ok(Entry {
             baseline_at: (!live).then(now),
@@ -589,6 +662,7 @@ impl Catalog {
             size: file.size,
             modified: file.modified,
             hash: fingerprint,
+            local: detail,
         })
     }
     fn save(&self, k: &[u8], e: &Entry) -> Result<()> {
@@ -606,6 +680,16 @@ impl Catalog {
                 encode(&self.key, k, e)?
             ])
             .map_err(storage)?;
+        // Keep only the basis of this version. Any other outcome leaves none.
+        if let Some(l) = &self.local {
+            match &e.local {
+                Some(Ok(basis)) => local_formats::store(&self.db, &l.key, k, basis)?,
+                _ if crate::registry::local_format(Path::new(&e.path)).is_some() => {
+                    local_formats::forget(&self.db, k)?
+                }
+                _ => (),
+            }
+        }
         Ok(())
     }
     pub fn baseline(
@@ -639,6 +723,7 @@ impl Catalog {
             false,
             recording && other,
             None,
+            self.local.as_ref(),
         )?;
         self.save(&k, &e)
     }
@@ -650,6 +735,7 @@ impl Catalog {
             .map_err(storage)?;
         result
     }
+    #[allow(clippy::too_many_arguments)]
     fn log(
         &self,
         session: Option<&str>,
@@ -658,6 +744,7 @@ impl Catalog {
         sizes: (Option<u64>, Option<u64>),
         from: Option<&str>,
         at: u64,
+        local: Option<Value>,
     ) -> Result<()> {
         if self.quiet {
             if sizes.1.is_none() {
@@ -670,7 +757,10 @@ impl Catalog {
             .zip(b)
             .filter(|_| kind != "unknown")
             .map(|(a, b)| (b as i128 - a as i128).to_string());
-        let event = json!({"path":path,"from":from,"session":session,"kind":kind,"at":at,"before":a.map(|n|n.to_string()),"after":b.map(|n|n.to_string()),"delta":delta,"source":if session.is_some(){"live"}else{"rescan"}});
+        let mut event = json!({"path":path,"from":from,"session":session,"kind":kind,"at":at,"before":a.map(|n|n.to_string()),"after":b.map(|n|n.to_string()),"delta":delta,"source":if session.is_some(){"live"}else{"rescan"}});
+        if let Some(detail) = local {
+            event["local"] = detail;
+        }
         self.db
             .execute("INSERT INTO changes(v) VALUES(x'')", [])
             .map_err(storage)?;
@@ -692,7 +782,16 @@ impl Catalog {
     }
     pub(crate) fn sample(&mut self, scope: &Scope, path: &Path, live: bool) -> Result<Entry> {
         let f = Self::open_byte(scope, path)?;
-        Self::entry(&self.budget, scope, path, f, live, true, None)
+        Self::entry(
+            &self.budget,
+            scope,
+            path,
+            f,
+            live,
+            true,
+            None,
+            self.local.as_ref(),
+        )
     }
     // A create notification may be delivered after enumeration, or refer
     // to a file that already existed when the observer was installed. Use
@@ -713,7 +812,16 @@ impl Catalog {
         };
         let birth = file.file.metadata().and_then(|m| m.created()).ok();
         let creation = Creation::of(birth, file.modified, started, std::time::SystemTime::now());
-        let sample = Self::entry(&self.budget, scope, path, file, true, true, None);
+        let sample = Self::entry(
+            &self.budget,
+            scope,
+            path,
+            file,
+            true,
+            true,
+            None,
+            self.local.as_ref(),
+        );
         (sample, creation)
     }
 
@@ -729,6 +837,7 @@ impl Catalog {
         // Contending scanners keep working on their own thread without waiting.
         static HELPERS: [Mutex<()>; 2] = [Mutex::new(()), Mutex::new(())];
         let budget = self.budget.as_ref();
+        let local = self.local.as_ref();
         let sample = |chunk: &[std::path::PathBuf]| -> Result<Vec<Result<Entry>>> {
             let mut directory = crate::scope::PageDirectory::default();
             let mut rows = Vec::with_capacity(chunk.len());
@@ -744,7 +853,16 @@ impl Catalog {
                     directory
                         .open_sample(scope, path, Some(limit))
                         .and_then(|f| {
-                            Self::entry(budget, scope, path, f, false, true, Some(&mut directory))
+                            Self::entry(
+                                budget,
+                                scope,
+                                path,
+                                f,
+                                false,
+                                true,
+                                Some(&mut directory),
+                                local,
+                            )
                         }),
                 );
             }
@@ -826,6 +944,13 @@ impl Catalog {
                     .map_err(storage)?
                     .execute(params![row, g, at])
                     .map_err(storage)?;
+                // An unchanged file can still gain its first local basis here.
+                if let (Some(l), Some(Ok(basis))) = (&self.local, &e.local)
+                    && local_formats::load(&self.db, &l.key, &k)?
+                        .is_none_or(|b| b.content != basis.content)
+                {
+                    local_formats::store(&self.db, &l.key, &k, basis)?;
+                }
                 return Ok(());
             }
         }
@@ -851,6 +976,7 @@ impl Catalog {
                     cat.db
                         .execute("DELETE FROM idx.files WHERE k=?", [k])
                         .map_err(storage)?;
+                    local_formats::forget(&cat.db, &k)?;
                     if !cat.quiet {
                         cat.log(
                             session,
@@ -859,6 +985,7 @@ impl Catalog {
                             (Some(old.size), Some(0)),
                             None,
                             now(),
+                            None,
                         )?
                     }
                     Ok(())
@@ -884,6 +1011,7 @@ impl Catalog {
             live,
             action != Action::Detailed,
             None,
+            self.local.as_ref(),
         )?;
         scope.verified_selection()?;
         if !live || action == Action::Detailed {
@@ -932,6 +1060,7 @@ impl Catalog {
                     self.db
                         .execute("DELETE FROM idx.files WHERE k=?", [k])
                         .map_err(storage)?;
+                    local_formats::forget(&self.db, &k)?;
                     return self.log(
                         session,
                         rel,
@@ -943,6 +1072,7 @@ impl Catalog {
                         (Some(e.size), Some(0)),
                         None,
                         at,
+                        None,
                     );
                 }
                 if !last {
@@ -956,6 +1086,7 @@ impl Catalog {
                     (old.map(|e| e.size), None),
                     None,
                     at,
+                    None,
                 );
             }
         };
@@ -987,6 +1118,7 @@ impl Catalog {
             }
         }
         let mut moved = false;
+        let mut moved_from = None;
         if old.is_none() {
             let found = self
                 .db
@@ -1002,12 +1134,27 @@ impl Catalog {
                 let e: Entry = decode(&self.key, &other, &data)?;
                 if scope.confirmed_absent(&scope.root().join(&e.path), &e.parent) == Ok(true) {
                     self.db
-                        .execute("DELETE FROM idx.files WHERE k=?", [other])
+                        .execute("DELETE FROM idx.files WHERE k=?", [&other])
                         .map_err(storage)?;
                     old = Some(e);
                     moved = true;
+                    moved_from = Some(other);
                 }
             }
+        }
+        // Compare with the basis of the version this save replaces.
+        let detail = match (&self.local, &new.local) {
+            (Some(l), Some(result)) => {
+                let source = moved_from.as_deref().unwrap_or(&k);
+                let previous = local_formats::load(&self.db, &l.key, source)?;
+                let format = crate::registry::local_format(Path::new(&new.path)).unwrap_or("");
+                let before = old.as_ref().and_then(|e| e.hash);
+                Some(local_formats::detail(format, result, previous, before))
+            }
+            _ => None,
+        };
+        if let Some(from) = &moved_from {
+            local_formats::forget(&self.db, from)?;
         }
         self.save(&k, &new)?;
         let before = old.as_ref().map(|e| e.size);
@@ -1031,6 +1178,7 @@ impl Catalog {
             ),
             old.as_ref().filter(|_| moved).map(|e| e.path.as_str()),
             at,
+            detail.filter(|_| kind != "moved"),
         )
     }
 }
@@ -1102,6 +1250,7 @@ impl Catalog {
         self.db
             .execute("DELETE FROM idx.files WHERE k=?", [k])
             .map_err(storage)?;
+        local_formats::forget(&self.db, &k)?;
         Ok(())
     }
     pub fn missing(&self, scope: &Scope, p: &Path) -> Result<bool> {
@@ -1227,6 +1376,7 @@ fn check_refresh(n: usize) {
                     (Some(0), Some(1)),
                     None,
                     i as u64,
+                    None,
                 )?;
             }
             Ok(())
@@ -1361,6 +1511,7 @@ impl Catalog {
                             (Some(item.before), Some(item.after)),
                             None,
                             item.at,
+                            None,
                         )?;
                     }
                     Ok(())
@@ -1665,6 +1816,7 @@ fn restart_preserves_unknown_content_without_retaining_a_stale_digest() {
             false,
             hashed,
             None,
+            None,
         )
         .unwrap();
         cat.transaction(|c| c.save_sample(&scope, &p, entry))
@@ -1764,6 +1916,7 @@ mod file_time_tests {
             size: 3,
             modified,
             hash: None,
+            local: None,
         }
     }
     fn round_trip(t: SystemTime) -> SystemTime {
