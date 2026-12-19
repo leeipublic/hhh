@@ -5,6 +5,7 @@ import {
   clean,
   atPath,
   under,
+  type LocalFileDetail,
   type Row,
 } from "./log.js";
 
@@ -458,13 +459,23 @@ const detailLabels = () => ({
     "Slides with shape or object count changes",
   ),
 });
+const count = (n: unknown): n is number =>
+  typeof n === "number" && Number.isSafeInteger(n) && n >= 0;
 function localDetail(row: Row) {
   const { format } = row.record.observation;
   const detail = row.local_changes;
   if (!detail) return;
-  if (format === "psd") {
-    if (typeof detail.composite_changed === "boolean")
-      return { composite_changed: detail.composite_changed };
+  if (format === "psd" || format === "kra") {
+    const result: NonNullable<Row["local_changes"]> = {};
+    if (format === "psd") {
+      if (typeof detail.composite_changed !== "boolean") return;
+      result.composite_changed = detail.composite_changed;
+    }
+    // Only changed regions count: a zero must not mark the version changed.
+    const { tiles_changed: changed, tiles_total: total } = detail;
+    if (count(changed) && count(total) && changed > 0 && changed <= total)
+      Object.assign(result, { tiles_changed: changed, tiles_total: total });
+    if (Object.keys(result).length) return result;
     return;
   }
   const fields =
@@ -492,13 +503,33 @@ function localDetail(row: Row) {
   }
   if (Object.keys(result).length) return result;
 }
+// "3 of 64 regions": where an image changed, never what it shows.
+function regionText(changed: number, total: number) {
+  const n = changed.toLocaleString(locale()),
+    all = total.toLocaleString(locale());
+  return tr(
+    `${all}개 구역 중 ${n}개 변경`,
+    `${n} of ${all} ${total === 1 ? "region" : "regions"} changed`,
+  );
+}
 export function localDetailText(row: Row) {
   const detail = localDetail(row);
   if (!detail) return "";
-  if (detail.composite_changed !== undefined)
-    return detail.composite_changed
-      ? tr("합성 이미지 변경", "Composite changed")
-      : tr("합성 이미지 동일", "Composite unchanged");
+  const regions =
+    detail.tiles_total !== undefined
+      ? regionText(detail.tiles_changed!, detail.tiles_total)
+      : "";
+  if (detail.composite_changed !== undefined || regions)
+    return [
+      detail.composite_changed === undefined
+        ? ""
+        : detail.composite_changed
+          ? tr("합성 이미지 변경", "Composite changed")
+          : tr("합성 이미지 동일", "Composite unchanged"),
+      regions,
+    ]
+      .filter(Boolean)
+      .join(" · ");
   return (
     Object.keys(detailLabels()) as (keyof ReturnType<typeof detailLabels>)[]
   )
@@ -511,6 +542,85 @@ export function localDetailText(row: Row) {
         tr("개", ""),
     )
     .join(" · ");
+}
+
+// Local-only detail for other files (.txt, .md, .png, .svg). Each count is
+// shown on its own so moved paragraphs are never read as rewritten text.
+const fileCounts = () =>
+  [
+    ["paragraph_moves", tr("문단 이동", "Paragraphs moved")],
+    ["paragraph_edits", tr("문단 수정", "Paragraphs edited")],
+    ["paragraphs_added", tr("문단 추가", "Paragraphs added")],
+    ["paragraphs_removed", tr("문단 삭제", "Paragraphs deleted")],
+    ["paragraphs_undecided", tr("대응 보류 문단", "Paragraphs not matched")],
+    ["sections_moved", tr("구역 이동", "Sections moved")],
+    ["sections_edited", tr("구역 본문 수정", "Section text edited")],
+    ["sections_renamed", tr("제목 변경", "Headings renamed")],
+    ["sections_added", tr("구역 추가", "Sections added")],
+    ["sections_removed", tr("구역 삭제", "Sections deleted")],
+    ["sections_undecided", tr("대응 보류 구역", "Sections not matched")],
+    ["link_targets_changed", tr("링크 대상 변경", "Link targets changed")],
+    ["elements_moved", tr("요소 순서 이동", "Elements reordered")],
+    ["elements_changed", tr("요소 수정", "Elements edited")],
+    ["elements_added", tr("요소 추가", "Elements added")],
+    ["elements_removed", tr("요소 삭제", "Elements deleted")],
+    ["elements_undecided", tr("대응 보류 요소", "Elements not matched")],
+  ] as const;
+const fileFlags = () =>
+  [
+    ["line_endings_changed", tr("줄바꿈 방식 변경", "Line endings changed")],
+    ["byte_order_mark_changed", tr("BOM 변경", "Byte order mark changed")],
+    ["formatting_only", tr("서식만 변경", "Formatting only")],
+    ["size_changed", tr("캔버스 크기 변경", "Canvas size changed")],
+    ["color_changed", tr("색 정보 변경", "Colour data changed")],
+  ] as const;
+const unavailableText = (reason: string | undefined) =>
+  ({
+    binary: tr("텍스트 파일이 아니에요", "Not a text file"),
+    unsupported_encoding: tr(
+      "UTF-8이 아닌 인코딩이에요",
+      "Encoding is not UTF-8",
+    ),
+    animated_png: tr("움직이는 PNG예요", "Animated PNG"),
+    damaged: tr("파일을 읽을 수 없어요", "File couldn’t be read"),
+    limited: tr("크기나 시간 한도를 넘었어요", "Over the size or time limit"),
+  })[reason ?? ""] ??
+  tr("허용하지 않는 구성이 있어요", "Contains unsupported content");
+export function localFileText(detail: LocalFileDetail | undefined) {
+  if (!detail || typeof detail !== "object") return "";
+  const prefix = tr("상세 비교", "Detail") + " · ";
+  if (detail.state === "unavailable")
+    return prefix + unavailableText(detail.reason);
+  if (detail.state === "baseline")
+    return prefix + tr("기준 저장", "Baseline saved");
+  const c = detail.changes;
+  if (detail.state !== "compared" || !c) return "";
+  if (c.identical === true) return prefix + tr("내용 동일", "Same content");
+  const parts: string[] = [];
+  if (c.pixels_identical === true)
+    parts.push(tr("픽셀 동일", "Pixels identical"));
+  const lineOnly = c.text_identical === true && c.line_endings_changed === true;
+  if (lineOnly) parts.push(tr("줄바꿈만 변경", "Line endings only"));
+  for (const [key, label] of fileFlags())
+    if (c[key] === true && !(lineOnly && key === "line_endings_changed"))
+      parts.push(label);
+  if (count(c.characters_added) && count(c.characters_removed) && !lineOnly)
+    parts.push(
+      tr("글자", "Characters") +
+        ` +${c.characters_added.toLocaleString(locale())} −${c.characters_removed.toLocaleString(locale())}`,
+    );
+  for (const [key, label] of fileCounts()) {
+    const n = c[key];
+    if (count(n) && n > 0) parts.push(label + " " + n.toLocaleString(locale()));
+  }
+  if (
+    count(c.tiles_changed) &&
+    count(c.tiles_total) &&
+    c.tiles_total > 0 &&
+    c.pixels_identical !== true
+  )
+    parts.push(regionText(c.tiles_changed, c.tiles_total));
+  return parts.length ? prefix + parts.join(" · ") : "";
 }
 
 function comparison(row: Row): Observation["comparison"] {
@@ -576,6 +686,7 @@ function comparison(row: Row): Observation["comparison"] {
           unit: "composite",
           net: 0,
           changed: c.composite_changed,
+          detail: localDetail(row),
         };
   }
 }

@@ -5,27 +5,46 @@ export type Frame = {
   source: "observed" | "rescan" | "attached";
   date: string;
   version: number | null;
+  /** Composite regions changed since the previous frame, when known. */
+  regions?: number;
 };
 export type Draft = { id: number; note: string; date: boolean };
+// First, last and favourites first. Then the middle of an A→B→A return,
+// since it is the only frame that shows B, then the largest palette
+// changes. One small local change (a few regions, little palette change)
+// keeps a place so a broad colour change cannot push it out.
 export function suggest(items: Frame[]) {
   const change = (a: number[], b: number[]) =>
     a.reduce((sum, p, i) => sum + Math.abs(p - b[i]), 0);
-  const ranked = items.map((s, i) => ({
-    id: s.id,
-    score:
-      !i || i === items.length - 1
-        ? Infinity
-        : s.favorite
-          ? 1e9
-          : change(s.palette, items[i - 1].palette),
-  }));
-  const chosen = new Set(
-    ranked
-      .sort((a, b) => b.score - a.score)
-      .filter((r, i) => i < 3 || r.score > 0)
-      .slice(0, 6)
-      .map((r) => r.id),
-  );
+  const last = items.length - 1;
+  const ranked = items.map((s, i) => {
+    const away = i ? change(s.palette, items[i - 1].palette) : 0;
+    const back =
+      i > 0 && i < last && away > 0
+        ? change(items[i + 1].palette, items[i - 1].palette)
+        : Infinity;
+    return {
+      id: s.id,
+      local: (s.regions ?? 0) > 0,
+      score:
+        !i || i === last
+          ? Infinity
+          : s.favorite
+            ? 1e9
+            : back * 4 <= away
+              ? 1e8 + away
+              : away,
+    };
+  });
+  const order = ranked
+    .slice()
+    .sort((a, b) => b.score - a.score)
+    .filter((r, i) => i < 3 || r.score > 0 || r.local);
+  const top = order.slice(0, 6);
+  const small = order.find((r) => r.local && !top.includes(r));
+  const weakest = top.findLastIndex((r) => r.score < 1e8);
+  if (small && weakest >= 0 && !top.some((r) => r.local)) top[weakest] = small;
+  const chosen = new Set(top.map((r) => r.id));
   return items
     .filter((s) => chosen.has(s.id))
     .map(({ id }) => ({ id, note: "", date: false }));

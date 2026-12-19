@@ -95,6 +95,9 @@ export type Row = {
     slide_moves?: number;
     slides_with_changed_object_counts?: number;
     composite_changed?: boolean;
+    /** 64-pixel regions changed in the composite, when both versions had them. */
+    tiles_changed?: number;
+    tiles_total?: number;
   };
   currentRelative?: string;
   priorRelatives?: string[];
@@ -531,3 +534,23 @@ export function unionMs(sessions: Session[]) {
   }
   return sum;
 }
+
+/** Local-only comparison attached to an other-file change. Counts and
+ * flags only; never part of a record, export or publication. */
+export type LocalFileDetail = {
+  format: string;
+  state: "unavailable" | "baseline" | "compared";
+  reason?: string;
+  metrics?: Record<string, number>;
+  changes?: Record<string, number | boolean | string[]>;
+};
+/** Formats chosen for local detail in one project, and optional per-folder
+ * candidate counts read from the existing index. */
+export type LocalChoice = {
+  formats: string[];
+  candidates?: {
+    folder: string;
+    counts: Record<string, number>;
+    examples: string[];
+  }[];
+};
