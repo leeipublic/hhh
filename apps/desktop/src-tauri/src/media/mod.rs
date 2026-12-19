@@ -8,11 +8,13 @@
 // Parts are wired in step by step; the pure rules are tested first.
 #![allow(dead_code)]
 
+pub mod capture;
 pub mod clock;
 pub mod edit;
 pub mod gate;
 pub mod hub;
 pub mod run;
+pub mod sampler;
 pub mod timeline;
 
 /// Whether this build can record windows at all.
