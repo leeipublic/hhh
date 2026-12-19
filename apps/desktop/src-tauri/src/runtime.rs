@@ -1,3 +1,4 @@
+pub(crate) mod evidence;
 mod indexing;
 mod overlap;
 mod settle;
