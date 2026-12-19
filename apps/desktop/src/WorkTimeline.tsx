@@ -246,13 +246,16 @@ export function WorkTimeline({
     }
   }
   const latest = ready.at(-1);
+  // A long result has tens of thousands of frames; sort them once per page.
+  const kept = useMemo(
+    () => (latest?.frames ? included(latest.frames) : []),
+    [latest],
+  );
   const near =
     chosen && chosen.row == null ? nearby(markers, chosen.at) : undefined;
   const inRender =
     latest && chosen
-      ? included(latest.frames!).some(
-          (r) => r.start <= chosen.at && chosen.at < r.end,
-        )
+      ? kept.some((r) => r.start <= chosen.at && chosen.at < r.end)
       : true;
   const describe = (e: Entry) =>
     e.kind === "save"
@@ -511,7 +514,7 @@ export function WorkTimeline({
                 ))}
                 {latest && (
                   <Lane label={tr("타임랩스", "Timelapse")}>
-                    {included(latest.frames!).map((r, i) => {
+                    {kept.map((r, i) => {
                       const at = place(r, axis);
                       return (
                         at && (
