@@ -13,6 +13,8 @@ pub mod clock;
 pub mod edit;
 pub mod gate;
 pub mod hub;
+#[cfg(all(target_os = "macos", feature = "screen-recording"))]
+pub mod macos;
 pub mod run;
 pub mod sampler;
 pub mod timeline;

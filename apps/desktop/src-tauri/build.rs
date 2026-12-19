@@ -111,6 +111,17 @@ fn main() {
                 .file("src/icon.m")
                 .flag("-fobjc-arc")
                 .compile("hhh_icons");
+            // Window capture, a library of its own. Only the screen-recording
+            // feature's Rust module refers to it and links its frameworks, so
+            // other builds leave it out at link time.
+            println!("cargo:rerun-if-changed=src/media/macos/capture.m");
+            cc::Build::new()
+                .file("src/media/macos/capture.m")
+                .flag("-fobjc-arc")
+                .flag("-fblocks")
+                .flag("-mmacosx-version-min=14.0")
+                .flag("-Werror=unguarded-availability-new")
+                .compile("hhh_media");
         }
         Ok("windows") => {
             println!("cargo:rerun-if-changed=src/icon.c");
