@@ -38,7 +38,9 @@ async function openSession(page: Page) {
  * `paged` splits the timeline in two pages, the second holding row 3.
  * `forget` drops a finished render from the status, as the native side may.
  * Setting `__media.hold` keeps media_start and timeline_page waiting until
- * `__media.release()` is called. */
+ * `__media.release()` is called; `__media.stall` keeps renders from
+ * advancing. A per-window build queues one job per window; the first job
+ * advances fastest. */
 async function mediaHost(
   page: Page,
   options: {
@@ -57,8 +59,11 @@ async function mediaHost(
       calls: [] as string[],
       deny: false,
       status: undefined as any,
-      render: undefined as any,
-      progress: 0,
+      jobs: [] as any[],
+      last: undefined as any,
+      next: 1,
+      stall: false,
+      cancelled: [] as string[],
       linked: null as string | null,
       revision: 1,
       deleted: false,
@@ -121,21 +126,22 @@ async function mediaHost(
               gaps: [],
             },
           ],
-      renders:
-        media.render?.state === "ready" && !media.deleted
-          ? [
-              {
-                job: "job1",
-                state: "ready",
-                seconds: 60,
-                layout: "split",
-                version: "17",
-                frames: [0, 30000, 60000, 90000, 600000, 630000].map(
-                  (d, i) => ({ output: i * 300, at: at + d, track: "t1" }),
-                ),
-              },
-            ]
-          : [],
+      renders: media.deleted
+        ? []
+        : media.jobs.map((j: any) => ({
+            job: j.job,
+            state: j.state,
+            seconds: 60,
+            layout: j.layout,
+            ...(j.state === "ready" && {
+              version: "17",
+              frames: [0, 30000, 60000, 90000, 600000, 630000].map((d, i) => ({
+                output: i * 300,
+                at: at + d,
+                track: j.track,
+              })),
+            }),
+          })),
     });
     const track = (n: number) => ({
       id: "w" + n,
@@ -202,14 +208,21 @@ async function mediaHost(
           : {};
       }
       if (cmd === "media_status") {
-        if (media.render && media.render.state !== "ready") {
-          media.progress = Math.min(1, media.progress + 0.5);
-          media.render = {
-            job: "job1",
-            state: media.progress >= 1 ? "ready" : "rendering",
-            progress: media.progress,
-          };
-        }
+        const open = (j: any) =>
+          j.state === "queued" || j.state === "rendering";
+        if (!media.stall)
+          media.jobs.filter(open).forEach((j: any, i: number) => {
+            j.progress = Math.min(1, j.progress + (i ? 0.25 : 0.5));
+            j.state = j.progress >= 1 ? "ready" : "rendering";
+            if (j.state === "ready") media.last = j;
+          });
+        const status = (j: any) => ({
+          job: j.job,
+          state: j.state,
+          progress: j.progress,
+        });
+        const running = media.jobs.filter(open).map(status);
+        const last = media.last && status(media.last);
         return {
           ...(media.status ?? {
             project: args.project,
@@ -220,10 +233,12 @@ async function mediaHost(
             limitBytes: 10000000000,
             autoTimelapse: { enabled: true, seconds: 60 },
           }),
+          // As natively, `render` names the latest running job, else the
+          // last one that ended.
           render:
-            options.forget && media.render?.state === "ready"
-              ? undefined
-              : media.render,
+            running.at(-1) ??
+            (options.forget && last?.state === "ready" ? undefined : last),
+          renders: running,
         };
       }
       if (cmd === "timeline_page") {
@@ -254,10 +269,28 @@ async function mediaHost(
         return { at: args.at, seq: args.seq, state: "paused" };
       if (cmd === "timelapse_build") {
         media.build = args;
-        media.render = { job: "job1", state: "queued", progress: 0 };
-        return { job: "job1" };
+        const tracks =
+          args.layout === "single" ? (args.tracks ?? ["t1", "t2"]) : ["t1"];
+        const jobs = tracks.map((track: string) => ({
+          job: "job" + media.next++,
+          state: "queued",
+          progress: 0,
+          layout: args.layout,
+          track,
+        }));
+        media.jobs.push(...jobs);
+        const ids = jobs.map((j: any) => j.job);
+        return { job: ids[0], jobs: ids };
       }
-      if (cmd === "timelapse_cancel") return {};
+      if (cmd === "timelapse_cancel") {
+        media.cancelled.push(args.job);
+        for (const j of media.jobs)
+          if (j.job === args.job && j.state !== "ready") {
+            j.state = "cancelled";
+            media.last = j;
+          }
+        return {};
+      }
       if (cmd === "media_export") {
         if (args.version !== "17") throw "stale";
         return { state: "saved" };
@@ -604,4 +637,71 @@ test("a typed length is kept and a render the status drops still finishes", asyn
   await expect(lapse).toContainText("준비됨");
   await expect(lapse.locator("progress")).toHaveCount(0);
   await expect(button(page, "타임랩스 만들기")).toBeEnabled();
+});
+
+test("a per-window build follows every window's job until all are done", async ({
+  page,
+  host,
+}) => {
+  await host();
+  await mediaHost(page, { built: true, available: true });
+  await page.setViewportSize({ width: 1100, height: 900 });
+  await page.goto("/");
+  await openSession(page);
+  await page.getByRole("button", { name: /작업 타임라인/ }).click();
+  const lapse = page
+    .locator(".workTimeline")
+    .getByRole("region", { name: "타임랩스" });
+  const progress = lapse.locator(".jobProgress progress");
+  await lapse.getByRole("button", { name: "창별", exact: true }).click();
+
+  // Cancel stops every window's job, not only the first.
+  await page.evaluate(() => (Reflect.get(window, "__media").stall = true));
+  await button(page, "타임랩스 만들기").click();
+  await expect(progress).toHaveCount(2);
+  await expect(lapse.locator(".jobProgress")).toContainText("1/2");
+  await expect(lapse.locator(".jobProgress")).toContainText("2/2");
+  await expect(button(page, "타임랩스 만들기")).toBeDisabled();
+  await button(page, "만들기 취소").click();
+  await expect(lapse).toContainText("만들기를 취소했어요");
+  await expect(progress).toHaveCount(0);
+  const cancelled = await page.evaluate(
+    () => Reflect.get(window, "__media").cancelled,
+  );
+  expect(cancelled).toEqual(["job1", "job2"]);
+  await expect(lapse.locator(".renders li", { hasText: "취소됨" })).toHaveCount(
+    2,
+  );
+
+  // Polling goes on after the first job ends, until the second ends too.
+  await page.evaluate(() => (Reflect.get(window, "__media").stall = false));
+  await button(page, "타임랩스 만들기").click();
+  const build = await page.evaluate(() => Reflect.get(window, "__media").build);
+  expect(build).toMatchObject({ layout: "single" });
+  await expect(progress).toHaveCount(2);
+  await expect(progress).toHaveCount(1);
+  await expect(lapse.locator(".renders li", { hasText: "준비됨" })).toHaveCount(
+    1,
+  );
+  await expect(progress).toHaveCount(0);
+  await expect(lapse.locator(".renders li", { hasText: "준비됨" })).toHaveCount(
+    2,
+  );
+  await expect(button(page, "MP4로 내보내기…")).toHaveCount(2);
+  await expect(button(page, "타임랩스 만들기")).toBeEnabled();
+  const polls = await page.evaluate(
+    () =>
+      Reflect.get(window, "__media").calls.filter(
+        (c: string) => c === "media_status",
+      ).length,
+  );
+  await page.waitForTimeout(1200);
+  const after = await page.evaluate(
+    () =>
+      Reflect.get(window, "__media").calls.filter(
+        (c: string) => c === "media_status",
+      ).length,
+  );
+  // Polling has stopped once every job ended.
+  expect(after - polls).toBeLessThanOrEqual(1);
 });

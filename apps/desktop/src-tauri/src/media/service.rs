@@ -1447,14 +1447,17 @@ impl Media {
                 .render = Some(render.clone());
         }
         for ((project, job), running) in &self.rendering {
-            map.entry(project.clone())
-                .or_insert_with(|| MediaStatus::off(project.clone()))
-                .render = Some(RenderStatus {
+            let render = RenderStatus {
                 job: id_of(project, 'j', *job),
                 state: running.state,
                 progress: running.progress,
                 reason: None,
-            });
+            };
+            let status = map
+                .entry(project.clone())
+                .or_insert_with(|| MediaStatus::off(project.clone()));
+            status.renders.push(render.clone());
+            status.render = Some(render);
         }
         for (project, status) in &mut map {
             if let Some(store) = self.stores.get(project)
@@ -1862,14 +1865,14 @@ impl Media {
     // ---- timelapses ----
 
     /// Queues a timelapse build; one job per window for the per-window
-    /// layout with several windows. Returns the first job.
+    /// layout with several windows. Returns every job, in window order.
     pub fn build(
         &mut self,
         project: &str,
         session: &str,
         db: Option<&Path>,
         mut settings: BuildSettings,
-    ) -> Result<String> {
+    ) -> Result<Vec<String>> {
         if settings.seconds == 0 || settings.seconds > 3_600 {
             return Err("invalid");
         }
@@ -1898,14 +1901,13 @@ impl Media {
         } else {
             vec![chosen]
         };
-        let mut first = None;
+        let mut jobs = Vec::new();
         for tracks in groups {
             let mut one = settings.clone();
             one.tracks = Some(tracks);
-            let id = self.queue(project, session, one)?;
-            first.get_or_insert(id);
+            jobs.push(self.queue(project, session, one)?);
         }
-        first.ok_or("no_scenes")
+        Ok(jobs)
     }
 
     fn queue(&mut self, project: &str, session: &str, settings: BuildSettings) -> Result<String> {

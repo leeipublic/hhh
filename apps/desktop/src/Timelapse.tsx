@@ -13,15 +13,17 @@ import {
   span,
   type Affected,
   type Aspect,
+  type JobStatus,
   type Layout,
-  type MediaStatus,
   type Range,
   type Render,
   type Track,
 } from "./media";
 import {
   covering,
+  done,
   estimate,
+  follow,
   frameAt,
   lengthOf,
   totalMs,
@@ -45,9 +47,6 @@ const stateText = (state: Render["state"]) =>
     failed: tr("실패", "Failed"),
     cancelled: tr("취소됨", "Cancelled"),
   })[state];
-
-const done = (state?: Render["state"]) =>
-  state === "ready" || state === "failed" || state === "cancelled";
 
 export function Timelapse({
   project,
@@ -84,7 +83,8 @@ export function Timelapse({
   const [excluded, exclude] = useState<Range[]>([]);
   const [pins, pin] = useState<number[]>([]);
   const [aspect, setAspect] = useState<Aspect>("16:9");
-  const [job, setJob] = useState<NonNullable<MediaStatus["render"]>>();
+  // Every job of the last build: one per window for the per-window layout.
+  const [jobs, setJobs] = useState<JobStatus[]>();
   const [problem, fail] = useState<string>();
   const [note, tell] = useState<string>();
   const alive = useRef(true);
@@ -101,26 +101,31 @@ export function Timelapse({
   );
   const seconds = estimate(length, footage);
   const partial = chosen.filter((t) => t.gaps.length);
+  const running = jobs?.filter((j) => !done(j.state)) ?? [];
   // Progress arrives at most twice a second; state changes come with it.
-  // The status holds one render per project, so it can drop this job or
-  // report another one. Then polling ends and the reloaded page lists the
-  // job's state.
+  // Polling goes on until every job has ended, and the page reloads as
+  // each one ends so its state and result show.
+  const waiting = running.map((j) => j.job).join();
   useEffect(() => {
-    if (!job || done(job.state)) return;
+    if (!jobs || !waiting) return;
+    let current = true;
     const timer = window.setInterval(() => {
       media("media_status", { project }).then(
         (v) => {
-          if (!alive.current) return;
-          const next = v?.render;
-          const mine = next?.job === job.job;
-          setJob(mine ? next : undefined);
-          if (!mine || done(next.state)) changed();
+          if (!alive.current || !current) return;
+          const next = follow(jobs, v);
+          setJobs(next.jobs);
+          if (next.ended) changed();
         },
         () => {},
       );
     }, 500);
-    return () => window.clearInterval(timer);
-  }, [job?.job, job?.state]);
+    return () => {
+      current = false;
+      window.clearInterval(timer);
+    };
+  }, [waiting]);
+  const failed = jobs?.find((j) => j.state === "failed");
   async function build() {
     fail(undefined);
     tell(undefined);
@@ -135,7 +140,14 @@ export function Timelapse({
         pins,
         aspect,
       });
-      if (alive.current) setJob({ job: v.job, state: "queued", progress: 0 });
+      if (alive.current)
+        setJobs(
+          (v.jobs ?? [v.job]).map((job) => ({
+            job,
+            state: "queued",
+            progress: 0,
+          })),
+        );
     } catch (code) {
       if (alive.current) fail(String(code));
     }
@@ -309,37 +321,51 @@ export function Timelapse({
       <div className="actions">
         <button
           className="solid"
-          disabled={!seconds || (!!job && !done(job.state))}
+          disabled={!seconds || !!running.length}
           onClick={build}
         >
           {tr("타임랩스 만들기", "Make timelapse")}
         </button>
       </div>
-      {job && !done(job.state) && (
+      {!!running.length && jobs && (
         <div className="jobProgress">
-          <label>
-            {stateText(job.state)} · {Math.round(job.progress * 100)}%
-            <progress max={1} value={job.progress} />
-          </label>
+          {running.map((j) => (
+            <label key={j.job}>
+              {jobs.length > 1 && `${jobs.indexOf(j) + 1}/${jobs.length} · `}
+              {stateText(j.state)} · {Math.round(j.progress * 100)}%
+              <progress max={1} value={j.progress} />
+            </label>
+          ))}
           <button
-            onClick={() =>
-              media("timelapse_cancel", { job: job.job }).then(
-                () => alive.current && setJob({ ...job, state: "cancelled" }),
+            onClick={() => {
+              const ids = running.map((j) => j.job);
+              Promise.all(
+                ids.map((job) => media("timelapse_cancel", { job })),
+              ).then(
+                () => {
+                  if (!alive.current) return;
+                  setJobs((v) =>
+                    v?.map((j) =>
+                      ids.includes(j.job) ? { ...j, state: "cancelled" } : j,
+                    ),
+                  );
+                  changed();
+                },
                 (code) => alive.current && fail(String(code)),
-              )
-            }
+              );
+            }}
           >
             {tr("만들기 취소", "Cancel")}
           </button>
         </div>
       )}
-      {job?.state === "failed" && (
+      {failed && (
         <div role="alert">
-          {mediaMessage(job.reason)}{" "}
+          {mediaMessage(failed.reason)}{" "}
           <button onClick={build}>{tr("다시 만들기", "Make again")}</button>
         </div>
       )}
-      {job?.state === "cancelled" && (
+      {jobs?.some((j) => j.state === "cancelled") && (
         <small role="status">
           {tr(
             "만들기를 취소했어요. 원본 녹화는 그대로예요.",

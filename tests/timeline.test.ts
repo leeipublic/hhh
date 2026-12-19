@@ -6,8 +6,10 @@ import {
   coveredMs,
   covering,
   dedupe,
+  done,
   entries,
   estimate,
+  follow,
   frameAt,
   included,
   lengthOf,
@@ -24,7 +26,12 @@ import {
   withRows,
 } from "../apps/desktop/src/timeline.js";
 import { unionMs, type Session } from "../apps/desktop/src/log.js";
-import type { Marker, Page, Track } from "../apps/desktop/src/media.js";
+import type {
+  JobStatus,
+  Marker,
+  Page,
+  Track,
+} from "../apps/desktop/src/media.js";
 
 const marker = (row: number, at: number, extra: Partial<Marker> = {}) =>
   ({
@@ -348,4 +355,44 @@ test("media codes and gap reasons read in both languages", async () => {
   } finally {
     selectLanguage("ko");
   }
+});
+
+test("a per-window build is followed until every job has ended", () => {
+  const job = (id: string, state: JobStatus["state"], progress = 0) => ({
+    job: id,
+    state,
+    progress,
+  });
+  let jobs: JobStatus[] = [job("j10", "queued"), job("j11", "queued")];
+  // Both run; the single `render` names only the later one.
+  let next = follow(jobs, {
+    render: job("j11", "rendering", 0.2),
+    renders: [job("j10", "rendering", 0.5), job("j11", "rendering", 0.2)],
+  });
+  expect(next.ended).toBe(false);
+  expect(next.jobs.map((j) => j.progress)).toEqual([0.5, 0.2]);
+  jobs = next.jobs;
+  // The first ends while `render` still names the second: it is dropped
+  // and the page reloads to show it, and the second is still followed.
+  next = follow(jobs, {
+    render: job("j11", "rendering", 0.6),
+    renders: [job("j11", "rendering", 0.6)],
+  });
+  expect(next.ended).toBe(true);
+  expect(next.jobs).toEqual([job("j11", "rendering", 0.6)]);
+  expect(next.jobs.some((j) => !done(j.state))).toBe(true);
+  jobs = next.jobs;
+  next = follow(jobs, { render: job("j11", "ready", 1), renders: [] });
+  expect(next.ended).toBe(true);
+  expect(next.jobs).toEqual([job("j11", "ready", 1)]);
+  expect(next.jobs.every((j) => done(j.state))).toBe(true);
+  // Ended jobs stay as they are; an older status without `renders` still
+  // reports its one render.
+  next = follow([job("j1", "cancelled"), job("j2", "queued")], {
+    render: job("j2", "rendering", 0.3),
+  });
+  expect(next).toEqual({
+    jobs: [job("j1", "cancelled"), job("j2", "rendering", 0.3)],
+    ended: false,
+  });
 });

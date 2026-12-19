@@ -151,6 +151,8 @@ pub struct MediaStatus {
     pub auto_timelapse: AutoTimelapse,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub render: Option<RenderStatus>,
+    /// Every render of the project still in progress.
+    pub renders: Vec<RenderStatus>,
 }
 
 impl MediaStatus {
@@ -170,6 +172,7 @@ impl MediaStatus {
             warning: None,
             auto_timelapse: AutoTimelapse::default(),
             render: None,
+            renders: Vec::new(),
         }
     }
 }
@@ -278,7 +281,10 @@ pub struct Linked {
 
 #[derive(Debug, Serialize)]
 pub struct Job {
+    /// The first job, kept for older callers.
     pub job: String,
+    /// Every queued job: one per window for the per-window layout.
+    pub jobs: Vec<String>,
 }
 
 #[derive(Debug, Serialize)]
@@ -644,8 +650,9 @@ pub(crate) async fn timelapse_build(
             pins,
             base_ms: 0,
         };
-        let job = svc.call(move |m| m.build(&project, &session, Some(&db), settings))?;
-        Ok(Job { job })
+        let jobs = svc.call(move |m| m.build(&project, &session, Some(&db), settings))?;
+        let job = jobs.first().cloned().ok_or("no_scenes")?;
+        Ok(Job { job, jobs })
     })
     .await
 }
@@ -782,6 +789,7 @@ mod tests {
                 "usedBytes": 0,
                 "limitBytes": 10_000_000_000u64,
                 "autoTimelapse": { "enabled": true, "seconds": 60 },
+                "renders": [],
             })
         );
         assert_eq!(

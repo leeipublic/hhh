@@ -67,12 +67,16 @@ export type MediaStatus = {
   remainingBytes?: number;
   warning?: "space_80" | "overload";
   autoTimelapse: AutoTimelapse;
-  render?: {
-    job: string;
-    state: RenderState;
-    progress: number;
-    reason?: string;
-  };
+  /** The last render that ran or finished. */
+  render?: JobStatus;
+  /** Every render still in progress. */
+  renders?: JobStatus[];
+};
+export type JobStatus = {
+  job: string;
+  state: RenderState;
+  progress: number;
+  reason?: string;
 };
 export type Picked = { token: string; alias: string; expiresAt: number };
 export type Started = { run: string; track: string; generation: number };
@@ -200,7 +204,8 @@ type Commands = {
       pins: number[];
       aspect: Aspect;
     },
-    { job: string },
+    /** `jobs` holds one job per window for the per-window layout. */
+    { job: string; jobs?: string[] },
   ];
   timelapse_cancel: [{ job: string }, unknown];
   media_export: [
