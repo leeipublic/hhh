@@ -16,8 +16,8 @@ pub mod gate;
 pub mod hub;
 #[cfg(all(target_os = "macos", feature = "screen-recording"))]
 pub mod macos;
-pub mod recovery;
 pub mod player;
+pub mod recovery;
 pub mod render;
 pub mod run;
 pub mod sampler;

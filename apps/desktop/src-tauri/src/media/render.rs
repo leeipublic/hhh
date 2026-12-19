@@ -17,16 +17,8 @@ use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
-/// One encoded H.264 sample in AVCC form (length-prefixed NAL units). Times
-/// are on the run's axis; the stream has no B-frames, so decode order is
-/// presentation order.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct EncodedSample {
-    pub pts_us: Us,
-    pub duration_us: Us,
-    pub key: bool,
-    pub data: Vec<u8>,
-}
+/// The one sample type shared by capture, storage, rendering and playback.
+pub use super::store::EncodedSample;
 
 /// A stored stream: a window track or a rendered result.
 #[derive(Clone, Debug, PartialEq, Eq)]

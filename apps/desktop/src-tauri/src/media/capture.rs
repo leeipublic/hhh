@@ -132,17 +132,8 @@ pub struct StreamConfig {
     pub clock: RunClock,
 }
 
-/// One compressed H.264 access unit in AVCC form (length-prefixed NAL
-/// units). Frames are never reordered, so decode time equals `pts_us`.
-/// `duration_us` is the mode's nominal spacing; a sample really lasts until
-/// the next sample of its segment or the segment's end.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct EncodedSample {
-    pub pts_us: Us,
-    pub duration_us: Us,
-    pub key: bool,
-    pub data: Vec<u8>,
-}
+/// The one sample type shared by capture, storage, rendering and playback.
+pub use super::store::EncodedSample;
 
 /// The decoder setup shared by one segment's samples.
 #[derive(Clone, Debug, PartialEq, Eq)]
