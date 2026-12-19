@@ -789,6 +789,156 @@ fn edit_jobs_reuse_results_for_the_same_inputs() {
     assert_eq!(files(f.dir.path(), "blob").len(), 3);
 }
 
+/// A result streamed in small pieces on a reader is sealed a chunk at a
+/// time and reads back the same before and after its commit; the job
+/// points at it only once committed.
+#[test]
+fn a_streamed_result_reads_back_and_counts_only_once_committed() {
+    let mut f = fixture();
+    let job = f.store.create_job(WORK, b"split", 1).unwrap();
+    for len in [0, 5, CHUNK, CHUNK * 2 + 77] {
+        let data: Vec<u8> = (0..len).map(|i| (i % 251) as u8).collect();
+        let before = f.store.job(job).unwrap().unwrap().output;
+        let reader = f.store.reader().unwrap();
+        let mut writer = reader.output_writer(job).unwrap();
+        for piece in data.chunks(4099) {
+            writer.write(piece).unwrap();
+        }
+        assert_eq!(files(f.dir.path(), "part").len(), 1, "{len}");
+        let finished = writer.finish().unwrap();
+        assert!(files(f.dir.path(), "part").is_empty(), "{len}");
+        assert_eq!(finished.data_len(), len as u64);
+        assert_eq!(
+            reader.read_finished(&finished, 0, len as u64).unwrap(),
+            data
+        );
+        assert_eq!(f.store.job(job).unwrap().unwrap().output, before);
+        let id = f.store.commit_output(finished).unwrap();
+        assert_eq!(f.store.job(job).unwrap().unwrap().output, Some(id));
+        assert_eq!(f.store.output_len(id).unwrap(), len as u64);
+        assert_eq!(f.store.read_output(id, 0, len as u64).unwrap(), data);
+        assert_eq!(files(f.dir.path(), "blob").len(), 1, "{len}");
+        assert_eq!(f.store.space().unwrap().reserved, 0);
+    }
+}
+
+/// A result dropped while written, finished but never committed, refused
+/// because its job went, or offered to another project's store leaves no
+/// file and holds no space.
+#[test]
+fn an_unfinished_lost_or_refused_result_leaves_no_file() {
+    let mut f = fixture();
+    let job = f.store.create_job(WORK, b"split", 1).unwrap();
+    let finished = |store: &Store| {
+        let mut writer = store.output_writer(job).unwrap();
+        writer.write(&vec![1; CHUNK + 5]).unwrap();
+        writer.finish().unwrap()
+    };
+    {
+        let mut writer = f.store.output_writer(job).unwrap();
+        writer.write(&vec![1; CHUNK + 5]).unwrap();
+        assert_eq!(files(f.dir.path(), "part").len(), 1);
+    }
+    assert!(files(f.dir.path(), "part").is_empty());
+    drop(finished(&f.store));
+    assert!(files(f.dir.path(), "blob").is_empty());
+    let other_dir = temp();
+    let mut other = open_project(other_dir.path(), OTHER);
+    assert_eq!(
+        other.commit_output(finished(&f.store)).err(),
+        Some("output")
+    );
+    assert!(files(f.dir.path(), "blob").is_empty());
+    let late = finished(&f.store);
+    f.store.discard_job(job).unwrap();
+    assert_eq!(f.store.commit_output(late).err(), Some("job"));
+    assert!(files(f.dir.path(), "blob").is_empty());
+    assert!(files(f.dir.path(), "part").is_empty());
+    assert_eq!(f.store.space().unwrap().reserved, 0);
+}
+
+/// A crash while a result is written leaves nothing after a restart, and
+/// the job has no result.
+#[test]
+fn a_crash_while_a_result_is_written_leaves_nothing_after_restart() {
+    // (step, temporary files found, orphan blobs found)
+    let cases = [
+        (Step::Written, 1, 0),
+        (Step::Synced, 1, 0),
+        (Step::Renamed, 0, 1),
+        (Step::DirSynced, 0, 1),
+    ];
+    for (step, partial, orphans) in cases {
+        let mut f = fixture();
+        let job = f.store.create_job(WORK, b"split", 1).unwrap();
+        f.store.crash_at(Some(step));
+        assert_eq!(
+            f.store.write_output(job, &vec![3; CHUNK + 1]).err(),
+            Some("crash")
+        );
+        let f = f.reopen();
+        let found = f.store.recovered();
+        assert_eq!(
+            (found.partial, found.orphans),
+            (partial, orphans),
+            "{step:?}"
+        );
+        assert!(files(f.dir.path(), "part").is_empty(), "{step:?}");
+        assert!(files(f.dir.path(), "blob").is_empty(), "{step:?}");
+        assert_eq!(f.store.job(job).unwrap().unwrap().output, None);
+    }
+}
+
+/// The render worker's sink lays a result out straight into the store; it
+/// reads back sample for sample before and after the commit, and writes
+/// nothing once cancelled.
+#[test]
+fn a_result_sink_streams_into_the_store() {
+    use super::jobs::{RESULT, ResultSink, ResultSource};
+    use super::render::{SampleSink, SampleSource};
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let mut f = fixture();
+    let job = f.store.create_job(WORK, b"split", 1).unwrap();
+    let wanted = samples(0, 300, 33, 30, 9000);
+    let reader = f.store.reader().unwrap();
+    let cancel = Arc::new(AtomicBool::new(false));
+    let mut sink = ResultSink::new(reader.output_writer(job).unwrap(), cancel);
+    for sample in &wanted {
+        sink.put(sample.clone()).unwrap();
+    }
+    sink.finish(b"avcC-result", 640, 360).unwrap();
+    let finished = sink.into_inner().unwrap().finish().unwrap();
+    let all = Span {
+        start: 0,
+        end: i64::MAX,
+    };
+    let read = |source: &ResultSource| {
+        let info = &source.tracks()[0];
+        assert_eq!((info.width, info.height), (640, 360));
+        assert_eq!(info.avcc, b"avcC-result");
+        let runs = source.runs(RESULT, all).unwrap();
+        assert_eq!(runs.len(), 1);
+        runs[0].samples.clone()
+    };
+    let pending = ResultSource::pending(reader, finished).unwrap();
+    assert_eq!(read(&pending), wanted);
+    let id = f
+        .store
+        .commit_output(pending.into_finished().unwrap())
+        .unwrap();
+    let stored = ResultSource::stored(f.store.reader().unwrap(), id).unwrap();
+    assert_eq!(read(&stored), wanted);
+
+    let cancel = Arc::new(AtomicBool::new(false));
+    let mut sink = ResultSink::new(Vec::new(), cancel.clone());
+    sink.put(wanted[0].clone()).unwrap();
+    cancel.store(true, Ordering::Release);
+    assert!(sink.put(wanted[1].clone()).is_err());
+    assert!(sink.finish(b"avcC", 1, 1).is_err());
+    assert!(sink.into_inner().is_none());
+}
+
 /// Two tracks with footage, a marker linked to the first, and a job with a
 /// result that maps frames from the first.
 fn deletion_fixture() -> (Fixture, i64, i64) {

@@ -13,7 +13,7 @@ use super::render::{
 use super::service::Msg;
 use super::store::{self, JobState, Store};
 use std::sync::Arc;
-use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, SyncSender};
 use std::time::Instant;
 
@@ -289,56 +289,98 @@ const MAGIC: &[u8; 8] = b"hhhrslt1";
 const FOOTER: usize = 32;
 const ENTRY: usize = 29;
 
-/// A rendered result's encoded samples, laid out as data, then a sample
-/// index, the decoder setup and a fixed footer, so a reader finds any
-/// sample with two small reads.
-#[derive(Default)]
-pub struct MemorySink {
-    data: Vec<u8>,
-    index: Vec<u8>,
-    count: u32,
-    done: bool,
+/// Where a result's bytes go as they are laid out.
+pub trait ResultWrite {
+    fn write(&mut self, bytes: &[u8]) -> std::result::Result<(), String>;
 }
 
-impl MemorySink {
-    pub fn into_bytes(self) -> Option<Vec<u8>> {
-        self.done.then_some(self.data)
+impl ResultWrite for Vec<u8> {
+    fn write(&mut self, bytes: &[u8]) -> std::result::Result<(), String> {
+        self.extend_from_slice(bytes);
+        Ok(())
     }
 }
 
-impl SampleSink for MemorySink {
+impl ResultWrite for store::OutputWriter<'_> {
+    fn write(&mut self, bytes: &[u8]) -> std::result::Result<(), String> {
+        store::OutputWriter::write(self, bytes).map_err(String::from)
+    }
+}
+
+/// A rendered result's encoded samples, laid out as data, then a sample
+/// index, the decoder setup and a fixed footer, so a reader finds any
+/// sample with two small reads. Samples go out as they come; only the
+/// index is held. Nothing more is written once `cancel` is set.
+pub struct ResultSink<W> {
+    out: W,
+    index: Vec<u8>,
+    len: u64,
+    count: u32,
+    done: bool,
+    cancel: Arc<AtomicBool>,
+}
+
+impl<W: ResultWrite> ResultSink<W> {
+    pub fn new(out: W, cancel: Arc<AtomicBool>) -> Self {
+        Self {
+            out,
+            index: Vec::new(),
+            len: 0,
+            count: 0,
+            done: false,
+            cancel,
+        }
+    }
+
+    /// The writer, once the result is complete.
+    pub fn into_inner(self) -> Option<W> {
+        self.done.then_some(self.out)
+    }
+
+    fn write(&mut self, bytes: &[u8]) -> std::result::Result<(), String> {
+        if self.cancel.load(Ordering::Acquire) {
+            return Err("cancelled".into());
+        }
+        self.out.write(bytes)?;
+        self.len += bytes.len() as u64;
+        Ok(())
+    }
+}
+
+impl<W: ResultWrite> SampleSink for ResultSink<W> {
     fn put(&mut self, sample: EncodedSample) -> std::result::Result<(), String> {
         let len = u32::try_from(sample.data.len()).map_err(|_| "sample too large")?;
         self.index.extend_from_slice(&sample.pts_us.to_le_bytes());
         self.index
             .extend_from_slice(&sample.duration_us.to_le_bytes());
         self.index.push(u8::from(sample.key));
-        self.index
-            .extend_from_slice(&(self.data.len() as u64).to_le_bytes());
+        self.index.extend_from_slice(&self.len.to_le_bytes());
         self.index.extend_from_slice(&len.to_le_bytes());
-        self.data.extend_from_slice(&sample.data);
+        self.write(&sample.data)?;
         self.count += 1;
         Ok(())
     }
 
     fn finish(&mut self, avcc: &[u8], width: u32, height: u32) -> std::result::Result<(), String> {
-        let index_at = self.data.len() as u64;
+        let index_at = self.len;
         let index = std::mem::take(&mut self.index);
-        self.data.extend_from_slice(&index);
-        self.data.extend_from_slice(avcc);
-        self.data.extend_from_slice(&index_at.to_le_bytes());
-        self.data.extend_from_slice(&self.count.to_le_bytes());
-        self.data
-            .extend_from_slice(&(avcc.len() as u32).to_le_bytes());
-        self.data.extend_from_slice(&width.to_le_bytes());
-        self.data.extend_from_slice(&height.to_le_bytes());
-        self.data.extend_from_slice(MAGIC);
+        self.write(&index)?;
+        self.write(avcc)?;
+        let mut footer = Vec::with_capacity(FOOTER);
+        footer.extend_from_slice(&index_at.to_le_bytes());
+        footer.extend_from_slice(&self.count.to_le_bytes());
+        footer.extend_from_slice(&(avcc.len() as u32).to_le_bytes());
+        footer.extend_from_slice(&width.to_le_bytes());
+        footer.extend_from_slice(&height.to_le_bytes());
+        footer.extend_from_slice(MAGIC);
+        self.write(&footer)?;
         self.done = true;
         Ok(())
     }
 
     fn abort(&mut self) {
-        *self = Self::default();
+        self.index = Vec::new();
+        self.done = false;
     }
 }
 
@@ -351,12 +393,13 @@ struct Entry {
 }
 
 enum Backing {
-    Memory(Vec<u8>),
+    /// Written and durable, not committed yet: read back to verify it.
+    Pending(Box<Store>, store::FinishedOutput),
     Stored(Box<Store>, i64),
 }
 
-/// A rendered result read back, from memory before it is stored or from
-/// the store.
+/// A rendered result read back from the store, before or after it is
+/// committed.
 pub struct ResultSource {
     backing: Backing,
     entries: Vec<Entry>,
@@ -368,30 +411,30 @@ fn le<const N: usize>(bytes: &[u8], at: usize) -> [u8; N] {
 }
 
 impl ResultSource {
-    pub fn memory(bytes: Vec<u8>) -> std::result::Result<Self, String> {
-        Self::parse(Backing::Memory(bytes))
+    pub fn pending(
+        store: Store,
+        finished: store::FinishedOutput,
+    ) -> std::result::Result<Self, String> {
+        Self::parse(Backing::Pending(Box::new(store), finished))
     }
 
     pub fn stored(store: Store, output: i64) -> std::result::Result<Self, String> {
         Self::parse(Backing::Stored(Box::new(store), output))
     }
 
-    pub fn into_bytes(self) -> Option<Vec<u8>> {
+    /// The checked result, for the media thread to commit.
+    pub fn into_finished(self) -> Option<store::FinishedOutput> {
         match self.backing {
-            Backing::Memory(bytes) => Some(bytes),
+            Backing::Pending(_, finished) => Some(finished),
             Backing::Stored(..) => None,
         }
     }
 
     fn read(backing: &Backing, offset: u64, len: u64) -> std::result::Result<Vec<u8>, String> {
         match backing {
-            Backing::Memory(bytes) => {
-                let end = offset.checked_add(len).ok_or("damaged")?;
-                bytes
-                    .get(offset as usize..end as usize)
-                    .map(<[u8]>::to_vec)
-                    .ok_or_else(|| "damaged".into())
-            }
+            Backing::Pending(store, finished) => store
+                .read_finished(finished, offset, len)
+                .map_err(String::from),
             Backing::Stored(store, output) => store
                 .read_output(*output, offset, len)
                 .map_err(String::from),
@@ -400,7 +443,7 @@ impl ResultSource {
 
     fn parse(backing: Backing) -> std::result::Result<Self, String> {
         let total = match &backing {
-            Backing::Memory(bytes) => bytes.len() as u64,
+            Backing::Pending(_, finished) => finished.data_len(),
             Backing::Stored(store, output) => store.output_len(*output).map_err(String::from)?,
         };
         if total < FOOTER as u64 {
@@ -514,8 +557,10 @@ pub enum NoteKind {
     Planned {
         spans: Vec<store::EditSpan>,
     },
+    /// The checked result, written by the worker; the media thread only
+    /// commits it, and dropping it removes it.
     Done {
-        data: Vec<u8>,
+        output: store::FinishedOutput,
         spans: Vec<store::EditSpan>,
         revision: u64,
     },
@@ -613,43 +658,59 @@ fn run(task: Task, tx: &SyncSender<Msg>, renderer: Option<Renderer>) {
         return;
     };
     let result = (|| {
+        // The result is sealed into the store as it is encoded, on a
+        // connection of its own.
+        let out = task.reader.reader().map_err(|_| "storage")?;
         let source = TrackSource::new(task.reader, task.input.offsets).map_err(|_| "damaged")?;
         let mut engine = (renderer.engine)(&output).map_err(|_| "encoder")?;
-        let mut sink = MemorySink::default();
-        let mut throttle = Throttle::default();
-        let mut progress = |done: u32, total: u32| {
-            if throttle.pass(Instant::now(), false) {
-                let permille = (u64::from(done) * 1000 / u64::from(total.max(1))) as u16;
-                let _ = tx.try_send(note(NoteKind::State(JobState::Rendering, permille)));
-            }
+        let finished = {
+            let writer = out.output_writer(task.job).map_err(storage)?;
+            let mut sink = ResultSink::new(writer, task.cancel.clone());
+            let mut throttle = Throttle::default();
+            let mut progress = |done: u32, total: u32| {
+                if throttle.pass(Instant::now(), false) {
+                    let permille = (u64::from(done) * 1000 / u64::from(total.max(1))) as u16;
+                    let _ = tx.try_send(note(NoteKind::State(JobState::Rendering, permille)));
+                }
+            };
+            render::render(
+                &source,
+                &output,
+                engine.as_mut(),
+                &mut sink,
+                &task.cancel,
+                &mut progress,
+            )
+            .map_err(|e| match e {
+                render::RenderError::Cancelled => "cancelled",
+                render::RenderError::Failed(_) => "encoder",
+            })?;
+            let writer = sink.into_inner().ok_or("encoder")?;
+            writer.finish().map_err(storage)?
         };
-        render::render(
-            &source,
-            &output,
-            engine.as_mut(),
-            &mut sink,
-            &task.cancel,
-            &mut progress,
-        )
-        .map_err(|e| match e {
-            render::RenderError::Cancelled => "cancelled",
-            render::RenderError::Failed(_) => "encoder",
-        })?;
         let _ = tx.try_send(note(NoteKind::State(JobState::Verifying, 1000)));
-        let bytes = sink.into_bytes().ok_or("encoder")?;
-        let result = ResultSource::memory(bytes).map_err(|_| "encoder")?;
+        let result = ResultSource::pending(out, finished).map_err(|_| "encoder")?;
         let mut probe = (renderer.probe)();
         render::verify(&result, RESULT, &output, probe.as_mut()).map_err(|_| "encoder")?;
-        result.into_bytes().ok_or("encoder")
+        result.into_finished().ok_or("encoder")
     })();
     let _ = tx.send(note(match result {
-        Ok(data) => NoteKind::Done {
-            data,
+        Ok(output) => NoteKind::Done {
+            output,
             spans,
             revision: work,
         },
         Err(reason) => NoteKind::Failed(reason),
     }));
+}
+
+/// A store failure while writing a result, as the editor names it.
+fn storage(err: &'static str) -> &'static str {
+    match err {
+        "limit" | "disk" => "space",
+        "job" | "stale" => "stale",
+        _ => "storage",
+    }
 }
 
 // ---- playback ----
@@ -775,7 +836,7 @@ fn to_axis(resolved: &Resolved, at_ms: i64) -> Us {
                 })
                 .max()
                 .unwrap_or(0);
-            (i64::from(frame) * 1_000_000 + 15) / 30
+            render::frame_pts(frame, render::FPS)
         }
     }
 }
@@ -784,7 +845,7 @@ fn from_axis(resolved: &Resolved, us: Us) -> i64 {
     match resolved {
         Resolved::Track { origin_ms, .. } => origin_ms + us.div_euclid(1_000),
         Resolved::Result { spans, base_ms, .. } => {
-            let frame = (us * 30 / 1_000_000) as u32;
+            let frame = render::frame_at(us, render::FPS);
             spans
                 .iter()
                 .find(|s| s.output_start <= frame && frame < s.output_end)
@@ -860,6 +921,42 @@ fn native_player(rx: mpsc::Receiver<PlayerMsg>) {
                 continue;
             }
             let _ = p.pump(source.as_ref());
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A seek to an output frame's source time reads back as that same
+    /// time, for every frame, so the timeline shows the frame on screen.
+    #[test]
+    fn a_result_position_reads_back_as_the_frame_shown() {
+        // Ten output frames, each three seconds of source.
+        let resolved = Resolved::Result {
+            output: 1,
+            spans: vec![store::EditSpan {
+                output_start: 0,
+                output_end: 10,
+                lane: 0,
+                track: 1,
+                segment: None,
+                source: Span {
+                    start: 0,
+                    end: 30_000_000,
+                },
+            }],
+            base_ms: 1_000,
+        };
+        for frame in 0..10u32 {
+            let at = 1_000 + i64::from(frame) * 3_000;
+            let us = to_axis(&resolved, at);
+            assert_eq!(us, render::frame_pts(frame, render::FPS));
+            assert_eq!(from_axis(&resolved, us), at, "frame {frame}");
+            if frame > 0 {
+                assert_eq!(from_axis(&resolved, us - 1), at - 3_000, "frame {frame}");
+            }
         }
     }
 }

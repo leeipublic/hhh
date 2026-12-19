@@ -218,6 +218,22 @@ pub trait SampleSink {
 /// Timelapse lengths offered in the editor; any other length is allowed.
 pub const LENGTHS: [Us; 5] = [15_000_000, 30_000_000, 60_000_000, 180_000_000, 300_000_000];
 pub const FPS: u32 = 30;
+
+/// Presentation time of output frame `frame` at `fps`, rounded to the
+/// nearest microsecond.
+pub fn frame_pts(frame: u32, fps: u32) -> Us {
+    let fps = i64::from(fps.max(1));
+    (i64::from(frame) * 1_000_000 + fps / 2) / fps
+}
+
+/// The output frame shown at `us`: the last one whose [`frame_pts`] is not
+/// after it, so it is the exact inverse at every frame time.
+pub fn frame_at(us: Us, fps: u32) -> u32 {
+    let fps = i64::from(fps.max(1));
+    let n = (us.max(0).saturating_add(1).saturating_mul(fps) - fps / 2 - 1) / 1_000_000;
+    u32::try_from(n.max(0)).unwrap_or(u32::MAX)
+}
+
 /// Raises plan and render rules; a stored result of another version is stale.
 pub const PLAN_VERSION: u32 = 1;
 
@@ -369,7 +385,7 @@ impl Output {
 
     /// Presentation time of an output frame, exact at whole seconds.
     pub fn pts(&self, frame: u32) -> Us {
-        (i64::from(frame) * 1_000_000 + i64::from(self.fps) / 2) / i64::from(self.fps)
+        frame_pts(frame, self.fps)
     }
 
     pub fn duration_us(&self) -> Us {
