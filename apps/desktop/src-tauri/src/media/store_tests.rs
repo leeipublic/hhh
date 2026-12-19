@@ -972,3 +972,33 @@ fn throughput() {
         mean,
     );
 }
+
+/// How long opening takes when recovery checks 1,000 committed segments,
+/// about 2.8 hours of one window at 10 s per segment:
+/// `cargo test -p hhh-desktop --lib media::store_tests::open_scan -- --ignored --nocapture`
+#[test]
+#[ignore = "measurement"]
+fn open_scan() {
+    use std::time::Instant;
+    let mut f = fixture();
+    for seq in 0..1000u64 {
+        let start = seq as i64 * 1000;
+        let mut write = f.write(seq, start, start + 1000);
+        write.samples.truncate(1);
+        f.store.write_segment(write).unwrap();
+    }
+    let mut times = Vec::new();
+    let mut f = f;
+    for _ in 0..5 {
+        let started = Instant::now();
+        f = f.reopen();
+        times.push(started.elapsed().as_secs_f64());
+        assert_eq!(f.store.recovered().damaged, 0);
+    }
+    times.sort_by(f64::total_cmp);
+    println!(
+        "open with 1000 segments: median {:.1} ms, max {:.1} ms",
+        times[2] * 1e3,
+        times[4] * 1e3
+    );
+}
