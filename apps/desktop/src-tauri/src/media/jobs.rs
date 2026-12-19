@@ -41,6 +41,11 @@ pub struct BuildSettings {
     pub pins: Vec<i64>,
     /// The session axis origin: UTC ms of its earliest run.
     pub base_ms: i64,
+    /// Short edge of the result in pixels; 1080 when `None`. A smaller
+    /// result is a smaller file. Left out of the sealed settings when
+    /// `None`, so earlier jobs keep their identity.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub short_edge: Option<u32>,
 }
 
 impl BuildSettings {
@@ -53,9 +58,15 @@ impl BuildSettings {
         let mut settings = Settings::new(i64::from(self.seconds) * 1_000_000, layout);
         settings.aspect = self.aspect;
         settings.fit = Fit::Letterbox;
+        if let Some(edge) = self.short_edge {
+            settings.short_edge = edge.clamp(SHORT_EDGES.0, SHORT_EDGES.1);
+        }
         settings
     }
 }
+
+/// The smallest and largest short edge a result may ask for.
+pub const SHORT_EDGES: (u32, u32) = (144, 2160);
 
 /// Planning input on the session axis, with each track's offset from its
 /// own run's axis.
@@ -962,6 +973,34 @@ fn native_player(rx: mpsc::Receiver<PlayerMsg>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A job asked for without a short edge keeps the sealed settings it
+    /// had before the field existed; one with it gets that canvas, within
+    /// the limits.
+    #[test]
+    fn a_short_edge_sizes_the_result_and_leaves_older_settings_unchanged() {
+        let mut settings = BuildSettings {
+            seconds: 30,
+            layout: Layout::Single,
+            aspect: Aspect::Wide,
+            tracks: Some(vec![1]),
+            excluded: vec![(0, 10)],
+            pins: vec![],
+            base_ms: 5,
+            short_edge: None,
+        };
+        let sealed = serde_json::to_value(&settings).unwrap();
+        assert!(sealed.get("short_edge").is_none());
+        let older: BuildSettings = serde_json::from_value(sealed).unwrap();
+        assert_eq!(older, settings);
+        assert_eq!(settings.plan_settings().short_edge, 1080);
+        settings.short_edge = Some(480);
+        assert_eq!(settings.plan_settings().short_edge, 480);
+        settings.short_edge = Some(8);
+        assert_eq!(settings.plan_settings().short_edge, SHORT_EDGES.0);
+        settings.short_edge = Some(9_000);
+        assert_eq!(settings.plan_settings().short_edge, SHORT_EDGES.1);
+    }
 
     /// A seek to an output frame's source time reads back as that same
     /// time, for every frame, so the timeline shows the frame on screen.

@@ -649,6 +649,7 @@ pub(crate) async fn timelapse_build(
                 .collect(),
             pins,
             base_ms: 0,
+            short_edge: None,
         };
         let jobs = svc.call(move |m| m.build(&project, &session, Some(&db), settings))?;
         let job = jobs.first().cloned().ok_or("no_scenes")?;

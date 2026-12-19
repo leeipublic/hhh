@@ -1227,6 +1227,7 @@ impl Media {
                 excluded: Vec::new(),
                 pins: Vec::new(),
                 base_ms: 0,
+                short_edge: None,
             };
             let _ = self.build(project, &live.session, None, settings);
         }

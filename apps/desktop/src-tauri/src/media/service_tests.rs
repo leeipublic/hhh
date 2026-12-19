@@ -304,6 +304,7 @@ fn two_windows_a_save_stopping_one_then_all_and_an_auto_timelapse() {
                     excluded: Vec::new(),
                     pins: Vec::new(),
                     base_ms: 0,
+                    short_edge: None,
                 },
             )?;
             Ok((jobs, m.status(PROJECT)))
