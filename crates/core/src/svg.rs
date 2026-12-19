@@ -83,7 +83,8 @@ fn elements(bytes: &[u8], deadline: Instant) -> Result<Vec<Element>> {
                 for a in tag.attributes().with_checks(true) {
                     let a = a.map_err(|_| BAD)?;
                     let key: String = a.key.local_name().as_ref().to_owned();
-                    if key.len() > 2 && key[..2].eq_ignore_ascii_case("on") {
+                    // Bytes, not `&key[..2]`: names may start with any character.
+                    if key.len() > 2 && key.as_bytes()[..2].eq_ignore_ascii_case(b"on") {
                         return Err("script");
                     }
                     let value = a
