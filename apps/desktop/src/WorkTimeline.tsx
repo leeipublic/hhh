@@ -166,6 +166,8 @@ export function WorkTimeline({
     [page, rows],
   );
   const tracks = page?.tracks ?? [];
+  // The state poll re-renders this panel; measure footage once per page.
+  const covered = useMemo(() => coveredMs(page?.tracks ?? []), [page]);
   const renders = page?.renders ?? [];
   const ready = renders.filter((r) => r.state === "ready" && r.frames?.length);
   const shown =
@@ -287,7 +289,7 @@ export function WorkTimeline({
             <>
               {" · "}
               {tr("창 녹화 ", "Window footage ")}
-              {span(coveredMs(tracks))}
+              {span(covered)}
             </>
           )}{" "}
           · {open ? tr("접기", "Collapse") : tr("펼치기", "Expand")}

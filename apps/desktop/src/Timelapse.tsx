@@ -1,6 +1,6 @@
 // Timelapse settings, progress and results for one work session. Results
 // stay on this device until the person exports one to a folder they pick.
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { tr } from "./i18n.js";
 import { Icon } from "./Icons";
 import { mediaMessage } from "./errorText";
@@ -84,7 +84,10 @@ export function Timelapse({
     [],
   );
   const chosen = tracks.filter((t) => !skipped.includes(t.id));
-  const footage = totalMs(usable(chosen, excluded));
+  const footage = useMemo(
+    () => totalMs(usable(chosen, excluded)),
+    [tracks, skipped, excluded],
+  );
   const seconds = estimate(length, footage);
   const partial = chosen.filter((t) => t.gaps.length);
   // Progress arrives at most twice a second; state changes come with it.
