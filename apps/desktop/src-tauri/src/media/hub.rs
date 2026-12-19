@@ -16,6 +16,8 @@ pub struct Saved {
     pub session: String,
     pub row: i64,
     pub received: Option<Instant>,
+    /// The tracker's admission ticket for this save generation.
+    pub generation: Option<i64>,
     pub source: MarkerSource,
 }
 

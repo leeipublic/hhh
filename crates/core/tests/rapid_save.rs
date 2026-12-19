@@ -111,6 +111,17 @@ fn paced(ms: u64) {
             finish(&mut live);
         }
         matched[i] = trial.matches(&store, i);
+        // Each committed state is its own generation, first noticed after
+        // its own write began: no earlier save lends it an instant.
+        let saved = live.take_saved();
+        if matched[i] {
+            assert!(
+                saved.is_some_and(|s| s.source == "local_snapshot"
+                    && s.received
+                        .is_some_and(|at| start <= at && at <= Instant::now())),
+                "state={i} {saved:?}"
+            );
+        }
         #[cfg(debug_assertions)]
         {
             if let Some(t) = live.take_save_timing() {
@@ -131,6 +142,7 @@ fn paced(ms: u64) {
     trial.write(&trial.doc[2]);
     finish(&mut live);
     assert_eq!(live.rows().unwrap(), rows);
+    assert_eq!(live.take_saved(), None, "identical bytes are no save");
     assert_eq!(store.queue_status().unwrap().pending, 0);
     eprintln!(
         "DOCX target_ms={ms} elapsed_ms={elapsed:?} matching_heads={matched:?} versions={} identical_added=0",

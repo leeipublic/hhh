@@ -40,6 +40,9 @@ const QUIET: Duration = Duration::from_millis(750);
 #[cfg(target_os = "macos")]
 const PACKAGE_QUIET: Duration = Duration::from_millis(50);
 const VERIFY: Duration = Duration::from_millis(250);
+/// A save whose notices keep coming for longer than this starts a new
+/// generation, so a file written without pause cannot keep an old instant.
+const BURST: Duration = Duration::from_secs(10);
 const INTERVAL: Duration = Duration::from_secs(900);
 /// A pass could not list every folder: one was moved, deleted or not
 /// accessible. Only this code may clear on a fresh pass. The file code
@@ -56,6 +59,19 @@ use hashing::{Phase, Worker};
 mod timing;
 #[cfg(debug_assertions)]
 pub use timing::{SaveStage, SaveTiming};
+
+/// The version the last tick committed, with the save generation it closed.
+/// Process-local: never store `received` or put either field in a record.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Saved {
+    pub row: i64,
+    /// First notice of this save generation, only for a live snapshot.
+    pub received: Option<Instant>,
+    /// The admission ticket (intent sequence) the commit consumed.
+    pub generation: Option<i64>,
+    /// `"local_snapshot"` or `"rescan"`, as written in the record.
+    pub source: &'static str,
+}
 
 struct Write {
     local_changes: Option<Value>,
@@ -109,6 +125,8 @@ impl Source {
 
 struct Job {
     detailed_change: bool,
+    // First notice of this save generation; live jobs only.
+    received: Option<Instant>,
     sample: Option<crate::scope::Stamp>,
     #[cfg(windows)]
     move_from: Option<(PathBuf, crate::scope::Stamp)>,
@@ -261,6 +279,7 @@ pub struct Tracker {
     recovery: BTreeMap<PathBuf, (Instant, crate::scope::Stamp)>,
     ignore_before: Option<Instant>,
     pub last_insert: Option<i64>,
+    saved: Option<Saved>,
     #[cfg(debug_assertions)]
     last_timing: Option<SaveTiming>,
     _lock: Option<std::fs::File>,
@@ -497,6 +516,7 @@ impl Tracker {
             recovery: Default::default(),
             ignore_before: None,
             last_insert: None,
+            saved: None,
             #[cfg(debug_assertions)]
             last_timing: None,
             _lock: None,
@@ -522,6 +542,7 @@ impl Tracker {
         self.session = None;
         self.prepare_recording()?;
         self.last_insert = None;
+        self.saved = None;
         Ok(())
     }
     pub fn prepared(&self) -> bool {
@@ -598,6 +619,11 @@ impl Tracker {
     /// Consume the refresh flag even when a pure move inserted no snapshot.
     pub fn location_changed(&mut self) -> bool {
         std::mem::take(&mut self.location_changed)
+    }
+    /// The version the last tick committed, as [`Self::last_insert`] names it.
+    /// Take it after every tick: the next commit replaces it.
+    pub fn take_saved(&mut self) -> Option<Saved> {
+        self.saved.take()
     }
 
     pub fn rows(&self) -> Result<Vec<Value>> {
@@ -785,8 +811,9 @@ impl Tracker {
         path: PathBuf,
         mut source: Source,
         mut intent: Option<i64>,
-        _hint: Option<(Instant, EventKind)>,
+        hint: Option<(Instant, EventKind)>,
     ) {
+        let mut received = hint.map(|h| h.0);
         self.failed.remove(&path);
         #[cfg(target_os = "macos")]
         let mut early = source == Source::Live
@@ -795,7 +822,7 @@ impl Tracker {
                 Some("docx" | "hwpx" | "xlsx" | "pptx" | "kra")
             )
             && matches!(
-                _hint,
+                hint,
                 Some((
                     _,
                     EventKind::Create(_)
@@ -807,7 +834,7 @@ impl Tracker {
         if let Some(old) = self.pending.remove(&path) {
             #[cfg(windows)]
             if matches!(
-                _hint,
+                hint,
                 Some((
                     _,
                     EventKind::Modify(
@@ -828,6 +855,18 @@ impl Tracker {
                 source = Source::Recovery;
             }
             intent = intent.or(old.intent);
+            // One save often sends several notices. Until the file is first
+            // sampled they are one generation dated by the earliest. A notice
+            // after sampling is a rewrite: an unseen version's instant never
+            // passes to the one that replaces it.
+            if old.first.is_none()
+                && old.worker.is_none()
+                && old.retry == 0
+                && let (Some(earlier), Some(now)) = (old.received, received)
+                && now.saturating_duration_since(earlier) <= BURST
+            {
+                received = Some(earlier);
+            }
         }
         let queued = Instant::now();
         #[cfg(target_os = "macos")]
@@ -839,11 +878,9 @@ impl Tracker {
             Job {
                 #[cfg(windows)]
                 move_from,
+                received: received.filter(|_| source == Source::Live),
                 #[cfg(debug_assertions)]
-                progress: timing::Progress {
-                    received: _hint.filter(|_| source == Source::Live).map(|h| h.0),
-                    ..Default::default()
-                },
+                progress: Default::default(),
                 #[cfg(target_os = "macos")]
                 queued,
                 #[cfg(target_os = "macos")]
@@ -1518,6 +1555,7 @@ impl Tracker {
             // A late startup hint may have arrived while the active job was
             // temporarily absent from the queue. It cannot prove a live date.
             newer.source = Source::Recovery;
+            newer.received = None;
             #[cfg(target_os = "macos")]
             if newer.early {
                 newer.defer();
@@ -1974,18 +2012,23 @@ impl Tracker {
             repair.as_ref(),
         )?;
         if !write.record.is_null() {
-            job.detailed_change = inserted.is_some()
-                && write.previous.is_some()
-                && write.record["observation"]["source"] == "local_snapshot";
+            let live = write.record["observation"]["source"] == "local_snapshot";
+            job.detailed_change = inserted.is_some() && write.previous.is_some() && live;
             self.last_insert = inserted;
+            self.saved = inserted.map(|row| Saved {
+                row,
+                received: job.received.filter(|_| live),
+                generation: job.intent,
+                source: if live { "local_snapshot" } else { "rescan" },
+            });
             if let (Some(id), Some((token, picture, rescan))) = (inserted, write.scene) {
                 self.store
                     .captured(id, &write.hash, &token, picture, rescan)?;
             }
             #[cfg(debug_assertions)]
             {
-                self.last_timing =
-                    inserted.and_then(|id| job.progress.complete(id, write.analyzed));
+                self.last_timing = inserted
+                    .and_then(|id| job.progress.complete(id, job.received?, write.analyzed));
             }
         }
         job.intent = None;

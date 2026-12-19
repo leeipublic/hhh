@@ -109,13 +109,14 @@ impl Pending {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::watch::{INTERVAL, Source, Tracker};
+    use crate::watch::{BURST, INTERVAL, Source, Tracker};
     use std::fs;
 
     fn job(source: Source, due: Instant) -> Job {
         Job {
             sample: None,
             detailed_change: false,
+            received: None,
             #[cfg(windows)]
             move_from: None,
             #[cfg(debug_assertions)]
@@ -211,6 +212,135 @@ mod tests {
         let rows = tracker.rows().unwrap();
         assert_eq!(rows.len(), 2);
         assert_eq!(rows[1]["record"]["observation"]["source"], "local_snapshot");
+    }
+
+    fn tracked(tmp: &tempfile::TempDir) -> (Tracker, PathBuf) {
+        let root = tmp.path().canonicalize().unwrap().join("root");
+        fs::create_dir(&root).unwrap();
+        let file = root.join("a.tscn");
+        fs::write(
+            &file,
+            "[gd_scene format=3]\n[node name=\"A\" type=\"Node\"]\n",
+        )
+        .unwrap();
+        let mut tracker = Tracker::with_key(&root, &tmp.path().join("db"), &[], [13; 32]).unwrap();
+        tracker.reconcile().unwrap();
+        assert_eq!(tracker.pending(), 0);
+        // The first inventory is a recheck: no instant to place on screen.
+        let baseline = tracker.take_saved().unwrap();
+        assert_eq!((baseline.source, baseline.received), ("rescan", None));
+        (tracker, file)
+    }
+
+    fn notice(t: &mut Tracker, path: &Path, at: Instant) -> i64 {
+        use notify::event::{DataChange, EventKind, ModifyKind};
+        let seq = t.store.admit_intent(t.epoch, "a.tscn").unwrap();
+        let kind = EventKind::Modify(ModifyKind::Data(DataChange::Content));
+        t.schedule(path.to_owned(), Source::Live, Some(seq), Some((at, kind)));
+        seq
+    }
+
+    #[test]
+    fn one_burst_keeps_its_first_notice_and_a_rewrite_after_sampling_does_not() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (mut t, file) = tracked(&tmp);
+        let first = Instant::now();
+        let at = |ms| first + Duration::from_millis(ms);
+        notice(&mut t, &file, first);
+        let seq = notice(&mut t, &file, at(300));
+        let job = &t.pending.jobs[&file];
+        assert_eq!((job.received, job.intent), (Some(first), Some(seq)));
+
+        // The first sample ends the burst: a later notice is a new save.
+        let mut job = t.pending.remove(&file).unwrap();
+        job.first = Some((t.scope.open(&file).unwrap().into_stamp(), false));
+        t.pending.insert_if_absent(file.clone(), job);
+        notice(&mut t, &file, at(900));
+        assert_eq!(t.pending.jobs[&file].received, Some(at(900)));
+
+        // So does a failed sample that is waiting to retry.
+        t.pending.jobs.get_mut(&file).unwrap().retry = 1;
+        notice(&mut t, &file, at(1000));
+        assert_eq!(t.pending.jobs[&file].received, Some(at(1000)));
+
+        // A file written without pause cannot keep an old instant forever.
+        notice(&mut t, &file, at(1000) + BURST);
+        assert_eq!(t.pending.jobs[&file].received, Some(at(1000)));
+        notice(&mut t, &file, at(1001) + BURST);
+        assert_eq!(t.pending.jobs[&file].received, Some(at(1001) + BURST));
+    }
+
+    #[test]
+    fn rechecks_carry_no_instant_and_a_lost_notice_clears_every_one() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (mut t, file) = tracked(&tmp);
+        t.queue(file.clone(), Source::Periodic, None);
+        assert_eq!(t.pending.jobs[&file].received, None);
+        // A live notice supersedes an ordinary periodic check.
+        notice(&mut t, &file, Instant::now());
+        assert!(t.pending.jobs[&file].received.is_some());
+
+        // A late startup notice for a file the inventory still owns.
+        t.pending.remove(&file).unwrap();
+        let stamp = t.scope.open(&file).unwrap().into_stamp();
+        t.recovery.insert(file.clone(), (Instant::now(), stamp));
+        t.queue(file.clone(), Source::Recovery, None);
+        notice(&mut t, &file, Instant::now());
+        let job = &t.pending.jobs[&file];
+        assert_eq!((job.source, job.received), (Source::Recovery, None));
+
+        // After a lost notice nothing earlier can date a save.
+        t.recovery.clear();
+        t.pending.remove(&file).unwrap();
+        notice(&mut t, &file, Instant::now());
+        assert!(t.pending.jobs[&file].received.is_some());
+        t.lost.store(true, std::sync::atomic::Ordering::Release);
+        t.drain(None).unwrap();
+        assert!(t.pending.jobs.values().all(|job| job.received.is_none()));
+        t.reconcile().unwrap();
+        assert_eq!(t.take_saved(), None, "same bytes commit no version");
+    }
+
+    #[test]
+    fn a_commit_reports_its_generation_and_only_a_live_one_its_instant() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (mut t, file) = tracked(&tmp);
+        let write = |text: &str| {
+            fs::write(
+                &file,
+                format!("[gd_scene format=3]\n[node name=\"{text}\" type=\"Node\"]\n"),
+            )
+            .unwrap()
+        };
+        write("Live");
+        let at = Instant::now();
+        notice(&mut t, &file, at);
+        while t.pending() > 0 {
+            t.tick(Duration::from_millis(20)).unwrap();
+        }
+        let saved = t.take_saved().unwrap();
+        let committed = Instant::now();
+        assert_eq!(Some(saved.row), t.last_insert);
+        assert_eq!(saved.source, "local_snapshot");
+        // The OS notice for the same write may arrive first or start the next
+        // generation; either way the instant precedes the commit.
+        let received = saved.received.unwrap();
+        assert!(at <= received && received <= committed);
+        assert!(saved.generation.is_some());
+        assert_eq!(t.take_saved(), None);
+
+        // A recheck commits a version with no instant to place on screen.
+        t.pending.remove(&file);
+        write("Rescan");
+        // Hide the OS notice so only the recheck finds this write.
+        t.ignore_before = Some(Instant::now() + Duration::from_secs(60));
+        t.reconcile().unwrap();
+        let saved = t.take_saved().unwrap();
+        assert_eq!((saved.source, saved.received), ("rescan", None));
+        assert_eq!(
+            t.rows().unwrap().last().unwrap()["record"]["observation"]["source"],
+            "rescan"
+        );
     }
 
     #[test]
