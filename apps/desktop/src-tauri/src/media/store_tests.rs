@@ -1102,3 +1102,118 @@ fn deleted_ids_are_never_reused() {
     assert_eq!(f.store.write_output(job, b"stale").err(), Some("job"));
     assert!(f.store.job(again).unwrap().unwrap().output.is_none());
 }
+
+/// A session deletion that stopped part way is finished before a new run
+/// starts in that session, and never reaches footage recorded since.
+#[test]
+fn an_unfinished_session_deletion_never_takes_later_footage() {
+    let (mut f, _, _) = deletion_fixture();
+    // Removing the files fails, so the deletion stays pending.
+    f.store.crash_at(Some(Step::Removed));
+    assert_eq!(
+        f.store.delete(&Target::Work(WORK.into())).err(),
+        Some("crash")
+    );
+    // A run cannot start while the deletion cannot finish.
+    assert_eq!(
+        f.store.start_run(WORK, &RunDetail::default()).err(),
+        Some("crash")
+    );
+    f.store.crash_at(None);
+    let run = f.store.start_run(WORK, &RunDetail::default()).unwrap();
+    let pending: i64 = f
+        .store
+        .db
+        .query_row("SELECT COUNT(*) FROM media_deletion", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(pending, 0);
+    let generation = super::run::next_generation();
+    let track = f
+        .store
+        .add_track(run, generation, 0, &TrackDetail::default())
+        .unwrap();
+    f.store
+        .write_segment(SegmentWrite {
+            run,
+            track,
+            generation,
+            ..f.write(1, 0, 1000)
+        })
+        .unwrap();
+    let f = f.reopen();
+    assert_eq!(f.store.recovered().deletions, 0);
+    let ids: Vec<i64> = f
+        .store
+        .tracks_for_work(WORK)
+        .unwrap()
+        .iter()
+        .map(|t| t.id)
+        .collect();
+    assert_eq!(ids, [track]);
+    assert_eq!(f.store.segments_in(track, span(0, 1000)).unwrap().len(), 1);
+    assert_eq!(files(f.dir.path(), "blob").len(), 1);
+}
+
+/// Finishing a marked session deletion leaves a run it did not mark, with
+/// its track and markers, even one beside the pending deletion.
+#[test]
+fn finishing_a_session_deletion_touches_only_what_it_marked() {
+    let (mut f, _, _) = deletion_fixture();
+    let run = f.store.start_run(WORK, &RunDetail::default()).unwrap();
+    let track = f
+        .store
+        .add_track(run, f.generation, 0, &TrackDetail::default())
+        .unwrap();
+    f.store
+        .upsert_marker(MarkerWrite {
+            work: WORK,
+            row: 2,
+            run: Some(run),
+            observed_us: None,
+            committed_at_ms: 2,
+            source: MarkerSource::LocalSnapshot,
+            basis: "observed",
+        })
+        .unwrap();
+    f.store.crash_at(Some(Step::Removed));
+    assert_eq!(
+        f.store.delete(&Target::Work(WORK.into())).err(),
+        Some("crash")
+    );
+    f.store.crash_at(None);
+    // As if the run had started after the deletion was marked.
+    f.store
+        .db
+        .execute_batch(&format!(
+            "UPDATE media_run SET state='recording' WHERE id={run};
+             UPDATE media_track SET state='live' WHERE id={track};"
+        ))
+        .unwrap();
+    let f = f.reopen();
+    assert_eq!(f.store.recovered().deletions, 1);
+    let runs: Vec<i64> = f
+        .store
+        .runs_for(WORK)
+        .unwrap()
+        .iter()
+        .map(|r| r.id)
+        .collect();
+    assert_eq!(runs, [run]);
+    let tracks: Vec<i64> = f
+        .store
+        .tracks_for_work(WORK)
+        .unwrap()
+        .iter()
+        .map(|t| t.id)
+        .collect();
+    assert_eq!(tracks, [track]);
+    let rows: Vec<i64> = f
+        .store
+        .markers_for(WORK)
+        .unwrap()
+        .iter()
+        .map(|m| m.row)
+        .collect();
+    assert_eq!(rows, [2]);
+    assert!(files(f.dir.path(), "blob").is_empty());
+}

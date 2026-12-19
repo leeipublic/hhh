@@ -545,7 +545,18 @@ impl Store {
 
     // ---- runs, tracks, gaps ----
 
+    /// A session deletion that did not finish is finished first, and the
+    /// run is refused while it cannot be, so new footage never shares a
+    /// session with footage the user chose to delete.
     pub fn start_run(&mut self, work: &str, detail: &RunDetail) -> Result<i64> {
+        let pending: Vec<i64> = self.all(
+            "SELECT id FROM media_deletion WHERE work=?1 AND track IS NULL ORDER BY id",
+            [work],
+            |r| r.get(0),
+        )?;
+        for id in pending {
+            self.finish_deletion(id, work, None)?;
+        }
         let tx = self.db.unchecked_transaction().map_err(db)?;
         let order: i64 = tx
             .query_row(
@@ -1542,24 +1553,34 @@ impl Store {
                 .map_err(db)?;
         }
         if track.is_none() {
-            tx.execute("DELETE FROM media_run WHERE work=?1", [work])
-                .map_err(db)?;
-            tx.execute("DELETE FROM work_marker WHERE work=?1", [work])
-                .map_err(db)?;
+            // Only what delete() marked: never a run started since.
+            tx.execute(
+                "DELETE FROM work_marker WHERE work=?1 AND (run IS NULL OR run IN
+                   (SELECT id FROM media_run WHERE work=?1 AND state='deleting'))",
+                [work],
+            )
+            .map_err(db)?;
+            tx.execute(
+                "DELETE FROM media_run WHERE work=?1 AND state='deleting'",
+                [work],
+            )
+            .map_err(db)?;
         }
         tx.execute("DELETE FROM media_deletion WHERE id=?1", [id])
             .map_err(db)?;
         tx.commit().map_err(db)
     }
 
-    /// The session and track IDs a target covers. `deleting` also returns
-    /// tracks already marked for deletion.
+    /// The session and track IDs a target covers: live tracks, or with
+    /// `deleting` only the tracks a deletion marked, so finishing it later
+    /// never reaches footage recorded since.
     fn target_tracks(&self, target: &Target, deleting: bool) -> Result<(String, Vec<i64>)> {
         match target {
             Target::Work(work) => {
                 let tracks = self.all(
                     "SELECT t.id FROM media_run r JOIN media_track t ON t.run=r.id
-                     WHERE r.work=?1 AND (t.state='live' OR ?2) ORDER BY t.id",
+                     WHERE r.work=?1 AND IIF(?2, r.state='deleting', t.state='live')
+                     ORDER BY t.id",
                     params![work, deleting],
                     |r| r.get(0),
                 )?;
@@ -1570,7 +1591,7 @@ impl Store {
                     .db
                     .query_row(
                         "SELECT r.work FROM media_track t JOIN media_run r ON r.id=t.run
-                         WHERE t.id=?1 AND (t.state='live' OR ?2)",
+                         WHERE t.id=?1 AND t.state=IIF(?2,'deleting','live')",
                         params![track, deleting],
                         |r| r.get(0),
                     )
