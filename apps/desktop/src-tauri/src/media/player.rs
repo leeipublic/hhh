@@ -5,12 +5,20 @@
 //! flushes the surface and enqueues from the keyframe before the target,
 //! with the earlier pictures decoded but not shown. Requests carry a rising
 //! sequence number, so an answer to an older seek never moves the player.
+//!
+//! A player lives as long as its panel, longer than any one timeline in the
+//! webview, so the numbers must rise for its whole life: the webview takes
+//! them from one page-wide counter that starts at the clock in microseconds
+//! (`sequence` in timeline.ts), which keeps rising when a timeline is opened
+//! again or the page reloads.
 
 use super::clock::{Span, Us};
-use super::render::{EncodedSample, SampleSource, TrackInfo};
+use super::render::{EncodedSample, Run, SampleSource, TrackInfo, avcc_size};
 
 /// A native video surface with its own clock.
 pub trait Surface {
+    /// The decoder setup of the samples enqueued from now on: the track's,
+    /// with the `avcc`, width and height of the segment they come from.
     fn format(&mut self, track: &TrackInfo) -> Result<(), String>;
     fn flush(&mut self);
     fn enqueue(&mut self, sample: &EncodedSample, show: bool) -> Result<(), String>;
@@ -40,6 +48,8 @@ pub struct Player<S> {
     surface: S,
     seq: u64,
     track: Option<TrackInfo>,
+    /// The `avcC` the surface decodes with now.
+    format: Option<Vec<u8>>,
     /// Every sample before this instant is queued.
     fed: Us,
 }
@@ -50,6 +60,7 @@ impl<S: Surface> Player<S> {
             surface,
             seq: 0,
             track: None,
+            format: None,
             fed: 0,
         }
     }
@@ -58,12 +69,42 @@ impl<S: Surface> Player<S> {
         &self.surface
     }
 
+    /// Whether `seq` is newer than every request answered so far.
     fn fresh(&mut self, seq: u64) -> bool {
         if seq <= self.seq {
             return false;
         }
         self.seq = seq;
         true
+    }
+
+    /// Enqueues the samples of `runs` that `show` keeps (`Some(shown)`),
+    /// giving the surface each segment's setup before its first sample.
+    fn enqueue(
+        &mut self,
+        info: &TrackInfo,
+        runs: &[Run],
+        show: impl Fn(&EncodedSample) -> Option<bool>,
+    ) -> Result<(), String> {
+        for run in runs {
+            for sample in &run.samples {
+                let Some(shown) = show(sample) else {
+                    continue;
+                };
+                if self.format.as_deref() != Some(run.avcc.as_slice()) {
+                    let (width, height) = avcc_size(&run.avcc).unwrap_or((info.width, info.height));
+                    self.surface.format(&TrackInfo {
+                        width,
+                        height,
+                        avcc: run.avcc.clone(),
+                        ..info.clone()
+                    })?;
+                    self.format = Some(run.avcc.clone());
+                }
+                self.surface.enqueue(sample, shown)?;
+            }
+        }
+        Ok(())
     }
 
     fn status(&self) -> Option<Status> {
@@ -94,9 +135,6 @@ impl<S: Surface> Player<S> {
             .into_iter()
             .find(|t| t.id == track)
             .ok_or("unknown track")?;
-        if self.track.as_ref() != Some(&info) {
-            self.surface.format(&info)?;
-        }
         let at = at.clamp(info.span.start, info.span.end - 1);
         let rate = self.surface.clock().map_or(0.0, |(_, rate)| rate);
         self.surface.flush();
@@ -104,17 +142,16 @@ impl<S: Surface> Player<S> {
             start: at,
             end: (at + PRELOAD).min(info.span.end),
         };
-        let samples = source.samples(track, span)?;
+        let runs = source.runs(track, span)?;
         // The picture on screen at `at` is the last one that starts by then.
-        let anchor = samples
+        let anchor = runs
             .iter()
+            .flat_map(|run| &run.samples)
             .map(|s| s.pts_us)
             .take_while(|&pts| pts <= at)
             .last()
             .unwrap_or(at);
-        for sample in &samples {
-            self.surface.enqueue(sample, sample.pts_us >= anchor)?;
-        }
+        self.enqueue(&info, &runs, |s| Some(s.pts_us >= anchor))?;
         self.fed = span.end;
         self.track = Some(info);
         self.surface.set_clock(at, rate);
@@ -153,11 +190,8 @@ impl<S: Surface> Player<S> {
                 start: self.fed,
                 end: (self.fed + PRELOAD).min(info.span.end),
             };
-            for sample in source.samples(info.id, span)? {
-                if sample.pts_us >= span.start {
-                    self.surface.enqueue(&sample, true)?;
-                }
-            }
+            let runs = source.runs(info.id, span)?;
+            self.enqueue(&info, &runs, |s| (s.pts_us >= span.start).then_some(true))?;
             self.fed = span.end;
         }
         Ok(self.status())
@@ -172,6 +206,8 @@ mod tests {
     #[derive(Default)]
     struct Fake {
         format: Vec<u64>,
+        /// Formats and samples in the order the surface got them.
+        log: Vec<String>,
         queue: Vec<(Us, bool)>,
         clock: (Us, f32),
         closed: bool,
@@ -180,13 +216,16 @@ mod tests {
     impl Surface for Fake {
         fn format(&mut self, track: &TrackInfo) -> Result<(), String> {
             self.format.push(track.id);
+            self.log.push(format!("format {:?}", track.avcc));
             Ok(())
         }
         fn flush(&mut self) {
             self.queue.clear();
+            self.log.clear();
         }
         fn enqueue(&mut self, sample: &EncodedSample, show: bool) -> Result<(), String> {
             self.queue.push((sample.pts_us, show));
+            self.log.push(format!("{}", sample.pts_us));
             Ok(())
         }
         fn set_clock(&mut self, at: Us, rate: f32) {
@@ -200,9 +239,12 @@ mod tests {
         }
     }
 
-    /// 10 s at 10 fps, a keyframe every second.
+    /// 10 s at 10 fps, a keyframe every second. With `resized`, the
+    /// window was resized at 5 s: a new segment with another setup.
+    #[derive(Default)]
     struct Source {
         reads: RefCell<Vec<Span>>,
+        resized: bool,
     }
 
     impl SampleSource for Source {
@@ -215,16 +257,27 @@ mod tests {
                 avcc: vec![1],
             }]
         }
-        fn samples(&self, _track: u64, span: Span) -> Result<Vec<EncodedSample>, String> {
+        fn runs(&self, _track: u64, span: Span) -> Result<Vec<Run>, String> {
             self.reads.borrow_mut().push(span);
-            let key = span.start / 1_000_000 * 1_000_000;
-            Ok((key..span.end)
-                .step_by(100_000)
-                .map(|pts| EncodedSample {
-                    pts_us: pts,
-                    duration_us: 100_000,
-                    key: pts % 1_000_000 == 0,
-                    data: Vec::new(),
+            let cut = if self.resized { 5_000_000 } else { 10_000_000 };
+            let segments = [(0, cut, vec![1]), (cut, 10_000_000, vec![2])];
+            Ok(segments
+                .into_iter()
+                .filter(|&(start, end, _)| start < span.end && span.start < end)
+                .map(|(start, end, avcc)| {
+                    let key = (span.start.max(start) / 1_000_000 * 1_000_000).max(start);
+                    Run {
+                        avcc,
+                        samples: (key..span.end.min(end))
+                            .step_by(100_000)
+                            .map(|pts| EncodedSample {
+                                pts_us: pts,
+                                duration_us: 100_000,
+                                key: pts % 1_000_000 == 0,
+                                data: Vec::new(),
+                            })
+                            .collect(),
+                    }
                 })
                 .collect())
         }
@@ -232,9 +285,7 @@ mod tests {
 
     #[test]
     fn seek_enqueues_from_the_keyframe_and_hides_earlier_pictures() {
-        let source = Source {
-            reads: RefCell::default(),
-        };
+        let source = Source::default();
         let mut player = Player::new(Fake::default());
         let status = player.seek(&source, 7, 2_350_000, 1).unwrap().unwrap();
         assert_eq!(status.at_us, 2_350_000);
@@ -252,10 +303,37 @@ mod tests {
     }
 
     #[test]
-    fn stale_requests_are_ignored() {
+    fn each_segment_plays_with_its_own_setup() {
         let source = Source {
-            reads: RefCell::default(),
+            resized: true,
+            ..Source::default()
         };
+        let mut player = Player::new(Fake::default());
+        // The preload crosses the resize at 5 s.
+        player.seek(&source, 7, 4_500_000, 1).unwrap();
+        let log = &player.surface().log;
+        let at = |entry: &str| log.iter().position(|l| l == entry).unwrap();
+        assert_eq!(log[0], "format [1]");
+        assert!(at("format [2]") == at("5000000") - 1, "{log:?}");
+        assert_eq!(log.iter().filter(|l| l.starts_with("format")).count(), 2);
+        // Seeking back reads only the first segment and sets it up again.
+        player.seek(&source, 7, 1_000_000, 2).unwrap();
+        assert_eq!(player.surface().log[0], "format [1]");
+        // Playing on through the resize switches as the samples arrive.
+        player.seek(&source, 7, 4_000_000, 3).unwrap();
+        player.play(true, 4);
+        player.pump(&source).unwrap();
+        let log = &player.surface().log;
+        assert!(
+            log.iter().position(|l| l == "format [2]").unwrap()
+                == log.iter().position(|l| l == "5000000").unwrap() - 1,
+            "{log:?}"
+        );
+    }
+
+    #[test]
+    fn stale_requests_are_ignored() {
+        let source = Source::default();
         let mut player = Player::new(Fake::default());
         player.seek(&source, 7, 4_000_000, 5).unwrap();
         assert_eq!(player.seek(&source, 7, 1_000_000, 4).unwrap(), None);
@@ -273,9 +351,7 @@ mod tests {
 
     #[test]
     fn pump_tops_up_ahead_and_stops_at_the_end() {
-        let source = Source {
-            reads: RefCell::default(),
-        };
+        let source = Source::default();
         let mut player = Player::new(Fake::default());
         player.seek(&source, 7, 0, 1).unwrap();
         // Paused: nothing more is read.

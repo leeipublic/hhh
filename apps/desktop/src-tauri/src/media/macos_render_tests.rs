@@ -2,11 +2,12 @@
 //! They need no screen permission: frames are drawn and encoded here.
 
 use super::*;
-use crate::media::edit::{Mark, Placement};
+use crate::media::edit::{self, Mark, Placement};
 use crate::media::player::Player;
 use crate::media::render::tests::{Collect, Memory};
 use crate::media::render::{
-    Input, JobKey, JobState, Jobs, Layout, RenderError, Settings, TrackInput, plan, render, verify,
+    Input, JobKey, JobState, Jobs, Layout, RenderError, Run, Settings, TrackInput, plan, render,
+    verify,
 };
 use std::cell::RefCell;
 
@@ -284,6 +285,97 @@ fn per_window_and_active_renders() {
 }
 
 #[test]
+fn a_resized_window_renders_each_segment_at_its_own_size() {
+    // 10 s of a 16:9 window, then 10 s after it was resized to a square:
+    // two segments with different setups.
+    let (wide, wide_samples) = synth(1, 0, 10, RED, (320, 180));
+    let (square, square_samples) = synth(1, 10_000_000, 10, BLUE, (180, 180));
+    assert_eq!(render::avcc_size(&square.avcc), Some((180, 180)));
+    let whole = TrackInfo {
+        span: Span::new(0, 20_000_000).unwrap(),
+        ..wide.clone()
+    };
+    let fx = Fixture {
+        source: Memory {
+            tracks: vec![(wide, wide_samples), (square, square_samples)],
+            reads: RefCell::default(),
+        },
+        input: Input {
+            revision: 1,
+            tracks: vec![planned(&whole, vec![])],
+            ..Input::default()
+        },
+    };
+    let mut settings = Settings::new(5_000_000, Layout::PerWindow);
+    settings.short_edge = 180;
+    let (output, result, samples) = run(&fx, &settings, 0);
+    let cell = output.cells[0];
+    let square = edit::place(180, 180, cell, output.fit);
+    let mut dec = Decoder::new(&result.avcc).unwrap();
+    let mut late = 0;
+    for (f, sample) in samples.iter().enumerate() {
+        dec.decode(sample, true).unwrap();
+        assert!(dec.wait().unwrap());
+        let (_, _, at) = output.at(f as u32)[0];
+        if at < 10_000_000 {
+            let place = output.places[0].2;
+            assert_eq!(
+                number(&dec, &place, 320, 180),
+                (at / STEP) as u32,
+                "frame {f}"
+            );
+            continue;
+        }
+        late += 1;
+        let centre = dec.pixel(cell.w / 2, cell.h * 3 / 4).unwrap();
+        assert!(close(centre, BLUE), "frame {f}: {centre:?}");
+        // Letterboxed as a square: the sides stay neutral.
+        let side = dec.pixel(square.dst.x / 2, cell.h / 2).unwrap();
+        assert!(
+            side[..3].iter().all(|&c| c.abs_diff(NEUTRAL) <= 6),
+            "frame {f}: {side:?}"
+        );
+        // The last frame shows the last sample, 299 of 300.
+        let expect = ((at - 10_000_000) / STEP).min(299) as u32;
+        assert_eq!(number(&dec, &square, 180, 180), expect, "frame {f}");
+    }
+    assert!(late > 30, "{late} frames after the resize");
+}
+
+#[test]
+fn a_picture_that_fails_to_decode_fails_the_render() {
+    let (info, mut samples) = synth(1, 0, 10, RED, (320, 180));
+    // The last sample is damaged: the lane fails on the picture the last
+    // frame draws, with no later decode to report it.
+    samples.last_mut().unwrap().data = vec![0, 0, 0, 4, 0x41, 0xff, 0xff, 0xff];
+    let fx = Fixture {
+        input: Input {
+            revision: 1,
+            tracks: vec![planned(&info, vec![])],
+            ..Input::default()
+        },
+        source: Memory {
+            tracks: vec![(info, samples)],
+            reads: RefCell::default(),
+        },
+    };
+    let mut settings = Settings::new(5_000_000, Layout::PerWindow);
+    settings.short_edge = 180;
+    let output = plan(&fx.input, &settings).unwrap().outputs[0].1.clone();
+    let mut sink = Collect::default();
+    let result = render(
+        &fx.source,
+        &output,
+        &mut Native::new(&output).unwrap(),
+        &mut sink,
+        &AtomicBool::new(false),
+        &mut |_, _| {},
+    );
+    assert!(matches!(result, Err(RenderError::Failed(_))), "{result:?}");
+    assert!(sink.aborted && sink.done.is_none());
+}
+
+#[test]
 fn cancelled_render_keeps_nothing() {
     let fx = fixture();
     let mut settings = Settings::new(15_000_000, Layout::Split);
@@ -490,7 +582,7 @@ impl SampleSource for Repeat {
     fn tracks(&self) -> Vec<TrackInfo> {
         self.0.iter().map(|(info, _)| info.clone()).collect()
     }
-    fn samples(&self, track: u64, span: Span) -> Result<Vec<EncodedSample>, String> {
+    fn runs(&self, track: u64, span: Span) -> Result<Vec<Run>, String> {
         const GROUP: Us = 2_000_000;
         let (info, group) = self
             .0
@@ -512,7 +604,10 @@ impl SampleSource for Repeat {
             );
             base += GROUP;
         }
-        Ok(out)
+        Ok(vec![Run {
+            avcc: info.avcc.clone(),
+            samples: out,
+        }])
     }
 }
 

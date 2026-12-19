@@ -77,6 +77,8 @@ static void hhh_encoded(void *refcon, void *frame, OSStatus status, VTEncodeInfo
     hhh_layout layout;
     uint32_t nativeW, nativeH;
     BOOL hardware, finished, dead;
+    // Tests: masking fails as if the buffer could not be locked.
+    BOOL failMask;
     void (^resized)(uint32_t width, uint32_t height);
     uint8_t pixels[HHH_THUMB_W * HHH_THUMB_H * 4];
 }
@@ -226,16 +228,22 @@ static void hhh_encoded(void *refcon, void *frame, OSStatus status, VTEncodeInfo
 }
 
 // Black in video range: luma 16, chroma 128. Rects are even, so the
-// half-resolution chroma rows and pairs are covered exactly.
-- (void)mask:(CVPixelBufferRef)frame {
-    if (!layout.count) return;
-    CVPixelBufferLockBaseAddress(frame, 0);
+// half-resolution chroma rows and pairs are covered exactly. Returns NO when
+// the masks could not be drawn; the frame must then never be read.
+- (BOOL)mask:(CVPixelBufferRef)frame {
+    if (!layout.count) return YES;
+    if (failMask || CVPixelBufferGetPlaneCount(frame) < 2) return NO;
+    if (CVPixelBufferLockBaseAddress(frame, 0) != kCVReturnSuccess) return NO;
     uint8_t *luma = CVPixelBufferGetBaseAddressOfPlane(frame, 0);
     uint8_t *chroma = CVPixelBufferGetBaseAddressOfPlane(frame, 1);
     size_t lumaRow = CVPixelBufferGetBytesPerRowOfPlane(frame, 0);
     size_t chromaRow = CVPixelBufferGetBytesPerRowOfPlane(frame, 1);
     size_t w = CVPixelBufferGetWidth(frame), h = CVPixelBufferGetHeight(frame);
-    for (uint32_t i = 0; i < layout.count && luma && chroma; i++) {
+    if (!luma || !chroma) {
+        CVPixelBufferUnlockBaseAddress(frame, 0);
+        return NO;
+    }
+    for (uint32_t i = 0; i < layout.count; i++) {
         const uint32_t *r = &layout.rects[i * 4];
         size_t x0 = MIN(r[0], w), y0 = MIN(r[1], h), x1 = MIN(r[2], w), y1 = MIN(r[3], h);
         if (x1 <= x0 || y1 <= y0) continue;
@@ -243,6 +251,7 @@ static void hhh_encoded(void *refcon, void *frame, OSStatus status, VTEncodeInfo
         for (size_t y = y0 / 2; y < (y1 + 1) / 2; y++) memset(chroma + y * chromaRow + x0, 128, x1 - x0);
     }
     CVPixelBufferUnlockBaseAddress(frame, 0);
+    return YES;
 }
 
 - (BOOL)thumbnail:(CVPixelBufferRef)frame {
@@ -301,8 +310,14 @@ static void hhh_encoded(void *refcon, void *frame, OSStatus status, VTEncodeInfo
         return;
     }
     // Masks go first: the thumbnail, the sampler and the encoder only ever
-    // read the masked copy.
-    [self mask:frame];
+    // read the masked copy. A frame whose masks cannot be drawn is never
+    // read at all; the encoder error makes Rust record a gap until the next
+    // keyframe, so nothing from before it stands in for this time.
+    if (![self mask:frame]) {
+        CVPixelBufferRelease(frame);
+        sink.event(sink.ctx, HHH_ENCODER, 0, kCVReturnError);
+        return;
+    }
     BOOL measure = config.measure_us <= 0 || measuredPts == INT64_MIN || pts - measuredPts >= config.measure_us;
     BOOL ok = measure && [self thumbnail:frame];
     if (ok) measuredPts = pts;
@@ -463,6 +478,8 @@ static void hhh_encoded(void *refcon, void *frame, OSStatus status, VTEncodeInfo
     if (content <= 0) content = 1;
     CGSize native = CGSizeMake(rect.size.width / content * scale, rect.size.height / content * scale);
     double bw = (double)CVPixelBufferGetWidth(image), bh = (double)CVPixelBufferGetHeight(image);
+    // Within 2 px (FIT_SLACK in capture.rs, which widens every mask by as
+    // much) the content counts as filling the buffer.
     BOOL full = fabs(rect.origin.x * scale) <= 2 && fabs(rect.origin.y * scale) <= 2
         && fabs(rect.size.width * scale - bw) <= 2 && fabs(rect.size.height * scale - bh) <= 2;
     os_unfair_lock_lock(&lock);
@@ -815,6 +832,12 @@ int32_t hhh_media_pipe_feed(void *handle, uint32_t width, uint32_t height, uint8
     });
     CVPixelBufferRelease(source);
     return 1;
+}
+
+// Makes every later mask of this pipe fail, as a buffer that cannot be locked.
+void hhh_media_pipe_fail_mask(void *handle) {
+    HHHPipe *pipe = (__bridge HHHPipe *)handle;
+    dispatch_sync(pipe->queue, ^{ pipe->failMask = YES; });
 }
 
 // What the frame timer does when no newer frame came.

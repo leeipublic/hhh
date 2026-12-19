@@ -180,6 +180,7 @@ fn with_sink(
     match (status, sink.error) {
         (_, Some(e)) => Err(e),
         (0, None) => Ok(()),
+        (-4, None) => Err("a picture could not be decoded".into()),
         (status, None) => Err(format!("encoder error {status}")),
     }
 }
@@ -372,6 +373,11 @@ impl Engine for Native {
         if self.lanes.len() <= lane {
             self.lanes.resize_with(lane + 1, || None);
         }
+        // A decoder that failed after its last drawn picture still fails
+        // the render.
+        if let Some(mut old) = self.lanes[lane].take() {
+            old.wait()?;
+        }
         self.lanes[lane] = Some(Decoder::new(avcc)?);
         Ok(())
     }
@@ -389,16 +395,17 @@ impl Engine for Native {
     ) -> Result<(), String> {
         let layers: Vec<CLayer> = layers
             .iter()
-            .filter_map(|layer| {
-                let dec = self.lanes.get(layer.lane)?.as_ref()?;
-                Some(CLayer {
+            .map(|layer| {
+                let dec = self.lanes.get(layer.lane).and_then(Option::as_ref);
+                let dec = dec.ok_or_else(|| format!("lane {} is not open", layer.lane))?;
+                Ok(CLayer {
                     dec: dec.0.as_ptr(),
                     pts: layer.picture,
                     dst: rect(layer.place.dst),
                     src: rect(layer.place.src),
                 })
             })
-            .collect();
+            .collect::<Result<_, String>>()?;
         self.encoder.frame(&layers, pts_us, duration_us, out)
     }
 
@@ -406,6 +413,9 @@ impl Engine for Native {
         &mut self,
         out: &mut dyn FnMut(EncodedSample) -> Result<(), String>,
     ) -> Result<Vec<u8>, String> {
+        for dec in self.lanes.iter_mut().flatten() {
+            dec.wait()?;
+        }
         self.encoder.finish(out)
     }
 }
@@ -534,7 +544,12 @@ fn write_mp4(
             start: from,
             end: (from + CHUNK).min(info.span.end),
         };
-        for sample in source.samples(info.id, span).map_err(fail)? {
+        let runs = source.runs(info.id, span).map_err(fail)?;
+        // One MP4 track has one setup; results never change theirs.
+        if runs.iter().any(|run| run.avcc != info.avcc) {
+            return Err(fail("the video changes format part way".into()));
+        }
+        for sample in runs.into_iter().flat_map(|run| run.samples) {
             if sample.pts_us < span.start {
                 continue;
             }

@@ -149,10 +149,18 @@ export function step(
   return Math.min(markers.length - 1, Math.max(0, current + dir));
 }
 
-/** Numbers requests so that only the newest answer is used. */
+let issued = 0;
+
+/** Numbers requests so that only the newest answer is used. Numbers rise
+ * across every counter of the page and across page loads (they are at
+ * least the clock in microseconds), because the native player outlives a
+ * timeline: it ignores any number not above the last one it answered. */
 export function sequence() {
   let last = 0;
-  return { next: () => ++last, current: (n: number) => n === last };
+  return {
+    next: () => (last = issued = Math.max(issued + 1, Math.floor(Date.now() * 1000))),
+    current: (n: number) => n === last,
+  };
 }
 
 /** Adds one page of the timeline to what is already loaded. */

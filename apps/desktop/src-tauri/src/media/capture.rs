@@ -28,6 +28,11 @@ pub const LATE_US: Us = 1_000_000;
 pub const RESYNC_US: Us = 250_000;
 /// A picked window must be started within this time, or picked again.
 pub const PICK_TTL_SECS: u64 = 60;
+/// How far, in pixels, the window content may sit off the frame edges and
+/// still count as filling it (`full` in macos/capture.m). The frame is
+/// scaled onto the output as a whole, so content can move that much against
+/// the mask rectangles, which therefore grow by it on every side.
+pub const FIT_SLACK: u32 = 2;
 
 /// An opaque, one-time reference to a window the user picked. The native
 /// layer keeps the window itself; Rust never sees its title or id.
@@ -340,9 +345,22 @@ impl Stream {
     }
 
     /// The output size and mask rectangles for a content size in pixels.
+    /// Each rectangle has [`FIT_SLACK`] to spare on every side.
     pub fn layout(&self, width: u32, height: u32) -> Option<Layout> {
         let (width, height) = output_size(width, height)?;
-        let rects = self.masks.iter().map(|m| m.pixels(width, height)).collect();
+        let rects = self
+            .masks
+            .iter()
+            .map(|m| {
+                let [x0, y0, x1, y1] = m.pixels(width, height);
+                [
+                    x0.saturating_sub(FIT_SLACK),
+                    y0.saturating_sub(FIT_SLACK),
+                    (x1 + FIT_SLACK).min(width),
+                    (y1 + FIT_SLACK).min(height),
+                ]
+            })
+            .collect();
         Some(Layout {
             width,
             height,
@@ -435,11 +453,19 @@ impl Stream {
             kind::STOPPED => {
                 let mut state = self.state();
                 if !std::mem::replace(&mut state.ended, true) {
-                    let _ = self.sink.try_send(Event::Stopped {
+                    let stopped = Event::Stopped {
                         track: self.track,
                         at,
                         reason: stop_reason(code),
-                    });
+                    };
+                    // The only word that the window closed or permission
+                    // went, and nothing calls again after it: never drop it.
+                    // Nothing else is sent once `ended` is set, so it still
+                    // arrives after every earlier event.
+                    if let Err(TrySendError::Full(stopped)) = self.sink.try_send(stopped) {
+                        let sink = self.sink.clone();
+                        std::thread::spawn(move || sink.send(stopped));
+                    }
                 }
             }
             _ => {}
@@ -506,6 +532,9 @@ impl Stream {
             track: self.track,
             sample: EncodedSample {
                 pts_us: pts,
+                // Only the capture interval: a still or an idle window stays
+                // on screen until the next sample, which storage reads report
+                // as the duration (store `read_samples`).
                 duration_us: self.mode.frame_interval_us(),
                 key,
                 data,
@@ -902,6 +931,32 @@ mod tests {
     }
 
     #[test]
+    fn mask_rects_cover_content_shifted_by_the_fit_slack() {
+        let (tx, _rx) = sync_channel(1);
+        let stream = Stream::new(
+            config(
+                1,
+                Arc::new(Gate::open(0, 1)),
+                1,
+                RunClock::start(0),
+                Mode::Normal,
+            ),
+            SourceClock::new(0, 0, TPS).unwrap(),
+            tx,
+        )
+        .unwrap();
+        // 0.25×640 = 160 is already even: without slack a picture moved by
+        // up to two pixels would show past the mask.
+        let layout = stream.layout(640, 360).unwrap();
+        let [_, _, _, bottom] = stream.masks[0].pixels(640, 360);
+        assert_eq!(layout.rects, vec![[0, 0, 162, bottom + 2]]);
+        // Never past the frame.
+        assert_eq!(stream.layout(2, 2).unwrap().rects, vec![[0, 0, 2, 2]]);
+        let slack = FIT_SLACK;
+        assert_eq!(slack % 2, 0, "rectangles stay even for 4:2:0 chroma");
+    }
+
+    #[test]
     fn stop_codes_map_to_track_reasons() {
         assert_eq!(stop_reason(-3815), Some(GapReason::Target));
         assert_eq!(stop_reason(-3801), Some(GapReason::Permission));
@@ -1221,5 +1276,49 @@ mod tests {
         let kept = samples(&events, 1);
         assert_eq!(kept.len(), 3);
         assert!(kept[2].1, "the frame after the gap opens a segment");
+    }
+
+    #[test]
+    fn an_os_stop_reaches_storage_even_through_a_full_channel() {
+        let fake = Fake::default();
+        let clock = RunClock::start(0);
+        let gate = Arc::new(Gate::open(0, 3));
+        let (tx, rx) = sync_channel(2);
+        let picked = fake.pick(&[]).unwrap();
+        let handle = fake
+            .start(picked.token, config(1, gate, 3, clock, Mode::Normal), tx)
+            .unwrap();
+        let window = fake.window(1);
+        for n in 0..10 {
+            window.lock().unwrap().frame(n * 33_333, 10, n as u32);
+        }
+        assert!(handle.stats().full > 0, "storage stalled");
+        // The window closes while storage is still stalled.
+        handle.stream.event(kind::STOPPED, 0, -3815);
+        let mut events = Vec::new();
+        while let Ok(event) = rx.recv_timeout(std::time::Duration::from_secs(5)) {
+            let last = matches!(event, Event::Stopped { .. });
+            events.push(event);
+            if last {
+                break;
+            }
+        }
+        assert!(
+            matches!(
+                events.last(),
+                Some(Event::Stopped {
+                    reason: Some(GapReason::Target),
+                    ..
+                })
+            ),
+            "{events:?}"
+        );
+        assert_eq!(
+            events
+                .iter()
+                .filter(|e| matches!(e, Event::Stopped { .. }))
+                .count(),
+            1
+        );
     }
 }
