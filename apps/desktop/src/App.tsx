@@ -25,6 +25,7 @@ import {
 } from "./recordingChoice";
 import { AskApps, RecordingSettings, type Choice } from "./RecordingSettings";
 import { SessionApps } from "./SessionApps";
+import { WindowCapture } from "./WindowCapture";
 import { Icon, FolderArt } from "./Icons";
 import { Control, FileLog, useSurvey } from "./Recording";
 import "./studio.css";
@@ -909,6 +910,14 @@ export function App({ snapshot }: { snapshot?: Snapshot }) {
                     active={activeSession}
                     checked={checked}
                     refresh={() => reload((v) => v + 1)}
+                  />
+                )}
+                {journal && current && recordingScreen && (
+                  <WindowCapture
+                    key={"media-" + current.id}
+                    p={current}
+                    active={activeSession}
+                    status={data.media?.[current.id]}
                   />
                 )}
                 {!journal && current && (
