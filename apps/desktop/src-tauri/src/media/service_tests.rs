@@ -286,6 +286,36 @@ fn two_windows_a_save_stopping_one_then_all_and_an_auto_timelapse() {
     // Split: both windows appear, each in its own cell.
     let lanes: BTreeSet<(u32, i64)> = spans.iter().map(|s| (s.lane, s.track)).collect();
     assert_eq!(lanes.len(), 2, "{lanes:?}");
+
+    // A per-window build answers every job, and the status lists each one
+    // while it runs, not only the last.
+    let (jobs, status) = rig
+        .svc
+        .call(|m| {
+            let jobs = m.build(
+                PROJECT,
+                SESSION,
+                None,
+                BuildSettings {
+                    seconds: 10,
+                    layout: Layout::Single,
+                    aspect: super::super::edit::Aspect::Wide,
+                    tracks: None,
+                    excluded: Vec::new(),
+                    pins: Vec::new(),
+                    base_ms: 0,
+                },
+            )?;
+            Ok((jobs, m.status(PROJECT)))
+        })
+        .unwrap();
+    assert_eq!(jobs.len(), 2, "{jobs:?}");
+    assert_ne!(jobs[0], jobs[1]);
+    let listed: Vec<&str> = status.renders.iter().map(|r| r.job.as_str()).collect();
+    assert_eq!(listed, jobs, "both jobs are listed while they run");
+    let status = rig.wait(|s| s.renders.is_empty());
+    assert!(status.renders.is_empty());
+    assert_eq!(rig.page(Vec::new()).renders.len(), 3);
 }
 
 #[test]

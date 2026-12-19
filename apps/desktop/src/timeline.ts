@@ -1,7 +1,17 @@
 // Pure rules for the work timeline: where things sit on the session axis,
 // which saves and windows belong together, and which answers are stale.
 // Ranges are half-open [start, end) in UTC ms.
-import type { Frame, Marker, Page, Range, Source, Track } from "./media.js";
+import type {
+  Frame,
+  JobStatus,
+  Marker,
+  MediaStatus,
+  Page,
+  Range,
+  Render,
+  Source,
+  Track,
+} from "./media.js";
 
 /** The part of `r` inside `axis`, or undefined when they do not overlap. */
 export function clip(r: Range, axis: Range): Range | undefined {
@@ -158,7 +168,8 @@ let issued = 0;
 export function sequence() {
   let last = 0;
   return {
-    next: () => (last = issued = Math.max(issued + 1, Math.floor(Date.now() * 1000))),
+    next: () =>
+      (last = issued = Math.max(issued + 1, Math.floor(Date.now() * 1000))),
     current: (n: number) => n === last,
   };
 }
@@ -269,4 +280,29 @@ export function around(at: number, whole: Range, size: number): Range {
     whole.end - width,
   );
   return { start, end: start + width };
+}
+
+export const done = (state?: Render["state"]) =>
+  state === "ready" || state === "failed" || state === "cancelled";
+
+/** Updates a build's jobs from a status. A job the status no longer lists
+ * as running has ended: it takes the last render's state if that names it,
+ * otherwise it is dropped and the reloaded page shows it. `ended` asks for
+ * that reload. */
+export function follow(
+  jobs: JobStatus[],
+  status?: Pick<MediaStatus, "render" | "renders">,
+) {
+  const last = status?.render;
+  const running = status?.renders ?? (last ? [last] : []);
+  let ended = false;
+  const next = jobs.flatMap((j) => {
+    if (done(j.state)) return [j];
+    const now =
+      running.find((r) => r.job === j.job) ??
+      (last?.job === j.job ? last : undefined);
+    if (!now || done(now.state)) ended = true;
+    return now ? [now] : [];
+  });
+  return { jobs: next, ended };
 }
