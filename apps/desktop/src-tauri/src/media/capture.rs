@@ -28,6 +28,11 @@ pub const LATE_US: Us = 1_000_000;
 pub const RESYNC_US: Us = 250_000;
 /// A picked window must be started within this time, or picked again.
 pub const PICK_TTL_SECS: u64 = 60;
+/// How far, in pixels, the window content may sit off the frame edges and
+/// still count as filling it (`full` in macos/capture.m). The frame is
+/// scaled onto the output as a whole, so content can move that much against
+/// the mask rectangles, which therefore grow by it on every side.
+pub const FIT_SLACK: u32 = 2;
 
 /// An opaque, one-time reference to a window the user picked. The native
 /// layer keeps the window itself; Rust never sees its title or id.
@@ -340,9 +345,22 @@ impl Stream {
     }
 
     /// The output size and mask rectangles for a content size in pixels.
+    /// Each rectangle has [`FIT_SLACK`] to spare on every side.
     pub fn layout(&self, width: u32, height: u32) -> Option<Layout> {
         let (width, height) = output_size(width, height)?;
-        let rects = self.masks.iter().map(|m| m.pixels(width, height)).collect();
+        let rects = self
+            .masks
+            .iter()
+            .map(|m| {
+                let [x0, y0, x1, y1] = m.pixels(width, height);
+                [
+                    x0.saturating_sub(FIT_SLACK),
+                    y0.saturating_sub(FIT_SLACK),
+                    (x1 + FIT_SLACK).min(width),
+                    (y1 + FIT_SLACK).min(height),
+                ]
+            })
+            .collect();
         Some(Layout {
             width,
             height,
@@ -907,6 +925,32 @@ mod tests {
             }
             .is_valid()
         );
+    }
+
+    #[test]
+    fn mask_rects_cover_content_shifted_by_the_fit_slack() {
+        let (tx, _rx) = sync_channel(1);
+        let stream = Stream::new(
+            config(
+                1,
+                Arc::new(Gate::open(0, 1)),
+                1,
+                RunClock::start(0),
+                Mode::Normal,
+            ),
+            SourceClock::new(0, 0, TPS).unwrap(),
+            tx,
+        )
+        .unwrap();
+        // 0.25×640 = 160 is already even: without slack a picture moved by
+        // up to two pixels would show past the mask.
+        let layout = stream.layout(640, 360).unwrap();
+        let [_, _, _, bottom] = stream.masks[0].pixels(640, 360);
+        assert_eq!(layout.rects, vec![[0, 0, 162, bottom + 2]]);
+        // Never past the frame.
+        assert_eq!(stream.layout(2, 2).unwrap().rects, vec![[0, 0, 2, 2]]);
+        let slack = FIT_SLACK;
+        assert_eq!(slack % 2, 0, "rectangles stay even for 4:2:0 chroma");
     }
 
     #[test]

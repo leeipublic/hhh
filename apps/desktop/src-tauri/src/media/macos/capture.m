@@ -463,6 +463,8 @@ static void hhh_encoded(void *refcon, void *frame, OSStatus status, VTEncodeInfo
     if (content <= 0) content = 1;
     CGSize native = CGSizeMake(rect.size.width / content * scale, rect.size.height / content * scale);
     double bw = (double)CVPixelBufferGetWidth(image), bh = (double)CVPixelBufferGetHeight(image);
+    // Within 2 px (FIT_SLACK in capture.rs, which widens every mask by as
+    // much) the content counts as filling the buffer.
     BOOL full = fabs(rect.origin.x * scale) <= 2 && fabs(rect.origin.y * scale) <= 2
         && fabs(rect.size.width * scale - bw) <= 2 && fabs(rect.size.height * scale - bh) <= 2;
     os_unfair_lock_lock(&lock);
