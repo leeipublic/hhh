@@ -81,6 +81,11 @@ export function estimate(target: number, usableMs: number) {
   return footageSeconds < 2 ? 0 : Math.min(target, footageSeconds);
 }
 
+/** A typed custom timelapse length in whole seconds, from 5 s to an hour.
+ * An empty or unreadable entry counts as the shortest. */
+export const lengthOf = (text: string) =>
+  Math.min(3600, Math.max(5, Math.round(Number(text)) || 5));
+
 const byTime = (a: Marker, b: Marker) => a.at - b.at || a.row - b.row;
 
 /** One marker per row, the newest revision winning, in time order. */
@@ -114,9 +119,13 @@ export function withRows(
 }
 
 /** Saves around an instant: those within `within` ms first, otherwise the
- * nearest earlier and later save with their distance. */
+ * nearest earlier and later save with their distance. Only a live local
+ * snapshot has a first-observed time to compare; a rescan's analysis time
+ * or an import's date is not one, so those saves are linked by hand only. */
 export function nearby(markers: Marker[], at: number, within = 2000) {
-  const sorted = [...markers].sort(byTime);
+  const sorted = markers
+    .filter((m) => m.source === "local_snapshot")
+    .sort(byTime);
   const near = sorted.filter((m) => Math.abs(m.at - at) <= within);
   if (near.length) return { near };
   const before = sorted.filter((m) => m.at < at).at(-1),

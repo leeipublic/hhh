@@ -99,6 +99,10 @@ export function WindowCapture({
   // The poll is newer than an answer read after a command.
   useEffect(() => setFresh(undefined), [status]);
   const now = fresh ?? status;
+  const session = active?.state === "running" ? active : undefined;
+  // A pause or another session discards the chosen window: the person
+  // picks and confirms again, and the dialog never comes back by itself.
+  useEffect(() => pick(undefined), [session?.id]);
   if (!now && !support?.built) return null;
   const available = !!support?.available;
   const tracks = now?.tracks ?? [];
@@ -106,7 +110,6 @@ export function WindowCapture({
     (t) => t.state !== "stopped" && t.state !== "failed",
   );
   const run = now?.run;
-  const session = active?.state === "running" ? active : undefined;
   const full = live.length >= (support?.maxWindows ?? 0);
   const reload = () =>
     media("media_status", { project: p.id }).then(
@@ -442,9 +445,11 @@ function ConfirmWindow({
       ref={dialog}
       className="deskDialog windowConfirm"
       aria-labelledby={title}
+      // Once the start is sent it can't be called back, so the dialog stays
+      // until the answer arrives rather than looking cancelled.
       onCancel={(e) => {
         e.preventDefault();
-        close();
+        if (!busy) close();
       }}
       // Escape closes only this dialog, not the screen around it.
       onKeyDown={(e) => {
@@ -453,7 +458,11 @@ function ConfirmWindow({
     >
       <div className="spread">
         <h2 id={title}>{tr("이 창을 녹화할까요?", "Record this window?")}</h2>
-        <button aria-label={tr("닫기", "Close")} onClick={close}>
+        <button
+          aria-label={tr("닫기", "Close")}
+          disabled={busy}
+          onClick={close}
+        >
           <Icon name="close" />
         </button>
       </div>
@@ -602,7 +611,9 @@ function ConfirmWindow({
         </fieldset>
       )}
       <div className="actions">
-        <button onClick={close}>{tr("취소", "Cancel")}</button>
+        <button disabled={busy} onClick={close}>
+          {tr("취소", "Cancel")}
+        </button>
         <button
           className="solid"
           disabled={busy}

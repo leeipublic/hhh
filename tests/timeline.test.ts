@@ -10,6 +10,7 @@ import {
   estimate,
   frameAt,
   included,
+  lengthOf,
   merge,
   nearby,
   nextScene,
@@ -175,6 +176,27 @@ test("a moment in a video finds saves within two seconds first", () => {
   });
 });
 
+test("a moment in a video never matches saves without a first-observed time", () => {
+  const live = marker(1, 10_000);
+  const list = [
+    live,
+    // A startup rescan analysed while a window was recording.
+    marker(2, 20_000, { source: "rescan" }),
+    // A date-only import read as UTC midnight.
+    marker(3, 30_000, { source: "historical_import" }),
+  ];
+  expect(nearby(list, 20_500).near).toEqual([]);
+  expect(nearby(list, 30_000).near).toEqual([]);
+  const far = nearby(list, 25_000);
+  expect(far.before).toEqual({ marker: live, ms: 15_000 });
+  expect(far.after).toBeUndefined();
+  expect(nearby(list.slice(1), 20_000)).toEqual({
+    near: [],
+    before: undefined,
+    after: undefined,
+  });
+});
+
 test("keyboard steps between saves stop at both ends", () => {
   const list = [marker(1, 0), marker(2, 1), marker(3, 2)];
   expect(step(list, undefined, 1)).toBe(0);
@@ -243,6 +265,17 @@ test("expected length never stretches short footage", () => {
   expect(estimate(60, 3_600_000)).toBe(60);
   expect(estimate(60, 20_500)).toBe(20);
   expect(estimate(60, 1_999)).toBe(0);
+});
+
+test("a typed timelapse length is read whole and kept in range", () => {
+  expect(lengthOf("120")).toBe(120);
+  expect(lengthOf("12.6")).toBe(13);
+  // Half-typed or cleared entries are not rewritten; they read as 5 s.
+  expect(lengthOf("1")).toBe(5);
+  expect(lengthOf("")).toBe(5);
+  expect(lengthOf("abc")).toBe(5);
+  expect(lengthOf("-30")).toBe(5);
+  expect(lengthOf("99999")).toBe(3600);
 });
 
 test("zoom stays inside the session and the list is in time order", () => {

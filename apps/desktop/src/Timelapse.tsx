@@ -19,7 +19,14 @@ import {
   type Render,
   type Track,
 } from "./media";
-import { covering, estimate, frameAt, totalMs, usable } from "./timeline";
+import {
+  covering,
+  estimate,
+  frameAt,
+  lengthOf,
+  totalMs,
+  usable,
+} from "./timeline";
 
 export const layoutText = (layout: Layout) =>
   ({
@@ -64,8 +71,12 @@ export function Timelapse({
   /** Moves the timeline to an original instant. */
   seek: (at: number) => void;
 }) {
-  const [length, setLength] = useState(60);
+  const [preset, setPreset] = useState(60);
   const [custom, setCustom] = useState(false);
+  // The custom field keeps what is typed; the length is read from it, so a
+  // half-typed "1" on the way to "120" is never rewritten under the cursor.
+  const [typed, type] = useState("60");
+  const length = custom ? lengthOf(typed) : preset;
   const [layout, setLayout] = useState<Layout>(
     tracks.length > 1 ? "split" : "single",
   );
@@ -91,15 +102,19 @@ export function Timelapse({
   const seconds = estimate(length, footage);
   const partial = chosen.filter((t) => t.gaps.length);
   // Progress arrives at most twice a second; state changes come with it.
+  // The status holds one render per project, so it can drop this job or
+  // report another one. Then polling ends and the reloaded page lists the
+  // job's state.
   useEffect(() => {
     if (!job || done(job.state)) return;
     const timer = window.setInterval(() => {
       media("media_status", { project }).then(
         (v) => {
+          if (!alive.current) return;
           const next = v?.render;
-          if (!alive.current || next?.job !== job.job) return;
-          setJob(next);
-          if (done(next.state)) changed();
+          const mine = next?.job === job.job;
+          setJob(mine ? next : undefined);
+          if (!mine || done(next.state)) changed();
         },
         () => {},
       );
@@ -135,16 +150,22 @@ export function Timelapse({
           {LENGTHS.map((s) => (
             <button
               key={s}
-              aria-pressed={!custom && length === s}
+              aria-pressed={!custom && preset === s}
               onClick={() => {
                 setCustom(false);
-                setLength(s);
+                setPreset(s);
               }}
             >
               {tr(`${s}초`, `${s} s`)}
             </button>
           ))}
-          <button aria-pressed={custom} onClick={() => setCustom(true)}>
+          <button
+            aria-pressed={custom}
+            onClick={() => {
+              if (!custom) type(String(preset));
+              setCustom(true);
+            }}
+          >
             {tr("직접 입력", "Custom")}
           </button>
         </div>
@@ -155,12 +176,9 @@ export function Timelapse({
               type="number"
               min={5}
               max={3600}
-              value={length}
-              onChange={(e) =>
-                setLength(
-                  Math.min(3600, Math.max(5, Math.round(+e.target.value || 5))),
-                )
-              }
+              value={typed}
+              onChange={(e) => type(e.target.value)}
+              onBlur={() => type(String(length))}
             />
           </label>
         )}

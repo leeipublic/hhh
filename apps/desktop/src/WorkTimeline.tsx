@@ -228,8 +228,10 @@ export function WorkTimeline({
     }
     reload((n) => n + 1);
   }
+  // Paging waits for a reload in flight: its newer page would otherwise be
+  // dropped and the next page merged into the old one.
   async function more() {
-    if (!page?.next) return;
+    if (!page?.next || loading) return;
     const n = pages.current.next();
     try {
       const v = await media("timeline_page", {
@@ -244,13 +246,16 @@ export function WorkTimeline({
     }
   }
   const latest = ready.at(-1);
+  // A long result has tens of thousands of frames; sort them once per page.
+  const kept = useMemo(
+    () => (latest?.frames ? included(latest.frames) : []),
+    [latest],
+  );
   const near =
     chosen && chosen.row == null ? nearby(markers, chosen.at) : undefined;
   const inRender =
     latest && chosen
-      ? included(latest.frames!).some(
-          (r) => r.start <= chosen.at && chosen.at < r.end,
-        )
+      ? kept.some((r) => r.start <= chosen.at && chosen.at < r.end)
       : true;
   const describe = (e: Entry) =>
     e.kind === "save"
@@ -509,7 +514,7 @@ export function WorkTimeline({
                 ))}
                 {latest && (
                   <Lane label={tr("타임랩스", "Timelapse")}>
-                    {included(latest.frames!).map((r, i) => {
+                    {kept.map((r, i) => {
                       const at = place(r, axis);
                       return (
                         at && (
@@ -577,6 +582,15 @@ export function WorkTimeline({
                     alias={alias}
                     link={link}
                     open={() => go(marker.row)}
+                    // A save the loaded pages lack has no candidates or
+                    // revision yet: its page has to load first.
+                    more={
+                      page?.next &&
+                      !page.markers.some((m) => m.row === marker.row)
+                        ? more
+                        : undefined
+                    }
+                    loading={loading}
                   />
                 ) : (
                   <>
@@ -695,7 +709,7 @@ export function WorkTimeline({
               )}
             </ol>
             {page?.next && (
-              <button onClick={more}>
+              <button disabled={loading} onClick={more}>
                 {tr("이전 기록 더 보기", "Load earlier records")}
               </button>
             )}
@@ -755,6 +769,8 @@ function SaveLinks({
   alias,
   link,
   open,
+  more,
+  loading,
 }: {
   marker: Marker;
   file: string;
@@ -762,18 +778,39 @@ function SaveLinks({
   alias: (id?: string | null) => string;
   link: (m: Marker, track: string | null) => void;
   open: () => void;
+  /** Loads the next page, when this save is not on a loaded one. */
+  more?: () => void;
+  loading: boolean;
 }) {
+  const header = (
+    <span>
+      ◆ {file}{" "}
+      <button onClick={open}>
+        {tr("파일 보기", "View file")} <Icon name="arrow" />
+      </button>
+    </span>
+  );
+  if (more)
+    return (
+      <div className="saveLinks">
+        {header}
+        <small>
+          {tr(
+            "이 저장의 창 연결은 아직 불러오지 않았어요.",
+            "This save’s window links haven’t loaded yet.",
+          )}
+        </small>
+        <button disabled={loading} onClick={more}>
+          {tr("이전 기록 더 보기", "Load earlier records")}
+        </button>
+      </div>
+    );
   const candidates = candidatesOf(marker).filter((id) => id !== marker.linked);
   const manual = marker.source !== "local_snapshot";
   const others = manual ? tracks.filter((t) => t.id !== marker.linked) : [];
   return (
     <div className="saveLinks">
-      <span>
-        ◆ {file}{" "}
-        <button onClick={open}>
-          {tr("파일 보기", "View file")} <Icon name="arrow" />
-        </button>
-      </span>
+      {header}
       {marker.linked && (
         <p>
           {tr("직접 연결한 창", "Linked by you")}: <b>{alias(marker.linked)}</b>{" "}
