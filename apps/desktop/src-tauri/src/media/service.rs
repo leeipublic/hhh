@@ -2075,7 +2075,7 @@ impl Media {
                 }
             }
             jobs::NoteKind::Done {
-                data,
+                output,
                 spans,
                 revision,
             } => {
@@ -2089,7 +2089,7 @@ impl Media {
                     verified: true,
                 });
                 let stored = accepted
-                    && store.write_output(note.job, &data).is_ok()
+                    && store.commit_output(output).is_ok()
                     && store.set_spans(note.job, &spans).is_ok();
                 let _ = store.set_job(
                     note.job,

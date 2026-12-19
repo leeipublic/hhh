@@ -293,6 +293,20 @@ pub struct Reservation {
     held: Arc<AtomicU64>,
 }
 
+impl Reservation {
+    /// Takes over another reservation of the same store.
+    fn absorb(&mut self, mut other: Reservation) {
+        self.bytes += std::mem::take(&mut other.bytes);
+    }
+
+    fn take(&mut self) -> Reservation {
+        Reservation {
+            bytes: std::mem::take(&mut self.bytes),
+            held: self.held.clone(),
+        }
+    }
+}
+
 impl Drop for Reservation {
     fn drop(&mut self) {
         self.held.fetch_sub(self.bytes, Ordering::AcqRel);
@@ -1473,40 +1487,86 @@ impl Store {
         Ok(out)
     }
 
-    /// Stores a job's encrypted result and points the job at it. A previous
+    /// Stores a job's encrypted result and points the job at it.
+    pub fn write_output(&mut self, job: i64, data: &[u8]) -> Result<i64> {
+        let mut writer = self.output_writer(job)?;
+        writer.write(data)?;
+        let finished = writer.finish()?;
+        self.commit_output(finished)
+    }
+
+    /// Starts a job's result, sealed a chunk at a time as it is written, so
+    /// the render worker never holds the whole result. Works on a reader.
+    pub fn output_writer(&self, job: i64) -> Result<OutputWriter<'_>> {
+        check_job(&self.db, job)?;
+        let reservation = self.reserve(OUTPUT_HEAD)?;
+        self.step(Step::Reserved)?;
+        let mut random = [0u8; 16];
+        getrandom::fill(&mut random).map_err(|_| "random")?;
+        let name = hex(&random);
+        let mut file = File::options()
+            .write(true)
+            .create_new(true)
+            .open(self.blob_path(&name, PART)?)
+            .map_err(io)?;
+        let mut writer = OutputWriter {
+            store: self,
+            job,
+            name,
+            file: None,
+            buf: Vec::with_capacity(CHUNK),
+            index: 1,
+            data_len: 0,
+            reservation,
+            keep: false,
+        };
+        // The header goes in last, once the length is known.
+        file.write_all(&[0; OUTPUT_HEAD as usize]).map_err(io)?;
+        writer.file = Some(file);
+        Ok(writer)
+    }
+
+    /// Points the job at a finished result: one small commit. A previous
     /// result of the same job is removed only after the new one commits.
     /// Refused like [`Self::set_spans`] when a render finishes after its job
-    /// or its footage was deleted.
-    pub fn write_output(&mut self, job: i64, data: &[u8]) -> Result<i64> {
+    /// or its footage was deleted; the refused result's file goes with it.
+    pub fn commit_output(&mut self, mut finished: FinishedOutput) -> Result<i64> {
+        if finished.path != self.blob_path(&finished.name, BLOB)? {
+            return Err("output");
+        }
+        let job = finished.job;
         let previous = check_job(&self.db, job)?;
-        let (name, len, _reservation) = self.store_blob(Owner::Output { job }, &[], &[data])?;
-        let committed = (|| {
-            let tx = self.db.transaction().map_err(db)?;
-            tx.execute(
-                "INSERT INTO media_output(job,blob,byte_len) VALUES(?1,?2,?3)",
-                params![job, name, int(len)?],
-            )
-            .map_err(db)?;
-            let id = tx.last_insert_rowid();
-            tx.execute(
-                "UPDATE edit_job SET output=?2 WHERE id=?1",
-                params![job, id],
-            )
-            .map_err(db)?;
-            tx.commit().map_err(db)?;
-            Ok(id)
-        })();
-        let id = match committed {
-            Ok(id) => id,
-            Err(err) => {
-                let _ = self.remove_blob(&name);
-                return Err(err);
-            }
-        };
+        self.open_blob(&finished.name, Owner::Output { job }, finished.len)?;
+        let tx = self.db.transaction().map_err(db)?;
+        tx.execute(
+            "INSERT INTO media_output(job,blob,byte_len) VALUES(?1,?2,?3)",
+            params![job, finished.name, int(finished.len)?],
+        )
+        .map_err(db)?;
+        let id = tx.last_insert_rowid();
+        tx.execute(
+            "UPDATE edit_job SET output=?2 WHERE id=?1",
+            params![job, id],
+        )
+        .map_err(db)?;
+        tx.commit().map_err(db)?;
+        finished.name.clear();
         if let Some(old) = previous {
             self.remove_output(old)?;
         }
         Ok(id)
+    }
+
+    /// Reads a finished result that is not committed yet, for checking it.
+    pub fn read_finished(
+        &self,
+        finished: &FinishedOutput,
+        offset: u64,
+        len: u64,
+    ) -> Result<Vec<u8>> {
+        let owner = Owner::Output { job: finished.job };
+        let mut blob = self.open_blob(&finished.name, owner, finished.len)?;
+        self.read_data(&mut blob, owner, offset, len)
     }
 
     /// Plaintext length of a result.
@@ -2026,6 +2086,156 @@ pub(super) struct Blob {
     pub(super) data_len: u64,
     chunk: u64,
     data_start: u64,
+}
+
+/// Magic, length and the sealed header of a result blob.
+const OUTPUT_HEAD: u64 = 12 + (OUTPUT_HEADER + NONCE + TAG) as u64;
+/// Version, owner kind, data length and chunk size.
+const OUTPUT_HEADER: usize = 14;
+
+/// A job's result being written: full chunks are sealed and written as
+/// they fill, the last one when it is known to be last. Each chunk is
+/// reserved before it is written. Dropped unfinished, its file goes.
+pub struct OutputWriter<'a> {
+    store: &'a Store,
+    job: i64,
+    name: String,
+    file: Option<File>,
+    buf: Vec<u8>,
+    index: u32,
+    data_len: u64,
+    reservation: Reservation,
+    /// A simulated crash leaves its files for recovery.
+    keep: bool,
+}
+
+impl OutputWriter<'_> {
+    pub fn write(&mut self, mut bytes: &[u8]) -> Result<()> {
+        while !bytes.is_empty() {
+            if self.buf.len() == CHUNK {
+                self.flush(false)?;
+            }
+            let take = (CHUNK - self.buf.len()).min(bytes.len());
+            self.buf.extend_from_slice(&bytes[..take]);
+            bytes = &bytes[take..];
+            self.data_len += take as u64;
+        }
+        Ok(())
+    }
+
+    fn flush(&mut self, last: bool) -> Result<()> {
+        let owner = Owner::Output { job: self.job };
+        let sealed = self.store.seal_chunk(owner, self.index, last, &self.buf)?;
+        let more = self.store.reserve(sealed.len() as u64)?;
+        self.reservation.absorb(more);
+        self.file
+            .as_mut()
+            .ok_or("output")?
+            .write_all(&sealed)
+            .map_err(io)?;
+        self.index = self.index.checked_add(1).ok_or("range")?;
+        self.buf.clear();
+        Ok(())
+    }
+
+    /// Seals the rest and the header, then makes the blob durable under its
+    /// own name, refused like [`Store::commit_output`] once the job is stale.
+    /// Nothing refers to it until [`Store::commit_output`].
+    pub fn finish(mut self) -> Result<FinishedOutput> {
+        let result = self.seal_and_sync();
+        match result {
+            Ok(path) => {
+                self.file = None;
+                Ok(FinishedOutput {
+                    job: self.job,
+                    name: std::mem::take(&mut self.name),
+                    len: blob_len(OUTPUT_HEADER as u64, self.data_len),
+                    data_len: self.data_len,
+                    path,
+                    _reservation: self.reservation.take(),
+                })
+            }
+            Err(err) => {
+                self.keep = err == "crash";
+                Err(err)
+            }
+        }
+    }
+
+    fn seal_and_sync(&mut self) -> Result<PathBuf> {
+        if !self.buf.is_empty() {
+            self.flush(true)?;
+        }
+        let owner = Owner::Output { job: self.job };
+        let mut header = Vec::with_capacity(OUTPUT_HEADER);
+        header.push(VERSION);
+        header.push(owner.kind());
+        header.extend_from_slice(&self.data_len.to_le_bytes());
+        header.extend_from_slice(&(CHUNK as u32).to_le_bytes());
+        let sealed = self
+            .store
+            .seal_chunk(owner, 0, self.data_len == 0, &header)?;
+        let mut file = self.file.take().ok_or("output")?;
+        file.seek(SeekFrom::Start(0)).map_err(io)?;
+        file.write_all(MAGIC).map_err(io)?;
+        file.write_all(&(sealed.len() as u32).to_le_bytes())
+            .map_err(io)?;
+        file.write_all(&sealed).map_err(io)?;
+        self.store.step(Step::Written)?;
+        file.sync_all().map_err(io)?;
+        self.store.step(Step::Synced)?;
+        drop(file);
+        // A result whose job or footage was deleted meanwhile never gets a
+        // blob name.
+        check_job(&self.store.db, self.job)?;
+        let path = self.store.blob_path(&self.name, BLOB)?;
+        fs::rename(self.store.blob_path(&self.name, PART)?, &path).map_err(io)?;
+        self.store.step(Step::Renamed)?;
+        sync_dir(&self.store.dir)?;
+        self.store.step(Step::DirSynced)?;
+        Ok(path)
+    }
+}
+
+impl Drop for OutputWriter<'_> {
+    fn drop(&mut self) {
+        if self.name.is_empty() || self.keep {
+            return;
+        }
+        self.file = None;
+        for ext in [PART, BLOB] {
+            if let Ok(path) = self.store.blob_path(&self.name, ext) {
+                let _ = fs::remove_file(path);
+            }
+        }
+    }
+}
+
+/// A result written in full and durable, not yet committed. Its file goes
+/// when it is dropped uncommitted, so a refused or lost render leaves
+/// nothing behind; recovery finds it after a crash.
+pub struct FinishedOutput {
+    job: i64,
+    name: String,
+    len: u64,
+    data_len: u64,
+    path: PathBuf,
+    _reservation: Reservation,
+}
+
+impl FinishedOutput {
+    /// Plaintext length.
+    pub fn data_len(&self) -> u64 {
+        self.data_len
+    }
+}
+
+impl Drop for FinishedOutput {
+    fn drop(&mut self) {
+        if !self.name.is_empty() {
+            let _ = fs::remove_file(&self.path);
+        }
+    }
 }
 
 pub(super) struct SampleMeta {

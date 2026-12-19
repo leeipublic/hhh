@@ -634,3 +634,84 @@ fn measure_split_timelapse_from_two_two_hour_1080p_tracks() {
     let source = Repeat(vec![(a, a_group), (b, b_group)]);
     measure("2 h ×2, 1080p", &input, &source);
 }
+
+/// Run with `--ignored --nocapture`: peak memory of the render worker's
+/// result path, and how long the media thread then spends storing it, for
+/// a 300 s split timelapse of two noisy 10-minute 1080p tracks.
+#[test]
+#[ignore = "measurement"]
+fn measure_worker_result_path() {
+    use crate::media::{jobs, store::Store};
+    let size = (1920, 1080);
+    let long = |id: u64, rgb: u32| {
+        let (mut info, group) = synth_noisy(id, 0, 2, rgb, size, 48);
+        info.span = Span::new(0, 600_000_000).unwrap();
+        (info, group)
+    };
+    let (a, a_group) = long(1, RED);
+    let (b, b_group) = long(2, BLUE);
+    let input = Input {
+        revision: 1,
+        tracks: vec![planned(&a, vec![]), planned(&b, vec![])],
+        ..Input::default()
+    };
+    let source = Repeat(vec![(a, a_group), (b, b_group)]);
+    let output = plan(&input, &Settings::new(300_000_000, Layout::Split))
+        .unwrap()
+        .outputs[0]
+        .1
+        .clone();
+    let dir = tempfile::tempdir().unwrap();
+    let mut store = Store::open_as(dir.path(), [7; 32], &"a".repeat(64), "hhh.test").unwrap();
+    store.set_probe(Box::new(|_| None));
+    let job = store.create_job("work", b"measure", 1).unwrap();
+    let base = footprint();
+    let peak = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(base));
+    let done = std::sync::Arc::new(AtomicBool::new(false));
+    let watch = {
+        let (peak, done) = (peak.clone(), done.clone());
+        std::thread::spawn(move || {
+            while !done.load(Ordering::Acquire) {
+                peak.fetch_max(footprint(), Ordering::Relaxed);
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+        })
+    };
+    let t = std::time::Instant::now();
+    // The worker: render into the store, read back and verify.
+    let reader = store.reader().unwrap();
+    let finished = {
+        let writer = reader.output_writer(job).unwrap();
+        let mut sink = jobs::ResultSink::new(writer, Default::default());
+        render(
+            &source,
+            &output,
+            &mut Native::new(&output).unwrap(),
+            &mut sink,
+            &AtomicBool::new(false),
+            &mut |_, _| {},
+        )
+        .unwrap();
+        sink.into_inner().unwrap().finish().unwrap()
+    };
+    let result = jobs::ResultSource::pending(reader, finished, Default::default()).unwrap();
+    verify(&result, jobs::RESULT, &output, &mut NativeProbe::default()).unwrap();
+    let finished = result.into_finished().unwrap();
+    let worker = t.elapsed();
+    // The media thread: commit the result.
+    let t = std::time::Instant::now();
+    let stored = store.commit_output(finished).unwrap();
+    let media = t.elapsed();
+    done.store(true, Ordering::Release);
+    watch.join().unwrap();
+    eprintln!(
+        "worker result path: {} frames, {:.1} MB out; worker {:.2} s; media thread {:.0} ms; \
+         peak footprint +{:.1} MB over {:.1} MB",
+        output.frames,
+        store.output_len(stored).unwrap() as f64 / 1e6,
+        worker.as_secs_f64(),
+        media.as_secs_f64() * 1e3,
+        (peak.load(Ordering::Relaxed).saturating_sub(base)) as f64 / 1e6,
+        base as f64 / 1e6,
+    );
+}

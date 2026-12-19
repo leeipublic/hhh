@@ -20,6 +20,10 @@ struct Rig {
 }
 
 fn rig() -> Rig {
+    rig_with(None)
+}
+
+fn rig_with(renderer: Option<Renderer>) -> Rig {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path().canonicalize().unwrap();
     let fake = Arc::new(Fake::default());
@@ -27,7 +31,7 @@ fn rig() -> Rig {
         records: root.join("records"),
         open: Box::new(|dir, _, project| Store::open_as(dir, KEY, project, SERVICE)),
         capture: Some(fake.clone()),
-        renderer: None,
+        renderer,
         reason: None,
     })
     .unwrap();
@@ -966,4 +970,115 @@ fn a_screen_recording_build_offers_recording_from_macos_15_2() {
     // Nothing is created before a project records.
     assert!(!dir.path().join("media").exists());
     svc.shutdown();
+}
+
+/// An engine that draws nothing and gives each frame 256 KiB, so even a
+/// short result spans several store chunks.
+use super::super::render::SampleSource;
+
+struct Blank;
+
+impl super::super::render::Engine for Blank {
+    fn open_lane(&mut self, _: usize, _: &[u8]) -> std::result::Result<(), String> {
+        Ok(())
+    }
+    fn decode(&mut self, _: usize, _: &EncodedSample, _: bool) -> std::result::Result<(), String> {
+        Ok(())
+    }
+    fn frame(
+        &mut self,
+        pts_us: Us,
+        duration_us: Us,
+        _: &[super::super::render::Layer],
+        out: &mut dyn FnMut(EncodedSample) -> std::result::Result<(), String>,
+    ) -> std::result::Result<(), String> {
+        out(EncodedSample {
+            pts_us,
+            duration_us,
+            key: pts_us == 0,
+            data: vec![7; 256 << 10],
+        })
+    }
+    fn finish(
+        &mut self,
+        _: &mut dyn FnMut(EncodedSample) -> std::result::Result<(), String>,
+    ) -> std::result::Result<Vec<u8>, String> {
+        Ok(vec![0xAC])
+    }
+}
+
+struct Shown;
+
+impl super::super::render::Probe for Shown {
+    fn open(&mut self, _: &[u8]) -> std::result::Result<(), String> {
+        Ok(())
+    }
+    fn decode(&mut self, _: &EncodedSample, show: bool) -> std::result::Result<bool, String> {
+        Ok(show)
+    }
+}
+
+/// The worker seals the result into the store as it renders; the media
+/// thread only commits it. The result is readable and no temporary or
+/// uncommitted file stays.
+#[test]
+fn a_rendered_timelapse_is_written_by_the_worker_and_committed() {
+    let rig = rig_with(Some(Renderer {
+        engine: |_| Ok(Box::new(Blank)),
+        probe: || Box::new(Shown),
+    }));
+    let first = rig.start(rig.pick(SESSION), "r1").unwrap();
+    rig.frames(generation(&first), 40, 0, 30);
+    std::thread::sleep(Duration::from_millis(300));
+    rig.svc.link().unwrap().block(PROJECT, GapReason::Paused);
+    let status = rig.wait(|s| {
+        s.render
+            .as_ref()
+            .is_some_and(|r| matches!(r.state, "ready" | "failed"))
+    });
+    let render = status.render.unwrap();
+    assert_eq!((render.state, render.reason), ("ready", None));
+    let job = parse_id(&render.job, 'j').unwrap().1;
+    let (len, blobs, dir) = rig
+        .svc
+        .call(move |m| {
+            let store = m.existing(PROJECT)?;
+            let output = store.job(job)?.ok_or("job")?.output.ok_or("output")?;
+            let source =
+                jobs::ResultSource::stored(store.reader()?, output).map_err(|_| "damaged")?;
+            let planned = store.spans(job)?.iter().map(|s| s.output_end).max();
+            let frames = source
+                .runs(
+                    jobs::RESULT,
+                    Span {
+                        start: 0,
+                        end: Us::MAX,
+                    },
+                )
+                .map_err(|_| "damaged")?[0]
+                .samples
+                .len();
+            let segments: i64 = store
+                .db
+                .query_row("SELECT COUNT(*) FROM media_segment", [], |r| r.get(0))
+                .map_err(store::db)?;
+            assert_eq!(Some(frames as u32), planned);
+            Ok((frames, segments as usize + 1, store.dir.clone()))
+        })
+        .unwrap();
+    assert!(len >= 4, "{len} frames");
+    let count = |ext: &str| {
+        std::fs::read_dir(&dir)
+            .unwrap()
+            .filter(|e| {
+                e.as_ref()
+                    .unwrap()
+                    .path()
+                    .extension()
+                    .is_some_and(|x| x == ext)
+            })
+            .count()
+    };
+    assert_eq!(count("blob"), blobs);
+    assert_eq!(count("part"), 0);
 }

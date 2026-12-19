@@ -1092,3 +1092,23 @@ fn metadata_boxes_are_found_inside_the_movie() {
     std::fs::write(&tagged, &file[..file.len() - 3]).unwrap();
     assert!(mp4_boxes(&tagged).is_err());
 }
+
+/// `frame_at` is the exact inverse of `frame_pts`: each frame's own time
+/// maps back to it and the microsecond before to the frame before.
+#[test]
+fn frame_at_inverts_frame_pts() {
+    for fps in [1, 24, 25, 30, 60] {
+        for frame in 0..=10_000u32 {
+            let pts = frame_pts(frame, fps);
+            assert_eq!(frame_at(pts, fps), frame, "{fps} fps, frame {frame}");
+            if frame > 0 {
+                assert_eq!(
+                    frame_at(pts - 1, fps),
+                    frame - 1,
+                    "{fps} fps, frame {frame}"
+                );
+            }
+        }
+    }
+    assert_eq!(frame_at(-5, FPS), 0);
+}
