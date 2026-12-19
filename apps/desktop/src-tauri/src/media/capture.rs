@@ -435,11 +435,19 @@ impl Stream {
             kind::STOPPED => {
                 let mut state = self.state();
                 if !std::mem::replace(&mut state.ended, true) {
-                    let _ = self.sink.try_send(Event::Stopped {
+                    let stopped = Event::Stopped {
                         track: self.track,
                         at,
                         reason: stop_reason(code),
-                    });
+                    };
+                    // The only word that the window closed or permission
+                    // went, and nothing calls again after it: never drop it.
+                    // Nothing else is sent once `ended` is set, so it still
+                    // arrives after every earlier event.
+                    if let Err(TrySendError::Full(stopped)) = self.sink.try_send(stopped) {
+                        let sink = self.sink.clone();
+                        std::thread::spawn(move || sink.send(stopped));
+                    }
                 }
             }
             _ => {}
@@ -1221,5 +1229,49 @@ mod tests {
         let kept = samples(&events, 1);
         assert_eq!(kept.len(), 3);
         assert!(kept[2].1, "the frame after the gap opens a segment");
+    }
+
+    #[test]
+    fn an_os_stop_reaches_storage_even_through_a_full_channel() {
+        let fake = Fake::default();
+        let clock = RunClock::start(0);
+        let gate = Arc::new(Gate::open(0, 3));
+        let (tx, rx) = sync_channel(2);
+        let picked = fake.pick(&[]).unwrap();
+        let handle = fake
+            .start(picked.token, config(1, gate, 3, clock, Mode::Normal), tx)
+            .unwrap();
+        let window = fake.window(1);
+        for n in 0..10 {
+            window.lock().unwrap().frame(n * 33_333, 10, n as u32);
+        }
+        assert!(handle.stats().full > 0, "storage stalled");
+        // The window closes while storage is still stalled.
+        handle.stream.event(kind::STOPPED, 0, -3815);
+        let mut events = Vec::new();
+        while let Ok(event) = rx.recv_timeout(std::time::Duration::from_secs(5)) {
+            let last = matches!(event, Event::Stopped { .. });
+            events.push(event);
+            if last {
+                break;
+            }
+        }
+        assert!(
+            matches!(
+                events.last(),
+                Some(Event::Stopped {
+                    reason: Some(GapReason::Target),
+                    ..
+                })
+            ),
+            "{events:?}"
+        );
+        assert_eq!(
+            events
+                .iter()
+                .filter(|e| matches!(e, Event::Stopped { .. }))
+                .count(),
+            1
+        );
     }
 }
