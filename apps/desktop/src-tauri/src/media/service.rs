@@ -29,7 +29,7 @@ use super::timeline::{self, MarkerSource, TrackRange};
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::{self, Receiver, RecvTimeoutError, SyncSender};
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError, SyncSender, TrySendError};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
@@ -419,9 +419,16 @@ impl Service {
         let (tx, rx) = mpsc::channel();
         *lock(&self.shared.quit) = Some(tx);
         // Only a wake-up: when the channel is full the writer is busy and
-        // sees the request on its next turn anyway.
-        let _ = link.tx.try_send(Msg::Shutdown);
-        let _ = rx.recv_timeout(Duration::from_secs(3));
+        // sees the request on its next turn anyway. A writer that is gone,
+        // after a panic, will never answer, so exit does not wait for it.
+        let gone = thread.is_finished()
+            || matches!(
+                link.tx.try_send(Msg::Shutdown),
+                Err(TrySendError::Disconnected(_))
+            );
+        if !gone {
+            let _ = rx.recv_timeout(Duration::from_secs(3));
+        }
         if thread.is_finished() {
             let _ = thread.join();
         }
@@ -1705,8 +1712,11 @@ impl Media {
 
     fn renders(&mut self, project: &str, session: &str) -> Result<Vec<Render>> {
         let store = self.existing(project)?;
+        let jobs = store.jobs_for(session)?;
+        let ready = jobs.iter().filter(|j| j.state == JobState::Ready).count();
+        let budget = render_budget(ready);
         let mut out = Vec::new();
-        for job in store.jobs_for(session)? {
+        for job in jobs {
             let Ok(settings) = serde_json::from_slice::<BuildSettings>(&job.settings) else {
                 continue;
             };
@@ -1723,7 +1733,7 @@ impl Media {
             let frames = if state == "ready" {
                 let store = self.existing(project)?;
                 let spans = store.spans(job.id)?;
-                let frames = sampled_frames(&spans)
+                let frames = sampled_frames(&spans, budget)
                     .into_iter()
                     .map(|(output, at, track)| super::commands::Frame {
                         output,
@@ -2228,22 +2238,28 @@ pub struct LinkRequest {
 /// The most result frames one timeline page carries per render.
 const PAGE_FRAMES: u64 = 2_400;
 
+/// The most result frames one timeline page carries over all its renders:
+/// up to four ready renders keep [`PAGE_FRAMES`] each, more share it.
+const PAGE_RENDER_FRAMES: u64 = 4 * PAGE_FRAMES;
+
+/// Each ready render's share of [`PAGE_RENDER_FRAMES`], never zero.
+fn render_budget(ready: usize) -> u64 {
+    (PAGE_RENDER_FRAMES / ready.max(1) as u64).clamp(1, PAGE_FRAMES)
+}
+
 /// A rendered result's frames as `(output frame, source time, track)`,
-/// at most [`PAGE_FRAMES`] of them plus the final one, however many spans
+/// at most `budget` of them plus the final one, however many spans
 /// there are. A long result has one per output frame, so the list is
-/// thinned evenly over all spans together. While they fit in half the page,
+/// thinned evenly over all spans together. While they fit in half of it,
 /// each span also keeps its first and last frame, so the included source
 /// ranges stay exact.
-fn sampled_frames(spans: &[store::EditSpan]) -> Vec<(u32, i64, i64)> {
+fn sampled_frames(spans: &[store::EditSpan], budget: u64) -> Vec<(u32, i64, i64)> {
     let count = |s: &store::EditSpan| s.output_end.saturating_sub(s.output_start).max(1);
     let total: u64 = spans.iter().map(|s| u64::from(count(s))).sum();
+    let budget = budget.max(1);
     let ends = spans.len() as u64 * 2;
-    let keep_ends = ends <= PAGE_FRAMES / 2;
-    let budget = if keep_ends {
-        PAGE_FRAMES - ends
-    } else {
-        PAGE_FRAMES
-    };
+    let keep_ends = ends <= budget / 2;
+    let budget = if keep_ends { budget - ends } else { budget };
     let stride = total.div_ceil(budget).max(1);
     let mut out = Vec::new();
     // Each frame's place across all spans.

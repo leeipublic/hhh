@@ -735,6 +735,24 @@ fn shutdown_is_not_lost_when_the_channel_is_full() {
 }
 
 #[test]
+fn shutdown_does_not_wait_for_a_writer_that_is_gone() {
+    let rig = rig();
+    let _ = rig.svc.call::<()>(|_| panic!("the writer fails"));
+    let at = Instant::now();
+    while !lock(&rig.svc.thread)
+        .as_ref()
+        .is_some_and(|t| t.is_finished())
+    {
+        assert!(at.elapsed() < Duration::from_secs(2), "the writer exited");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let at = Instant::now();
+    rig.svc.shutdown();
+    assert!(at.elapsed() < Duration::from_secs(1), "{:?}", at.elapsed());
+    assert!(lock(&rig.svc.thread).is_none());
+}
+
+#[test]
 fn a_busy_media_thread_does_not_hold_up_optional_reads() {
     let rig = rig();
     let (hold, release) = mpsc::channel::<()>();
@@ -778,10 +796,10 @@ fn result_frames_are_bounded_and_keep_span_ends() {
         },
     };
     // A short result keeps every frame.
-    assert_eq!(sampled_frames(&[span(0, 30, 0)]).len(), 30);
+    assert_eq!(sampled_frames(&[span(0, 30, 0)], PAGE_FRAMES).len(), 30);
     // An hour at 30 fps is thinned, and both spans keep their ends.
     let spans = [span(0, 54_000, 0), span(54_000, 108_000, 9_000_000)];
-    let frames = sampled_frames(&spans);
+    let frames = sampled_frames(&spans, PAGE_FRAMES);
     assert!(frames.len() <= PAGE_FRAMES as usize + spans.len());
     for s in &spans {
         assert!(
@@ -810,7 +828,7 @@ fn result_frames_stay_bounded_with_many_short_spans() {
         },
     };
     let spans: Vec<_> = (0..36_001).map(|i| span(0, i)).collect();
-    let frames = sampled_frames(&spans);
+    let frames = sampled_frames(&spans, PAGE_FRAMES);
     assert!(frames.len() <= PAGE_FRAMES as usize + 1, "{}", frames.len());
     assert!(frames.len() >= PAGE_FRAMES as usize / 2, "{}", frames.len());
     assert_eq!(frames[0].0, 0);
@@ -820,7 +838,38 @@ fn result_frames_stay_bounded_with_many_short_spans() {
     let split: Vec<_> = (0..36_001)
         .flat_map(|i| (0..4).map(move |lane| span(lane, i)))
         .collect();
-    assert!(sampled_frames(&split).len() <= PAGE_FRAMES as usize + 1);
+    assert!(sampled_frames(&split, PAGE_FRAMES).len() <= PAGE_FRAMES as usize + 1);
+}
+
+#[test]
+fn result_frames_stay_bounded_over_many_renders_on_one_page() {
+    let span = |i: u32| store::EditSpan {
+        output_start: i * 3,
+        output_end: i * 3 + 3,
+        lane: 0,
+        track: 1,
+        segment: None,
+        source: Span {
+            start: i64::from(i) * 200_001,
+            end: i64::from(i) * 200_001 + 200_000,
+        },
+    };
+    let spans: Vec<_> = (0..36_001).map(span).collect();
+    assert_eq!(render_budget(0), PAGE_FRAMES);
+    assert_eq!(render_budget(4), PAGE_FRAMES);
+    for ready in [1, 5, 40, 20_000] {
+        let budget = render_budget(ready);
+        assert!(budget >= 1);
+        let each = sampled_frames(&spans, budget).len();
+        assert!(each as u64 <= budget + 1, "{ready}: {each}");
+        // Every render still shows something, and the page stays bounded.
+        assert!(each >= 1);
+        let page = ready as u64 * each as u64;
+        assert!(
+            page <= PAGE_RENDER_FRAMES + 2 * ready as u64,
+            "{ready}: {page}"
+        );
+    }
 }
 
 #[test]
