@@ -291,19 +291,19 @@ const ENTRY: usize = 29;
 
 /// Where a result's bytes go as they are laid out.
 pub trait ResultWrite {
-    fn write(&mut self, bytes: &[u8]) -> std::result::Result<(), String>;
+    fn write(&mut self, bytes: &[u8]) -> Result<()>;
 }
 
 impl ResultWrite for Vec<u8> {
-    fn write(&mut self, bytes: &[u8]) -> std::result::Result<(), String> {
+    fn write(&mut self, bytes: &[u8]) -> Result<()> {
         self.extend_from_slice(bytes);
         Ok(())
     }
 }
 
 impl ResultWrite for store::OutputWriter<'_> {
-    fn write(&mut self, bytes: &[u8]) -> std::result::Result<(), String> {
-        store::OutputWriter::write(self, bytes).map_err(String::from)
+    fn write(&mut self, bytes: &[u8]) -> Result<()> {
+        store::OutputWriter::write(self, bytes)
     }
 }
 
@@ -318,6 +318,8 @@ pub struct ResultSink<W> {
     count: u32,
     done: bool,
     cancel: Arc<AtomicBool>,
+    /// The writer's own error, such as `limit` while reserving a chunk.
+    failed: Option<&'static str>,
 }
 
 impl<W: ResultWrite> ResultSink<W> {
@@ -329,7 +331,14 @@ impl<W: ResultWrite> ResultSink<W> {
             count: 0,
             done: false,
             cancel,
+            failed: None,
         }
+    }
+
+    /// Why the render stopped, as the editor names it: a store failure
+    /// while writing, else the encoder.
+    pub fn reason(&self) -> &'static str {
+        self.failed.map(storage).unwrap_or("encoder")
     }
 
     /// The writer, once the result is complete.
@@ -341,7 +350,10 @@ impl<W: ResultWrite> ResultSink<W> {
         if self.cancel.load(Ordering::Acquire) {
             return Err("cancelled".into());
         }
-        self.out.write(bytes)?;
+        if let Err(err) = self.out.write(bytes) {
+            self.failed = Some(err);
+            return Err(err.into());
+        }
         self.len += bytes.len() as u64;
         Ok(())
     }
@@ -394,7 +406,9 @@ struct Entry {
 
 enum Backing {
     /// Written and durable, not committed yet: read back to verify it.
-    Pending(Box<Store>, store::FinishedOutput),
+    /// Reads fail once the job is cancelled, so a deletion or exit stops
+    /// the check and the dropped result removes its file.
+    Pending(Box<Store>, store::FinishedOutput, Arc<AtomicBool>),
     Stored(Box<Store>, i64),
 }
 
@@ -414,8 +428,9 @@ impl ResultSource {
     pub fn pending(
         store: Store,
         finished: store::FinishedOutput,
+        cancel: Arc<AtomicBool>,
     ) -> std::result::Result<Self, String> {
-        Self::parse(Backing::Pending(Box::new(store), finished))
+        Self::parse(Backing::Pending(Box::new(store), finished, cancel))
     }
 
     pub fn stored(store: Store, output: i64) -> std::result::Result<Self, String> {
@@ -425,14 +440,17 @@ impl ResultSource {
     /// The checked result, for the media thread to commit.
     pub fn into_finished(self) -> Option<store::FinishedOutput> {
         match self.backing {
-            Backing::Pending(_, finished) => Some(finished),
+            Backing::Pending(_, finished, _) => Some(finished),
             Backing::Stored(..) => None,
         }
     }
 
     fn read(backing: &Backing, offset: u64, len: u64) -> std::result::Result<Vec<u8>, String> {
         match backing {
-            Backing::Pending(store, finished) => store
+            Backing::Pending(_, _, cancel) if cancel.load(Ordering::Acquire) => {
+                Err("cancelled".into())
+            }
+            Backing::Pending(store, finished, _) => store
                 .read_finished(finished, offset, len)
                 .map_err(String::from),
             Backing::Stored(store, output) => store
@@ -443,7 +461,7 @@ impl ResultSource {
 
     fn parse(backing: Backing) -> std::result::Result<Self, String> {
         let total = match &backing {
-            Backing::Pending(_, finished) => finished.data_len(),
+            Backing::Pending(_, finished, _) => finished.data_len(),
             Backing::Stored(store, output) => store.output_len(*output).map_err(String::from)?,
         };
         if total < FOOTER as u64 {
@@ -683,15 +701,26 @@ fn run(task: Task, tx: &SyncSender<Msg>, renderer: Option<Renderer>) {
             )
             .map_err(|e| match e {
                 render::RenderError::Cancelled => "cancelled",
-                render::RenderError::Failed(_) => "encoder",
+                render::RenderError::Failed(_) => sink.reason(),
             })?;
             let writer = sink.into_inner().ok_or("encoder")?;
+            // A deletion or exit during the render leaves nothing sealed.
+            if task.cancel.load(Ordering::Acquire) {
+                return Err("cancelled");
+            }
             writer.finish().map_err(storage)?
         };
         let _ = tx.try_send(note(NoteKind::State(JobState::Verifying, 1000)));
-        let result = ResultSource::pending(out, finished).map_err(|_| "encoder")?;
+        let result =
+            ResultSource::pending(out, finished, task.cancel.clone()).map_err(|_| "encoder")?;
         let mut probe = (renderer.probe)();
-        render::verify(&result, RESULT, &output, probe.as_mut()).map_err(|_| "encoder")?;
+        let verified = render::verify(&result, RESULT, &output, probe.as_mut());
+        // Checked again here: the dropped result removes its file now, not
+        // when the media thread gets to the note.
+        if task.cancel.load(Ordering::Acquire) {
+            return Err("cancelled");
+        }
+        verified.map_err(|_| "encoder")?;
         result.into_finished().ok_or("encoder")
     })();
     let _ = tx.send(note(match result {

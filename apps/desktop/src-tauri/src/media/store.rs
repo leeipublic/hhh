@@ -2139,7 +2139,8 @@ impl OutputWriter<'_> {
     }
 
     /// Seals the rest and the header, then makes the blob durable under its
-    /// own name. Nothing refers to it until [`Store::commit_output`].
+    /// own name, refused like [`Store::commit_output`] once the job is stale.
+    /// Nothing refers to it until [`Store::commit_output`].
     pub fn finish(mut self) -> Result<FinishedOutput> {
         let result = self.seal_and_sync();
         match result {
@@ -2184,6 +2185,9 @@ impl OutputWriter<'_> {
         file.sync_all().map_err(io)?;
         self.store.step(Step::Synced)?;
         drop(file);
+        // A result whose job or footage was deleted meanwhile never gets a
+        // blob name.
+        check_job(&self.store.db, self.job)?;
         let path = self.store.blob_path(&self.name, BLOB)?;
         fs::rename(self.store.blob_path(&self.name, PART)?, &path).map_err(io)?;
         self.store.step(Step::Renamed)?;

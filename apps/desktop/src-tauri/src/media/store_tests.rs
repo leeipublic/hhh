@@ -921,8 +921,12 @@ fn a_result_sink_streams_into_the_store() {
         assert_eq!(runs.len(), 1);
         runs[0].samples.clone()
     };
-    let pending = ResultSource::pending(reader, finished).unwrap();
+    let stop = Arc::new(AtomicBool::new(false));
+    let pending = ResultSource::pending(reader, finished, stop.clone()).unwrap();
     assert_eq!(read(&pending), wanted);
+    // A cancelled job's result stops reading, so its check ends at once.
+    stop.store(true, Ordering::Release);
+    assert!(pending.runs(RESULT, all).is_err());
     let id = f
         .store
         .commit_output(pending.into_finished().unwrap())
@@ -937,6 +941,52 @@ fn a_result_sink_streams_into_the_store() {
     assert!(sink.put(wanted[1].clone()).is_err());
     assert!(sink.finish(b"avcC", 1, 1).is_err());
     assert!(sink.into_inner().is_none());
+}
+
+/// A chunk the store cannot reserve stops the render as `space`, not as an
+/// encoder failure, and the unfinished result leaves no file.
+#[test]
+fn a_result_out_of_space_is_named_space() {
+    use super::jobs::ResultSink;
+    use super::render::SampleSink;
+    let mut f = fixture();
+    let job = f.store.create_job(WORK, b"split", 1).unwrap();
+    let used = f.store.used_bytes().unwrap();
+    f.store.set_limits(Limits {
+        project: used + (64 << 10),
+        device_reserve: 0,
+    });
+    let reader = f.store.reader().unwrap();
+    let mut sink = ResultSink::new(reader.output_writer(job).unwrap(), Default::default());
+    let failed = samples(0, 30, 33, 30, 256 << 10)
+        .into_iter()
+        .find_map(|sample| sink.put(sample).err());
+    assert!(failed.is_some());
+    assert_eq!(sink.reason(), "space");
+    drop(sink);
+    assert!(files(f.dir.path(), "part").is_empty());
+    assert!(files(f.dir.path(), "blob").is_empty());
+}
+
+/// A result finished after its footage was deleted is refused before it
+/// gets a blob name, and its file goes.
+#[test]
+fn a_result_is_not_named_once_its_footage_is_deleted() {
+    use super::jobs::ResultSink;
+    use super::render::SampleSink;
+    let (mut f, _, job) = deletion_fixture();
+    let reader = f.store.reader().unwrap();
+    let mut sink = ResultSink::new(reader.output_writer(job).unwrap(), Default::default());
+    for sample in samples(0, 10, 33, 30, 300_000) {
+        sink.put(sample).unwrap();
+    }
+    sink.finish(b"avcC", 1, 1).unwrap();
+    let writer = sink.into_inner().unwrap();
+    f.store.delete(&Target::Track(f.track)).unwrap();
+    let blobs = files(f.dir.path(), "blob");
+    assert!(writer.finish().is_err());
+    assert!(files(f.dir.path(), "part").is_empty());
+    assert_eq!(files(f.dir.path(), "blob"), blobs);
 }
 
 /// Two tracks with footage, a marker linked to the first, and a job with a

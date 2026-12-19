@@ -694,7 +694,7 @@ fn measure_worker_result_path() {
         .unwrap();
         sink.into_inner().unwrap().finish().unwrap()
     };
-    let result = jobs::ResultSource::pending(reader, finished).unwrap();
+    let result = jobs::ResultSource::pending(reader, finished, Default::default()).unwrap();
     verify(&result, jobs::RESULT, &output, &mut NativeProbe::default()).unwrap();
     let finished = result.into_finished().unwrap();
     let worker = t.elapsed();
