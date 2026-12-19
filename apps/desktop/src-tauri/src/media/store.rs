@@ -586,7 +586,18 @@ impl Store {
 
     // ---- runs, tracks, gaps ----
 
+    /// A session deletion that did not finish is finished first, and the
+    /// run is refused while it cannot be, so new footage never shares a
+    /// session with footage the user chose to delete.
     pub fn start_run(&mut self, work: &str, detail: &RunDetail) -> Result<i64> {
+        let pending: Vec<i64> = self.all(
+            "SELECT id FROM media_deletion WHERE work=?1 AND track IS NULL ORDER BY id",
+            [work],
+            |r| r.get(0),
+        )?;
+        for id in pending {
+            self.finish_deletion(id, work, None)?;
+        }
         let tx = self.db.unchecked_transaction().map_err(db)?;
         let order: i64 = tx
             .query_row(
@@ -1402,11 +1413,13 @@ impl Store {
             .collect()
     }
 
-    /// Replaces a job's output-to-source mapping.
+    /// Replaces a job's output-to-source mapping. Refused with `job` once
+    /// the job is gone and with `stale` once its inputs were deleted.
     pub fn set_spans(&mut self, job: i64, spans: &[EditSpan]) -> Result<()> {
         let tx = self.db.transaction().map_err(db)?;
         tx.execute("DELETE FROM edit_span WHERE job=?1", [job])
             .map_err(db)?;
+        check_job(&tx, job)?;
         for span in spans {
             if span.output_start >= span.output_end {
                 return Err("span");
@@ -1427,6 +1440,8 @@ impl Store {
             )
             .map_err(db)?;
         }
+        // Now also every new span's track.
+        check_job(&tx, job)?;
         tx.commit().map_err(db)
     }
 
@@ -1462,15 +1477,10 @@ impl Store {
 
     /// Stores a job's encrypted result and points the job at it. A previous
     /// result of the same job is removed only after the new one commits.
+    /// Refused like [`Self::set_spans`] when a render finishes after its job
+    /// or its footage was deleted.
     pub fn write_output(&mut self, job: i64, data: &[u8]) -> Result<i64> {
-        let previous: Option<Option<i64>> = self
-            .db
-            .query_row("SELECT output FROM edit_job WHERE id=?1", [job], |r| {
-                r.get(0)
-            })
-            .optional()
-            .map_err(db)?;
-        let previous = previous.ok_or("job")?;
+        let previous = check_job(&self.db, job)?;
         let (name, len, _reservation) = self.store_blob(Owner::Output { job }, &[], &[data])?;
         let committed = (|| {
             let tx = self.db.transaction().map_err(db)?;
@@ -1654,24 +1664,34 @@ impl Store {
                 .map_err(db)?;
         }
         if track.is_none() {
-            tx.execute("DELETE FROM media_run WHERE work=?1", [work])
-                .map_err(db)?;
-            tx.execute("DELETE FROM work_marker WHERE work=?1", [work])
-                .map_err(db)?;
+            // Only what delete() marked: never a run started since.
+            tx.execute(
+                "DELETE FROM work_marker WHERE work=?1 AND (run IS NULL OR run IN
+                   (SELECT id FROM media_run WHERE work=?1 AND state='deleting'))",
+                [work],
+            )
+            .map_err(db)?;
+            tx.execute(
+                "DELETE FROM media_run WHERE work=?1 AND state='deleting'",
+                [work],
+            )
+            .map_err(db)?;
         }
         tx.execute("DELETE FROM media_deletion WHERE id=?1", [id])
             .map_err(db)?;
         tx.commit().map_err(db)
     }
 
-    /// The session and track IDs a target covers. `deleting` also returns
-    /// tracks already marked for deletion.
+    /// The session and track IDs a target covers: live tracks, or with
+    /// `deleting` only the tracks a deletion marked, so finishing it later
+    /// never reaches footage recorded since.
     fn target_tracks(&self, target: &Target, deleting: bool) -> Result<(String, Vec<i64>)> {
         match target {
             Target::Work(work) => {
                 let tracks = self.all(
                     "SELECT t.id FROM media_run r JOIN media_track t ON t.run=r.id
-                     WHERE r.work=?1 AND (t.state='live' OR ?2) ORDER BY t.id",
+                     WHERE r.work=?1 AND IIF(?2, r.state='deleting', t.state='live')
+                     ORDER BY t.id",
                     params![work, deleting],
                     |r| r.get(0),
                 )?;
@@ -1682,7 +1702,7 @@ impl Store {
                     .db
                     .query_row(
                         "SELECT r.work FROM media_track t JOIN media_run r ON r.id=t.run
-                         WHERE t.id=?1 AND (t.state='live' OR ?2)",
+                         WHERE t.id=?1 AND t.state=IIF(?2,'deleting','live')",
                         params![track, deleting],
                         |r| r.get(0),
                     )
@@ -1699,14 +1719,21 @@ impl Store {
     }
 
     /// Jobs whose results use the target: every job of a deleted session,
-    /// or the jobs that map frames from a deleted track.
+    /// or the jobs that map frames from a deleted track or are unfinished.
     fn target_jobs(&self, work: &str, target: &Target, tracks: &[i64]) -> Result<Vec<i64>> {
         let mut jobs: Vec<i64> = match target {
             Target::Work(_) => self.all("SELECT id FROM edit_job WHERE work=?1", [work], |r| {
                 r.get(0)
             })?,
+            // A render still under way may hold the track's footage before
+            // it records any span, so it goes too.
             Target::Track(_) => {
-                let mut jobs = Vec::new();
+                let mut jobs = self.all(
+                    "SELECT id FROM edit_job WHERE work=?1
+                     AND state IN ('queued','planning','rendering','verifying')",
+                    [work],
+                    |r| r.get::<_, i64>(0),
+                )?;
                 for track in tracks {
                     jobs.extend(self.all(
                         "SELECT DISTINCT job FROM edit_span WHERE track=?1",
@@ -1865,7 +1892,8 @@ impl Store {
     }
 
     /// Opens a blob and authenticates its header. A size that differs from
-    /// the index, a foreign owner or a bad tag is `damaged`.
+    /// the index, a foreign owner or a bad tag is `damaged`; a failing read
+    /// is `storage`, never `damaged`.
     pub(super) fn open_blob(&self, name: &str, owner: Owner, expected: u64) -> Result<Blob> {
         let mut file = match File::open(self.blob_path(name, BLOB)?) {
             Ok(file) => file,
@@ -1877,7 +1905,7 @@ impl Store {
             return Err("damaged");
         }
         let mut lead = [0u8; 12];
-        file.read_exact(&mut lead).map_err(|_| "damaged")?;
+        file.read_exact(&mut lead).map_err(read_err)?;
         if &lead[..8] != MAGIC {
             return Err("damaged");
         }
@@ -1886,7 +1914,7 @@ impl Store {
             return Err("damaged");
         }
         let mut sealed = vec![0u8; sealed_len];
-        file.read_exact(&mut sealed).map_err(|_| "damaged")?;
+        file.read_exact(&mut sealed).map_err(read_err)?;
         let data_start = 12 + sealed_len as u64;
         let has_data = len > data_start;
         let header = unseal(&self.cipher, &self.chunk_aad(owner, 0, !has_data), &sealed)?;
@@ -1939,9 +1967,9 @@ impl Store {
                 .seek(SeekFrom::Start(
                     blob.data_start + index * (blob.chunk + (NONCE + TAG) as u64),
                 ))
-                .map_err(|_| "damaged")?;
+                .map_err(io)?;
             sealed.resize((size as usize) + NONCE + TAG, 0);
-            blob.file.read_exact(&mut sealed).map_err(|_| "damaged")?;
+            blob.file.read_exact(&mut sealed).map_err(read_err)?;
             let index32 = u32::try_from(index + 1).map_err(|_| "damaged")?;
             let plain = unseal(
                 &self.cipher,
@@ -2088,27 +2116,30 @@ CREATE TABLE IF NOT EXISTS media_index(
   seq INTEGER NOT NULL, data BLOB NOT NULL, PRIMARY KEY(track, seq));
 ";
 
+/// Every ID is `AUTOINCREMENT`: a deleted row's ID never comes back, so a
+/// blob's owner in its chunk binding, a stale confirmation or a late render
+/// can never name a newer track, job or result.
 const TABLES: &str = "
 CREATE TABLE media_meta(key TEXT PRIMARY KEY, value BLOB NOT NULL);
-CREATE TABLE media_run(id INTEGER PRIMARY KEY, work TEXT NOT NULL, run_order INTEGER NOT NULL,
+CREATE TABLE media_run(id INTEGER PRIMARY KEY AUTOINCREMENT, work TEXT NOT NULL, run_order INTEGER NOT NULL,
   state TEXT NOT NULL, detail BLOB NOT NULL, UNIQUE(work, run_order));
-CREATE TABLE media_track(id INTEGER PRIMARY KEY,
+CREATE TABLE media_track(id INTEGER PRIMARY KEY AUTOINCREMENT,
   run INTEGER NOT NULL REFERENCES media_run ON DELETE CASCADE,
   generation INTEGER NOT NULL, ordinal INTEGER NOT NULL, start_us INTEGER NOT NULL,
   end_us INTEGER, state TEXT NOT NULL, detail BLOB NOT NULL, UNIQUE(run, ordinal));
-CREATE TABLE media_segment(id INTEGER PRIMARY KEY,
+CREATE TABLE media_segment(id INTEGER PRIMARY KEY AUTOINCREMENT,
   track INTEGER NOT NULL REFERENCES media_track ON DELETE CASCADE,
   generation INTEGER NOT NULL, seq INTEGER NOT NULL,
   start_us INTEGER NOT NULL, end_us INTEGER NOT NULL, blob TEXT NOT NULL UNIQUE,
   byte_len INTEGER NOT NULL, codec TEXT NOT NULL, timebase INTEGER NOT NULL,
   samples INTEGER NOT NULL, UNIQUE(track, generation, seq));
 CREATE INDEX media_segment_time ON media_segment(track, generation, start_us);
-CREATE TABLE media_gap(id INTEGER PRIMARY KEY,
+CREATE TABLE media_gap(id INTEGER PRIMARY KEY AUTOINCREMENT,
   run INTEGER NOT NULL REFERENCES media_run ON DELETE CASCADE,
   track INTEGER REFERENCES media_track ON DELETE CASCADE,
   start_us INTEGER NOT NULL, end_us INTEGER NOT NULL, reason TEXT NOT NULL);
 CREATE INDEX media_gap_run ON media_gap(run, track, start_us);
-CREATE TABLE work_marker(id INTEGER PRIMARY KEY, work TEXT NOT NULL, row INTEGER NOT NULL,
+CREATE TABLE work_marker(id INTEGER PRIMARY KEY AUTOINCREMENT, work TEXT NOT NULL, row INTEGER NOT NULL,
   run INTEGER REFERENCES media_run ON DELETE SET NULL, observed_us INTEGER,
   committed_at INTEGER NOT NULL, source TEXT NOT NULL, basis TEXT NOT NULL,
   UNIQUE(work, row));
@@ -2117,7 +2148,7 @@ CREATE TABLE media_link(marker INTEGER NOT NULL REFERENCES work_marker ON DELETE
   basis TEXT, revision INTEGER NOT NULL, PRIMARY KEY(marker, track));
 CREATE INDEX media_link_track ON media_link(track);
 CREATE TABLE work_revision(work TEXT PRIMARY KEY, revision INTEGER NOT NULL);
-CREATE TABLE edit_job(id INTEGER PRIMARY KEY, work TEXT NOT NULL,
+CREATE TABLE edit_job(id INTEGER PRIMARY KEY AUTOINCREMENT, work TEXT NOT NULL,
   input_revision INTEGER NOT NULL, plan_version INTEGER NOT NULL,
   settings_mac BLOB NOT NULL, settings BLOB NOT NULL, state TEXT NOT NULL,
   progress INTEGER NOT NULL, output INTEGER,
@@ -2128,9 +2159,9 @@ CREATE TABLE edit_span(job INTEGER NOT NULL REFERENCES edit_job ON DELETE CASCAD
   source_start_us INTEGER NOT NULL, source_end_us INTEGER NOT NULL,
   PRIMARY KEY(job, output_start, lane));
 CREATE INDEX edit_span_track ON edit_span(track);
-CREATE TABLE media_output(id INTEGER PRIMARY KEY, job INTEGER NOT NULL,
+CREATE TABLE media_output(id INTEGER PRIMARY KEY AUTOINCREMENT, job INTEGER NOT NULL,
   blob TEXT NOT NULL UNIQUE, byte_len INTEGER NOT NULL);
-CREATE TABLE media_deletion(id INTEGER PRIMARY KEY, work TEXT NOT NULL, track INTEGER);
+CREATE TABLE media_deletion(id INTEGER PRIMARY KEY AUTOINCREMENT, work TEXT NOT NULL, track INTEGER);
 ";
 
 pub(super) fn insert_gap(
@@ -2166,6 +2197,31 @@ pub(super) fn insert_gap(
     let id = tx.last_insert_rowid();
     bump(tx, &work)?;
     Ok(id)
+}
+
+/// A job's result may be stored only while the job exists, nothing in its
+/// session is being deleted and every span names a live track of that
+/// session. Returns the job's current result.
+fn check_job(tx: &Connection, job: i64) -> Result<Option<i64>> {
+    let row: Option<(String, Option<i64>)> = tx
+        .query_row("SELECT work,output FROM edit_job WHERE id=?1", [job], |r| {
+            Ok((r.get(0)?, r.get(1)?))
+        })
+        .optional()
+        .map_err(db)?;
+    let (work, output) = row.ok_or("job")?;
+    let stale: bool = tx
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM media_deletion WHERE work=?2)
+                 OR EXISTS(SELECT 1 FROM edit_span s WHERE s.job=?1 AND NOT EXISTS(
+                      SELECT 1 FROM media_track t JOIN media_run r ON r.id=t.run
+                      WHERE t.id=s.track AND t.state='live'
+                        AND r.work=?2 AND r.state<>'deleting'))",
+            params![job, work],
+            |r| r.get(0),
+        )
+        .map_err(db)?;
+    if stale { Err("stale") } else { Ok(output) }
 }
 
 pub(super) fn bump(tx: &Connection, work: &str) -> Result<()> {
@@ -2258,6 +2314,16 @@ fn io(err: std::io::Error) -> &'static str {
     match err.kind() {
         std::io::ErrorKind::StorageFull => "disk",
         _ => "storage",
+    }
+}
+
+/// A blob shorter than its checked size is damaged; any other read failure
+/// is the device's, so recovery stops instead of discarding the footage.
+fn read_err(err: std::io::Error) -> &'static str {
+    if err.kind() == std::io::ErrorKind::UnexpectedEof {
+        "damaged"
+    } else {
+        io(err)
     }
 }
 

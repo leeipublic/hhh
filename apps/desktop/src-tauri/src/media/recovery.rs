@@ -9,7 +9,7 @@
 
 use super::clock::Span;
 use super::run::GapReason;
-use super::store::{Owner, Result, Store, db, insert_gap, parse_segment, remove};
+use super::store::{Owner, Result, Step, Store, db, insert_gap, parse_segment, remove};
 use rusqlite::params;
 use std::collections::HashSet;
 use std::fs;
@@ -157,8 +157,9 @@ fn check_segments(store: &mut Store, report: &mut Recovery) -> Result<()> {
     Ok(())
 }
 
-/// A result that fails is dropped and its job marked failed, so a new
-/// render can replace it.
+/// A result that fails is dropped and the job pointing at it marked failed
+/// in one commit, so a crash never leaves a ready job without a result; a
+/// new render can replace it. The file goes last and an orphan is found again.
 fn check_outputs(store: &mut Store, report: &mut Recovery) -> Result<()> {
     let outputs: Vec<(i64, i64, String, i64)> = store.all(
         "SELECT id,job,blob,byte_len FROM media_output ORDER BY id",
@@ -176,14 +177,17 @@ fn check_outputs(store: &mut Store, report: &mut Recovery) -> Result<()> {
             Err("damaged") => report.damaged += 1,
             Err(err) => return Err(err),
         }
-        store.remove_output(id)?;
-        store
-            .db
-            .execute(
-                "UPDATE edit_job SET state='failed' WHERE id=?1",
-                params![job],
-            )
+        let tx = store.db.transaction().map_err(db)?;
+        tx.execute(
+            "UPDATE edit_job SET state='failed',output=NULL WHERE output=?1",
+            params![id],
+        )
+        .map_err(db)?;
+        tx.execute("DELETE FROM media_output WHERE id=?1", params![id])
             .map_err(db)?;
+        tx.commit().map_err(db)?;
+        store.step(Step::Committed)?;
+        store.remove_blob(&name)?;
     }
     Ok(())
 }

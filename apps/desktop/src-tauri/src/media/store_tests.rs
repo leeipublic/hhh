@@ -1002,3 +1002,269 @@ fn open_scan() {
         times[4] * 1e3
     );
 }
+
+/// A blob that opens with the indexed size but cannot be read is the
+/// device's failure, not damage: recovery stops and keeps the segment.
+#[cfg(unix)]
+#[test]
+fn a_read_error_stops_recovery_instead_of_discarding_footage() {
+    let mut f = fixture();
+    let id = f.store.write_segment(f.write(1, 0, 1000)).unwrap();
+    // A directory in the blob's place opens, but every read fails.
+    let path = blob_of(&f.store, id);
+    std::fs::remove_file(&path).unwrap();
+    std::fs::create_dir(&path).unwrap();
+    let len = std::fs::metadata(&path).unwrap().len() as i64;
+    f.store
+        .db
+        .execute(
+            "UPDATE media_segment SET byte_len=?2 WHERE id=?1",
+            [id, len],
+        )
+        .unwrap();
+    assert_eq!(f.store.verify_segment(id).err(), Some("storage"));
+    let Fixture { dir, store, .. } = f;
+    drop(store);
+    assert_eq!(
+        Store::open_as(dir.path(), KEY, PROJECT, SERVICE).err(),
+        Some("storage")
+    );
+    let index = rusqlite::Connection::open(dir.path().join("index.sqlite")).unwrap();
+    let (segments, gaps): (i64, i64) = index
+        .query_row(
+            "SELECT (SELECT COUNT(*) FROM media_segment),(SELECT COUNT(*) FROM media_gap)",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .unwrap();
+    assert_eq!((segments, gaps), (1, 0));
+    assert!(path.is_dir());
+}
+
+/// A damaged result and its job's failure commit together: a crash before
+/// the file goes leaves a failed job without a result, never a ready one.
+#[test]
+fn a_damaged_result_fails_its_job_in_the_same_commit() {
+    let mut f = fixture();
+    f.store.write_segment(f.write(1, 0, 1000)).unwrap();
+    let job = f.store.create_job(WORK, b"split", 1).unwrap();
+    let output = f.store.write_output(job, b"rendered").unwrap();
+    f.store.set_job(job, JobState::Ready, 1000).unwrap();
+    let name: String = f
+        .store
+        .db
+        .query_row("SELECT blob FROM media_output WHERE id=?1", [output], |r| {
+            r.get(0)
+        })
+        .unwrap();
+    let path = f.store.blob_path(&name, "blob").unwrap();
+    let mut bytes = std::fs::read(&path).unwrap();
+    bytes[20] ^= 0x40;
+    std::fs::write(&path, &bytes).unwrap();
+    f.store.crash_at(Some(Step::Committed));
+    assert_eq!(super::recovery::recover(&mut f.store).err(), Some("crash"));
+    let info = f.store.job(job).unwrap().unwrap();
+    assert_eq!((info.state, info.output), (JobState::Failed, None));
+    assert!(path.exists());
+    let f = f.reopen();
+    assert_eq!(
+        (f.store.recovered().orphans, f.store.recovered().damaged),
+        (1, 0)
+    );
+    assert!(!path.exists());
+    let info = f.store.job(job).unwrap().unwrap();
+    assert_eq!((info.state, info.output), (JobState::Failed, None));
+}
+
+/// IDs of deleted rows never come back, even after a reopen, so a stale
+/// confirmation or a late render cannot reach newer footage or results.
+#[test]
+fn deleted_ids_are_never_reused() {
+    let mut f = fixture();
+    let newest = f
+        .store
+        .add_track(f.run, f.generation, 0, &TrackDetail::default())
+        .unwrap();
+    f.store.delete(&Target::Track(newest)).unwrap();
+    let job = f.store.create_job(WORK, b"split", 1).unwrap();
+    f.store.discard_job(job).unwrap();
+    let mut f = f.reopen();
+    let run = f.store.start_run(WORK, &RunDetail::default()).unwrap();
+    let track = f
+        .store
+        .add_track(run, f.generation, 0, &TrackDetail::default())
+        .unwrap();
+    assert!(track > newest, "{track} after {newest}");
+    assert_eq!(f.store.delete(&Target::Track(newest)).err(), Some("track"));
+    let again = f.store.create_job(WORK, b"split", 1).unwrap();
+    assert!(again > job, "{again} after {job}");
+    // A render of the discarded job cannot store under the new one.
+    assert_eq!(f.store.write_output(job, b"stale").err(), Some("job"));
+    assert!(f.store.job(again).unwrap().unwrap().output.is_none());
+}
+
+/// A session deletion that stopped part way is finished before a new run
+/// starts in that session, and never reaches footage recorded since.
+#[test]
+fn an_unfinished_session_deletion_never_takes_later_footage() {
+    let (mut f, _, _) = deletion_fixture();
+    // Removing the files fails, so the deletion stays pending.
+    f.store.crash_at(Some(Step::Removed));
+    assert_eq!(
+        f.store.delete(&Target::Work(WORK.into())).err(),
+        Some("crash")
+    );
+    // A run cannot start while the deletion cannot finish.
+    assert_eq!(
+        f.store.start_run(WORK, &RunDetail::default()).err(),
+        Some("crash")
+    );
+    f.store.crash_at(None);
+    let run = f.store.start_run(WORK, &RunDetail::default()).unwrap();
+    let pending: i64 = f
+        .store
+        .db
+        .query_row("SELECT COUNT(*) FROM media_deletion", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(pending, 0);
+    let generation = super::run::next_generation();
+    let track = f
+        .store
+        .add_track(run, generation, 0, &TrackDetail::default())
+        .unwrap();
+    f.store
+        .write_segment(SegmentWrite {
+            run,
+            track,
+            generation,
+            ..f.write(1, 0, 1000)
+        })
+        .unwrap();
+    let f = f.reopen();
+    assert_eq!(f.store.recovered().deletions, 0);
+    let ids: Vec<i64> = f
+        .store
+        .tracks_for_work(WORK)
+        .unwrap()
+        .iter()
+        .map(|t| t.id)
+        .collect();
+    assert_eq!(ids, [track]);
+    assert_eq!(f.store.segments_in(track, span(0, 1000)).unwrap().len(), 1);
+    assert_eq!(files(f.dir.path(), "blob").len(), 1);
+}
+
+/// Finishing a marked session deletion leaves a run it did not mark, with
+/// its track and markers, even one beside the pending deletion.
+#[test]
+fn finishing_a_session_deletion_touches_only_what_it_marked() {
+    let (mut f, _, _) = deletion_fixture();
+    let run = f.store.start_run(WORK, &RunDetail::default()).unwrap();
+    let track = f
+        .store
+        .add_track(run, f.generation, 0, &TrackDetail::default())
+        .unwrap();
+    f.store
+        .upsert_marker(MarkerWrite {
+            work: WORK,
+            row: 2,
+            run: Some(run),
+            observed_us: None,
+            committed_at_ms: 2,
+            source: MarkerSource::LocalSnapshot,
+            basis: "observed",
+        })
+        .unwrap();
+    f.store.crash_at(Some(Step::Removed));
+    assert_eq!(
+        f.store.delete(&Target::Work(WORK.into())).err(),
+        Some("crash")
+    );
+    f.store.crash_at(None);
+    // As if the run had started after the deletion was marked.
+    f.store
+        .db
+        .execute_batch(&format!(
+            "UPDATE media_run SET state='recording' WHERE id={run};
+             UPDATE media_track SET state='live' WHERE id={track};"
+        ))
+        .unwrap();
+    let f = f.reopen();
+    assert_eq!(f.store.recovered().deletions, 1);
+    let runs: Vec<i64> = f
+        .store
+        .runs_for(WORK)
+        .unwrap()
+        .iter()
+        .map(|r| r.id)
+        .collect();
+    assert_eq!(runs, [run]);
+    let tracks: Vec<i64> = f
+        .store
+        .tracks_for_work(WORK)
+        .unwrap()
+        .iter()
+        .map(|t| t.id)
+        .collect();
+    assert_eq!(tracks, [track]);
+    let rows: Vec<i64> = f
+        .store
+        .markers_for(WORK)
+        .unwrap()
+        .iter()
+        .map(|m| m.row)
+        .collect();
+    assert_eq!(rows, [2]);
+    assert!(files(f.dir.path(), "blob").is_empty());
+}
+
+/// A render that finishes after a track it read was deleted cannot store
+/// spans or a result from that footage.
+#[test]
+fn a_render_finishing_after_its_track_was_deleted_is_refused() {
+    let (mut f, second, done) = deletion_fixture();
+    f.store.set_job(done, JobState::Ready, 1000).unwrap();
+    // Under way, holding the first track's footage, no spans recorded yet.
+    let running = f.store.create_job(WORK, b"timelapse", 1).unwrap();
+    f.store.set_job(running, JobState::Rendering, 500).unwrap();
+    // Finished from the second track only.
+    let other = f.store.create_job(WORK, b"other", 1).unwrap();
+    let from = |track| EditSpan {
+        output_start: 0,
+        output_end: 10,
+        lane: 0,
+        track,
+        segment: None,
+        source: span(0, 1000),
+    };
+    f.store.set_spans(other, &[from(second)]).unwrap();
+    f.store.set_job(other, JobState::Ready, 1000).unwrap();
+    let impact = f.store.deletion_impact(&Target::Track(f.track)).unwrap();
+    assert_eq!(impact.jobs, [done, running]);
+    f.store.delete(&Target::Track(f.track)).unwrap();
+    assert!(f.store.job(running).unwrap().is_none());
+    assert!(f.store.job(other).unwrap().is_some());
+    assert_eq!(
+        f.store.set_spans(running, &[from(f.track)]).err(),
+        Some("job")
+    );
+    assert_eq!(f.store.write_output(running, b"late").err(), Some("job"));
+    // A job planned with the deleted track's ID cannot map frames from it.
+    let late = f.store.create_job(WORK, b"timelapse", 1).unwrap();
+    assert_eq!(
+        f.store.set_spans(late, &[from(f.track)]).err(),
+        Some("stale")
+    );
+    assert!(f.store.spans(late).unwrap().is_empty());
+    f.store.set_spans(late, &[from(second)]).unwrap();
+    // While a deletion in the session is unfinished, nothing is stored.
+    let kept = f.store.create_job(WORK, b"kept", 1).unwrap();
+    f.store.set_job(kept, JobState::Ready, 1000).unwrap();
+    f.store.crash_at(Some(Step::Removed));
+    assert_eq!(f.store.delete(&Target::Track(second)).err(), Some("crash"));
+    f.store.crash_at(None);
+    assert!(f.store.job(kept).unwrap().is_some());
+    assert_eq!(f.store.write_output(kept, b"late").err(), Some("stale"));
+    // The second track's files went before the stop; no result was added.
+    assert!(files(f.dir.path(), "blob").is_empty());
+}
