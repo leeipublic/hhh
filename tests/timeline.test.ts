@@ -175,6 +175,27 @@ test("a moment in a video finds saves within two seconds first", () => {
   });
 });
 
+test("a moment in a video never matches saves without a first-observed time", () => {
+  const live = marker(1, 10_000);
+  const list = [
+    live,
+    // A startup rescan analysed while a window was recording.
+    marker(2, 20_000, { source: "rescan" }),
+    // A date-only import read as UTC midnight.
+    marker(3, 30_000, { source: "historical_import" }),
+  ];
+  expect(nearby(list, 20_500).near).toEqual([]);
+  expect(nearby(list, 30_000).near).toEqual([]);
+  const far = nearby(list, 25_000);
+  expect(far.before).toEqual({ marker: live, ms: 15_000 });
+  expect(far.after).toBeUndefined();
+  expect(nearby(list.slice(1), 20_000)).toEqual({
+    near: [],
+    before: undefined,
+    after: undefined,
+  });
+});
+
 test("keyboard steps between saves stop at both ends", () => {
   const list = [marker(1, 0), marker(2, 1), marker(3, 2)];
   expect(step(list, undefined, 1)).toBe(0);

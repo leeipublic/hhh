@@ -114,9 +114,13 @@ export function withRows(
 }
 
 /** Saves around an instant: those within `within` ms first, otherwise the
- * nearest earlier and later save with their distance. */
+ * nearest earlier and later save with their distance. Only a live local
+ * snapshot has a first-observed time to compare; a rescan's analysis time
+ * or an import's date is not one, so those saves are linked by hand only. */
 export function nearby(markers: Marker[], at: number, within = 2000) {
-  const sorted = [...markers].sort(byTime);
+  const sorted = markers
+    .filter((m) => m.source === "local_snapshot")
+    .sort(byTime);
   const near = sorted.filter((m) => Math.abs(m.at - at) <= within);
   if (near.length) return { near };
   const before = sorted.filter((m) => m.at < at).at(-1),
