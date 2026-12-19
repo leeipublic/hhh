@@ -534,7 +534,12 @@ fn write_mp4(
             start: from,
             end: (from + CHUNK).min(info.span.end),
         };
-        for sample in source.samples(info.id, span).map_err(fail)? {
+        let runs = source.runs(info.id, span).map_err(fail)?;
+        // One MP4 track has one setup; results never change theirs.
+        if runs.iter().any(|run| run.avcc != info.avcc) {
+            return Err(fail("the video changes format part way".into()));
+        }
+        for sample in runs.into_iter().flat_map(|run| run.samples) {
             if sample.pts_us < span.start {
                 continue;
             }

@@ -14,6 +14,7 @@ use super::edit::{
 use super::run::subtract;
 use super::timeline::coverage;
 use std::collections::{HashMap, VecDeque};
+use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
@@ -25,18 +26,185 @@ pub use super::store::EncodedSample;
 pub struct TrackInfo {
     pub id: u64,
     pub span: Span,
+    /// The size and `avcC` record (SPS and PPS) of the first segment. A
+    /// window track starts a segment with a new setup whenever the window
+    /// is resized, so readers take each [`Run`]'s own `avcc`.
     pub width: u32,
     pub height: u32,
-    /// The `avcC` record (SPS and PPS) the samples decode with.
     pub avcc: Vec<u8>,
 }
 
+/// The samples one stored segment gives for a read. They all decode with
+/// its `avcc`; the first is a keyframe.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Run {
+    pub avcc: Vec<u8>,
+    pub samples: Vec<EncodedSample>,
+}
+
 /// Read access to stored streams, implemented by the media store.
+///
+/// A sample is on screen from its presentation time until the next sample
+/// of its segment, or the segment's end for the last one; `duration_us` of
+/// a read sample says exactly that. Stills and idle windows can stay on
+/// screen for minutes after a sample captured as one frame.
 pub trait SampleSource {
     fn tracks(&self) -> Vec<TrackInfo>;
-    /// Samples with a presentation time in `span`, starting at the keyframe
-    /// at or before `span.start`, in decode order.
-    fn samples(&self, track: u64, span: Span) -> Result<Vec<EncodedSample>, String>;
+    /// Per segment that overlaps `span`, in time order: from the keyframe
+    /// at or before the sample on screen at `span.start` (or the segment's
+    /// first sample) through the last sample that starts before
+    /// `span.end`, in decode order.
+    fn runs(&self, track: u64, span: Span) -> Result<Vec<Run>, String>;
+    /// The samples of [`Self::runs`] without their setup, for streams that
+    /// keep one setup throughout, such as rendered results.
+    fn samples(&self, track: u64, span: Span) -> Result<Vec<EncodedSample>, String> {
+        Ok(self
+            .runs(track, span)?
+            .into_iter()
+            .flat_map(|run| run.samples)
+            .collect())
+    }
+}
+
+/// The picture size the first SPS of an `avcC` record gives, after its
+/// cropping, or `None` if the record cannot be read.
+pub fn avcc_size(avcc: &[u8]) -> Option<(u32, u32)> {
+    if avcc.len() < 8 || avcc[0] != 1 || avcc[5] & 0x1f == 0 {
+        return None;
+    }
+    let len = usize::from(u16::from_be_bytes([avcc[6], avcc[7]]));
+    sps_size(avcc.get(8..8 + len)?)
+}
+
+/// Reads an RBSP bit by bit, Exp-Golomb codes included.
+struct Bits {
+    data: Vec<u8>,
+    at: usize,
+}
+
+impl Bits {
+    fn bit(&mut self) -> Option<u32> {
+        let byte = *self.data.get(self.at / 8)?;
+        let bit = (byte >> (7 - self.at % 8)) & 1;
+        self.at += 1;
+        Some(u32::from(bit))
+    }
+
+    fn bits(&mut self, n: u32) -> Option<u32> {
+        (0..n).try_fold(0u32, |v, _| Some((v << 1) | self.bit()?))
+    }
+
+    fn ue(&mut self) -> Option<u32> {
+        let mut zeros = 0;
+        while self.bit()? == 0 {
+            zeros += 1;
+            if zeros > 31 {
+                return None;
+            }
+        }
+        ((1u64 << zeros) - 1 + u64::from(self.bits(zeros)?))
+            .try_into()
+            .ok()
+    }
+
+    fn se(&mut self) -> Option<i64> {
+        let k = i64::from(self.ue()?);
+        Some(if k % 2 == 1 { (k + 1) / 2 } else { -k / 2 })
+    }
+}
+
+/// The cropped picture size of an H.264 sequence parameter set NAL unit.
+fn sps_size(nal: &[u8]) -> Option<(u32, u32)> {
+    if nal.first()? & 0x1f != 7 {
+        return None;
+    }
+    // Drop emulation prevention bytes (00 00 03).
+    let mut data = Vec::with_capacity(nal.len());
+    let mut zeros = 0;
+    for &b in &nal[1..] {
+        if zeros >= 2 && b == 3 {
+            zeros = 0;
+            continue;
+        }
+        zeros = if b == 0 { zeros + 1 } else { 0 };
+        data.push(b);
+    }
+    let mut r = Bits { data, at: 0 };
+    let profile = r.bits(8)?;
+    r.bits(16)?; // constraint flags and level
+    r.ue()?; // seq_parameter_set_id
+    let mut chroma = 1;
+    if matches!(
+        profile,
+        100 | 110 | 122 | 244 | 44 | 83 | 86 | 118 | 128 | 138 | 139 | 134 | 135
+    ) {
+        chroma = r.ue()?;
+        if chroma == 3 && r.bit()? == 1 {
+            // Separate colour planes are cropped as monochrome.
+            chroma = 0;
+        }
+        r.ue()?; // bit_depth_luma_minus8
+        r.ue()?; // bit_depth_chroma_minus8
+        r.bit()?; // qpprime_y_zero_transform_bypass_flag
+        if r.bit()? == 1 {
+            let lists = if chroma == 3 { 12 } else { 8 };
+            for i in 0..lists {
+                if r.bit()? == 1 {
+                    let (mut last, mut next) = (8i64, 8i64);
+                    for _ in 0..if i < 6 { 16 } else { 64 } {
+                        if next != 0 {
+                            next = (last + r.se()? + 256).rem_euclid(256);
+                        }
+                        if next != 0 {
+                            last = next;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    r.ue()?; // log2_max_frame_num_minus4
+    match r.ue()? {
+        0 => {
+            r.ue()?; // log2_max_pic_order_cnt_lsb_minus4
+        }
+        1 => {
+            r.bit()?;
+            r.se()?;
+            r.se()?;
+            let cycle = r.ue()?;
+            if cycle > 255 {
+                return None;
+            }
+            for _ in 0..cycle {
+                r.se()?;
+            }
+        }
+        _ => {}
+    }
+    r.ue()?; // max_num_ref_frames
+    r.bit()?; // gaps_in_frame_num_value_allowed_flag
+    let mbs_wide = u64::from(r.ue()?) + 1;
+    let units_high = u64::from(r.ue()?) + 1;
+    let frames_only = u64::from(r.bit()?);
+    if frames_only == 0 {
+        r.bit()?; // mb_adaptive_frame_field_flag
+    }
+    r.bit()?; // direct_8x8_inference_flag
+    let mut crop = [0u64; 4];
+    if r.bit()? == 1 {
+        for side in &mut crop {
+            *side = u64::from(r.ue()?);
+        }
+    }
+    let (unit_x, unit_y) = match chroma {
+        0 | 3 => (1, 2 - frames_only),
+        2 => (2, 2 - frames_only),
+        _ => (2, 2 * (2 - frames_only)),
+    };
+    let width = (mbs_wide * 16).checked_sub(unit_x * (crop[0] + crop[1]))?;
+    let height = ((2 - frames_only) * units_high * 16).checked_sub(unit_y * (crop[2] + crop[3]))?;
+    Some((u32::try_from(width).ok()?, u32::try_from(height).ok()?)).filter(|&(w, h)| w > 0 && h > 0)
 }
 
 /// Where a render writes its samples, implemented by the media store (which
@@ -164,7 +332,9 @@ pub struct Output {
     pub fps: u32,
     pub frames: u32,
     pub cells: Vec<Rect>,
-    /// Where each track is drawn, per cell.
+    /// How pictures meet their cells.
+    pub fit: Fit,
+    /// Where each track is drawn, per cell, at its planned size.
     pub places: Vec<(usize, u64, Placement)>,
     /// Sorted by `out_start`, then cell.
     pub spans: Vec<EditSpan>,
@@ -530,6 +700,7 @@ fn build(
         fps: settings.fps,
         frames: frame,
         cells,
+        fit: settings.fit,
         places,
         spans,
     })
@@ -748,16 +919,18 @@ impl Throttle {
     }
 }
 
-/// Decodes, composites and encodes. One lane per track of the output.
-/// Decoding may run ahead: the render queues the next frame's samples
-/// before it asks for the current frame, so a lane keeps the pictures it
-/// was asked to show until a frame names a later one.
+/// Decodes, composites and encodes. Each lane is one decoder; a track uses
+/// up to two (see `Feed`). Decoding may run ahead: the render queues the
+/// next frame's samples before it asks for the current frame, so a lane
+/// keeps the pictures it was asked to show until a frame names a later one.
 pub trait Engine {
+    /// Opens a decoder for `avcc` as `lane`, replacing the one there.
     fn open_lane(&mut self, lane: usize, avcc: &[u8]) -> Result<(), String>;
     /// Queues one sample; `show` keeps its picture for a coming frame.
     fn decode(&mut self, lane: usize, sample: &EncodedSample, show: bool) -> Result<(), String>;
     /// Draws, over a neutral background, each layer's picture (the lane's
-    /// shown picture at the given instant) and encodes the frame.
+    /// shown picture at the given instant) and encodes the frame. A layer
+    /// whose picture failed to decode fails the frame.
     fn frame(
         &mut self,
         pts_us: Us,
@@ -765,7 +938,8 @@ pub trait Engine {
         layers: &[Layer],
         out: &mut dyn FnMut(EncodedSample) -> Result<(), String>,
     ) -> Result<(), String>;
-    /// Flushes the encoder and returns the result's `avcC`.
+    /// Flushes the encoder and returns the result's `avcC`; fails if any
+    /// open lane failed to decode.
     fn finish(
         &mut self,
         out: &mut dyn FnMut(EncodedSample) -> Result<(), String>,
@@ -789,16 +963,35 @@ pub enum RenderError {
 /// How far ahead a lane reads in one call.
 const AHEAD: Us = 4_000_000;
 
-/// Samples of one lane already read but not decoded.
+/// A decoder setup and the picture size it gives.
+type Setup = (Rc<Vec<u8>>, (u32, u32));
+
+/// A shown picture: its time, the engine lane decoding it and its size.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Shown {
+    pts: Us,
+    lane: usize,
+    size: (u32, u32),
+}
+
+/// Samples of one track already read but not decoded. A track has two
+/// engine lanes, `index` and `index + count`: a new decoder setup (a
+/// resized window) opens the other one, so a frame queued but not yet drawn
+/// keeps the picture it names.
 #[derive(Default)]
 struct Feed {
-    buffer: VecDeque<EncodedSample>,
+    /// Each sample with the `avcC` of its segment.
+    buffer: VecDeque<(Rc<Vec<u8>>, EncodedSample)>,
     /// Everything before this instant has been read.
     until: Us,
     /// Presentation time of the last sample read.
     last: Option<Us>,
+    /// The setup and picture size of the open lane.
+    open: Option<Setup>,
+    /// Which of the two lanes is open.
+    second: bool,
     /// The last shown picture.
-    shown: Option<Us>,
+    shown: Option<Shown>,
 }
 
 impl Feed {
@@ -808,7 +1001,8 @@ impl Feed {
         &mut self,
         source: &dyn SampleSource,
         engine: &mut dyn Engine,
-        (lane, track): (usize, u64),
+        (index, count): (usize, usize),
+        track: &TrackInfo,
         at: Us,
         since: Us,
     ) -> Result<(), String> {
@@ -819,41 +1013,64 @@ impl Feed {
                 start: from,
                 end: (at + 1).max(from + AHEAD),
             };
-            let got = source.samples(track, span)?;
+            let got = source.runs(track.id, span)?.into_iter().flat_map(|run| {
+                let avcc = Rc::new(run.avcc);
+                run.samples.into_iter().map(move |s| (avcc.clone(), s))
+            });
             if jump {
-                self.buffer = got.into();
+                self.buffer = got.collect();
                 // A fresh read starts at a keyframe; anything before one
                 // cannot be decoded on its own.
-                while self.buffer.front().is_some_and(|s| !s.key) {
+                while self.buffer.front().is_some_and(|(_, s)| !s.key) {
                     self.buffer.pop_front();
                 }
             } else {
                 let last = self.last.unwrap_or(Us::MIN);
-                self.buffer
-                    .extend(got.into_iter().filter(|s| s.pts_us > last));
+                self.buffer.extend(got.filter(|(_, s)| s.pts_us > last));
             }
-            self.last = self.buffer.back().map(|s| s.pts_us).or(self.last);
+            self.last = self.buffer.back().map(|(_, s)| s.pts_us).or(self.last);
             self.until = span.end;
         }
         // Decode what is due; skip whole groups before the last keyframe.
-        let due = self.buffer.iter().take_while(|s| s.pts_us <= at).count();
+        // Each segment starts with a keyframe, so a new setup can only
+        // begin at `restart`.
+        let due = self
+            .buffer
+            .iter()
+            .take_while(|(_, s)| s.pts_us <= at)
+            .count();
         let restart = self
             .buffer
             .iter()
             .take(due)
-            .rposition(|s| s.key)
+            .rposition(|(_, s)| s.key)
             .unwrap_or(0);
         self.buffer.drain(..restart);
         for k in restart..due {
-            let sample = self.buffer.pop_front().ok_or("feed")?;
+            let (avcc, sample) = self.buffer.pop_front().ok_or("feed")?;
+            if self.open.as_ref().is_none_or(|(open, _)| **open != *avcc) {
+                if self.open.is_some() {
+                    self.second = !self.second;
+                }
+                let lane = index + usize::from(self.second) * count;
+                engine.open_lane(lane, &avcc)?;
+                let size = avcc_size(&avcc).unwrap_or((track.width, track.height));
+                self.open = Some((avcc, size));
+            }
+            let lane = index + usize::from(self.second) * count;
             let show = k + 1 == due;
             engine.decode(lane, &sample, show)?;
             if show {
-                self.shown = Some(sample.pts_us);
+                let size = self.open.as_ref().map_or((0, 0), |(_, size)| *size);
+                self.shown = Some(Shown {
+                    pts: sample.pts_us,
+                    lane,
+                    size,
+                });
             }
         }
         // A picture from before a gap never stands in for later footage.
-        if self.shown.is_some_and(|pts| pts < since) {
+        if self.shown.is_some_and(|shown| shown.pts < since) {
             self.shown = None;
         }
         Ok(())
@@ -891,12 +1108,14 @@ fn render_inner(
     let mut lanes: Vec<u64> = output.spans.iter().map(|s| s.track).collect();
     lanes.sort_unstable();
     lanes.dedup();
-    for (lane, track) in lanes.iter().enumerate() {
-        let info = infos
-            .get(track)
-            .ok_or_else(|| fail(format!("track {track} is missing")))?;
-        engine.open_lane(lane, &info.avcc).map_err(fail)?;
-    }
+    let tracks: Vec<&TrackInfo> = lanes
+        .iter()
+        .map(|track| {
+            infos
+                .get(track)
+                .ok_or_else(|| fail(format!("track {track} is missing")))
+        })
+        .collect::<Result<_, _>>()?;
     let lane_of = |track: u64| lanes.iter().position(|&t| t == track).unwrap_or(0);
     let mut feeds: Vec<Feed> = lanes.iter().map(|_| Feed::default()).collect();
     let mut write = |sample: EncodedSample| sink.put(sample);
@@ -918,23 +1137,39 @@ fn render_inner(
                 .take_while(|s| s.out_start <= frame)
                 .filter(|s| frame < s.out_end)
             {
-                let lane = lane_of(span.track);
-                let feed = &mut feeds[lane];
+                let index = lane_of(span.track);
+                let track = tracks[index];
+                let feed = &mut feeds[index];
                 feed.advance(
                     source,
                     engine,
-                    (lane, span.track),
+                    (index, lanes.len()),
+                    track,
                     span.time(frame),
                     span.since,
                 )
                 .map_err(fail)?;
-                if let (Some(picture), Some(place)) =
-                    (feed.shown, output.place(span.cell, span.track))
-                {
+                let Some(shown) = feed.shown else {
+                    continue;
+                };
+                // A segment of another size is placed for its own size.
+                let place = output.place(span.cell, span.track).map(|planned| {
+                    if shown.size == (track.width, track.height) {
+                        planned
+                    } else {
+                        edit::place(
+                            shown.size.0,
+                            shown.size.1,
+                            output.cells[span.cell],
+                            output.fit,
+                        )
+                    }
+                });
+                if let Some(place) = place {
                     layers.push(Layer {
-                        lane,
+                        lane: shown.lane,
                         place,
-                        picture,
+                        picture: shown.pts,
                     });
                 }
             }

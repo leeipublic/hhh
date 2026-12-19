@@ -275,6 +275,13 @@ fn a_new_size_closes_the_segment_and_never_upscales() {
         .map(|(f, s)| (f.width, f.height, s.len(), s[0].key))
         .collect();
     assert_eq!(sizes, vec![(1920, 1080, 10, true), (800, 600, 10, true)]);
+    // Each segment's avcC says its own size, which render and playback use.
+    for (format, _) in &segments {
+        assert_eq!(
+            crate::media::render::avcc_size(&format.avcc),
+            Some((format.width, format.height))
+        );
+    }
     // The mask follows the new size.
     let (format, samples) = &segments[1];
     let masked = decode(format, samples, 150, 100);
