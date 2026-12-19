@@ -34,10 +34,19 @@ async function openSession(page: Page) {
 }
 
 /** Installs a media host. `available: false` reports a build whose capture
- * is not connected; `built: false` leaves every media command unanswered. */
+ * is not connected; `built: false` leaves every media command unanswered.
+ * `paged` splits the timeline in two pages, the second holding row 3.
+ * `forget` drops a finished render from the status, as the native side may.
+ * Setting `__media.hold` keeps media_start and timeline_page waiting until
+ * `__media.release()` is called. */
 async function mediaHost(
   page: Page,
-  options: { built: boolean; available: boolean },
+  options: {
+    built: boolean;
+    available: boolean;
+    paged?: boolean;
+    forget?: boolean;
+  },
 ) {
   await page.addInitScript((options) => {
     const ipc = Reflect.get(window, "__TAURI_INTERNALS__");
@@ -53,7 +62,18 @@ async function mediaHost(
       linked: null as string | null,
       revision: 1,
       deleted: false,
+      hold: false,
+      release: () => {},
     };
+    const held = () =>
+      media.hold
+        ? new Promise<void>((r) => {
+            media.release = () => {
+              media.hold = false;
+              r();
+            };
+          })
+        : undefined;
     Reflect.set(window, "__media", media);
     const page = () => ({
       markers: [
@@ -150,6 +170,7 @@ async function mediaHost(
         };
       }
       if (cmd === "media_start") {
+        await held();
         media.started = args;
         media.status = {
           project: args.project,
@@ -198,10 +219,31 @@ async function mediaHost(
             limitBytes: 10000000000,
             autoTimelapse: { enabled: true, seconds: 60 },
           }),
-          render: media.render,
+          render:
+            options.forget && media.render?.state === "ready"
+              ? undefined
+              : media.render,
         };
       }
-      if (cmd === "timeline_page") return page();
+      if (cmd === "timeline_page") {
+        await held();
+        if (!options.paged) return page();
+        if (args.cursor === "c2")
+          return {
+            markers: [
+              {
+                row: 3,
+                at: at + 160000,
+                source: "local_snapshot",
+                candidates: ["t1", "t2"],
+                revision: 1,
+              },
+            ],
+            tracks: [],
+            renders: [],
+          };
+        return { ...page(), next: "c2" };
+      }
       if (cmd === "timeline_link") {
         media.linked = args.track;
         media.revision++;
@@ -457,4 +499,39 @@ test("a narrow window keeps the time list without the lanes", async ({
   await expect(
     panel.getByRole("region", { name: "선택한 시각" }),
   ).toBeVisible();
+});
+
+test("a sent start can't be cancelled, and a pause discards the chosen window", async ({
+  page,
+  host,
+}) => {
+  await host();
+  await mediaHost(page, { built: true, available: true });
+  await page.goto("/");
+  await button(page, "기록 시작").click();
+  await button(page, "파일만 기록").click();
+  const panel = page.locator(".windowCapture");
+  const dialog = page.getByRole("dialog", { name: "이 창을 녹화할까요?" });
+  // The modal keeps the pause button out of reach; an automatic pause or
+  // the tray does the same as this click.
+  await button(page, "창 추가").click();
+  await expect(dialog).toBeVisible();
+  await page
+    .locator(".nowCard button", { hasText: "일시정지" })
+    .dispatchEvent("click");
+  await expect(dialog).toHaveCount(0);
+  await button(page, "재개").click();
+  await expect(button(page, "창 추가")).toBeEnabled();
+  await expect(dialog).toHaveCount(0);
+  // Once the start is sent, the dialog stays until the answer arrives.
+  await button(page, "창 추가").click();
+  await page.evaluate(() => (Reflect.get(window, "__media").hold = true));
+  await button(page, "선택한 창 녹화 시작").click();
+  await expect(dialog.getByRole("button", { name: "취소" })).toBeDisabled();
+  await expect(dialog.getByRole("button", { name: "닫기" })).toBeDisabled();
+  await page.keyboard.press("Escape");
+  await expect(dialog).toBeVisible();
+  await page.evaluate(() => Reflect.get(window, "__media").release());
+  await expect(dialog).toHaveCount(0);
+  await expect(panel).toContainText("창 1개 녹화 중");
 });
