@@ -751,17 +751,30 @@ int hhh_player_status(hhh_player *player) {
 
 void hhh_player_free(hhh_player *player) {
     if (!player) return;
-    NSPanel *panel = player->panel;
-    AVSampleBufferDisplayLayer *layer = player->layer;
-    player->panel = nil;
-    player->layer = nil;
-    player->delegate = nil;
-    if (panel) {
+    if (player->panel) {
+        // Every AppKit reference is taken and dropped on the main thread, so
+        // the panel, its view and layers are never deallocated elsewhere,
+        // and nothing there points at `player` once it is freed.
         on_main(^{
+          NSPanel *panel = player->panel;
+          AVSampleBufferDisplayLayer *layer = player->layer;
+          HHHPlayerDelegate *delegate = player->delegate;
+          player->panel = nil;
+          player->layer = nil;
+          player->delegate = nil;
+          if ([panel.contentView isKindOfClass:HHHPlayerView.class]) ((HHHPlayerView *)panel.contentView).player = NULL;
+          delegate.player = NULL;
           panel.delegate = nil;
           [panel close];
           if (@available(macOS 14.0, *)) [layer.sampleBufferRenderer flushWithRemovalOfDisplayedImage:YES completionHandler:nil];
+          panel.contentView = nil;
+          panel = nil;
+          layer = nil;
+          delegate = nil;
         });
+    } else {
+        player->layer = nil;
+        player->delegate = nil;
     }
     if (player->format) CFRelease(player->format);
     if (player->clock) CFRelease(player->clock);
