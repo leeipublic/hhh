@@ -144,9 +144,11 @@ pub fn inspect(scope: &Scope, current: &Path, previous: Option<&Path>) -> Result
             }
         }
         if let (Some(a), Some(b)) = (&then.paragraphs, &now.paragraphs) {
-            if let Some((edits, moves)) = paragraphs::align(a, b) {
-                changes.insert("paragraph_edits", edits as i64);
-                changes.insert("paragraph_moves", moves as i64);
+            if let Some(found) = paragraphs::align(a, b) {
+                changes.insert("paragraph_edits", found.edits as i64);
+                changes.insert("paragraph_moves", found.moves as i64);
+                changes.insert("paragraphs_added", found.added as i64);
+                changes.insert("paragraphs_removed", found.removed as i64);
             } else {
                 now.limit("paragraph_alignment_unavailable");
             }
