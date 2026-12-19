@@ -7,7 +7,7 @@ use super::clock::{Span, Us};
 use super::commands::Layout;
 use super::edit::{Aspect, Fit};
 use super::render::{
-    self, EncodedSample, Engine, Input, Output, Probe, SampleSink, SampleSource, Settings,
+    self, EncodedSample, Engine, Input, Output, Probe, Run, SampleSink, SampleSource, Settings,
     Throttle, TrackInfo, TrackInput,
 };
 use super::service::Msg;
@@ -240,7 +240,9 @@ impl SampleSource for TrackSource {
         self.infos.clone()
     }
 
-    fn samples(&self, track: u64, span: Span) -> std::result::Result<Vec<EncodedSample>, String> {
+    /// One run per stored segment, so a window resized mid-recording keeps
+    /// each segment's own decoder setup.
+    fn runs(&self, track: u64, span: Span) -> std::result::Result<Vec<Run>, String> {
         let offset = self
             .offsets
             .iter()
@@ -260,15 +262,22 @@ impl SampleSource for TrackSource {
             let Some(range) = segment.span.intersect(&local) else {
                 continue;
             };
-            for mut sample in self
+            let read = self
                 .store
                 .read_samples(segment.id, range)
-                .map_err(String::from)?
+                .map_err(String::from)?;
+            let samples = read
                 .samples
-            {
-                sample.pts_us += offset;
-                out.push(sample);
-            }
+                .into_iter()
+                .map(|mut sample| {
+                    sample.pts_us += offset;
+                    sample
+                })
+                .collect();
+            out.push(Run {
+                avcc: read.format,
+                samples,
+            });
         }
         Ok(out)
     }
@@ -450,7 +459,7 @@ impl SampleSource for ResultSource {
         vec![self.info.clone()]
     }
 
-    fn samples(&self, track: u64, span: Span) -> std::result::Result<Vec<EncodedSample>, String> {
+    fn runs(&self, track: u64, span: Span) -> std::result::Result<Vec<Run>, String> {
         if track != RESULT {
             return Err("unknown track".into());
         }
@@ -469,7 +478,7 @@ impl SampleSource for ResultSource {
             a.offset,
             b.offset + u64::from(b.len) - a.offset,
         )?;
-        Ok(picked
+        let samples = picked
             .iter()
             .map(|e| {
                 let at = (e.offset - a.offset) as usize;
@@ -480,7 +489,12 @@ impl SampleSource for ResultSource {
                     data: bytes[at..at + e.len as usize].to_vec(),
                 }
             })
-            .collect())
+            .collect();
+        // A rendered result never changes its decoder setup.
+        Ok(vec![Run {
+            avcc: self.info.avcc.clone(),
+            samples,
+        }])
     }
 }
 

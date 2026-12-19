@@ -368,12 +368,13 @@ export function Timelapse({
                   <FrameBrowser render={r} tracks={tracks} seek={seek} />
                 ) : null}
                 <div className="actions">
-                  {r.state === "ready" && (
+                  {r.state === "ready" && r.version && (
                     <button
                       className="border"
                       onClick={() =>
                         media("media_export", {
                           render: r.job,
+                          version: r.version!,
                           request: requestId(),
                         }).then(
                           (v) =>
@@ -470,22 +471,31 @@ export function DeleteMedia({
 }) {
   const [impact, preview] = useState<Affected>();
   const [problem, fail] = useState<string>();
-  const ask = (confirm: boolean) =>
+  // A confirmation names the preview it answers; if more was recorded
+  // since, the app refuses and the new impact is shown instead.
+  const ask = (confirm?: string) =>
     media("media_delete", { project, ...target, confirm }).then(
       (v) => {
         fail(undefined);
-        if (!confirm) preview(v.affected);
+        if (confirm === undefined) preview(v.affected);
         else {
           preview(undefined);
           changed();
         }
       },
-      (code) => fail(String(code)),
+      (code) => {
+        fail(String(code));
+        if (code === "stale" && confirm !== undefined)
+          media("media_delete", { project, ...target }).then(
+            (v) => preview(v.affected),
+            () => preview(undefined),
+          );
+      },
     );
   return (
     <>
       {!impact ? (
-        <button onClick={() => ask(false)}>{label}</button>
+        <button onClick={() => ask()}>{label}</button>
       ) : (
         <div className="deleteImpact" role="group" aria-label={label}>
           <small>
@@ -497,7 +507,7 @@ export function DeleteMedia({
           <button onClick={() => preview(undefined)}>
             {tr("취소", "Cancel")}
           </button>
-          <button className="solid" onClick={() => ask(true)}>
+          <button className="solid" onClick={() => ask(impact.version)}>
             {tr("삭제", "Delete")}
           </button>
         </div>

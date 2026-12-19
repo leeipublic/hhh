@@ -415,7 +415,7 @@ fn delete_previews_then_revokes_and_removes() {
     let first = rig.start(rig.pick(SESSION), "r1").unwrap();
     rig.frames(generation(&first), 10, 0, 20);
     std::thread::sleep(Duration::from_millis(300));
-    let delete = |confirm: bool| {
+    let delete = |confirm: Option<String>| {
         let (db, track) = (rig.db(), first.track.clone());
         rig.svc.call(move |m| {
             m.delete(DeleteRequest {
@@ -428,19 +428,54 @@ fn delete_previews_then_revokes_and_removes() {
             })
         })
     };
-    let (affected, done) = delete(false).unwrap();
+    let (affected, done) = delete(None).unwrap();
     assert!(!done);
     assert_eq!(affected.tracks, 1);
+    assert_eq!(
+        delete(Some("0".into())).unwrap_err(),
+        "stale",
+        "a confirmation must name the preview it saw"
+    );
     let gate = rig
         .svc
         .call(|m| Ok(m.runs[PROJECT].tracks[0].gate.clone()))
         .unwrap();
     assert!(gate.is_open(), "a preview changes nothing");
-    let (_, done) = delete(true).unwrap();
+    let (_, done) = delete(Some(affected.version.clone())).unwrap();
     assert!(done);
     assert_eq!(gate.snapshot().generation, super::super::gate::REVOKED);
     let page = rig.page(Vec::new());
     assert!(page.tracks.is_empty());
+}
+
+#[test]
+fn result_frames_are_bounded_and_keep_span_ends() {
+    let span = |output_start: u32, output_end: u32, start: i64| store::EditSpan {
+        output_start,
+        output_end,
+        lane: 0,
+        track: 1,
+        segment: None,
+        source: Span {
+            start,
+            end: start + 1_000_000,
+        },
+    };
+    // A short result keeps every frame.
+    assert_eq!(sampled_frames(&[span(0, 30, 0)]).len(), 30);
+    // An hour at 30 fps is thinned, and both spans keep their ends.
+    let spans = [span(0, 54_000, 0), span(54_000, 108_000, 9_000_000)];
+    let frames = sampled_frames(&spans);
+    assert!(frames.len() <= PAGE_FRAMES as usize + spans.len());
+    for s in &spans {
+        assert!(
+            frames
+                .iter()
+                .any(|f| f.0 == s.output_start && f.1 == s.source.start)
+        );
+        assert!(frames.iter().any(|f| f.0 == s.output_end - 1));
+    }
+    assert!(frames.windows(2).all(|w| w[0].0 < w[1].0));
 }
 
 #[test]

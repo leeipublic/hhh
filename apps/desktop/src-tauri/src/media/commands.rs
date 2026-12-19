@@ -241,6 +241,9 @@ pub struct Render {
     pub state: &'static str,
     pub seconds: u32,
     pub layout: Layout,
+    /// The stored result an export of this render must name.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub version: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub frames: Option<Vec<Frame>>,
 }
@@ -289,6 +292,9 @@ pub struct Affected {
     pub tracks: u32,
     pub renders: u32,
     pub bytes: u64,
+    /// Names exactly what the preview covered; a confirmation must send
+    /// it back, so a deletion never covers more than the person saw.
+    pub version: String,
 }
 
 #[derive(Debug, Serialize)]
@@ -658,13 +664,14 @@ pub(crate) async fn timelapse_cancel(app: AppHandle, job: String) -> Result<Empt
 pub(crate) async fn media_export(
     app: AppHandle,
     render: String,
+    version: String,
     request: String,
 ) -> Result<Exported> {
     let _ = request;
     background(move || {
         let svc = service(&app);
         svc.capture()?;
-        let (reader, output, name) = svc.call(move |m| m.result(&render))?;
+        let (reader, output, name) = svc.call(move |m| m.result(&render, &version))?;
         let Some(selection) = app
             .dialog()
             .file()
@@ -714,7 +721,7 @@ pub(crate) async fn media_delete(
     run: Option<String>,
     track: Option<String>,
     render: Option<String>,
-    confirm: bool,
+    confirm: Option<String>,
 ) -> Result<Deleted> {
     background(move || {
         let svc = service(&app);

@@ -99,6 +99,8 @@ export type Render = {
   state: RenderState;
   seconds: number;
   layout: Layout;
+  /** The stored result an export must name; set once ready. */
+  version?: string;
   frames?: Frame[];
 };
 export type Page = {
@@ -107,7 +109,13 @@ export type Page = {
   renders: Render[];
   next?: string;
 };
-export type Affected = { tracks: number; renders: number; bytes: number };
+export type Affected = {
+  tracks: number;
+  renders: number;
+  bytes: number;
+  /** Sent back to confirm exactly this deletion. */
+  version: string;
+};
 export type Target = { track?: string; render?: string };
 
 /** Arguments and answer of each command. */
@@ -196,7 +204,7 @@ type Commands = {
   ];
   timelapse_cancel: [{ job: string }, unknown];
   media_export: [
-    { render: string; request: string },
+    { render: string; version: string; request: string },
     { state: "saved" | "cancelled" },
   ];
   media_delete: [
@@ -205,7 +213,8 @@ type Commands = {
       run?: string;
       track?: string;
       render?: string;
-      confirm: boolean;
+      /** The preview's version; leave it out to only preview. */
+      confirm?: string;
     },
     { affected: Affected; done: boolean },
   ];

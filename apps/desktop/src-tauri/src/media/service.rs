@@ -1667,19 +1667,14 @@ impl Media {
             let frames = if state == "ready" {
                 let store = self.existing(project)?;
                 let spans = store.spans(job.id)?;
-                let mut frames = Vec::new();
-                for span in spans {
-                    let count = span.output_end.saturating_sub(span.output_start).max(1);
-                    for k in 0..count {
-                        let at =
-                            span.source.start + span.source.len() * i64::from(k) / i64::from(count);
-                        frames.push(super::commands::Frame {
-                            output: span.output_start + k,
-                            at: utc(settings.base_ms, at),
-                            track: id_of(project, 't', span.track),
-                        });
-                    }
-                }
+                let frames = sampled_frames(&spans)
+                    .into_iter()
+                    .map(|(output, at, track)| super::commands::Frame {
+                        output,
+                        at: utc(settings.base_ms, at),
+                        track: id_of(project, 't', track),
+                    })
+                    .collect();
                 Some(frames)
             } else {
                 None
@@ -1689,6 +1684,9 @@ impl Media {
                 state,
                 seconds: settings.seconds,
                 layout: settings.layout,
+                version: (state == "ready")
+                    .then(|| job.output.map(|o| o.to_string()))
+                    .flatten(),
                 frames,
             });
         }
@@ -1821,8 +1819,12 @@ impl Media {
             }
         }
         affected.renders = all_jobs.len() as u32;
-        if !request.confirm {
-            return Ok((affected, false));
+        affected.version = impact_version(&tracks, &all_jobs, affected.bytes);
+        match &request.confirm {
+            None => return Ok((affected, false)),
+            // More was recorded or rendered since the preview.
+            Some(seen) if *seen != affected.version => return Err("stale"),
+            Some(_) => {}
         }
         // Revoke first: nothing pending of these windows may be written.
         for &track in &tracks {
@@ -2055,7 +2057,7 @@ impl Media {
     }
 
     /// A reader for a stored result, for export: `(reader, output, name)`.
-    pub fn result(&mut self, render: &str) -> Result<(Store, i64, String)> {
+    pub fn result(&mut self, render: &str, version: &str) -> Result<(Store, i64, String)> {
         let (project, job) = parse_id(render, 'j')?;
         let store = self.existing(&project)?;
         let info = store.job(job)?.ok_or("unknown")?;
@@ -2063,6 +2065,9 @@ impl Media {
             return Err("unknown");
         }
         let output = info.output.ok_or("unknown")?;
+        if version != output.to_string() {
+            return Err("stale");
+        }
         Ok((store.reader()?, output, format!("hhh timelapse {job}")))
     }
 
@@ -2150,13 +2155,47 @@ pub struct LinkRequest {
     pub revision: u64,
 }
 
+/// The most result frames one timeline page carries per render.
+const PAGE_FRAMES: u64 = 2_400;
+
+/// A rendered result's frames as `(output frame, source time, track)`,
+/// at most about [`PAGE_FRAMES`] of them. A long result has one per output
+/// frame, so the list is thinned evenly; each span keeps its first and last
+/// frame, so the included source ranges stay exact.
+fn sampled_frames(spans: &[store::EditSpan]) -> Vec<(u32, i64, i64)> {
+    let count = |s: &store::EditSpan| s.output_end.saturating_sub(s.output_start).max(1);
+    let total: u64 = spans.iter().map(|s| u64::from(count(s))).sum();
+    let stride = u32::try_from(total.div_ceil(PAGE_FRAMES))
+        .unwrap_or(u32::MAX)
+        .max(1);
+    let mut out = Vec::new();
+    for span in spans {
+        let n = count(span);
+        for k in (0..n).filter(|k| k % stride == 0 || *k == n - 1) {
+            let at = span.source.start + span.source.len() * i64::from(k) / i64::from(n);
+            out.push((span.output_start + k, at, span.track));
+        }
+    }
+    out
+}
+
+/// A short digest of what a deletion covers: the windows, results and
+/// bytes. Any new frame or render changes it.
+fn impact_version(tracks: &BTreeSet<i64>, jobs: &BTreeSet<i64>, bytes: u64) -> String {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    (tracks, jobs, bytes).hash(&mut h);
+    format!("{:016x}", h.finish())
+}
+
 pub struct DeleteRequest {
     pub project: String,
     pub db: PathBuf,
     pub run: Option<String>,
     pub track: Option<String>,
     pub render: Option<String>,
-    pub confirm: bool,
+    /// The preview's version the person confirmed; `None` only previews.
+    pub confirm: Option<String>,
 }
 
 #[cfg(test)]

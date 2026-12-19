@@ -129,6 +129,7 @@ async function mediaHost(
                 state: "ready",
                 seconds: 60,
                 layout: "split",
+                version: "17",
                 frames: [0, 30000, 60000, 90000, 600000, 630000].map(
                   (d, i) => ({ output: i * 300, at: at + d, track: "t1" }),
                 ),
@@ -257,11 +258,15 @@ async function mediaHost(
         return { job: "job1" };
       }
       if (cmd === "timelapse_cancel") return {};
-      if (cmd === "media_export") return { state: "saved" };
+      if (cmd === "media_export") {
+        if (args.version !== "17") throw "stale";
+        return { state: "saved" };
+      }
       if (cmd === "media_delete") {
+        if (args.confirm !== undefined && args.confirm !== "v1") throw "stale";
         if (args.confirm) media.deleted = true;
         return {
-          affected: { tracks: 2, renders: 1, bytes: 3000000 },
+          affected: { tracks: 2, renders: 1, bytes: 3000000, version: "v1" },
           done: !!args.confirm,
         };
       }
