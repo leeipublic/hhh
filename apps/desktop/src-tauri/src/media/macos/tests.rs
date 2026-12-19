@@ -15,6 +15,7 @@ unsafe extern "C" {
     fn hhh_media_pipe_open(config: *const RawConfig, sink: *const Sink) -> *mut c_void;
     fn hhh_media_pipe_feed(pipe: *mut c_void, w: u32, h: u32, level: u8, tick: i64) -> i32;
     fn hhh_media_pipe_idle(pipe: *mut c_void);
+    fn hhh_media_pipe_fail_mask(pipe: *mut c_void);
     fn hhh_media_pipe_close(pipe: *mut c_void);
     fn hhh_media_decode(
         avcc: *const u8,
@@ -279,6 +280,30 @@ fn a_new_size_closes_the_segment_and_never_upscales() {
     let masked = decode(format, samples, 150, 100);
     assert!(masked.probe.iter().all(|&y| y.abs_diff(16) <= 3));
     assert_eq!(stats.resize, 0);
+}
+
+#[test]
+fn a_frame_whose_mask_fails_is_never_read() {
+    let (pipe, rx) = Pipe::open(Mode::Normal, quarter_mask());
+    for n in 0..5 {
+        assert!(pipe.feed(n * 33_333, 640, 360, 200));
+    }
+    // SAFETY: raw is open until close.
+    unsafe { hhh_media_pipe_fail_mask(pipe.raw) };
+    for n in 5..10 {
+        pipe.feed(n * 33_333, 640, 360, 200);
+    }
+    let stats = pipe.close();
+    // The later frames never reached the sampler or the encoder; each
+    // counts as an encoder drop, which breaks the segment (so samples still
+    // in the encoder may be dropped too, never kept unmasked).
+    assert_eq!((stats.kept, stats.encoder), (5, 5), "{stats:?}");
+    assert!((1..=5).contains(&stats.sent), "{stats:?}");
+    let events: Vec<_> = rx.try_iter().collect();
+    for (format, samples) in &segments(&events) {
+        let masked = decode(format, samples, 20, 20);
+        assert!(masked.probe.iter().all(|&y| y.abs_diff(16) <= 3));
+    }
 }
 
 #[test]
