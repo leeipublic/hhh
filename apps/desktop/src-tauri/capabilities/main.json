@@ -37,6 +37,21 @@
     "allow-work-action",
     "allow-work-history",
     "allow-set-autostart",
-    "allow-export-record"
+    "allow-export-record",
+    "allow-media-support",
+    "allow-media-status",
+    "allow-media-pick",
+    "allow-media-start",
+    "allow-media-add",
+    "allow-media-stop",
+    "allow-media-stop-all",
+    "allow-timeline-page",
+    "allow-timeline-link",
+    "allow-media-seek",
+    "allow-media-play",
+    "allow-timelapse-build",
+    "allow-timelapse-cancel",
+    "allow-media-export",
+    "allow-media-delete"
   ]
 }

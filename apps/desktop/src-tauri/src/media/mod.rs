@@ -9,6 +9,7 @@
 #![allow(dead_code)]
 
 pub mod clock;
+pub mod commands;
 pub mod edit;
 pub mod gate;
 pub mod hub;
