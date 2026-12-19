@@ -49,3 +49,50 @@ fn rescan_dates_and_nested_identifiers_are_never_released() {
     unknown["observation"]["metrics"]["unapproved_path"] = json!("PRIVATE");
     assert!(project(&unknown, false, "").is_err());
 }
+
+#[test]
+fn a_save_generation_and_its_instant_stay_out_of_every_record() {
+    use hhh_core::{contract::validate_record, watch::Tracker};
+    use std::time::{Duration, Instant};
+    fn keys(value: &serde_json::Value, out: &mut Vec<String>) {
+        match value {
+            serde_json::Value::Object(map) => {
+                for (key, child) in map {
+                    out.push(key.clone());
+                    keys(child, out);
+                }
+            }
+            serde_json::Value::Array(items) => items.iter().for_each(|item| keys(item, out)),
+            _ => {}
+        }
+    }
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().canonicalize().unwrap().join("input");
+    std::fs::create_dir(&root).unwrap();
+    let scene = |name: &str| format!("[gd_scene format=3]\n[node name=\"{name}\" type=\"Node\"]\n");
+    std::fs::write(root.join("story.tscn"), scene("first")).unwrap();
+    let mut tracker = Tracker::with_key(&root, &tmp.path().join("history"), &[], [61; 32]).unwrap();
+    tracker.reconcile().unwrap();
+    assert_eq!(tracker.take_saved().unwrap().source, "rescan");
+    std::fs::write(root.join("story.tscn"), scene("second")).unwrap();
+    let start = Instant::now();
+    let mut saved = None;
+    while saved.is_none() {
+        assert!(start.elapsed() < Duration::from_secs(10));
+        tracker.tick(Duration::from_millis(20)).unwrap();
+        saved = tracker.take_saved();
+    }
+    let saved = saved.unwrap();
+    assert_eq!(saved.source, "local_snapshot");
+    assert!(saved.received.is_some() && saved.generation.is_some());
+    let rows = tracker.rows().unwrap();
+    let row = rows.iter().find(|row| row["id"] == saved.row).unwrap();
+    let record = &row["record"];
+    validate_record(record.to_string().as_bytes()).unwrap();
+    let mut names = vec![];
+    keys(row, &mut names);
+    keys(&project(record, true, "").unwrap(), &mut names);
+    for leak in ["received", "generation", "intent", "seq", "marker"] {
+        assert!(!names.iter().any(|name| name.contains(leak)), "{leak}");
+    }
+}

@@ -82,6 +82,10 @@ fn crash_while_checking_recovers_only_the_last_unseen_bytes() {
     assert!(rows[1]["record"].get("observed_at").is_none());
     assert!(rows[1]["record"]["analyzed_at"].is_string());
     assert!(obs["limits"].as_array().unwrap().iter().any(|x| x == "gap"));
+    // The crashed process's notice instant died with it.
+    let saved = resumed.take_saved().unwrap();
+    assert_eq!(Some(saved.row), rows[1]["id"].as_i64());
+    assert_eq!((saved.source, saved.received), ("rescan", None));
     assert_eq!(
         read.head("story.tscn").unwrap().unwrap().hash,
         hhh_core::export::digest(&fs::File::open(root.join("story.tscn")).unwrap()).unwrap()
@@ -94,15 +98,25 @@ fn crash_while_checking_recovers_only_the_last_unseen_bytes() {
     let mut again = open(&base);
     again.reconcile().unwrap();
     assert_eq!(again.rows().unwrap().len(), 3);
+    assert_eq!(again.take_saved().unwrap().received, None);
+    let written = Instant::now();
     save(&root, "live");
     let start = Instant::now();
     while again.rows().unwrap().len() < 4 {
         assert!(start.elapsed() < Duration::from_secs(10));
         again.tick(Duration::from_millis(50)).unwrap();
     }
-    assert_eq!(
-        again.rows().unwrap()[3]["record"]["observation"]["source"],
-        "local_snapshot"
+    let committed = Instant::now();
+    let rows = again.rows().unwrap();
+    assert_eq!(rows[3]["record"]["observation"]["source"], "local_snapshot");
+    let saved = again.take_saved().unwrap();
+    assert_eq!(Some(saved.row), rows[3]["id"].as_i64());
+    assert_eq!(saved.source, "local_snapshot");
+    assert!(saved.generation.is_some());
+    assert!(
+        saved
+            .received
+            .is_some_and(|at| written <= at && at <= committed)
     );
     assert_eq!(read.queue_status().unwrap().pending, 0);
 }
@@ -153,12 +167,25 @@ fn live_write_after_restart_inventory_beats_the_unfinished_recheck() {
     save(&root, "offline");
     let mut owner = open(&base);
     assert_eq!(owner.pending(), 1);
+    let written = Instant::now();
     save(&root, "definitely-live-after-admission");
     let start = Instant::now();
+    let mut saves = vec![];
     while owner.pending() > 0 || start.elapsed() < Duration::from_secs(2) {
         assert!(start.elapsed() < Duration::from_secs(12));
         owner.tick(Duration::from_millis(20)).unwrap();
+        saves.extend(owner.take_saved().map(|s| (s, Instant::now())));
     }
+    // The live save supersedes the recheck, and it alone carries an instant.
+    let [(saved, committed)] = saves[..] else {
+        panic!("one save expected: {saves:?}");
+    };
+    assert_eq!(saved.source, "local_snapshot");
+    assert!(
+        saved
+            .received
+            .is_some_and(|at| written <= at && at <= committed)
+    );
     let rows = owner.rows().unwrap();
     assert_eq!(rows.len(), 2);
     assert_eq!(rows[1]["previous"], rows[0]["id"]);

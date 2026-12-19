@@ -3,7 +3,6 @@ use super::{Instant, Path, Tracker};
 
 #[derive(Default)]
 pub(super) struct Progress {
-    pub(super) received: Option<Instant>,
     pub(super) observed: Option<Instant>,
     pub(super) stable: Option<Instant>,
 }
@@ -18,10 +17,15 @@ pub struct SaveTiming {
 }
 
 impl Progress {
-    pub(super) fn complete(&self, id: i64, analyzed: Instant) -> Option<SaveTiming> {
+    pub(super) fn complete(
+        &self,
+        id: i64,
+        received: Instant,
+        analyzed: Instant,
+    ) -> Option<SaveTiming> {
         Some(SaveTiming {
             id,
-            received: self.received?,
+            received,
             observed: self.observed?,
             stable: self.stable?,
             analyzed,
@@ -44,7 +48,7 @@ impl Tracker {
         let Some(job) = self.pending.jobs.get(path) else {
             return SaveStage::NoCurrentHint;
         };
-        if job.progress.received.is_none_or(|at| at < since) {
+        if job.received.is_none_or(|at| at < since) {
             SaveStage::NoCurrentHint
         } else if job.worker.is_some() {
             SaveStage::Reading
