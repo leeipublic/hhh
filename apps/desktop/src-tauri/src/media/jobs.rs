@@ -1,0 +1,851 @@
+//! Work the media thread hands off: timelapse renders on one worker
+//! thread, playback on another, and the store-backed sample sources both
+//! read through. Each worker has its own read connection to the store, so
+//! the writer never waits for them.
+
+use super::clock::{Span, Us};
+use super::commands::Layout;
+use super::edit::{Aspect, Fit};
+use super::render::{
+    self, EncodedSample, Engine, Input, Output, Probe, SampleSink, SampleSource, Settings,
+    Throttle, TrackInfo, TrackInput,
+};
+use super::service::Msg;
+use super::store::{self, JobState, Store};
+use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
+use std::sync::mpsc::{self, SyncSender};
+use std::time::Instant;
+
+type Result<T> = std::result::Result<T, &'static str>;
+
+/// The render and check engines of this build.
+#[derive(Clone, Copy)]
+pub struct Renderer {
+    pub engine: fn(&Output) -> std::result::Result<Box<dyn Engine>, String>,
+    pub probe: fn() -> Box<dyn Probe>,
+}
+
+/// What a timelapse job was asked for. Sealed with the job, so a retry with
+/// the same input and settings finds the same job.
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct BuildSettings {
+    pub seconds: u32,
+    pub layout: Layout,
+    pub aspect: Aspect,
+    /// Store track IDs to include; all of the session's when `None`.
+    pub tracks: Option<Vec<i64>>,
+    /// UTC ms ranges left out.
+    pub excluded: Vec<(i64, i64)>,
+    /// UTC ms instants kept.
+    pub pins: Vec<i64>,
+    /// The session axis origin: UTC ms of its earliest run.
+    pub base_ms: i64,
+}
+
+impl BuildSettings {
+    pub fn plan_settings(&self) -> Settings {
+        let layout = match self.layout {
+            Layout::Single => render::Layout::PerWindow,
+            Layout::Split => render::Layout::Split,
+            Layout::Active => render::Layout::Active,
+        };
+        let mut settings = Settings::new(i64::from(self.seconds) * 1_000_000, layout);
+        settings.aspect = self.aspect;
+        settings.fit = Fit::Letterbox;
+        settings
+    }
+}
+
+/// Planning input on the session axis, with each track's offset from its
+/// own run's axis.
+pub struct Planned {
+    pub input: Input,
+    pub offsets: Vec<(u64, Us)>,
+}
+
+/// Change scores from here up start a new scene (8 of 255 in one tile).
+const SCENE: f32 = 8.0 / 255.0;
+
+/// Builds the plan input from the store: footage, gaps, the change index
+/// and confirmed saves, all moved onto the session axis.
+pub fn input(
+    store: &Store,
+    session: &str,
+    settings: &BuildSettings,
+    revision: u64,
+) -> Result<Planned> {
+    let origins: std::collections::HashMap<i64, i64> = store
+        .runs_for(session)?
+        .into_iter()
+        .map(|r| (r.id, r.detail.origin_utc_ms))
+        .collect();
+    let offset_of = |run: i64| {
+        (origins.get(&run).copied().unwrap_or(settings.base_ms) - settings.base_ms) * 1_000
+    };
+    let mut tracks = Vec::new();
+    let mut offsets = Vec::new();
+    for info in store.tracks_for_work(session)? {
+        if settings
+            .tracks
+            .as_ref()
+            .is_some_and(|t| !t.contains(&info.id))
+        {
+            continue;
+        }
+        let offset = offset_of(info.run);
+        let whole = Span {
+            start: info.start_us,
+            end: Us::MAX,
+        };
+        let segments = store.segments_in(info.id, whole)?;
+        let Some(end) = info.end_us.or_else(|| segments.last().map(|s| s.span.end)) else {
+            continue;
+        };
+        let Some(span) = Span::new(info.start_us, end) else {
+            continue;
+        };
+        let index = store.index_for(info.id)?;
+        let (width, height) = index
+            .iter()
+            .rev()
+            .find(|i| i.width > 0)
+            .map_or((1920, 1080), |i| (i.width, i.height));
+        let mut marks = Vec::new();
+        let mut scene = 0u64;
+        for segment in &index {
+            for (n, &(at, change)) in segment.changes.iter().enumerate() {
+                if n == 0 || change >= SCENE {
+                    scene += 1;
+                }
+                marks.push(super::edit::Mark {
+                    at: at + offset,
+                    change: f64::from(change),
+                    scene,
+                });
+            }
+        }
+        let shift = |s: Span| Span {
+            start: s.start + offset,
+            end: s.end + offset,
+        };
+        // Footage the index does not cover (a segment lost on recovery)
+        // is a hole like any gap.
+        let mut holes: Vec<Span> = store
+            .gaps_for_track(info.id)?
+            .iter()
+            .map(|g| shift(g.span))
+            .collect();
+        let mut cursor = span.start;
+        for segment in &segments {
+            if let Some(hole) = Span::new(cursor, segment.span.start) {
+                holes.push(shift(hole));
+            }
+            cursor = cursor.max(segment.span.end);
+        }
+        if let Some(hole) = Span::new(cursor, span.end) {
+            holes.push(shift(hole));
+        }
+        offsets.push((info.id as u64, offset));
+        tracks.push(TrackInput {
+            id: info.id as u64,
+            span: shift(span),
+            width,
+            height,
+            holes,
+            marks,
+        });
+    }
+    let axis = |ms: i64| (ms - settings.base_ms) * 1_000;
+    let saves = store
+        .markers_for(session)?
+        .into_iter()
+        .filter_map(|m| Some(m.observed_us? + offset_of(m.run?)))
+        .collect();
+    Ok(Planned {
+        input: Input {
+            revision,
+            tracks,
+            excluded: settings
+                .excluded
+                .iter()
+                .filter_map(|&(a, b)| Span::new(axis(a), axis(b)))
+                .collect(),
+            pins: settings.pins.iter().map(|&p| axis(p)).collect(),
+            saves,
+            focus: None,
+        },
+        offsets,
+    })
+}
+
+// ---- sample sources over the store ----
+
+/// Window footage on the session axis.
+pub struct TrackSource {
+    store: Store,
+    offsets: Vec<(u64, Us)>,
+    infos: Vec<TrackInfo>,
+}
+
+impl TrackSource {
+    pub fn new(store: Store, offsets: Vec<(u64, Us)>) -> std::result::Result<Self, String> {
+        let mut infos = Vec::new();
+        for &(id, offset) in &offsets {
+            let track = id as i64;
+            let whole = Span {
+                start: Us::MIN / 2,
+                end: Us::MAX,
+            };
+            let segments = store.segments_in(track, whole).map_err(String::from)?;
+            let (Some(first), Some(last)) = (segments.first(), segments.last()) else {
+                continue;
+            };
+            let head = Span {
+                start: first.span.start,
+                end: first.span.start + 1,
+            };
+            let format = store
+                .read_samples(first.id, head)
+                .map_err(String::from)?
+                .format;
+            let (width, height) = store
+                .index_for(track)
+                .map_err(String::from)?
+                .iter()
+                .rev()
+                .find(|i| i.width > 0)
+                .map_or((0, 0), |i| (i.width, i.height));
+            infos.push(TrackInfo {
+                id,
+                span: Span {
+                    start: first.span.start + offset,
+                    end: last.span.end + offset,
+                },
+                width,
+                height,
+                avcc: format,
+            });
+        }
+        Ok(Self {
+            store,
+            offsets,
+            infos,
+        })
+    }
+}
+
+impl SampleSource for TrackSource {
+    fn tracks(&self) -> Vec<TrackInfo> {
+        self.infos.clone()
+    }
+
+    fn samples(&self, track: u64, span: Span) -> std::result::Result<Vec<EncodedSample>, String> {
+        let offset = self
+            .offsets
+            .iter()
+            .find(|(id, _)| *id == track)
+            .map(|(_, o)| *o)
+            .ok_or("unknown track")?;
+        let local = Span {
+            start: span.start - offset,
+            end: span.end - offset,
+        };
+        let mut out = Vec::new();
+        for segment in self
+            .store
+            .segments_in(track as i64, local)
+            .map_err(String::from)?
+        {
+            let Some(range) = segment.span.intersect(&local) else {
+                continue;
+            };
+            for mut sample in self
+                .store
+                .read_samples(segment.id, range)
+                .map_err(String::from)?
+                .samples
+            {
+                sample.pts_us += offset;
+                out.push(sample);
+            }
+        }
+        Ok(out)
+    }
+}
+
+/// The ID a stored result goes by as a [`SampleSource`] track.
+pub const RESULT: u64 = 0;
+const MAGIC: &[u8; 8] = b"hhhrslt1";
+const FOOTER: usize = 32;
+const ENTRY: usize = 29;
+
+/// A rendered result's encoded samples, laid out as data, then a sample
+/// index, the decoder setup and a fixed footer, so a reader finds any
+/// sample with two small reads.
+#[derive(Default)]
+pub struct MemorySink {
+    data: Vec<u8>,
+    index: Vec<u8>,
+    count: u32,
+    done: bool,
+}
+
+impl MemorySink {
+    pub fn into_bytes(self) -> Option<Vec<u8>> {
+        self.done.then_some(self.data)
+    }
+}
+
+impl SampleSink for MemorySink {
+    fn put(&mut self, sample: EncodedSample) -> std::result::Result<(), String> {
+        let len = u32::try_from(sample.data.len()).map_err(|_| "sample too large")?;
+        self.index.extend_from_slice(&sample.pts_us.to_le_bytes());
+        self.index
+            .extend_from_slice(&sample.duration_us.to_le_bytes());
+        self.index.push(u8::from(sample.key));
+        self.index
+            .extend_from_slice(&(self.data.len() as u64).to_le_bytes());
+        self.index.extend_from_slice(&len.to_le_bytes());
+        self.data.extend_from_slice(&sample.data);
+        self.count += 1;
+        Ok(())
+    }
+
+    fn finish(&mut self, avcc: &[u8], width: u32, height: u32) -> std::result::Result<(), String> {
+        let index_at = self.data.len() as u64;
+        let index = std::mem::take(&mut self.index);
+        self.data.extend_from_slice(&index);
+        self.data.extend_from_slice(avcc);
+        self.data.extend_from_slice(&index_at.to_le_bytes());
+        self.data.extend_from_slice(&self.count.to_le_bytes());
+        self.data
+            .extend_from_slice(&(avcc.len() as u32).to_le_bytes());
+        self.data.extend_from_slice(&width.to_le_bytes());
+        self.data.extend_from_slice(&height.to_le_bytes());
+        self.data.extend_from_slice(MAGIC);
+        self.done = true;
+        Ok(())
+    }
+
+    fn abort(&mut self) {
+        *self = Self::default();
+    }
+}
+
+struct Entry {
+    pts: Us,
+    duration: Us,
+    key: bool,
+    offset: u64,
+    len: u32,
+}
+
+enum Backing {
+    Memory(Vec<u8>),
+    Stored(Box<Store>, i64),
+}
+
+/// A rendered result read back, from memory before it is stored or from
+/// the store.
+pub struct ResultSource {
+    backing: Backing,
+    entries: Vec<Entry>,
+    info: TrackInfo,
+}
+
+fn le<const N: usize>(bytes: &[u8], at: usize) -> [u8; N] {
+    bytes[at..at + N].try_into().unwrap_or([0; N])
+}
+
+impl ResultSource {
+    pub fn memory(bytes: Vec<u8>) -> std::result::Result<Self, String> {
+        Self::parse(Backing::Memory(bytes))
+    }
+
+    pub fn stored(store: Store, output: i64) -> std::result::Result<Self, String> {
+        Self::parse(Backing::Stored(Box::new(store), output))
+    }
+
+    pub fn into_bytes(self) -> Option<Vec<u8>> {
+        match self.backing {
+            Backing::Memory(bytes) => Some(bytes),
+            Backing::Stored(..) => None,
+        }
+    }
+
+    fn read(backing: &Backing, offset: u64, len: u64) -> std::result::Result<Vec<u8>, String> {
+        match backing {
+            Backing::Memory(bytes) => {
+                let end = offset.checked_add(len).ok_or("damaged")?;
+                bytes
+                    .get(offset as usize..end as usize)
+                    .map(<[u8]>::to_vec)
+                    .ok_or_else(|| "damaged".into())
+            }
+            Backing::Stored(store, output) => store
+                .read_output(*output, offset, len)
+                .map_err(String::from),
+        }
+    }
+
+    fn parse(backing: Backing) -> std::result::Result<Self, String> {
+        let total = match &backing {
+            Backing::Memory(bytes) => bytes.len() as u64,
+            Backing::Stored(store, output) => store.output_len(*output).map_err(String::from)?,
+        };
+        if total < FOOTER as u64 {
+            return Err("damaged".into());
+        }
+        let footer = Self::read(&backing, total - FOOTER as u64, FOOTER as u64)?;
+        if &footer[24..32] != MAGIC {
+            return Err("damaged".into());
+        }
+        let index_at = u64::from_le_bytes(le(&footer, 0));
+        let count = u32::from_le_bytes(le(&footer, 8)) as u64;
+        let avcc_len = u32::from_le_bytes(le(&footer, 12)) as u64;
+        let width = u32::from_le_bytes(le(&footer, 16));
+        let height = u32::from_le_bytes(le(&footer, 20));
+        let index_len = count * ENTRY as u64;
+        if index_at + index_len + avcc_len + FOOTER as u64 != total {
+            return Err("damaged".into());
+        }
+        let raw = Self::read(&backing, index_at, index_len + avcc_len)?;
+        let mut entries = Vec::with_capacity(count as usize);
+        for n in 0..count as usize {
+            let at = n * ENTRY;
+            let entry = Entry {
+                pts: i64::from_le_bytes(le(&raw, at)),
+                duration: i64::from_le_bytes(le(&raw, at + 8)),
+                key: raw[at + 16] != 0,
+                offset: u64::from_le_bytes(le(&raw, at + 17)),
+                len: u32::from_le_bytes(le(&raw, at + 25)),
+            };
+            if entry.offset + u64::from(entry.len) > index_at {
+                return Err("damaged".into());
+            }
+            entries.push(entry);
+        }
+        let avcc = raw[index_len as usize..].to_vec();
+        let end = entries.last().map_or(1, |e| e.pts + e.duration.max(1));
+        Ok(Self {
+            backing,
+            entries,
+            info: TrackInfo {
+                id: RESULT,
+                span: Span {
+                    start: 0,
+                    end: end.max(1),
+                },
+                width,
+                height,
+                avcc,
+            },
+        })
+    }
+}
+
+impl SampleSource for ResultSource {
+    fn tracks(&self) -> Vec<TrackInfo> {
+        vec![self.info.clone()]
+    }
+
+    fn samples(&self, track: u64, span: Span) -> std::result::Result<Vec<EncodedSample>, String> {
+        if track != RESULT {
+            return Err("unknown track".into());
+        }
+        let upto = self.entries.partition_point(|e| e.pts <= span.start);
+        let start = self.entries[..upto]
+            .iter()
+            .rposition(|e| e.key)
+            .unwrap_or(0);
+        let end = self.entries.partition_point(|e| e.pts < span.end);
+        let picked = &self.entries[start.min(end)..end];
+        let (Some(a), Some(b)) = (picked.first(), picked.last()) else {
+            return Ok(Vec::new());
+        };
+        let bytes = Self::read(
+            &self.backing,
+            a.offset,
+            b.offset + u64::from(b.len) - a.offset,
+        )?;
+        Ok(picked
+            .iter()
+            .map(|e| {
+                let at = (e.offset - a.offset) as usize;
+                EncodedSample {
+                    pts_us: e.pts,
+                    duration_us: e.duration,
+                    key: e.key,
+                    data: bytes[at..at + e.len as usize].to_vec(),
+                }
+            })
+            .collect())
+    }
+}
+
+// ---- the render worker ----
+
+pub struct Task {
+    pub project: String,
+    pub job: i64,
+    pub settings: BuildSettings,
+    pub input: Planned,
+    pub reader: Store,
+    pub cancel: Arc<AtomicBool>,
+}
+
+pub enum NoteKind {
+    State(JobState, u16),
+    Planned {
+        spans: Vec<store::EditSpan>,
+    },
+    Done {
+        data: Vec<u8>,
+        spans: Vec<store::EditSpan>,
+        revision: u64,
+    },
+    Failed(&'static str),
+}
+
+pub struct Note {
+    pub project: String,
+    pub job: i64,
+    pub job_work: String,
+    pub kind: NoteKind,
+}
+
+/// One render at a time, off the tracking and media threads.
+pub struct Worker(SyncSender<Task>);
+
+impl Worker {
+    pub fn launch(tx: SyncSender<Msg>, renderer: Option<Renderer>) -> Result<Self> {
+        let (send, receive) = mpsc::sync_channel::<Task>(16);
+        std::thread::Builder::new()
+            .name("hhh-media-render".into())
+            .spawn(move || {
+                for task in receive {
+                    run(task, &tx, renderer);
+                }
+            })
+            .map_err(|_| "worker")?;
+        Ok(Self(send))
+    }
+
+    pub fn send(&self, task: Task) -> Result<()> {
+        self.0.try_send(task).map_err(|_| "busy")
+    }
+}
+
+/// The edit spans of a planned output, as the store keeps them.
+pub fn stored_spans(output: &Output) -> Vec<store::EditSpan> {
+    output
+        .spans
+        .iter()
+        .map(|s| {
+            let frames = i64::from(s.out_end - s.out_start);
+            store::EditSpan {
+                output_start: s.out_start,
+                output_end: s.out_end,
+                lane: s.cell as u32,
+                track: s.track as i64,
+                segment: None,
+                source: Span {
+                    start: s.source,
+                    end: s.source + (s.step * frames).max(1),
+                },
+            }
+        })
+        .collect()
+}
+
+fn run(task: Task, tx: &SyncSender<Msg>, renderer: Option<Renderer>) {
+    let work = task.input.input.revision;
+    let session = task
+        .reader
+        .job(task.job)
+        .ok()
+        .flatten()
+        .map(|j| j.work)
+        .unwrap_or_default();
+    let note = |kind: NoteKind| {
+        Msg::Render(Note {
+            project: task.project.clone(),
+            job: task.job,
+            job_work: session.clone(),
+            kind,
+        })
+    };
+    let _ = tx.try_send(note(NoteKind::State(JobState::Planning, 0)));
+    let settings = task.settings.plan_settings();
+    let plan = match render::plan(&task.input.input, &settings) {
+        Ok(plan) => plan,
+        Err(_) => {
+            let _ = tx.send(note(NoteKind::Failed("no_scenes")));
+            return;
+        }
+    };
+    let Some((_, output)) = plan.outputs.into_iter().next() else {
+        let _ = tx.send(note(NoteKind::Failed("no_scenes")));
+        return;
+    };
+    let spans = stored_spans(&output);
+    let _ = tx.send(note(NoteKind::Planned {
+        spans: spans.clone(),
+    }));
+    let Some(renderer) = renderer else {
+        // Planned only: this build has no render engine.
+        let _ = tx.send(note(NoteKind::Failed("unsupported")));
+        return;
+    };
+    let result = (|| {
+        let source = TrackSource::new(task.reader, task.input.offsets).map_err(|_| "damaged")?;
+        let mut engine = (renderer.engine)(&output).map_err(|_| "encoder")?;
+        let mut sink = MemorySink::default();
+        let mut throttle = Throttle::default();
+        let mut progress = |done: u32, total: u32| {
+            if throttle.pass(Instant::now(), false) {
+                let permille = (u64::from(done) * 1000 / u64::from(total.max(1))) as u16;
+                let _ = tx.try_send(note(NoteKind::State(JobState::Rendering, permille)));
+            }
+        };
+        render::render(
+            &source,
+            &output,
+            engine.as_mut(),
+            &mut sink,
+            &task.cancel,
+            &mut progress,
+        )
+        .map_err(|e| match e {
+            render::RenderError::Cancelled => "cancelled",
+            render::RenderError::Failed(_) => "encoder",
+        })?;
+        let _ = tx.try_send(note(NoteKind::State(JobState::Verifying, 1000)));
+        let bytes = sink.into_bytes().ok_or("encoder")?;
+        let result = ResultSource::memory(bytes).map_err(|_| "encoder")?;
+        let mut probe = (renderer.probe)();
+        render::verify(&result, RESULT, &output, probe.as_mut()).map_err(|_| "encoder")?;
+        result.into_bytes().ok_or("encoder")
+    })();
+    let _ = tx.send(note(match result {
+        Ok(data) => NoteKind::Done {
+            data,
+            spans,
+            revision: work,
+        },
+        Err(reason) => NoteKind::Failed(reason),
+    }));
+}
+
+// ---- playback ----
+
+/// What the player shows.
+pub enum Shown {
+    Track(i64),
+    Result(i64),
+}
+
+/// A player target with what is needed to convert times.
+pub enum Resolved {
+    Track {
+        id: i64,
+        origin_ms: i64,
+    },
+    Result {
+        output: i64,
+        spans: Vec<store::EditSpan>,
+        base_ms: i64,
+    },
+}
+
+pub fn resolve(store: &Store, shown: &Shown) -> Result<Resolved> {
+    match *shown {
+        Shown::Track(id) => {
+            let run = store.track_run(id)?.ok_or("unknown")?;
+            Ok(Resolved::Track {
+                id,
+                origin_ms: run.detail.origin_utc_ms,
+            })
+        }
+        Shown::Result(job) => {
+            let info = store.job(job)?.ok_or("unknown")?;
+            if info.state != JobState::Ready {
+                return Err("unknown");
+            }
+            let settings: BuildSettings =
+                serde_json::from_slice(&info.settings).map_err(|_| "damaged")?;
+            Ok(Resolved::Result {
+                output: info.output.ok_or("unknown")?,
+                spans: store.spans(job)?,
+                base_ms: settings.base_ms,
+            })
+        }
+    }
+}
+
+pub struct PlayerRequest {
+    pub track: Option<String>,
+    pub render: Option<String>,
+    /// `Some` seeks to this UTC ms; `None` keeps the position.
+    pub at: Option<i64>,
+    pub playing: Option<bool>,
+    pub seq: u64,
+}
+
+pub struct Played {
+    pub at: i64,
+    pub playing: bool,
+    pub seq: u64,
+}
+
+type PlayerMsg = (
+    String,
+    Store,
+    Resolved,
+    PlayerRequest,
+    mpsc::Sender<Result<Played>>,
+);
+
+/// The player thread, started on the first explicit seek or play.
+pub struct PlayerLink(SyncSender<PlayerMsg>);
+
+impl PlayerLink {
+    pub fn alive(&self) -> bool {
+        true
+    }
+
+    #[cfg(all(target_os = "macos", feature = "screen-recording"))]
+    pub fn launch() -> Result<Self> {
+        let (tx, rx) = mpsc::sync_channel::<PlayerMsg>(8);
+        std::thread::Builder::new()
+            .name("hhh-media-player".into())
+            .spawn(move || native_player(rx))
+            .map_err(|_| "worker")?;
+        Ok(Self(tx))
+    }
+
+    #[cfg(not(all(target_os = "macos", feature = "screen-recording")))]
+    pub fn launch() -> Result<Self> {
+        Err("unsupported")
+    }
+
+    pub fn send(
+        &self,
+        project: String,
+        store: Store,
+        resolved: Resolved,
+        request: PlayerRequest,
+    ) -> Result<mpsc::Receiver<Result<Played>>> {
+        let (tx, rx) = mpsc::channel();
+        self.0
+            .try_send((project, store, resolved, request, tx))
+            .map_err(|_| "busy")?;
+        Ok(rx)
+    }
+}
+
+/// Converts between UTC ms and a target's own axis.
+fn to_axis(resolved: &Resolved, at_ms: i64) -> Us {
+    match resolved {
+        Resolved::Track { origin_ms, .. } => (at_ms - origin_ms) * 1_000,
+        Resolved::Result { spans, base_ms, .. } => {
+            let source = (at_ms - base_ms) * 1_000;
+            let frame = spans
+                .iter()
+                .filter(|s| s.source.start <= source)
+                .map(|s| {
+                    let n = i64::from(s.output_end - s.output_start).max(1);
+                    let k = ((source - s.source.start) * n / s.source.len().max(1)).min(n - 1);
+                    s.output_start + k as u32
+                })
+                .max()
+                .unwrap_or(0);
+            (i64::from(frame) * 1_000_000 + 15) / 30
+        }
+    }
+}
+
+fn from_axis(resolved: &Resolved, us: Us) -> i64 {
+    match resolved {
+        Resolved::Track { origin_ms, .. } => origin_ms + us.div_euclid(1_000),
+        Resolved::Result { spans, base_ms, .. } => {
+            let frame = (us * 30 / 1_000_000) as u32;
+            spans
+                .iter()
+                .find(|s| s.output_start <= frame && frame < s.output_end)
+                .map_or(*base_ms, |s| {
+                    let n = i64::from(s.output_end - s.output_start).max(1);
+                    let at =
+                        s.source.start + s.source.len() * i64::from(frame - s.output_start) / n;
+                    base_ms + at.div_euclid(1_000)
+                })
+        }
+    }
+}
+
+#[cfg(all(target_os = "macos", feature = "screen-recording"))]
+fn native_player(rx: mpsc::Receiver<PlayerMsg>) {
+    use super::macos_render::NativeSurface;
+    use super::player::{Player, Surface};
+    let mut player: Option<Player<NativeSurface>> = None;
+    let mut current: Option<(Box<dyn SampleSource>, Resolved, u64)> = None;
+    loop {
+        match rx.recv_timeout(std::time::Duration::from_millis(80)) {
+            Ok((_project, store, resolved, request, reply)) => {
+                let answer = (|| {
+                    let (source, track): (Box<dyn SampleSource>, u64) = match &resolved {
+                        Resolved::Track { id, .. } => (
+                            Box::new(
+                                TrackSource::new(store, vec![(*id as u64, 0)])
+                                    .map_err(|_| "damaged")?,
+                            ),
+                            *id as u64,
+                        ),
+                        Resolved::Result { output, .. } => (
+                            Box::new(ResultSource::stored(store, *output).map_err(|_| "damaged")?),
+                            RESULT,
+                        ),
+                    };
+                    if player.is_none() {
+                        let title = if super::super::shell::english() {
+                            "Recording"
+                        } else {
+                            "녹화 보기"
+                        };
+                        player = Some(Player::new(
+                            NativeSurface::open(title).map_err(|_| "player")?,
+                        ));
+                    }
+                    let p = player.as_mut().ok_or("player")?;
+                    let status = match request.at {
+                        Some(at) => p
+                            .seek(source.as_ref(), track, to_axis(&resolved, at), request.seq)
+                            .map_err(|_| "player")?,
+                        None => p.play(request.playing.unwrap_or(false), request.seq),
+                    }
+                    .ok_or("stale")?;
+                    let played = Played {
+                        at: from_axis(&resolved, status.at_us),
+                        playing: status.playing,
+                        seq: request.seq,
+                    };
+                    current = Some((source, resolved, track));
+                    Ok(played)
+                })();
+                let _ = reply.send(answer);
+            }
+            Err(mpsc::RecvTimeoutError::Timeout) => {}
+            Err(mpsc::RecvTimeoutError::Disconnected) => return,
+        }
+        if let (Some(p), Some((source, _, _))) = (player.as_mut(), current.as_ref()) {
+            if p.surface().clock().is_none() {
+                // The person closed the panel.
+                player = None;
+                current = None;
+                continue;
+            }
+            let _ = p.pump(source.as_ref());
+        }
+    }
+}

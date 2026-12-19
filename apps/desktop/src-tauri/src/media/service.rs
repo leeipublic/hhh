@@ -1,0 +1,2220 @@
+//! The media subsystem: one named thread that owns every project's media
+//! store, the window streams and their writers.
+//!
+//! The tracking thread never waits on it. What both sides need at once
+//! lives in [`Shared`]: each project's window gates, which a stop closes
+//! synchronously before any slower work, and the status map the state poll
+//! reads. Everything else reaches the thread through a bounded channel, in
+//! the request/reply style of the tracking host. Capture callbacks hand
+//! encoded samples to a second bounded channel the thread drains; render,
+//! export and playback read through their own store connections on worker
+//! threads.
+
+use super::capture::{self, Capture, CaptureError, Event, Handle, StreamConfig, Token};
+use super::clock::{RunClock, Span, Us};
+use super::commands::{
+    Affected, AutoTimelapse, Gap, Layout, Marker, MediaStatus, Mode, PAGE_LIMIT, Page, Picked,
+    Range, Render, RenderStatus, Started, Stopped, Support, Track, TrackStatus,
+};
+use super::gate::Gate;
+use super::hub::Saved;
+use super::jobs::{self, BuildSettings, Renderer};
+use super::run::{GapReason, next_generation, subtract};
+use super::sampler;
+use super::store::{
+    self, EncodedSample, JobState, LinkBasis, MarkerWrite, RunDetail, RunState, SegmentIndex,
+    SegmentWrite, Store, TrackDetail,
+};
+use super::timeline::{self, MarkerSource, TrackRange};
+use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::AtomicBool;
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError, SyncSender};
+use std::sync::{Arc, Mutex, MutexGuard};
+use std::time::{Duration, Instant};
+
+pub type Result<T> = std::result::Result<T, &'static str>;
+
+/// Opens a project's store: `(media dir, history database, project id)`.
+/// The app reads the project's existing key; tests pass a fixed one.
+pub type Opener = Box<dyn Fn(&Path, &Path, &str) -> Result<Store> + Send>;
+pub type Capturer = Arc<dyn Capture + Send + Sync>;
+
+/// The consent revision the screen shows. A start with another is refused.
+pub const CONSENT: u32 = 1;
+/// Windows one run may record at once.
+pub const MAX_WINDOWS: usize = 4;
+/// A buffered segment is closed at its next keyframe after this long.
+const SEGMENT: Duration = Duration::from_secs(10);
+/// A buffer this large closes at once, whatever its age.
+const SEGMENT_BYTES: usize = 64 << 20;
+/// Encoded samples waiting for the writer, for every window together.
+const EVENTS: usize = 512;
+/// Late samples a stop still waits for before the run is sealed.
+const DRAIN: Duration = Duration::from_millis(250);
+/// Requests remembered to answer a retry with the first answer.
+const REQUESTS: usize = 64;
+
+fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+fn now_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis() as u64
+}
+
+// ---- shared with the tracking thread, the tray and the state poll ----
+
+#[derive(Default)]
+struct Registry {
+    /// Raised by every block, so a start checked before it is refused.
+    epochs: BTreeMap<String, u64>,
+    /// Open gates with the clock of their run, closed at "now" on a block.
+    gates: BTreeMap<String, Vec<(Arc<Gate>, RunClock)>>,
+    /// Projects with a run the writer still has open.
+    open: BTreeSet<String>,
+    /// The latest work session with media, by project: saves it confirms,
+    /// even just after a stop, are passed on as markers.
+    sessions: BTreeMap<String, String>,
+}
+
+#[derive(Default)]
+pub struct Shared {
+    registry: Mutex<Registry>,
+    statuses: Mutex<BTreeMap<String, MediaStatus>>,
+}
+
+impl Shared {
+    pub fn epoch(&self, project: &str) -> u64 {
+        lock(&self.registry)
+            .epochs
+            .get(project)
+            .copied()
+            .unwrap_or(0)
+    }
+
+    /// Closes every gate of a project at once. Returns whether a run was
+    /// open, so its writer should seal it.
+    pub fn block(&self, project: &str) -> bool {
+        let mut registry = lock(&self.registry);
+        *registry.epochs.entry(project.to_owned()).or_default() += 1;
+        for (gate, clock) in registry.gates.remove(project).unwrap_or_default() {
+            gate.close(clock.now_us());
+        }
+        registry.open.remove(project)
+    }
+
+    /// The emergency stop: every gate of every project, with no queue in
+    /// between. Returns the projects whose runs need sealing.
+    pub fn stop_all(&self) -> Vec<String> {
+        let mut registry = lock(&self.registry);
+        let projects: Vec<String> = registry
+            .gates
+            .keys()
+            .chain(registry.open.iter())
+            .cloned()
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .collect();
+        for project in &projects {
+            *registry.epochs.entry(project.clone()).or_default() += 1;
+        }
+        for (_, gates) in std::mem::take(&mut registry.gates) {
+            for (gate, clock) in gates {
+                gate.close(clock.now_us());
+            }
+        }
+        std::mem::take(&mut registry.open);
+        projects
+    }
+
+    pub fn statuses(&self) -> BTreeMap<String, MediaStatus> {
+        lock(&self.statuses).clone()
+    }
+
+    fn is_open(&self, project: &str) -> bool {
+        lock(&self.registry).open.contains(project)
+    }
+
+    fn session(&self, project: &str) -> Option<String> {
+        lock(&self.registry).sessions.get(project).cloned()
+    }
+
+    /// Opens a run's gate only if nothing blocked the project since the
+    /// caller checked it at `epoch`.
+    fn admit(
+        &self,
+        project: &str,
+        session: &str,
+        epoch: u64,
+        gate: Arc<Gate>,
+        clock: RunClock,
+    ) -> bool {
+        let mut registry = lock(&self.registry);
+        if registry.epochs.get(project).copied().unwrap_or(0) != epoch {
+            return false;
+        }
+        registry.open.insert(project.to_owned());
+        registry
+            .sessions
+            .insert(project.to_owned(), session.to_owned());
+        registry
+            .gates
+            .entry(project.to_owned())
+            .or_default()
+            .push((gate, clock));
+        true
+    }
+
+    #[cfg(test)]
+    pub(crate) fn admit_for_test(
+        &self,
+        project: &str,
+        session: &str,
+        epoch: u64,
+        gate: Arc<Gate>,
+        clock: RunClock,
+    ) -> bool {
+        self.admit(project, session, epoch, gate, clock)
+    }
+
+    fn forget_gate(&self, project: &str, gate: &Arc<Gate>) {
+        if let Some(gates) = lock(&self.registry).gates.get_mut(project) {
+            gates.retain(|(g, _)| !Arc::ptr_eq(g, gate));
+        }
+    }
+
+    fn close_run(&self, project: &str) {
+        let mut registry = lock(&self.registry);
+        registry.open.remove(project);
+        for (gate, clock) in registry.gates.remove(project).unwrap_or_default() {
+            gate.close(clock.now_us());
+        }
+    }
+}
+
+pub enum Msg {
+    Call(Box<dyn FnOnce(&mut Media) + Send>),
+    /// A project's gates were closed; seal its run.
+    Finalize(String, GapReason),
+    Saved(Saved),
+    Render(jobs::Note),
+    Shutdown(mpsc::Sender<()>),
+}
+
+/// What the tracking thread holds: the gates and a way to wake the writer.
+/// Every call returns at once.
+#[derive(Clone)]
+pub struct Link {
+    shared: Arc<Shared>,
+    tx: SyncSender<Msg>,
+}
+
+impl Link {
+    pub fn block(&self, project: &str, reason: GapReason) {
+        if self.shared.block(project) {
+            // The writer also notices a closed run on its own next turn.
+            let _ = self.tx.try_send(Msg::Finalize(project.to_owned(), reason));
+        }
+    }
+
+    pub fn saved(&self, saved: Saved) {
+        if self.shared.session(&saved.project).as_deref() == Some(saved.session.as_str()) {
+            let _ = self.tx.try_send(Msg::Saved(saved));
+        }
+    }
+
+    pub fn epoch(&self, project: &str) -> u64 {
+        self.shared.epoch(project)
+    }
+
+    pub fn stop_all(&self) {
+        for project in self.shared.stop_all() {
+            let _ = self.tx.try_send(Msg::Finalize(project, GapReason::Paused));
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn test(shared: Arc<Shared>, tx: SyncSender<Msg>) -> Self {
+        Self { shared, tx }
+    }
+}
+
+/// The handle Tauri manages. Without capture support it starts no thread
+/// and every write answers why.
+pub struct Service {
+    link: Option<Link>,
+    shared: Arc<Shared>,
+    capture: Option<Capturer>,
+    reason: Option<&'static str>,
+    thread: Mutex<Option<std::thread::JoinHandle<()>>>,
+}
+
+pub struct Setup {
+    pub records: PathBuf,
+    pub open: Opener,
+    pub capture: Option<Capturer>,
+    pub renderer: Option<Renderer>,
+    /// Why recording is not offered, if it is not.
+    pub reason: Option<&'static str>,
+}
+
+impl Service {
+    /// A service that records nothing, for builds without the feature.
+    pub fn inert(reason: &'static str) -> Self {
+        Self {
+            link: None,
+            shared: Arc::default(),
+            capture: None,
+            reason: Some(reason),
+            thread: Mutex::new(None),
+        }
+    }
+
+    pub fn launch(setup: Setup) -> std::io::Result<Self> {
+        let shared = Arc::new(Shared::default());
+        let (tx, rx) = mpsc::sync_channel::<Msg>(64);
+        let (events_tx, events_rx) = mpsc::sync_channel::<Event>(EVENTS);
+        let capture = setup.capture.clone();
+        let reason = setup.reason;
+        let mut media = Media {
+            shared: shared.clone(),
+            records: setup.records,
+            open: setup.open,
+            capture: setup.capture,
+            renderer: setup.renderer,
+            events: events_tx,
+            events_rx,
+            tx: tx.clone(),
+            stores: HashMap::new(),
+            runs: BTreeMap::new(),
+            ended: VecDeque::new(),
+            tokens: Vec::new(),
+            requests: VecDeque::new(),
+            render: None,
+            rendering: BTreeMap::new(),
+            last_render: BTreeMap::new(),
+            player: None,
+            published: Instant::now(),
+            dirty: false,
+        };
+        let thread = std::thread::Builder::new()
+            .name("hhh-media".into())
+            .spawn(move || media.serve(rx))?;
+        Ok(Self {
+            link: Some(Link {
+                shared: shared.clone(),
+                tx,
+            }),
+            shared,
+            capture,
+            reason,
+            thread: Mutex::new(Some(thread)),
+        })
+    }
+
+    pub fn link(&self) -> Option<Link> {
+        self.link.clone()
+    }
+
+    pub fn statuses(&self) -> BTreeMap<String, MediaStatus> {
+        self.shared.statuses()
+    }
+
+    pub fn support(&self) -> Support {
+        Support {
+            built: super::BUILT,
+            available: self.reason.is_none() && self.link.is_some(),
+            reason: self.reason,
+            modes: vec![Mode::Smart, Mode::Interval, Mode::Normal],
+            max_windows: MAX_WINDOWS as u32,
+            intervals: sampler::INTERVALS.iter().map(|&s| u32::from(s)).collect(),
+        }
+    }
+
+    /// The picker, when recording is offered.
+    pub fn capture(&self) -> Result<Capturer> {
+        match (&self.capture, self.reason) {
+            (Some(capture), None) => Ok(capture.clone()),
+            (_, reason) => Err(reason.unwrap_or("unsupported")),
+        }
+    }
+
+    pub fn running(&self) -> bool {
+        self.link.is_some()
+    }
+
+    /// Runs `action` on the media thread and waits for its answer.
+    pub fn call<T: Send + 'static>(
+        &self,
+        action: impl FnOnce(&mut Media) -> Result<T> + Send + 'static,
+    ) -> Result<T> {
+        let link = self
+            .link
+            .as_ref()
+            .ok_or(self.reason.unwrap_or("unsupported"))?;
+        let (tx, rx) = mpsc::channel();
+        link.tx
+            .try_send(Msg::Call(Box::new(move |media| {
+                let _ = tx.send(action(media));
+            })))
+            .map_err(|_| "busy")?;
+        rx.recv().map_err(|_| "worker")?
+    }
+
+    /// Closes every gate at once, then lets the writer seal what it has.
+    pub fn stop_all(&self) {
+        if let Some(link) = &self.link {
+            link.stop_all();
+        }
+    }
+
+    /// At exit: stop every window and wait briefly for the writer.
+    pub fn shutdown(&self) {
+        self.stop_all();
+        let Some(link) = &self.link else { return };
+        let (tx, rx) = mpsc::channel();
+        if link.tx.send(Msg::Shutdown(tx)).is_ok() {
+            let _ = rx.recv_timeout(Duration::from_secs(3));
+        }
+        if let Some(thread) = lock(&self.thread).take()
+            && thread.is_finished()
+        {
+            let _ = thread.join();
+        }
+    }
+}
+
+/// The service this build runs: the recording thread on macOS 15.2 or
+/// later in a build with window recording, an inert answer otherwise.
+pub fn launch(records: &Path) -> std::io::Result<Service> {
+    #[cfg(all(target_os = "macos", feature = "screen-recording"))]
+    {
+        if !macos_supported() {
+            return Ok(Service::inert("unsupported"));
+        }
+        let renderer = Renderer {
+            engine: |output| {
+                Ok(Box::new(super::macos_render::Native::new(output)?)
+                    as Box<dyn super::render::Engine>)
+            },
+            probe: || Box::new(super::macos_render::NativeProbe::default()),
+        };
+        Service::launch(Setup {
+            records: records.to_path_buf(),
+            // Never creates a key: a project without one records nothing.
+            open: Box::new(|dir, db, project| {
+                Store::open(dir, hhh_core::vault::existing_project_key(db)?, project)
+            }),
+            capture: Some(Arc::new(super::macos::Mac)),
+            renderer: Some(renderer),
+            reason: None,
+        })
+    }
+    #[cfg(not(all(target_os = "macos", feature = "screen-recording")))]
+    {
+        let _ = records;
+        Ok(Service::inert("unsupported"))
+    }
+}
+
+/// The picker can confirm which window was picked from macOS 15.2 on.
+#[cfg(all(target_os = "macos", feature = "screen-recording"))]
+fn macos_supported() -> bool {
+    let mut buffer = [0u8; 32];
+    let mut len = buffer.len();
+    // SAFETY: the name is NUL-terminated and the buffer outlives the call.
+    let status = unsafe {
+        libc::sysctlbyname(
+            c"kern.osproductversion".as_ptr(),
+            buffer.as_mut_ptr().cast(),
+            &mut len,
+            std::ptr::null_mut(),
+            0,
+        )
+    };
+    if status != 0 {
+        return false;
+    }
+    let text = String::from_utf8_lossy(&buffer[..len.min(buffer.len())]);
+    let mut parts = text
+        .trim_end_matches('\0')
+        .split('.')
+        .map(|p| p.parse::<u32>().unwrap_or(0));
+    let (major, minor) = (parts.next().unwrap_or(0), parts.next().unwrap_or(0));
+    (major, minor) >= (15, 2)
+}
+
+// ---- the media thread ----
+
+struct Pending {
+    token: String,
+    capture: Token,
+    project: String,
+    session: String,
+    scope: u64,
+    alias: u32,
+    expires: Instant,
+    db: PathBuf,
+}
+
+struct Buffer {
+    format: Vec<u8>,
+    width: u32,
+    height: u32,
+    samples: Vec<EncodedSample>,
+    changes: Vec<(Us, f32)>,
+    bytes: usize,
+    opened: Instant,
+}
+
+struct Writer {
+    /// The stream's key in capture events: its approval generation, unique
+    /// in the process.
+    generation: u64,
+    id: i64,
+    gate: Arc<Gate>,
+    handle: Option<Handle>,
+    ordinal: u32,
+    alias: u32,
+    started_ms: u64,
+    ended_ms: Option<u64>,
+    state: &'static str,
+    reason: Option<GapReason>,
+    buffer: Option<Buffer>,
+    seq: u64,
+    /// A flushed buffer that did not end at a keyframe: wait for one.
+    need_key: bool,
+    frames: u64,
+    bytes: u64,
+    masks: u32,
+}
+
+struct Live {
+    project: String,
+    session: String,
+    run: i64,
+    clock: RunClock,
+    mode: Mode,
+    stills: bool,
+    sampler: sampler::Mode,
+    auto: AutoTimelapse,
+    tracks: Vec<Writer>,
+    warning: Option<&'static str>,
+}
+
+/// A sealed run, kept briefly so saves confirmed while it closed still
+/// find their place on its axis.
+struct Ended {
+    project: String,
+    session: String,
+    run: i64,
+    clock: RunClock,
+    stop: Us,
+}
+
+pub struct Start {
+    pub project: String,
+    pub session: String,
+    pub token: String,
+    pub consent: u32,
+    pub mode: Mode,
+    pub interval: Option<u32>,
+    pub masks: Vec<capture::Mask>,
+    pub auto: AutoTimelapse,
+    pub request: String,
+}
+
+pub struct Media {
+    shared: Arc<Shared>,
+    records: PathBuf,
+    open: Opener,
+    capture: Option<Capturer>,
+    renderer: Option<Renderer>,
+    events: SyncSender<Event>,
+    events_rx: Receiver<Event>,
+    tx: SyncSender<Msg>,
+    stores: HashMap<String, Store>,
+    runs: BTreeMap<String, Live>,
+    ended: VecDeque<Ended>,
+    tokens: Vec<Pending>,
+    requests: VecDeque<(String, Result<Started>)>,
+    render: Option<jobs::Worker>,
+    /// Jobs queued or running in this process: `(project, job) → cancel`.
+    rendering: BTreeMap<(String, i64), Running>,
+    /// The last finished render by project, shown until the next one.
+    last_render: BTreeMap<String, RenderStatus>,
+    player: Option<jobs::PlayerLink>,
+    published: Instant,
+    dirty: bool,
+}
+
+/// `project:kN` media IDs: the webview never sees anything else.
+pub fn id(project: &str, kind: char, n: i64) -> String {
+    format!("{project}:{kind}{n}")
+}
+
+pub fn parse_id(value: &str, kind: char) -> Result<(String, i64)> {
+    let (project, rest) = value.split_once(':').ok_or("unknown")?;
+    let n = rest
+        .strip_prefix(kind)
+        .and_then(|n| n.parse::<i64>().ok())
+        .ok_or("unknown")?;
+    if !store::is_project_id(project) {
+        return Err("unknown");
+    }
+    Ok((project.to_owned(), n))
+}
+
+fn utc(origin_ms: i64, us: Us) -> i64 {
+    origin_ms + us.div_euclid(1_000)
+}
+
+fn capture_code(error: CaptureError) -> &'static str {
+    match error {
+        CaptureError::Cancelled => "cancelled",
+        CaptureError::Busy => "busy",
+        CaptureError::Unsupported => "unsupported",
+        CaptureError::Refused => "excluded",
+        CaptureError::Expired => "expired",
+        CaptureError::Permission => "permission",
+        CaptureError::Invalid => "invalid",
+        CaptureError::Failed(_) => "capture",
+    }
+}
+
+pub fn pick_error(error: CaptureError) -> &'static str {
+    capture_code(error)
+}
+
+impl Media {
+    fn serve(&mut self, rx: Receiver<Msg>) {
+        loop {
+            let wait = if self.runs.is_empty() {
+                Duration::from_millis(500)
+            } else {
+                Duration::from_millis(20)
+            };
+            match rx.recv_timeout(wait) {
+                Ok(Msg::Shutdown(done)) => {
+                    self.shutdown();
+                    let _ = done.send(());
+                    return;
+                }
+                Ok(msg) => self.handle(msg),
+                Err(RecvTimeoutError::Timeout) => {}
+                Err(RecvTimeoutError::Disconnected) => {
+                    self.shutdown();
+                    return;
+                }
+            }
+            self.drain();
+            self.tick();
+        }
+    }
+
+    fn handle(&mut self, msg: Msg) {
+        match msg {
+            Msg::Call(action) => action(self),
+            Msg::Finalize(project, reason) => self.finalize(&project, reason),
+            Msg::Saved(saved) => self.marker(saved),
+            Msg::Render(note) => self.note(note),
+            Msg::Shutdown(_) => {}
+        }
+    }
+
+    fn drain(&mut self) {
+        for _ in 0..EVENTS * 2 {
+            match self.events_rx.try_recv() {
+                Ok(event) => self.event(event),
+                Err(_) => break,
+            }
+        }
+    }
+
+    fn tick(&mut self) {
+        let closed: Vec<String> = self
+            .runs
+            .keys()
+            .filter(|p| !self.shared.is_open(p))
+            .cloned()
+            .collect();
+        for project in closed {
+            self.finalize(&project, GapReason::Paused);
+        }
+        let projects: Vec<String> = self.runs.keys().cloned().collect();
+        for project in projects {
+            let Some(live) = self.runs.get_mut(&project) else {
+                continue;
+            };
+            let stills = live.stills;
+            let due: Vec<usize> = live
+                .tracks
+                .iter()
+                .enumerate()
+                .filter(|(_, w)| {
+                    w.buffer.as_ref().is_some_and(|b| {
+                        b.bytes >= SEGMENT_BYTES || (stills && b.opened.elapsed() >= SEGMENT)
+                    })
+                })
+                .map(|(i, _)| i)
+                .collect();
+            for i in due {
+                self.flush(&project, i, None);
+            }
+        }
+        if self.dirty
+            || (!self.runs.is_empty() && self.published.elapsed() >= Duration::from_secs(1))
+        {
+            self.publish();
+        }
+    }
+
+    fn shutdown(&mut self) {
+        self.shared.stop_all();
+        let projects: Vec<String> = self.runs.keys().cloned().collect();
+        for project in projects {
+            self.finalize_inner(&project, false);
+        }
+        for running in self.rendering.values() {
+            running
+                .cancel
+                .store(true, std::sync::atomic::Ordering::Release);
+        }
+        self.player = None;
+        self.publish();
+    }
+
+    // ---- stores ----
+
+    fn store(
+        &mut self,
+        project: &str,
+        db: Option<&Path>,
+        create: bool,
+    ) -> Result<Option<&mut Store>> {
+        if !self.stores.contains_key(project) {
+            let dir = store::media_dir(&self.records, project)?;
+            if !create && !dir.is_dir() {
+                return Ok(None);
+            }
+            let db = db.ok_or("unknown_project")?;
+            let opened = (self.open)(&dir, db, project)?;
+            self.stores.insert(project.to_owned(), opened);
+        }
+        Ok(self.stores.get_mut(project))
+    }
+
+    fn existing(&mut self, project: &str) -> Result<&mut Store> {
+        self.stores.get_mut(project).ok_or("unknown")
+    }
+
+    // ---- picking and starting ----
+
+    fn expire(&mut self) {
+        let now = Instant::now();
+        self.tokens.retain(|p| p.expires > now);
+    }
+
+    /// Keeps a picked window for one start within 60 seconds.
+    pub fn register(
+        &mut self,
+        picked: capture::Picked,
+        project: String,
+        session: String,
+        scope: u64,
+        db: PathBuf,
+    ) -> Result<Picked> {
+        self.expire();
+        let token = uuid::Uuid::new_v4().simple().to_string();
+        let ttl = Duration::from_secs(capture::PICK_TTL_SECS);
+        self.tokens.push(Pending {
+            token: token.clone(),
+            capture: picked.token,
+            project,
+            session,
+            scope,
+            alias: picked.alias,
+            expires: Instant::now() + ttl,
+            db,
+        });
+        Ok(Picked {
+            token,
+            alias: alias(picked.alias),
+            expires_at: now_ms() + ttl.as_millis() as u64,
+        })
+    }
+
+    /// The session and scope revision a token was picked for.
+    pub fn peek(&mut self, token: &str, project: &str) -> Result<(String, u64)> {
+        self.expire();
+        let pending = self
+            .tokens
+            .iter()
+            .find(|p| p.token == token)
+            .ok_or("expired")?;
+        if pending.project != project {
+            return Err("expired");
+        }
+        Ok((pending.session.clone(), pending.scope))
+    }
+
+    fn take(&mut self, token: &str, project: &str, session: &str) -> Result<Pending> {
+        self.expire();
+        let at = self
+            .tokens
+            .iter()
+            .position(|p| p.token == token && p.project == project)
+            .ok_or("expired")?;
+        if self.tokens[at].session != session {
+            return Err("session");
+        }
+        Ok(self.tokens.remove(at))
+    }
+
+    fn remembered(&self, request: &str) -> Option<Result<Started>> {
+        self.requests
+            .iter()
+            .find(|(r, _)| r == request)
+            .map(|(_, result)| result.clone())
+    }
+
+    fn remember(&mut self, request: String, result: Result<Started>) -> Result<Started> {
+        if self.requests.len() >= REQUESTS {
+            self.requests.pop_front();
+        }
+        self.requests.push_back((request, result.clone()));
+        result
+    }
+
+    /// Starts a run with its first window. `epoch` is the project's block
+    /// count the tracking thread read while it checked the session.
+    pub fn start(&mut self, start: Start, epoch: u64) -> Result<Started> {
+        if let Some(answer) = self.remembered(&start.request) {
+            return answer;
+        }
+        let request = start.request.clone();
+        let result = self.start_inner(start, epoch);
+        self.remember(request, result)
+    }
+
+    fn start_inner(&mut self, start: Start, epoch: u64) -> Result<Started> {
+        if start.consent != CONSENT {
+            return Err("consent");
+        }
+        let sampler = match start.mode {
+            Mode::Smart => sampler::Mode::Smart,
+            Mode::Normal => sampler::Mode::Normal,
+            Mode::Interval => {
+                let seconds = u8::try_from(start.interval.unwrap_or(2)).map_err(|_| "invalid")?;
+                sampler::Mode::interval(seconds).ok_or("invalid")?
+            }
+        };
+        if start.auto.enabled && start.auto.seconds == 0 {
+            return Err("invalid");
+        }
+        if self.runs.contains_key(&start.project) {
+            return Err("running");
+        }
+        let pending = self.take(&start.token, &start.project, &start.session)?;
+        let store = self
+            .store(&start.project, Some(&pending.db), true)?
+            .ok_or("unknown")?;
+        let origin = now_ms() as i64;
+        let run = store.start_run(
+            &start.session,
+            &RunDetail {
+                scope_revision: pending.scope,
+                origin_utc_ms: origin,
+                consent_revision: u64::from(CONSENT),
+                mode: format!("{:?}", start.mode).to_lowercase(),
+            },
+        )?;
+        self.runs.insert(
+            start.project.clone(),
+            Live {
+                project: start.project.clone(),
+                session: start.session.clone(),
+                run,
+                clock: RunClock::start(origin),
+                mode: start.mode,
+                stills: sampler.stills(),
+                sampler,
+                auto: start.auto,
+                tracks: Vec::new(),
+                warning: None,
+            },
+        );
+        match self.add_track(&start.project, pending, start.masks, epoch) {
+            Ok(started) => Ok(started),
+            Err(error) => {
+                // Nothing was admitted: the run ends empty.
+                if let Some(live) = self.runs.remove(&start.project)
+                    && let Ok(store) = self.existing(&live.project)
+                {
+                    let _ = store.set_run_state(live.run, RunState::Stopped);
+                }
+                self.dirty = true;
+                Err(error)
+            }
+        }
+    }
+
+    /// Adds one more picked window to the project's running run.
+    pub fn add(
+        &mut self,
+        project: &str,
+        run: &str,
+        token: &str,
+        masks: Vec<capture::Mask>,
+        request: String,
+        epoch: u64,
+    ) -> Result<Started> {
+        if let Some(answer) = self.remembered(&request) {
+            return answer;
+        }
+        let result = (|| {
+            let (owner, run) = parse_id(run, 'r')?;
+            let live = self.runs.get(project).ok_or("stale")?;
+            if owner != project || live.run != run {
+                return Err("stale");
+            }
+            let live_tracks = live.tracks.iter().filter(|w| w.handle.is_some()).count();
+            if live_tracks >= MAX_WINDOWS {
+                return Err("limit");
+            }
+            let session = live.session.clone();
+            let pending = self.take(token, project, &session)?;
+            self.add_track(project, pending, masks, epoch)
+        })();
+        self.remember(request, result)
+    }
+
+    fn add_track(
+        &mut self,
+        project: &str,
+        pending: Pending,
+        masks: Vec<capture::Mask>,
+        epoch: u64,
+    ) -> Result<Started> {
+        let capture = self.capture.clone().ok_or("unsupported")?;
+        let live = self.runs.get(project).ok_or("stale")?;
+        let (run, session, clock, sampler) =
+            (live.run, live.session.clone(), live.clock, live.sampler);
+        let ordinal = live.tracks.len() as u32 + 1;
+        let generation = next_generation();
+        let at = clock.now_us();
+        let gate = Arc::new(Gate::open(at, generation));
+        if !self
+            .shared
+            .admit(project, &session, epoch, gate.clone(), clock)
+        {
+            return Err("stale");
+        }
+        let config = StreamConfig {
+            track: generation,
+            mode: sampler,
+            masks: masks.clone(),
+            gate: gate.clone(),
+            generation,
+            clock,
+        };
+        let handle = match capture.start(pending.capture, config, self.events.clone()) {
+            Ok(handle) => handle,
+            Err(error) => {
+                gate.revoke(at);
+                self.shared.forget_gate(project, &gate);
+                return Err(capture_code(error));
+            }
+        };
+        let store = self.existing(project)?;
+        let id = match store.add_track(
+            run,
+            generation,
+            at,
+            &TrackDetail {
+                profile: format!("{sampler:?}").to_lowercase(),
+                mask_revision: masks.len() as u64,
+            },
+        ) {
+            Ok(id) => id,
+            Err(error) => {
+                gate.revoke(at);
+                self.shared.forget_gate(project, &gate);
+                drop(handle);
+                return Err(error);
+            }
+        };
+        let live = self.runs.get_mut(project).ok_or("stale")?;
+        live.tracks.push(Writer {
+            generation,
+            id,
+            gate,
+            handle: Some(handle),
+            ordinal,
+            alias: pending.alias,
+            started_ms: utc(clock.origin_utc_ms(), at) as u64,
+            ended_ms: None,
+            state: "connecting",
+            reason: None,
+            buffer: None,
+            seq: 0,
+            need_key: false,
+            frames: 0,
+            bytes: 0,
+            masks: masks.len() as u32,
+        });
+        self.dirty = true;
+        Ok(Started {
+            run: id_of(project, 'r', run),
+            track: id_of(project, 't', id),
+            generation,
+        })
+    }
+
+    // ---- stopping ----
+
+    /// Stops one window, or the whole run when `track` is `None`.
+    pub fn stop(&mut self, project: &str, run: &str, track: Option<&str>) -> Result<Stopped> {
+        let (owner, run) = parse_id(run, 'r')?;
+        let live = self.runs.get(project).ok_or("stale")?;
+        if owner != project || live.run != run {
+            return Err("stale");
+        }
+        let clock = live.clock;
+        match track {
+            None => {
+                self.shared.close_run(project);
+                let at = clock.now_us();
+                self.finalize_inner(project, true);
+                Ok(Stopped {
+                    stopped_at: utc(clock.origin_utc_ms(), at) as u64,
+                    state: "stopped",
+                })
+            }
+            Some(track) => {
+                let (owner, track) = parse_id(track, 't')?;
+                if owner != project {
+                    return Err("stale");
+                }
+                let at = self.stop_track(project, track, None, false)?;
+                Ok(Stopped {
+                    stopped_at: utc(clock.origin_utc_ms(), at) as u64,
+                    state: "stopped",
+                })
+            }
+        }
+    }
+
+    /// Closes one window's gate, releases its stream, writes what it kept
+    /// before the stop and ends the track. The run's other windows go on.
+    fn stop_track(
+        &mut self,
+        project: &str,
+        track: i64,
+        reason: Option<GapReason>,
+        revoke: bool,
+    ) -> Result<Us> {
+        let live = self.runs.get_mut(project).ok_or("stale")?;
+        let i = live
+            .tracks
+            .iter()
+            .position(|w| w.id == track)
+            .ok_or("unknown")?;
+        let now = live.clock.now_us();
+        let writer = &mut live.tracks[i];
+        if revoke {
+            writer.gate.revoke(now);
+        } else {
+            writer.gate.close(now);
+        }
+        let stop = writer.gate.snapshot().stop;
+        let gate = writer.gate.clone();
+        if let Some(handle) = writer.handle.take() {
+            handle.stop();
+        }
+        self.shared.forget_gate(project, &gate);
+        self.settle_events(&[gate.snapshot().generation]);
+        self.seal(project, i, stop, reason);
+        Ok(stop)
+    }
+
+    /// Waits a moment for samples still on their way from stopped streams.
+    fn settle_events(&mut self, _generations: &[u64]) {
+        let until = Instant::now() + DRAIN;
+        let mut quiet = Instant::now();
+        while Instant::now() < until {
+            match self.events_rx.try_recv() {
+                Ok(event) => {
+                    self.event(event);
+                    quiet = Instant::now();
+                }
+                Err(_) => {
+                    if quiet.elapsed() >= Duration::from_millis(40) {
+                        break;
+                    }
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+            }
+        }
+    }
+
+    /// Writes a stopped window's last buffer and ends its track.
+    fn seal(&mut self, project: &str, i: usize, stop: Us, reason: Option<GapReason>) {
+        self.flush(project, i, None);
+        let Some(live) = self.runs.get_mut(project) else {
+            return;
+        };
+        let origin = live.clock.origin_utc_ms();
+        let end = if stop == Us::MAX {
+            live.clock.now_us()
+        } else {
+            stop
+        };
+        let writer = &mut live.tracks[i];
+        if writer.ended_ms.is_some() {
+            return;
+        }
+        writer.handle = None;
+        writer.ended_ms = Some(utc(origin, end) as u64);
+        writer.state = if matches!(reason, Some(GapReason::Space | GapReason::Encoder)) {
+            "failed"
+        } else {
+            "stopped"
+        };
+        writer.reason = reason;
+        let id = writer.id;
+        if let Some(store) = self.stores.get_mut(project) {
+            let _ = store.end_track(id, end);
+        }
+        self.dirty = true;
+    }
+
+    fn finalize(&mut self, project: &str, _reason: GapReason) {
+        self.finalize_inner(project, true);
+    }
+
+    /// Seals a run: every gate is closed already or now, streams are
+    /// released, what came before the stop is written and the run is
+    /// marked stopped. Never resumes; a new start makes a new run.
+    fn finalize_inner(&mut self, project: &str, auto: bool) {
+        self.shared.close_run(project);
+        let Some(live) = self.runs.get_mut(project) else {
+            return;
+        };
+        let now = live.clock.now_us();
+        let mut generations = Vec::new();
+        for writer in &mut live.tracks {
+            writer.gate.close(now);
+            generations.push(writer.generation);
+            if let Some(handle) = writer.handle.take() {
+                handle.stop();
+            }
+        }
+        self.settle_events(&generations);
+        let count = self.runs.get(project).map_or(0, |l| l.tracks.len());
+        for i in 0..count {
+            let stop = self.runs[project].tracks[i].gate.snapshot().stop;
+            self.seal(project, i, stop, None);
+        }
+        let Some(live) = self.runs.remove(project) else {
+            return;
+        };
+        let stop = live.clock.now_us().min(now);
+        if let Some(store) = self.stores.get_mut(project) {
+            let _ = store.set_run_state(live.run, RunState::Stopped);
+        }
+        if self.ended.len() >= 16 {
+            self.ended.pop_front();
+        }
+        self.ended.push_back(Ended {
+            project: live.project.clone(),
+            session: live.session.clone(),
+            run: live.run,
+            clock: live.clock,
+            stop,
+        });
+        self.dirty = true;
+        if auto && live.auto.enabled && live.tracks.iter().any(|w| w.seq > 0) {
+            let layout = if live.tracks.len() > 1 {
+                Layout::Split
+            } else {
+                Layout::Single
+            };
+            let settings = BuildSettings {
+                seconds: live.auto.seconds,
+                layout,
+                aspect: super::edit::Aspect::Wide,
+                tracks: Some(live.tracks.iter().map(|w| w.id).collect()),
+                excluded: Vec::new(),
+                pins: Vec::new(),
+                base_ms: 0,
+            };
+            let _ = self.build(project, &live.session, None, settings);
+        }
+        self.publish();
+    }
+
+    // ---- writing ----
+
+    fn locate(&self, generation: u64) -> Option<(String, usize)> {
+        self.runs.iter().find_map(|(project, live)| {
+            live.tracks
+                .iter()
+                .position(|w| w.generation == generation && w.ended_ms.is_none())
+                .map(|i| (project.clone(), i))
+        })
+    }
+
+    fn event(&mut self, event: Event) {
+        let key = match &event {
+            Event::Segment { track, .. }
+            | Event::Sample { track, .. }
+            | Event::Gap { track, .. }
+            | Event::Stopped { track, .. } => *track,
+        };
+        let Some((project, i)) = self.locate(key) else {
+            return;
+        };
+        match event {
+            Event::Segment { format, .. } => {
+                self.flush(&project, i, None);
+                let writer = &mut self.runs.get_mut(&project).unwrap().tracks[i];
+                writer.need_key = false;
+                writer.buffer = Some(Buffer {
+                    format: format.avcc,
+                    width: format.width,
+                    height: format.height,
+                    samples: Vec::new(),
+                    changes: Vec::new(),
+                    bytes: 0,
+                    opened: Instant::now(),
+                });
+            }
+            Event::Sample { sample, change, .. } => {
+                let live = self.runs.get_mut(&project).unwrap();
+                let stills = live.stills;
+                let writer = &live.tracks[i];
+                // Checked again just before keeping: a stop is never
+                // queued behind samples.
+                if !writer.gate.keeps(writer.generation, sample.pts_us) {
+                    return;
+                }
+                let due = writer.buffer.as_ref().is_some_and(|b| {
+                    sample.key && !b.samples.is_empty() && b.opened.elapsed() >= SEGMENT
+                });
+                if due && !stills {
+                    self.flush(&project, i, Some(sample.pts_us));
+                }
+                let live = self.runs.get_mut(&project).unwrap();
+                let writer = &mut live.tracks[i];
+                if writer.need_key && !sample.key {
+                    return;
+                }
+                writer.need_key = false;
+                let Some(buffer) = writer.buffer.as_mut() else {
+                    return;
+                };
+                if buffer.samples.is_empty() && !sample.key {
+                    return;
+                }
+                buffer.bytes += sample.data.len();
+                buffer.changes.push((sample.pts_us, change));
+                buffer.samples.push(sample);
+                writer.frames += 1;
+                if writer.state == "connecting" || writer.state == "gap" {
+                    writer.state = "recording";
+                    writer.reason = None;
+                    self.dirty = true;
+                }
+            }
+            Event::Gap { span, reason, .. } => {
+                self.flush(&project, i, None);
+                let live = self.runs.get_mut(&project).unwrap();
+                let (run, id) = (live.run, live.tracks[i].id);
+                live.tracks[i].state = "gap";
+                live.tracks[i].reason = Some(reason);
+                self.dirty = true;
+                if let Some(store) = self.stores.get_mut(&project) {
+                    let _ = store.add_gap(run, Some(id), span, reason);
+                }
+            }
+            Event::Stopped { at, reason, .. } => {
+                if reason == Some(GapReason::Permission) {
+                    // Permission covers every window: stop them all.
+                    let ids: Vec<i64> = self.runs[&project]
+                        .tracks
+                        .iter()
+                        .filter(|w| w.ended_ms.is_none())
+                        .map(|w| w.id)
+                        .collect();
+                    for id in ids {
+                        let _ = self.stop_track(&project, id, Some(GapReason::Permission), true);
+                    }
+                    return;
+                }
+                let writer = &mut self.runs.get_mut(&project).unwrap().tracks[i];
+                writer.gate.close(at);
+                let stop = writer.gate.snapshot().stop;
+                let gate = writer.gate.clone();
+                writer.handle = None;
+                self.shared.forget_gate(&project, &gate);
+                self.seal(&project, i, stop, reason);
+            }
+        }
+    }
+
+    /// Writes a window's buffered samples as one segment. `next` is the
+    /// next segment's first sample, where this one ends.
+    fn flush(&mut self, project: &str, i: usize, next: Option<Us>) {
+        let Some(live) = self.runs.get_mut(project) else {
+            return;
+        };
+        let run = live.run;
+        let now = live.clock.now_us();
+        let writer = &mut live.tracks[i];
+        let Some(mut buffer) = writer.buffer.take() else {
+            return;
+        };
+        // Only what the gate still keeps: a stop seals what came before it,
+        // a revoke drops everything pending.
+        let (gate, generation) = (writer.gate.clone(), writer.generation);
+        buffer.samples.retain(|s| gate.keeps(generation, s.pts_us));
+        buffer.changes.retain(|(at, _)| gate.keeps(generation, *at));
+        if buffer.samples.is_empty() {
+            writer.buffer = Some(buffer);
+            return;
+        }
+        // The next segment continues with the same encoder setup.
+        writer.buffer = Some(Buffer {
+            format: buffer.format.clone(),
+            width: buffer.width,
+            height: buffer.height,
+            samples: Vec::new(),
+            changes: Vec::new(),
+            bytes: 0,
+            opened: Instant::now(),
+        });
+        if next.is_none() {
+            writer.need_key = true;
+        }
+        let stop = writer.gate.snapshot().stop;
+        let first = buffer.samples[0].pts_us;
+        let last = buffer.samples.last().unwrap();
+        let mut end = next.unwrap_or(last.pts_us + last.duration_us.max(1));
+        end = end.min(stop).min(now.max(last.pts_us + 1));
+        let end = end.max(last.pts_us + 1);
+        let Some(span) = Span::new(first, end) else {
+            return;
+        };
+        let seq = writer.seq;
+        writer.seq += 1;
+        let (id, generation) = (writer.id, writer.generation);
+        let bytes: u64 = buffer.bytes as u64;
+        let index = SegmentIndex {
+            width: buffer.width,
+            height: buffer.height,
+            changes: buffer.changes,
+        };
+        let Some(store) = self.stores.get_mut(project) else {
+            return;
+        };
+        let written = store.write_segment(SegmentWrite {
+            run,
+            track: id,
+            generation,
+            seq,
+            span,
+            format: buffer.format,
+            samples: buffer.samples,
+        });
+        match written {
+            Ok(_) => {
+                let _ = store.add_index(id, seq, &index);
+                if let Some(live) = self.runs.get_mut(project) {
+                    live.tracks[i].bytes += bytes;
+                }
+            }
+            Err("limit" | "disk") => {
+                // Storage is full: video stops, file recording goes on.
+                let _ = store.add_gap(run, None, span, GapReason::Space);
+                self.space_stop(project);
+            }
+            Err(_) => {
+                let _ = store.add_gap(run, Some(id), span, GapReason::Space);
+            }
+        }
+    }
+
+    fn space_stop(&mut self, project: &str) {
+        let Some(live) = self.runs.get_mut(project) else {
+            return;
+        };
+        live.warning = Some("space_80");
+        let ids: Vec<i64> = live
+            .tracks
+            .iter()
+            .filter(|w| w.ended_ms.is_none())
+            .map(|w| w.id)
+            .collect();
+        for writer in &mut live.tracks {
+            // No more samples are kept; the buffers already taken are dropped.
+            writer.buffer = None;
+        }
+        for id in ids {
+            let _ = self.stop_track(project, id, Some(GapReason::Space), false);
+        }
+    }
+
+    // ---- markers ----
+
+    fn marker(&mut self, saved: Saved) {
+        let at = |clock: &RunClock, stop: Us| {
+            saved
+                .received
+                .and_then(|r| clock.since(r))
+                .filter(|&us| us < stop)
+        };
+        let found = self
+            .runs
+            .values()
+            .find(|l| l.project == saved.project && l.session == saved.session)
+            .map(|l| (l.run, at(&l.clock, Us::MAX)))
+            .or_else(|| {
+                self.ended
+                    .iter()
+                    .rev()
+                    .find(|e| e.project == saved.project && e.session == saved.session)
+                    .map(|e| (e.run, at(&e.clock, e.stop)))
+            });
+        let Some((run, observed)) = found else {
+            return;
+        };
+        let Some(store) = self.stores.get_mut(&saved.project) else {
+            return;
+        };
+        let _ = store.upsert_marker(MarkerWrite {
+            work: &saved.session,
+            row: saved.row,
+            run: Some(run),
+            observed_us: observed,
+            committed_at_ms: now_ms() as i64,
+            source: saved.source,
+            basis: "observed",
+        });
+    }
+
+    // ---- status ----
+
+    fn publish(&mut self) {
+        let mut map = BTreeMap::new();
+        for (project, live) in &self.runs {
+            let mut status = MediaStatus::off(project.clone());
+            status.session = Some(live.session.clone());
+            status.run = Some(id_of(project, 'r', live.run));
+            status.mode = live.mode;
+            status.state = if live.tracks.iter().any(|w| w.ended_ms.is_none()) {
+                "recording"
+            } else {
+                "ready"
+            };
+            status.auto_timelapse = live.auto;
+            status.warning = live.warning;
+            status.tracks = live
+                .tracks
+                .iter()
+                .map(|w| TrackStatus {
+                    id: id_of(project, 't', w.id),
+                    alias: alias(w.alias),
+                    ordinal: w.ordinal,
+                    state: w.state,
+                    reason: w.reason,
+                    started_at: w.started_ms,
+                    ended_at: w.ended_ms,
+                    frames: w.frames,
+                    bytes: w.bytes,
+                    masks: w.masks,
+                })
+                .collect();
+            map.insert(project.clone(), status);
+        }
+        for (project, render) in &self.last_render {
+            map.entry(project.clone())
+                .or_insert_with(|| MediaStatus::off(project.clone()))
+                .render = Some(render.clone());
+        }
+        for ((project, job), running) in &self.rendering {
+            map.entry(project.clone())
+                .or_insert_with(|| MediaStatus::off(project.clone()))
+                .render = Some(RenderStatus {
+                job: id_of(project, 'j', *job),
+                state: running.state,
+                progress: running.progress,
+                reason: None,
+            });
+        }
+        for (project, status) in &mut map {
+            if let Some(store) = self.stores.get(project)
+                && let Ok(space) = store.space()
+            {
+                status.used_bytes = space.used;
+                status.limit_bytes = space.limit;
+                status.remaining_bytes = Some(space.limit.saturating_sub(space.used));
+                if space.warn && status.warning.is_none() {
+                    status.warning = Some("space_80");
+                }
+            }
+        }
+        *lock(&self.shared.statuses) = map;
+        self.published = Instant::now();
+        self.dirty = false;
+    }
+
+    pub fn status(&mut self, project: &str) -> MediaStatus {
+        self.publish();
+        self.shared
+            .statuses()
+            .remove(project)
+            .unwrap_or_else(|| MediaStatus::off(project.to_owned()))
+    }
+
+    // ---- the timeline ----
+
+    /// Run IDs of a work session; empty when it has no media.
+    pub fn runs(&mut self, project: &str, session: &str, db: &Path) -> Vec<String> {
+        let Ok(Some(store)) = self.store(project, Some(db), false) else {
+            return Vec::new();
+        };
+        store
+            .runs_for(session)
+            .unwrap_or_default()
+            .into_iter()
+            .map(|r| id_of(project, 'r', r.id))
+            .collect()
+    }
+
+    pub fn page(&mut self, request: PageRequest) -> Result<Page> {
+        let limit = request.limit.unwrap_or(PAGE_LIMIT);
+        if limit == 0 || limit > PAGE_LIMIT {
+            return Err("limit");
+        }
+        let offset = match &request.cursor {
+            None => 0,
+            Some(c) => c.parse::<usize>().map_err(|_| "cursor")?,
+        };
+        let live_end = self
+            .runs
+            .get(&request.project)
+            .filter(|l| l.session == request.session)
+            .map(|l| (l.run, l.clock.now_us()));
+        let Some(store) = self.store(&request.project, Some(&request.db), false)? else {
+            return Ok(Page::default());
+        };
+        let project = request.project.as_str();
+        let session = request.session.as_str();
+        let runs: HashMap<i64, i64> = store
+            .runs_for(session)?
+            .into_iter()
+            .map(|r| (r.id, r.detail.origin_utc_ms))
+            .collect();
+        let infos = store.tracks_for_work(session)?;
+        let mut ranges = Vec::new();
+        let mut tracks = Vec::new();
+        for info in &infos {
+            let origin = runs.get(&info.run).copied().unwrap_or(0);
+            let end = match (info.end_us, live_end) {
+                (Some(end), _) => Some(end),
+                (None, Some((run, now))) if run == info.run => Some(now),
+                _ => store
+                    .segments_in(
+                        info.id,
+                        Span {
+                            start: info.start_us,
+                            end: Us::MAX,
+                        },
+                    )?
+                    .last()
+                    .map(|s| s.span.end),
+            };
+            let span = end.and_then(|end| Span::new(info.start_us, end));
+            let gaps = store.gaps_for_track(info.id)?;
+            if let Some(span) = span {
+                ranges.push((info.run, info.id, span));
+            }
+            let footage =
+                span.map_or_else(Vec::new, |span| subtract(span, gaps.iter().map(|g| g.span)));
+            tracks.push(Track {
+                id: id_of(project, 't', info.id),
+                alias: alias(info.ordinal as u32),
+                run: id_of(project, 'r', info.run),
+                spans: footage
+                    .iter()
+                    .map(|s| Range {
+                        start: utc(origin, s.start),
+                        end: utc(origin, s.end),
+                    })
+                    .collect(),
+                gaps: gaps
+                    .iter()
+                    .map(|g| Gap {
+                        start: utc(origin, g.span.start),
+                        end: utc(origin, g.span.end),
+                        reason: g.reason,
+                    })
+                    .collect(),
+            });
+        }
+        let stored: HashMap<i64, store::MarkerInfo> = store
+            .markers_for(session)?
+            .into_iter()
+            .map(|m| (m.row, m))
+            .collect();
+        let links = store.links_for(session)?;
+        let ids: Vec<String> = ranges
+            .iter()
+            .map(|(_, id, _)| id_of(project, 't', *id))
+            .collect();
+        let mut markers = Vec::new();
+        for row in &request.rows {
+            let marker = stored.get(&row.row);
+            let source = marker.map_or(row.source, |m| m.source);
+            let observed = marker.and_then(|m| Some((m.run?, m.observed_us?)));
+            let at = observed
+                .map(|(run, us)| utc(runs.get(&run).copied().unwrap_or(0), us))
+                .or(row.at);
+            let Some(at) = at else { continue };
+            if request.from.is_some_and(|from| at < from) || request.to.is_some_and(|to| at > to) {
+                continue;
+            }
+            let candidates = match observed {
+                Some((run, us)) => {
+                    let same: Vec<TrackRange> = ranges
+                        .iter()
+                        .zip(&ids)
+                        .filter(|((r, _, _), _)| *r == run)
+                        .map(|((_, _, span), id)| TrackRange {
+                            id: id.as_str(),
+                            work: session,
+                            span: *span,
+                        })
+                        .collect();
+                    timeline::candidates(
+                        &same,
+                        &timeline::Marker {
+                            work: session,
+                            source,
+                            observed: Some(us),
+                        },
+                    )
+                    .into_iter()
+                    .map(str::to_owned)
+                    .collect()
+                }
+                None => Vec::new(),
+            };
+            let mine: Vec<_> = marker
+                .map(|m| links.iter().filter(|l| l.marker == m.id).collect())
+                .unwrap_or_default();
+            markers.push(Marker {
+                row: row.row,
+                at: at.max(0) as u64,
+                source,
+                candidates,
+                linked: mine
+                    .iter()
+                    .find(|l| l.basis == LinkBasis::Confirmed)
+                    .map(|l| id_of(project, 't', l.track)),
+                revision: mine.iter().map(|l| l.revision).max().unwrap_or(0),
+            });
+        }
+        markers.sort_by_key(|m| (m.at, m.row));
+        let total = markers.len();
+        let markers: Vec<Marker> = markers.into_iter().skip(offset).take(limit).collect();
+        let next = (offset + limit < total).then(|| (offset + limit).to_string());
+        let (tracks, renders) = if offset == 0 {
+            (tracks, self.renders(project, session)?)
+        } else {
+            (Vec::new(), Vec::new())
+        };
+        Ok(Page {
+            markers,
+            tracks,
+            renders,
+            next,
+        })
+    }
+
+    fn renders(&mut self, project: &str, session: &str) -> Result<Vec<Render>> {
+        let store = self.existing(project)?;
+        let mut out = Vec::new();
+        for job in store.jobs_for(session)? {
+            let Ok(settings) = serde_json::from_slice::<BuildSettings>(&job.settings) else {
+                continue;
+            };
+            let state = match (
+                job.state,
+                self.rendering.contains_key(&(project.to_owned(), job.id)),
+            ) {
+                (JobState::Ready, _) => "ready",
+                (JobState::Failed, _) => "failed",
+                (JobState::Cancelled, _) => "cancelled",
+                (_, false) => "failed",
+                (state, true) => store_state(state),
+            };
+            let frames = if state == "ready" {
+                let store = self.existing(project)?;
+                let spans = store.spans(job.id)?;
+                let mut frames = Vec::new();
+                for span in spans {
+                    let count = span.output_end.saturating_sub(span.output_start).max(1);
+                    for k in 0..count {
+                        let at =
+                            span.source.start + span.source.len() * i64::from(k) / i64::from(count);
+                        frames.push(super::commands::Frame {
+                            output: span.output_start + k,
+                            at: utc(settings.base_ms, at),
+                            track: id_of(project, 't', span.track),
+                        });
+                    }
+                }
+                Some(frames)
+            } else {
+                None
+            };
+            out.push(Render {
+                job: id_of(project, 'j', job.id),
+                state,
+                seconds: settings.seconds,
+                layout: settings.layout,
+                frames,
+            });
+        }
+        Ok(out)
+    }
+
+    /// Confirms a window for a save, or clears the confirmation.
+    pub fn link(&mut self, request: LinkRequest) -> Result<u64> {
+        let Some(store) = self.store(&request.project, Some(&request.db), false)? else {
+            return Err("unknown");
+        };
+        let track = match &request.track {
+            Some(track) => {
+                let (owner, id) = parse_id(track, 't')?;
+                if owner != request.project {
+                    return Err("unknown");
+                }
+                Some(id)
+            }
+            None => None,
+        };
+        if let Some(track) = track
+            && !store
+                .tracks_for_work(&request.session)?
+                .iter()
+                .any(|t| t.id == track)
+        {
+            return Err("unknown");
+        }
+        let marker = match store
+            .markers_for(&request.session)?
+            .into_iter()
+            .find(|m| m.row == request.row)
+        {
+            Some(m) => m.id,
+            None => store.upsert_marker(MarkerWrite {
+                work: &request.session,
+                row: request.row,
+                run: None,
+                observed_us: None,
+                committed_at_ms: now_ms() as i64,
+                source: request.source,
+                basis: "manual",
+            })?,
+        };
+        let mine: Vec<_> = store
+            .links_for(&request.session)?
+            .into_iter()
+            .filter(|l| l.marker == marker)
+            .collect();
+        let current = mine.iter().map(|l| l.revision).max().unwrap_or(0);
+        if current != request.revision {
+            return Err("stale");
+        }
+        let mut revision = current;
+        for link in &mine {
+            if link.basis == LinkBasis::Confirmed && Some(link.track) != track {
+                revision = revision.max(store.set_link(marker, link.track, None, link.revision)?);
+            }
+        }
+        if let Some(track) = track {
+            let expected = mine
+                .iter()
+                .find(|l| l.track == track)
+                .map_or(0, |l| l.revision);
+            revision = revision.max(store.set_link(
+                marker,
+                track,
+                Some(LinkBasis::Confirmed),
+                expected,
+            )?);
+        }
+        Ok(revision)
+    }
+
+    // ---- deletion ----
+
+    pub fn delete(&mut self, request: DeleteRequest) -> Result<(Affected, bool)> {
+        let project = request.project.as_str();
+        if self.store(project, Some(&request.db), false)?.is_none() {
+            return Err("unknown");
+        }
+        let mut tracks = BTreeSet::new();
+        let mut jobs = BTreeSet::new();
+        if let Some(run) = &request.run {
+            let (owner, run) = parse_id(run, 'r')?;
+            if owner != project {
+                return Err("unknown");
+            }
+            let store = self.existing(project)?;
+            let found = store.run_tracks(run)?;
+            if found.is_empty() {
+                return Err("unknown");
+            }
+            tracks.extend(found);
+        }
+        if let Some(track) = &request.track {
+            let (owner, track) = parse_id(track, 't')?;
+            if owner != project {
+                return Err("unknown");
+            }
+            let store = self.existing(project)?;
+            store.track_run(track)?.ok_or("unknown")?;
+            tracks.insert(track);
+        }
+        if let Some(render) = &request.render {
+            let (owner, job) = parse_id(render, 'j')?;
+            if owner != project {
+                return Err("unknown");
+            }
+            jobs.insert(job);
+        }
+        if tracks.is_empty() && jobs.is_empty() {
+            return Err("invalid");
+        }
+        let store = self.existing(project)?;
+        let mut affected = Affected::default();
+        let mut all_jobs = jobs.clone();
+        for &track in &tracks {
+            let impact = store.deletion_impact(&store::Target::Track(track))?;
+            affected.tracks += 1;
+            affected.bytes += impact.bytes;
+            all_jobs.extend(impact.jobs);
+        }
+        for &job in &all_jobs {
+            if let Some(info) = store.job(job)?
+                && let Some(output) = info.output
+            {
+                affected.bytes += store.output_len(output).unwrap_or(0);
+            }
+        }
+        affected.renders = all_jobs.len() as u32;
+        if !request.confirm {
+            return Ok((affected, false));
+        }
+        // Revoke first: nothing pending of these windows may be written.
+        for &track in &tracks {
+            let live = self
+                .runs
+                .iter()
+                .find(|(_, l)| {
+                    l.tracks
+                        .iter()
+                        .any(|w| w.id == track && w.ended_ms.is_none())
+                })
+                .map(|(p, _)| p.clone());
+            if let Some(owner) = live {
+                let _ = self.stop_track(&owner, track, None, true);
+            }
+        }
+        for &job in &all_jobs {
+            if let Some(running) = self.rendering.remove(&(project.to_owned(), job)) {
+                running
+                    .cancel
+                    .store(true, std::sync::atomic::Ordering::Release);
+            }
+        }
+        let store = self.existing(project)?;
+        for &track in &tracks {
+            store.delete(&store::Target::Track(track))?;
+        }
+        for &job in &jobs {
+            store.discard_job(job)?;
+        }
+        self.dirty = true;
+        Ok((affected, true))
+    }
+
+    // ---- timelapses ----
+
+    /// Queues a timelapse build; one job per window for the per-window
+    /// layout with several windows. Returns the first job.
+    pub fn build(
+        &mut self,
+        project: &str,
+        session: &str,
+        db: Option<&Path>,
+        mut settings: BuildSettings,
+    ) -> Result<String> {
+        if settings.seconds == 0 || settings.seconds > 3_600 {
+            return Err("invalid");
+        }
+        let store = self.store(project, db, false)?.ok_or("no_scenes")?;
+        let runs = store.runs_for(session)?;
+        let base = runs
+            .iter()
+            .map(|r| r.detail.origin_utc_ms)
+            .min()
+            .ok_or("no_scenes")?;
+        settings.base_ms = base;
+        let all: Vec<i64> = store
+            .tracks_for_work(session)?
+            .iter()
+            .map(|t| t.id)
+            .collect();
+        let chosen: Vec<i64> = match &settings.tracks {
+            Some(list) => all.iter().copied().filter(|t| list.contains(t)).collect(),
+            None => all,
+        };
+        if chosen.is_empty() {
+            return Err("no_scenes");
+        }
+        let groups: Vec<Vec<i64>> = if settings.layout == Layout::Single {
+            chosen.iter().map(|&t| vec![t]).collect()
+        } else {
+            vec![chosen]
+        };
+        let mut first = None;
+        for tracks in groups {
+            let mut one = settings.clone();
+            one.tracks = Some(tracks);
+            let id = self.queue(project, session, one)?;
+            first.get_or_insert(id);
+        }
+        first.ok_or("no_scenes")
+    }
+
+    fn queue(&mut self, project: &str, session: &str, settings: BuildSettings) -> Result<String> {
+        let bytes = serde_json::to_vec(&settings).map_err(|_| "invalid")?;
+        let (job, info) = {
+            let store = self.existing(project)?;
+            let job = store.create_job(session, &bytes, super::render::PLAN_VERSION)?;
+            (job, store.job(job)?.ok_or("job")?)
+        };
+        let key = (project.to_owned(), job);
+        if info.state == JobState::Ready || self.rendering.contains_key(&key) {
+            return Ok(id_of(project, 'j', job));
+        }
+        let store = self.existing(project)?;
+        store.set_job(job, JobState::Queued, 0)?;
+        let input = jobs::input(store, session, &settings, info.input_revision)?;
+        let reader = store.reader()?;
+        let cancel = Arc::new(AtomicBool::new(false));
+        let worker = match &self.render {
+            Some(worker) => worker,
+            None => self
+                .render
+                .insert(jobs::Worker::launch(self.tx.clone(), self.renderer)?),
+        };
+        worker.send(jobs::Task {
+            project: project.to_owned(),
+            job,
+            settings,
+            input,
+            reader,
+            cancel: cancel.clone(),
+        })?;
+        self.rendering.insert(
+            key,
+            Running {
+                cancel,
+                state: "queued",
+                progress: 0.0,
+            },
+        );
+        self.dirty = true;
+        Ok(id_of(project, 'j', job))
+    }
+
+    pub fn cancel(&mut self, job: &str) -> Result<()> {
+        let (project, job) = parse_id(job, 'j')?;
+        if let Some(running) = self.rendering.remove(&(project.clone(), job)) {
+            running
+                .cancel
+                .store(true, std::sync::atomic::Ordering::Release);
+            self.last_render.insert(
+                project.clone(),
+                RenderStatus {
+                    job: id_of(&project, 'j', job),
+                    state: "cancelled",
+                    progress: running.progress,
+                    reason: None,
+                },
+            );
+        }
+        if let Some(store) = self.stores.get_mut(&project)
+            && let Ok(Some(info)) = store.job(job)
+            && info.state != JobState::Ready
+        {
+            let _ = store.set_job(job, JobState::Cancelled, info.progress);
+        }
+        self.dirty = true;
+        Ok(())
+    }
+
+    fn note(&mut self, note: jobs::Note) {
+        let key = (note.project.clone(), note.job);
+        if !self.rendering.contains_key(&key) {
+            return;
+        }
+        let Some(store) = self.stores.get_mut(&note.project) else {
+            return;
+        };
+        match note.kind {
+            jobs::NoteKind::State(state, progress) => {
+                let _ = store.set_job(note.job, state, progress);
+                if let Some(entry) = self.rendering.get_mut(&key) {
+                    entry.state = store_state(state);
+                    entry.progress = f32::from(progress) / 1000.0;
+                }
+            }
+            jobs::NoteKind::Done {
+                data,
+                spans,
+                revision,
+            } => {
+                self.rendering.remove(&key);
+                let current = store.input_revision(&note.job_work).unwrap_or(u64::MAX);
+                let accepted = super::edit::accept_render(super::edit::RenderCheck {
+                    job_revision: revision,
+                    current_revision: current,
+                    deleted: false,
+                    cancelled: false,
+                    verified: true,
+                });
+                let stored = accepted
+                    && store.write_output(note.job, &data).is_ok()
+                    && store.set_spans(note.job, &spans).is_ok();
+                let _ = store.set_job(
+                    note.job,
+                    if stored {
+                        JobState::Ready
+                    } else {
+                        JobState::Failed
+                    },
+                    if stored { 1000 } else { 0 },
+                );
+                self.finished(
+                    note.project,
+                    note.job,
+                    if stored { "ready" } else { "failed" },
+                    None,
+                );
+            }
+            jobs::NoteKind::Planned { spans } => {
+                let _ = store.set_spans(note.job, &spans);
+            }
+            jobs::NoteKind::Failed(reason) => {
+                self.rendering.remove(&key);
+                let _ = store.set_job(note.job, JobState::Failed, 0);
+                self.finished(note.project, note.job, "failed", Some(reason));
+            }
+        }
+        self.dirty = true;
+    }
+
+    fn finished(
+        &mut self,
+        project: String,
+        job: i64,
+        state: &'static str,
+        reason: Option<&'static str>,
+    ) {
+        self.last_render.insert(
+            project.clone(),
+            RenderStatus {
+                job: id_of(&project, 'j', job),
+                state,
+                progress: if state == "ready" { 1.0 } else { 0.0 },
+                reason,
+            },
+        );
+        self.dirty = true;
+    }
+
+    /// A reader for a stored result, for export: `(reader, output, name)`.
+    pub fn result(&mut self, render: &str) -> Result<(Store, i64, String)> {
+        let (project, job) = parse_id(render, 'j')?;
+        let store = self.existing(&project)?;
+        let info = store.job(job)?.ok_or("unknown")?;
+        if info.state != JobState::Ready {
+            return Err("unknown");
+        }
+        let output = info.output.ok_or("unknown")?;
+        Ok((store.reader()?, output, format!("hhh timelapse {job}")))
+    }
+
+    /// Hands a seek or play request to the player thread.
+    pub fn player(
+        &mut self,
+        request: jobs::PlayerRequest,
+    ) -> Result<mpsc::Receiver<Result<jobs::Played>>> {
+        let (project, target) = match (&request.track, &request.render) {
+            (Some(track), None) => {
+                let (project, id) = parse_id(track, 't')?;
+                (project, jobs::Shown::Track(id))
+            }
+            (None, Some(render)) => {
+                let (project, id) = parse_id(render, 'j')?;
+                (project, jobs::Shown::Result(id))
+            }
+            _ => return Err("invalid"),
+        };
+        let store = self.existing(&project)?;
+        let source = jobs::resolve(store, &target)?;
+        let reader = store.reader()?;
+        let link = match &mut self.player {
+            Some(link) if link.alive() => link,
+            slot => slot.insert(jobs::PlayerLink::launch()?),
+        };
+        link.send(project, reader, source, request)
+    }
+}
+
+struct Running {
+    cancel: Arc<AtomicBool>,
+    state: &'static str,
+    progress: f32,
+}
+
+/// The alias windows get on screen, in pick order.
+fn alias(n: u32) -> String {
+    format!("창 {n}")
+}
+
+fn id_of(project: &str, kind: char, n: i64) -> String {
+    id(project, kind, n)
+}
+
+fn store_state(state: JobState) -> &'static str {
+    match state {
+        JobState::Queued => "queued",
+        JobState::Planning => "planning",
+        JobState::Rendering => "rendering",
+        JobState::Verifying => "verifying",
+        JobState::Ready => "ready",
+        JobState::Cancelled => "cancelled",
+        JobState::Failed => "failed",
+    }
+}
+
+/// One save of the session as the tracking thread knows it.
+#[derive(Clone, Debug)]
+pub struct RowInfo {
+    pub row: i64,
+    pub source: MarkerSource,
+    /// First observation in UTC ms, when the record says.
+    pub at: Option<i64>,
+}
+
+pub struct PageRequest {
+    pub project: String,
+    pub session: String,
+    pub db: PathBuf,
+    pub rows: Vec<RowInfo>,
+    pub from: Option<i64>,
+    pub to: Option<i64>,
+    pub cursor: Option<String>,
+    pub limit: Option<usize>,
+}
+
+pub struct LinkRequest {
+    pub project: String,
+    pub session: String,
+    pub db: PathBuf,
+    pub row: i64,
+    pub source: MarkerSource,
+    pub track: Option<String>,
+    pub revision: u64,
+}
+
+pub struct DeleteRequest {
+    pub project: String,
+    pub db: PathBuf,
+    pub run: Option<String>,
+    pub track: Option<String>,
+    pub render: Option<String>,
+    pub confirm: bool,
+}
+
+#[cfg(test)]
+#[path = "service_tests.rs"]
+mod tests;
+
+/// UTC ms of an RFC 3339 time such as `2026-12-19T09:30:12.345+09:00`.
+pub fn rfc3339_ms(text: &str) -> Option<i64> {
+    let b = text.as_bytes();
+    let num = |range: std::ops::Range<usize>| -> Option<i64> {
+        let part = text.get(range)?;
+        part.bytes()
+            .all(|c| c.is_ascii_digit())
+            .then(|| part.parse().ok())?
+    };
+    if b.len() < 20 || b[4] != b'-' || b[7] != b'-' || !matches!(b[10], b'T' | b't' | b' ') {
+        return None;
+    }
+    let (year, month, day) = (num(0..4)?, num(5..7)?, num(8..10)?);
+    let (hour, minute, second) = (num(11..13)?, num(14..16)?, num(17..19)?);
+    if !(1..=12).contains(&month)
+        || !(1..=31).contains(&day)
+        || hour > 23
+        || minute > 59
+        || second > 60
+    {
+        return None;
+    }
+    let mut at = 19;
+    let mut millis = 0;
+    if b.get(at) == Some(&b'.') {
+        let digits = b[at + 1..]
+            .iter()
+            .take_while(|c| c.is_ascii_digit())
+            .count();
+        if digits == 0 {
+            return None;
+        }
+        let frac = &text[at + 1..at + 1 + digits.min(3)];
+        millis = frac.parse::<i64>().ok()? * 10i64.pow(3 - frac.len() as u32);
+        at += 1 + digits;
+    }
+    let offset = match b.get(at)? {
+        b'Z' | b'z' if at + 1 == b.len() => 0,
+        sign @ (b'+' | b'-') if at + 6 == b.len() && b[at + 3] == b':' => {
+            let minutes = num(at + 1..at + 3)? * 60 + num(at + 4..at + 6)?;
+            if *sign == b'+' { minutes } else { -minutes }
+        }
+        _ => return None,
+    };
+    // Days from the civil date (Howard Hinnant's algorithm).
+    let y = if month <= 2 { year - 1 } else { year };
+    let era = y.div_euclid(400);
+    let yoe = y - era * 400;
+    let mp = (month + 9) % 12;
+    let doy = (153 * mp + 2) / 5 + day - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    let days = era * 146_097 + doe - 719_468;
+    let seconds = days * 86_400 + hour * 3_600 + minute * 60 + second - offset * 60;
+    Some(seconds * 1_000 + millis)
+}

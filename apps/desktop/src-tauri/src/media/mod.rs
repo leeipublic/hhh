@@ -14,6 +14,7 @@ pub mod commands;
 pub mod edit;
 pub mod gate;
 pub mod hub;
+pub mod jobs;
 #[cfg(all(target_os = "macos", feature = "screen-recording"))]
 pub mod macos;
 pub mod player;
@@ -21,6 +22,7 @@ pub mod recovery;
 pub mod render;
 pub mod run;
 pub mod sampler;
+pub mod service;
 pub mod store;
 pub mod timeline;
 
