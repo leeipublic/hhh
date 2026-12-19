@@ -499,6 +499,9 @@ impl Project {
 pub(crate) struct Projects {
     pub(crate) journal: crate::journal::Journal,
     pub(crate) sessions: crate::app_sessions::consent::Consent,
+    // Saves and stops reach it as the next steps wire them in.
+    #[allow(dead_code)]
+    pub(crate) media: crate::media::hub::Hub,
     items: Vec<Project>,
     offer: Option<split::Offer>,
     splitting: Option<String>,
