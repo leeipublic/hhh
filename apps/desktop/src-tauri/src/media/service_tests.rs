@@ -735,6 +735,40 @@ fn shutdown_is_not_lost_when_the_channel_is_full() {
 }
 
 #[test]
+fn a_delete_queued_before_quitting_still_runs() {
+    let rig = rig();
+    let first = rig.start(rig.pick(SESSION), "r1").unwrap();
+    rig.frames(generation(&first), 10, 0, 20);
+    std::thread::sleep(Duration::from_millis(300));
+    let (affected, _) = rig.delete(PROJECT, &first.track, None).unwrap();
+    let (hold, release) = mpsc::channel::<()>();
+    let svc = &rig.svc;
+    std::thread::scope(|scope| {
+        scope.spawn(|| {
+            svc.call(move |_| {
+                let _ = release.recv_timeout(Duration::from_secs(5));
+                Ok(())
+            })
+        });
+        std::thread::sleep(Duration::from_millis(50));
+        let deleting = scope.spawn(|| rig.delete(PROJECT, &first.track, Some(affected.version)));
+        std::thread::sleep(Duration::from_millis(50));
+        let stopping = scope.spawn(|| svc.shutdown());
+        std::thread::sleep(Duration::from_millis(100));
+        hold.send(()).unwrap();
+        stopping.join().unwrap();
+        let (_, done) = deleting.join().unwrap().unwrap();
+        assert!(done, "the confirmed delete ran before the seal");
+    });
+    let media = store::media_dir(&rig.root.join("records"), PROJECT).unwrap();
+    let store = Store::open_as(&media, KEY, PROJECT, SERVICE).unwrap();
+    assert!(
+        store.tracks_for_work(SESSION).unwrap().is_empty(),
+        "nothing of the deleted window was written by the seal"
+    );
+}
+
+#[test]
 fn shutdown_does_not_wait_for_a_writer_that_is_gone() {
     let rig = rig();
     let _ = rig.svc.call::<()>(|_| panic!("the writer fails"));

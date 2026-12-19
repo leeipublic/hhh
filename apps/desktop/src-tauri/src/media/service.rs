@@ -639,16 +639,23 @@ pub fn pick_error(error: CaptureError) -> &'static str {
     capture_code(error)
 }
 
+/// The most queued messages the writer still handles once quitting.
+const QUIT_DRAIN: usize = 256;
+
 impl Media {
     fn serve(&mut self, rx: Receiver<Msg>) {
         loop {
             let quit = lock(&self.shared.quit).take();
             if let Some(done) = quit {
-                // Saves confirmed while sessions stopped still get markers;
-                // other queued work is dropped and its callers answered.
-                while let Ok(msg) = rx.try_recv() {
-                    if let Msg::Saved(saved) = msg {
-                        self.marker(saved);
+                // Work queued before the quit still runs in order: a delete
+                // the person confirmed must not be undone by the seal, and a
+                // finished render is kept. Starts are refused by then (the
+                // emergency stop raised every epoch) and no timelapse starts
+                // while exiting. Bounded, as callers may keep sending.
+                for _ in 0..QUIT_DRAIN {
+                    match rx.try_recv() {
+                        Ok(msg) => self.handle(msg),
+                        Err(_) => break,
                     }
                 }
                 self.shutdown();
@@ -1880,29 +1887,21 @@ impl Media {
         let store = self.existing(project)?;
         let mut affected = Affected::default();
         let mut all_jobs = jobs.clone();
-        // Bytes of a recording window grow with every segment; they are
-        // shown but left out of the version.
-        let mut sealed = 0;
         for &track in &tracks {
             let impact = store.deletion_impact(&store::Target::Track(track))?;
             affected.tracks += 1;
             affected.bytes += impact.bytes;
-            if !live.contains(&track) {
-                sealed += impact.bytes;
-            }
             all_jobs.extend(impact.jobs);
         }
         for &job in &all_jobs {
             if let Some(info) = store.job(job)?
                 && let Some(output) = info.output
             {
-                let bytes = store.output_len(output).unwrap_or(0);
-                affected.bytes += bytes;
-                sealed += bytes;
+                affected.bytes += store.output_len(output).unwrap_or(0);
             }
         }
         affected.renders = all_jobs.len() as u32;
-        affected.version = impact_version(&tracks, &live, &all_jobs, sealed);
+        affected.version = impact_version(&tracks, &all_jobs);
         match &request.confirm {
             None => return Ok((affected, false)),
             // More was recorded or rendered since the preview.
@@ -2279,18 +2278,14 @@ fn sampled_frames(spans: &[store::EditSpan], budget: u64) -> Vec<(u32, i64, i64)
     out
 }
 
-/// A short digest of what a deletion covers: the windows, which of them
-/// still record, the results and the sealed bytes. A new window, render or
-/// sealed footage changes it; a recording window's next segment does not.
-fn impact_version(
-    tracks: &BTreeSet<i64>,
-    live: &BTreeSet<i64>,
-    jobs: &BTreeSet<i64>,
-    sealed: u64,
-) -> String {
+/// A short digest of what a deletion covers: which windows and which
+/// results. A new window or render changes it. More footage of a listed
+/// window, or that window ending, does not: the whole window goes either
+/// way, so the deletion covers no more than the person confirmed.
+fn impact_version(tracks: &BTreeSet<i64>, jobs: &BTreeSet<i64>) -> String {
     use std::hash::{Hash, Hasher};
     let mut h = std::collections::hash_map::DefaultHasher::new();
-    (tracks, live, jobs, sealed).hash(&mut h);
+    (tracks, jobs).hash(&mut h);
     format!("{:016x}", h.finish())
 }
 
