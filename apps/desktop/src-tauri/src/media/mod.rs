@@ -12,11 +12,15 @@ pub mod clock;
 pub mod edit;
 pub mod gate;
 pub mod hub;
+pub mod recovery;
 pub mod run;
+pub mod store;
 pub mod timeline;
 
 /// Whether this build can record windows at all.
 pub const BUILT: bool = cfg!(feature = "screen-recording");
 
+#[cfg(test)]
+mod store_tests;
 #[cfg(test)]
 mod tests;
