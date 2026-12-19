@@ -1,0 +1,273 @@
+// Window recording commands and their answers. The webview only sees media
+// IDs, aliases, times and counts: never pixels, video, keys or paths. Times
+// are UTC milliseconds.
+import { invoke } from "@tauri-apps/api/core";
+import { locale } from "./i18n.js";
+
+export type Mode = "smart" | "interval" | "normal";
+export type Layout = "single" | "split" | "active";
+export type Aspect = "16:9" | "9:16" | "1:1";
+/** A range [start, end) in UTC ms. */
+export type Range = { start: number; end: number };
+/** An area to leave out, as fractions of the window from its top left. */
+export type Mask = { x: number; y: number; w: number; h: number };
+export type AutoTimelapse = { enabled: boolean; seconds: number };
+
+export type Support = {
+  built: boolean;
+  available: boolean;
+  reason?: string;
+  modes: Mode[];
+  maxWindows: number;
+  intervals: number[];
+};
+export type TrackState =
+  | "connecting"
+  | "recording"
+  | "paused"
+  | "gap"
+  | "stopped"
+  | "failed";
+export type RenderState =
+  | "queued"
+  | "planning"
+  | "rendering"
+  | "verifying"
+  | "ready"
+  | "failed"
+  | "cancelled";
+export type MediaTrack = {
+  id: string;
+  alias: string;
+  ordinal: number;
+  state: TrackState;
+  reason?: string;
+  startedAt: number;
+  endedAt?: number;
+  frames: number;
+  bytes: number;
+  /** Areas left out of this window. */
+  masks?: number;
+};
+export type MediaStatus = {
+  project: string;
+  session?: string;
+  run?: string;
+  mode: Mode;
+  state:
+    | "off"
+    | "selecting"
+    | "ready"
+    | "recording"
+    | "stopping"
+    | "finalizing";
+  tracks: MediaTrack[];
+  usedBytes: number;
+  limitBytes: number;
+  remainingBytes?: number;
+  warning?: "space_80" | "overload";
+  autoTimelapse: AutoTimelapse;
+  render?: {
+    job: string;
+    state: RenderState;
+    progress: number;
+    reason?: string;
+  };
+};
+export type Picked = { token: string; alias: string; expiresAt: number };
+export type Started = { run: string; track: string; generation: number };
+export type Source = "local_snapshot" | "rescan" | "historical_import";
+export type Marker = {
+  row: number;
+  at: number;
+  source: Source;
+  candidates: string[];
+  linked?: string | null;
+  revision: number;
+};
+export type Gap = Range & { reason: string };
+export type Track = {
+  id: string;
+  alias: string;
+  run: string;
+  spans: Range[];
+  gaps: Gap[];
+};
+export type Frame = { output: number; at: number; track: string };
+export type Render = {
+  job: string;
+  state: RenderState;
+  seconds: number;
+  layout: Layout;
+  frames?: Frame[];
+};
+export type Page = {
+  markers: Marker[];
+  tracks: Track[];
+  renders: Render[];
+  next?: string;
+};
+export type Affected = { tracks: number; renders: number; bytes: number };
+export type Target = { track?: string; render?: string };
+
+/** Arguments and answer of each command. */
+type Commands = {
+  media_support: [Record<string, never>, Support];
+  media_status: [{ project: string }, MediaStatus];
+  media_pick: [
+    {
+      project: string;
+      session: string;
+      scopeRevision: number;
+      request: string;
+    },
+    Picked,
+  ];
+  media_start: [
+    {
+      project: string;
+      session: string;
+      token: string;
+      consent: number;
+      mode: Mode;
+      interval?: number;
+      masks: Mask[];
+      autoTimelapse: AutoTimelapse;
+      request: string;
+    },
+    Started,
+  ];
+  media_add: [
+    {
+      project: string;
+      run: string;
+      token: string;
+      masks: Mask[];
+      request: string;
+    },
+    Started,
+  ];
+  media_stop: [
+    { project: string; run: string; track?: string; request: string },
+    { stoppedAt: number; state: string },
+  ];
+  media_stop_all: [Record<string, never>, Record<string, never>];
+  timeline_page: [
+    {
+      project: string;
+      session: string;
+      from?: number;
+      to?: number;
+      cursor?: string;
+      limit?: number;
+    },
+    Page,
+  ];
+  timeline_link: [
+    {
+      project: string;
+      session: string;
+      row: number;
+      track: string | null;
+      revision: number;
+    },
+    { revision: number },
+  ];
+  media_seek: [
+    { target: Target; at: number; seq: number },
+    { at: number; seq: number; state: string },
+  ];
+  media_play: [
+    { target: Target; playing: boolean; seq: number },
+    { state: string; seq: number },
+  ];
+  timelapse_build: [
+    {
+      project: string;
+      session: string;
+      seconds: number;
+      layout: Layout;
+      tracks?: string[];
+      excluded: Range[];
+      pins: number[];
+      aspect: Aspect;
+    },
+    { job: string },
+  ];
+  timelapse_cancel: [{ job: string }, unknown];
+  media_export: [
+    { render: string; request: string },
+    { state: "saved" | "cancelled" },
+  ];
+  media_delete: [
+    {
+      project: string;
+      run?: string;
+      track?: string;
+      render?: string;
+      confirm: boolean;
+    },
+    { affected: Affected; done: boolean },
+  ];
+};
+
+/** Calls a media command. Rejections carry the native error code. */
+export function media<K extends keyof Commands>(
+  name: K,
+  args: Commands[K][0],
+): Promise<Commands[K][1]> {
+  return invoke<Commands[K][1]>(name, args);
+}
+
+/** The window-recording consent text this build shows. Raise it when the
+ * text changes so an earlier answer is not reused. */
+export const CONSENT = 1;
+/** Timelapse lengths offered, in seconds. */
+export const LENGTHS = [15, 30, 60, 180, 300];
+/** A fresh ID for one click, so a retried request is not run twice. */
+export const requestId = () =>
+  Date.now().toString(36) + Math.random().toString(36).slice(2, 10);
+
+/** Rough bytes per hour for one window, shown before recording starts:
+ * about 4 Mbit/s for normal video and about 150 KB per stored still. */
+export function hourlyBytes(mode: Mode, interval = 2) {
+  const still = 150_000;
+  if (mode === "normal") return (4_000_000 / 8) * 3600;
+  if (mode === "interval") return Math.round((3600 / interval) * still);
+  // Smart keeps at most 4 changes a second; typical work changes far less.
+  return Math.round(0.5 * 3600 * still);
+}
+
+/** A byte count in the largest unit that keeps it at or above 1. */
+export function bytes(n: number) {
+  const units = ["byte", "kilobyte", "megabyte", "gigabyte", "terabyte"];
+  let i = 0;
+  while (n >= 1000 && i < units.length - 1) {
+    n /= 1000;
+    i++;
+  }
+  return new Intl.NumberFormat(locale(), {
+    style: "unit",
+    unit: units[i],
+    unitDisplay: "short",
+    maximumFractionDigits: i > 1 ? 1 : 0,
+  }).format(n);
+}
+
+/** A wall-clock time with seconds, as the timeline lists it. */
+export const clock = (t: number) =>
+  new Date(t).toLocaleTimeString(locale(), {
+    hourCycle: "h23",
+    hour: "2-digit",
+    minute: "2-digit",
+    second: "2-digit",
+  });
+
+/** A length of time such as "1:05:03" or "4:07". */
+export function span(ms: number) {
+  const s = Math.max(0, Math.round(ms / 1000));
+  const h = Math.floor(s / 3600),
+    m = Math.floor(s / 60) % 60,
+    r = String(s % 60).padStart(2, "0");
+  return h ? `${h}:${String(m).padStart(2, "0")}:${r}` : `${m}:${r}`;
+}

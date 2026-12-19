@@ -34,6 +34,21 @@ const COMMANDS: &[&str] = &[
     "work_history",
     "set_autostart",
     "export_record",
+    "media_support",
+    "media_status",
+    "media_pick",
+    "media_start",
+    "media_add",
+    "media_stop",
+    "media_stop_all",
+    "timeline_page",
+    "timeline_link",
+    "media_seek",
+    "media_play",
+    "timelapse_build",
+    "timelapse_cancel",
+    "media_export",
+    "media_delete",
 ];
 
 /// Reads `src/online/build.txt`, one directive per line:

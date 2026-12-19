@@ -1,0 +1,263 @@
+/* Window recording, the work timeline and timelapses. */
+.studio .windowCapture {
+  display: grid;
+  gap: 8px;
+  padding: 14px 16px;
+  border: 1px solid var(--line);
+  border-radius: 12px;
+}
+.studio .windowCapture .actions,
+.studio .workTimeline .choices,
+.studio .timelapse .choices {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+.studio .mediaCounts,
+.studio .mediaNote {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px 12px;
+  margin: 0;
+}
+.studio .mediaCounts span,
+.studio .mediaNote {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+}
+.studio .windowList,
+.studio .plain,
+.studio .renders,
+.studio .timeList {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: grid;
+  gap: 6px;
+}
+.studio .windowList li {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 4px 10px;
+}
+.studio .windowList li > span {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+}
+.studio .windowList li[data-state="failed"],
+.studio .windowList li[data-state="gap"] {
+  color: var(--warning);
+}
+.studio .windowConfirm fieldset {
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  margin: 12px 0;
+}
+.studio .windowConfirm fieldset label {
+  margin: 6px 0;
+}
+.studio .maskPreview {
+  position: relative;
+  aspect-ratio: 16 / 9;
+  max-width: 200px;
+  border: 1px solid var(--sub);
+  border-radius: 6px;
+  background: var(--mist);
+}
+.studio .maskPreview i {
+  position: absolute;
+  background: repeating-linear-gradient(
+    135deg,
+    var(--ink) 0 3px,
+    transparent 3px 6px
+  );
+}
+
+.studio .workTimeline .detail {
+  display: grid;
+  gap: 10px;
+}
+.studio .timelineTools {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px 16px;
+}
+.studio .lanesFrame {
+  position: relative;
+  padding: 6px 0;
+  border-radius: 8px;
+}
+.studio .lanesFrame:focus-visible {
+  outline: 2px solid var(--activity);
+  outline-offset: 2px;
+}
+.studio .lanes {
+  position: relative;
+  display: grid;
+  gap: 4px;
+}
+.studio .lane {
+  display: grid;
+  grid-template-columns: 88px minmax(0, 1fr);
+  align-items: center;
+  gap: 8px;
+  font-size: 13px;
+}
+.studio .laneName {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--sub);
+}
+.studio .laneRail {
+  position: relative;
+  height: 18px;
+  border-radius: 4px;
+  background: var(--mist);
+}
+.studio .laneRail > * {
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  min-height: 0;
+  padding: 0;
+  border: 0;
+  border-radius: 0;
+}
+.studio .laneRail i[data-kind="running"],
+.studio .laneRail .footage {
+  background: var(--sub);
+}
+.studio .laneRail i[data-kind="manual"],
+.studio .laneRail i[data-kind="auto"] {
+  background: var(--warning);
+  opacity: 0.55;
+}
+.studio .laneRail i[data-kind="gap"],
+.studio .laneRail .gap {
+  background: repeating-linear-gradient(
+    135deg,
+    var(--loss) 0 2px,
+    transparent 2px 5px
+  );
+}
+.studio .laneRail .appSpan {
+  background: var(--notice);
+  opacity: 0.6;
+}
+.studio .laneRail .diamond {
+  width: 14px;
+  margin-left: -7px;
+  background: none;
+  color: var(--activity);
+  font-size: 12px;
+  line-height: 18px;
+}
+.studio .laneRail .diamond[aria-current="true"] {
+  color: var(--ink);
+  font-weight: 700;
+}
+.studio .laneRail .kept {
+  overflow: visible;
+  background: var(--gain);
+  color: var(--paper);
+  font-size: 10px;
+  font-style: normal;
+  line-height: 18px;
+}
+.studio .lanes .cursor {
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  width: 2px;
+  background: var(--ink);
+  pointer-events: none;
+}
+.studio .lanesStatus {
+  margin: 4px 0 0;
+  font-size: 13px;
+}
+.studio .position {
+  display: grid;
+  gap: 4px;
+}
+.studio .position input {
+  width: 100%;
+}
+.studio .timelineMoment,
+.studio .saveLinks {
+  display: grid;
+  gap: 6px;
+}
+.studio .timelineMoment {
+  padding: 10px 12px;
+  border: 1px solid var(--line);
+  border-radius: 10px;
+}
+.studio .timeList li {
+  display: flex;
+  gap: 8px;
+  align-items: baseline;
+}
+.studio .timeList li[aria-current="true"] {
+  font-weight: 700;
+}
+.studio .timeList time {
+  font-variant-numeric: tabular-nums;
+  color: var(--sub);
+}
+.studio .timeList button {
+  text-align: left;
+}
+.studio .timelapse {
+  display: grid;
+  gap: 10px;
+  padding-top: 10px;
+  border-top: 1px solid var(--line);
+}
+.studio .timelapse fieldset {
+  display: grid;
+  gap: 6px;
+  margin: 0;
+  border: 0;
+  padding: 0;
+}
+.studio .timelapse label {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+}
+.studio .timelapse legend {
+  font-weight: 700;
+  margin-bottom: 4px;
+}
+.studio .jobProgress,
+.studio .deleteImpact {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+.studio .jobProgress label {
+  flex: 1;
+  display: grid;
+  gap: 4px;
+}
+.studio .renders li {
+  display: grid;
+  gap: 6px;
+  padding: 8px 0;
+  border-bottom: 1px solid var(--line);
+}
+
+/* Narrow windows keep the player and the vertical list only. */
+@media (max-width: 599px) {
+  .studio .lanes {
+    display: none;
+  }
+}

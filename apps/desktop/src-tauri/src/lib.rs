@@ -65,6 +65,9 @@ struct Snapshot {
     autostart: bool,
     apps: Vec<native_icons::Entry>,
     app_recording: app_sessions::consent::Status,
+    /// Window recording by project, left out while nothing is recorded.
+    #[serde(skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    media: std::collections::BTreeMap<String, media::commands::MediaStatus>,
     /// Fields an extension build adds. Empty otherwise.
     #[serde(flatten)]
     extension: serde_json::Map<String, serde_json::Value>,
@@ -182,6 +185,7 @@ async fn state(app: AppHandle, detail: Option<String>) -> Result<Snapshot> {
             autostart: app.autolaunch().is_enabled().unwrap_or(false),
             apps: running::apps(),
             app_recording,
+            media: media::commands::statuses(),
             #[cfg(hhh_online)]
             extension: online::state(&app),
             #[cfg(not(hhh_online))]
@@ -551,6 +555,21 @@ fn local_commands() -> impl Fn(tauri::ipc::Invoke) -> bool + Send + Sync + 'stat
         set_autostart,
         export_record,
         import_history,
+        media::commands::media_support,
+        media::commands::media_status,
+        media::commands::media_pick,
+        media::commands::media_start,
+        media::commands::media_add,
+        media::commands::media_stop,
+        media::commands::media_stop_all,
+        media::commands::timeline_page,
+        media::commands::timeline_link,
+        media::commands::media_seek,
+        media::commands::media_play,
+        media::commands::timelapse_build,
+        media::commands::timelapse_cancel,
+        media::commands::media_export,
+        media::commands::media_delete,
     ]
 }
 

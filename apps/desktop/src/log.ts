@@ -1,4 +1,5 @@
 import { tr, quantity } from "./i18n.js";
+import type { MediaStatus } from "./media.js";
 export type Mode = "ask" | "always" | "never";
 export type Choice = { enabled: boolean; remember: boolean };
 export type Counts = {
@@ -197,6 +198,9 @@ export type Session = {
   rows: number[];
   captures: string[];
   apps: boolean;
+  // Window-recording runs of this session. Present only when the host
+  // records windows; `captures` stays for app recording.
+  media?: string[];
 };
 type Pref = { enabled: boolean; minutes: number; resume: boolean };
 export type Journal = {
@@ -216,6 +220,8 @@ export type Snapshot = {
   apps: (string | { name: string; iconKey?: string | null })[];
   autostart: boolean;
   restoreFailed?: boolean;
+  // Window recording by project, absent when nothing is recorded.
+  media?: Record<string, MediaStatus>;
 };
 export const clean = (path: string) => path.replaceAll("\\", "/");
 export function liveVersion(row: Row) {
