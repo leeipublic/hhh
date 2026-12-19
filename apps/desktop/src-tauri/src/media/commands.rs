@@ -1,14 +1,19 @@
 //! Window-recording commands of the main window. Times are UTC ms.
 //!
-//! Until capture is wired in, reads answer that nothing is recorded and
-//! every write answers `unsupported` (feature off) or `not_connected`
-//! (feature on). The webview only ever receives media IDs, aliases, times
-//! and counts: never pixels, video, keys, window handles or paths.
+//! Each command checks the project and work session on the tracking thread
+//! and then hands the work to the media thread (see `service`). Builds
+//! without window recording answer `unsupported` to every write. The
+//! webview only ever receives media IDs, aliases, times and counts: never
+//! pixels, video, keys, window handles, titles or paths.
 
 use super::run::GapReason;
+use super::service::{self, DeleteRequest, LinkRequest, PageRequest, Service, Start};
 use super::timeline::MarkerSource;
+use super::{capture, edit, jobs};
+use crate::{background, runtime::Host};
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
+use tauri::{AppHandle, Manager};
+use tauri_plugin_dialog::DialogExt;
 
 type Result<T> = std::result::Result<T, &'static str>;
 
@@ -292,52 +297,75 @@ pub struct Deleted {
     pub done: bool,
 }
 
-/// Window recording by project for the state poll. Empty while nothing is
-/// recorded, so the snapshot keeps its earlier shape.
-pub fn statuses() -> BTreeMap<String, MediaStatus> {
-    BTreeMap::new()
+fn service(app: &AppHandle) -> tauri::State<'_, Service> {
+    app.state::<Service>()
 }
 
-/// The answer to every write until capture is wired in.
-fn unavailable() -> &'static str {
-    if super::BUILT {
-        "not_connected"
-    } else {
-        "unsupported"
+/// The webview's mask, kept only if it lies inside the window.
+fn masks(masks: Vec<Mask>) -> Result<Vec<capture::Mask>> {
+    if masks.len() > capture::MAX_MASKS {
+        return Err("invalid");
     }
+    Ok(masks
+        .into_iter()
+        .map(|m| capture::Mask {
+            x: m.x as f32,
+            y: m.y as f32,
+            width: m.w as f32,
+            height: m.h as f32,
+        })
+        .collect())
+}
+
+/// The other installations of hhh whose windows are never offered.
+const EXCLUDED: [&str; 1] = [hhh_edition::BUNDLE_ID];
+
+#[tauri::command]
+pub(crate) async fn media_support(app: AppHandle) -> Support {
+    service(&app).support()
 }
 
 #[tauri::command]
-pub(crate) async fn media_support() -> Support {
-    Support {
-        built: super::BUILT,
-        available: false,
-        reason: Some(unavailable()),
-        modes: vec![Mode::Smart, Mode::Interval, Mode::Normal],
-        max_windows: 4,
-        intervals: vec![1, 2, 5, 10],
-    }
-}
-
-#[tauri::command]
-pub(crate) async fn media_status(project: String) -> Result<MediaStatus> {
-    Ok(MediaStatus::off(project))
+pub(crate) async fn media_status(app: AppHandle, project: String) -> Result<MediaStatus> {
+    background(move || {
+        let svc = service(&app);
+        if !svc.running() {
+            return Ok(MediaStatus::off(project));
+        }
+        svc.call(move |m| Ok(m.status(&project)))
+    })
+    .await
 }
 
 #[tauri::command]
 pub(crate) async fn media_pick(
+    app: AppHandle,
     project: String,
     session: String,
     scope_revision: u64,
     request: String,
 ) -> Result<Picked> {
-    let _ = (project, session, scope_revision, request);
-    Err(unavailable())
+    let _ = request;
+    background(move || {
+        let capture = service(&app).capture()?;
+        let check = |project: String, session: String| {
+            app.state::<Host>()
+                .call(move |p| p.media_check(&project, &session, Some(scope_revision)))
+        };
+        let (_, db) = check(project.clone(), session.clone())?;
+        // Waits for the person, off the main thread and every queue.
+        let picked = capture.pick(&EXCLUDED).map_err(service::pick_error)?;
+        // The session may have stopped while the picker was open.
+        check(project.clone(), session.clone())?;
+        service(&app).call(move |m| m.register(picked, project, session, scope_revision, db))
+    })
+    .await
 }
 
 #[allow(clippy::too_many_arguments)]
 #[tauri::command]
 pub(crate) async fn media_start(
+    app: AppHandle,
     project: String,
     session: String,
     token: String,
@@ -348,52 +376,88 @@ pub(crate) async fn media_start(
     auto_timelapse: AutoTimelapse,
     request: String,
 ) -> Result<Started> {
-    let _ = (
-        project,
-        session,
-        token,
-        consent,
-        mode,
-        interval,
-        masks,
-        auto_timelapse,
-        request,
-    );
-    Err(unavailable())
+    background(move || {
+        let masks = self::masks(masks)?;
+        let svc = service(&app);
+        svc.capture()?;
+        // A token picked for another session is refused when it is taken.
+        let (_, scope) = {
+            let (project, token) = (project.clone(), token.clone());
+            svc.call(move |m| m.peek(&token, &project))?
+        };
+        let epoch = {
+            let (project, session) = (project.clone(), session.clone());
+            app.state::<Host>()
+                .call(move |p| p.media_check(&project, &session, Some(scope)))?
+                .0
+        };
+        let start = Start {
+            project,
+            session,
+            token,
+            consent,
+            mode,
+            interval,
+            masks,
+            auto: auto_timelapse,
+            request,
+        };
+        svc.call(move |m| m.start(start, epoch))
+    })
+    .await
 }
 
 #[tauri::command]
 pub(crate) async fn media_add(
+    app: AppHandle,
     project: String,
     run: String,
     token: String,
     masks: Vec<Mask>,
     request: String,
 ) -> Result<Started> {
-    let _ = (project, run, token, masks, request);
-    Err(unavailable())
+    background(move || {
+        let masks = self::masks(masks)?;
+        let svc = service(&app);
+        svc.capture()?;
+        let (session, scope) = {
+            let (project, token) = (project.clone(), token.clone());
+            svc.call(move |m| m.peek(&token, &project))?
+        };
+        let epoch = {
+            let project = project.clone();
+            app.state::<Host>()
+                .call(move |p| p.media_check(&project, &session, Some(scope)))?
+                .0
+        };
+        svc.call(move |m| m.add(&project, &run, &token, masks, request, epoch))
+    })
+    .await
 }
 
 #[tauri::command]
 pub(crate) async fn media_stop(
+    app: AppHandle,
     project: String,
     run: String,
     track: Option<String>,
     request: String,
 ) -> Result<Stopped> {
-    let _ = (project, run, track, request);
-    Err(unavailable())
+    let _ = request;
+    background(move || service(&app).call(move |m| m.stop(&project, &run, track.as_deref()))).await
 }
 
-/// Stops every window recording at once. Nothing records yet, so this
-/// always succeeds.
+/// Stops every window recording at once. The gates close here, before
+/// any queue; the writer seals the runs afterwards.
 #[tauri::command]
-pub(crate) async fn media_stop_all() -> Result<Empty> {
+pub(crate) async fn media_stop_all(app: AppHandle) -> Result<Empty> {
+    service(&app).stop_all();
     Ok(Empty {})
 }
 
 #[tauri::command]
 pub(crate) async fn timeline_page(
+    app: AppHandle,
     project: String,
     session: String,
     from: Option<i64>,
@@ -404,37 +468,131 @@ pub(crate) async fn timeline_page(
     if limit.is_some_and(|n| n == 0 || n > PAGE_LIMIT) {
         return Err("limit");
     }
-    let _ = (project, session, from, to, cursor);
-    Ok(Page::default())
+    background(move || {
+        let svc = service(&app);
+        if !svc.running() {
+            return Ok(Page::default());
+        }
+        let (db, rows) = {
+            let (project, session) = (project.clone(), session.clone());
+            app.state::<Host>()
+                .call(move |p| p.media_rows(&project, &session))?
+        };
+        svc.call(move |m| {
+            m.page(PageRequest {
+                project,
+                session,
+                db,
+                rows,
+                from,
+                to,
+                cursor,
+                limit,
+            })
+        })
+    })
+    .await
 }
 
 #[tauri::command]
 pub(crate) async fn timeline_link(
+    app: AppHandle,
     project: String,
     session: String,
     row: i64,
     track: Option<String>,
     revision: u64,
 ) -> Result<Linked> {
-    let _ = (project, session, row, track, revision);
-    Err(unavailable())
+    background(move || {
+        let svc = service(&app);
+        svc.capture()?;
+        let (db, rows) = {
+            let (project, session) = (project.clone(), session.clone());
+            app.state::<Host>()
+                .call(move |p| p.media_rows(&project, &session))?
+        };
+        let source = rows
+            .iter()
+            .find(|r| r.row == row)
+            .map(|r| r.source)
+            .ok_or("stale")?;
+        svc.call(move |m| {
+            m.link(LinkRequest {
+                project,
+                session,
+                db,
+                row,
+                source,
+                track,
+                revision,
+            })
+        })
+        .map(|revision| Linked { revision })
+    })
+    .await
+}
+
+fn play(
+    app: AppHandle,
+    target: Target,
+    at: Option<i64>,
+    playing: Option<bool>,
+    seq: u64,
+) -> Result<jobs::Played> {
+    let svc = service(&app);
+    svc.capture()?;
+    let request = jobs::PlayerRequest {
+        track: target.track,
+        render: target.render,
+        at,
+        playing,
+        seq,
+    };
+    let reply = svc.call(move |m| m.player(request))?;
+    reply
+        .recv_timeout(std::time::Duration::from_secs(10))
+        .map_err(|_| "busy")?
 }
 
 #[tauri::command]
-pub(crate) async fn media_seek(target: Target, at: i64, seq: u64) -> Result<Seeked> {
-    let _ = (target, at, seq);
-    Err(unavailable())
+pub(crate) async fn media_seek(
+    app: AppHandle,
+    target: Target,
+    at: i64,
+    seq: u64,
+) -> Result<Seeked> {
+    background(move || {
+        let played = play(app, target, Some(at), None, seq)?;
+        Ok(Seeked {
+            at: played.at,
+            seq: played.seq,
+            state: if played.playing { "playing" } else { "paused" },
+        })
+    })
+    .await
 }
 
 #[tauri::command]
-pub(crate) async fn media_play(target: Target, playing: bool, seq: u64) -> Result<Played> {
-    let _ = (target, playing, seq);
-    Err(unavailable())
+pub(crate) async fn media_play(
+    app: AppHandle,
+    target: Target,
+    playing: bool,
+    seq: u64,
+) -> Result<Played> {
+    background(move || {
+        let played = play(app, target, None, Some(playing), seq)?;
+        Ok(Played {
+            state: if played.playing { "playing" } else { "paused" },
+            seq: played.seq,
+        })
+    })
+    .await
 }
 
 #[allow(clippy::too_many_arguments)]
 #[tauri::command]
 pub(crate) async fn timelapse_build(
+    app: AppHandle,
     project: String,
     session: String,
     seconds: u32,
@@ -444,66 +602,169 @@ pub(crate) async fn timelapse_build(
     pins: Vec<i64>,
     aspect: Aspect,
 ) -> Result<Job> {
-    let _ = (
-        project, session, seconds, layout, tracks, excluded, pins, aspect,
-    );
-    Err(unavailable())
+    background(move || {
+        let svc = service(&app);
+        svc.capture()?;
+        let (db, _) = {
+            let (project, session) = (project.clone(), session.clone());
+            app.state::<Host>()
+                .call(move |p| p.media_rows(&project, &session))?
+        };
+        let tracks = match tracks {
+            Some(list) => Some(
+                list.iter()
+                    .map(|t| match service::parse_id(t, 't') {
+                        Ok((owner, id)) if owner == project => Ok(id),
+                        _ => Err("unknown"),
+                    })
+                    .collect::<Result<Vec<i64>>>()?,
+            ),
+            None => None,
+        };
+        let settings = jobs::BuildSettings {
+            seconds,
+            layout,
+            aspect: match aspect {
+                Aspect::Wide => edit::Aspect::Wide,
+                Aspect::Tall => edit::Aspect::Tall,
+                Aspect::Square => edit::Aspect::Square,
+            },
+            tracks,
+            excluded: excluded
+                .iter()
+                .filter(|r| r.start < r.end)
+                .map(|r| (r.start, r.end))
+                .collect(),
+            pins,
+            base_ms: 0,
+        };
+        let job = svc.call(move |m| m.build(&project, &session, Some(&db), settings))?;
+        Ok(Job { job })
+    })
+    .await
 }
 
 #[tauri::command]
-pub(crate) async fn timelapse_cancel(job: String) -> Result<Empty> {
-    let _ = job;
-    Err(unavailable())
+pub(crate) async fn timelapse_cancel(app: AppHandle, job: String) -> Result<Empty> {
+    background(move || {
+        service(&app)
+            .call(move |m| m.cancel(&job))
+            .map(|()| Empty {})
+    })
+    .await
 }
 
 #[tauri::command]
-pub(crate) async fn media_export(render: String, request: String) -> Result<Exported> {
-    let _ = (render, request);
-    Err(unavailable())
+pub(crate) async fn media_export(
+    app: AppHandle,
+    render: String,
+    request: String,
+) -> Result<Exported> {
+    let _ = request;
+    background(move || {
+        let svc = service(&app);
+        svc.capture()?;
+        let (reader, output, name) = svc.call(move |m| m.result(&render))?;
+        let Some(selection) = app
+            .dialog()
+            .file()
+            .add_filter("MP4", &["mp4"])
+            .set_file_name(format!("{name}.mp4"))
+            .blocking_save_file()
+        else {
+            return Ok(Exported { state: "cancelled" });
+        };
+        let path = selection.into_path().map_err(|_| "scope")?;
+        let dir = path.parent().ok_or("scope")?.to_path_buf();
+        let stem = path
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or("hhh timelapse")
+            .to_owned();
+        export(reader, output, &dir, &stem)?;
+        Ok(Exported { state: "saved" })
+    })
+    .await
+}
+
+/// Writes a stored result to a new MP4; an existing file is never replaced.
+#[cfg(all(target_os = "macos", feature = "screen-recording"))]
+fn export(
+    reader: super::store::Store,
+    output: i64,
+    dir: &std::path::Path,
+    stem: &str,
+) -> Result<()> {
+    let source = jobs::ResultSource::stored(reader, output).map_err(|_| "damaged")?;
+    let cancel = std::sync::atomic::AtomicBool::new(false);
+    super::macos_render::export_mp4(&source, jobs::RESULT, dir, stem, &cancel)
+        .map(|_| ())
+        .map_err(|_| "export")
+}
+
+#[cfg(not(all(target_os = "macos", feature = "screen-recording")))]
+fn export(_: super::store::Store, _: i64, _: &std::path::Path, _: &str) -> Result<()> {
+    Err("unsupported")
 }
 
 #[tauri::command]
 pub(crate) async fn media_delete(
+    app: AppHandle,
     project: String,
     run: Option<String>,
     track: Option<String>,
     render: Option<String>,
     confirm: bool,
 ) -> Result<Deleted> {
-    let _ = (project, run, track, render, confirm);
-    Err(unavailable())
+    background(move || {
+        let svc = service(&app);
+        if !svc.running() {
+            return Err(svc.capture().err().unwrap_or("unsupported"));
+        }
+        let db = {
+            let project = project.clone();
+            app.state::<Host>()
+                .call(move |p| p.history_database(&project))?
+        };
+        let (affected, done) = svc.call(move |m| {
+            m.delete(DeleteRequest {
+                project,
+                db,
+                run,
+                track,
+                render,
+                confirm,
+            })
+        })?;
+        Ok(Deleted { affected, done })
+    })
+    .await
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    fn wait<T>(future: impl std::future::Future<Output = T>) -> T {
-        tauri::async_runtime::block_on(future)
-    }
-
     #[test]
-    fn answers_unavailable_until_capture_is_wired() {
-        let support = wait(media_support());
+    fn an_inert_build_offers_nothing_and_says_why() {
+        let svc = Service::inert("unsupported");
+        let support = svc.support();
         assert_eq!(support.built, super::super::BUILT);
         assert!(!support.available);
-        let code = if super::super::BUILT {
-            "not_connected"
-        } else {
-            "unsupported"
-        };
-        assert_eq!(support.reason, Some(code));
-        let pick = wait(media_pick("p".into(), "s".into(), 0, "r".into()));
-        assert_eq!(pick.unwrap_err(), code);
-        let delete = wait(media_delete("p".into(), None, None, None, false));
-        assert_eq!(delete.unwrap_err(), code);
-        assert!(wait(media_stop_all()).is_ok());
+        assert_eq!(support.reason, Some("unsupported"));
+        assert!(!svc.running());
+        assert_eq!(svc.capture().err(), Some("unsupported"));
+        assert_eq!(svc.call(|_| Ok(())).unwrap_err(), "unsupported");
+        assert!(svc.link().is_none());
+        assert!(svc.statuses().is_empty());
+        // The emergency stop and exit are safe with nothing running.
+        svc.stop_all();
+        svc.shutdown();
     }
 
     #[test]
-    fn reads_report_nothing_recorded() {
-        let status = wait(media_status("p".into())).unwrap();
-        let json = serde_json::to_value(&status).unwrap();
+    fn nothing_recorded_reads_as_off() {
+        let json = serde_json::to_value(MediaStatus::off("p".into())).unwrap();
         assert_eq!(
             json,
             serde_json::json!({
@@ -516,35 +777,14 @@ mod tests {
                 "autoTimelapse": { "enabled": true, "seconds": 60 },
             })
         );
-        let page = wait(timeline_page(
-            "p".into(),
-            "s".into(),
-            None,
-            None,
-            None,
-            Some(PAGE_LIMIT),
-        ))
-        .unwrap();
         assert_eq!(
-            serde_json::to_value(&page).unwrap(),
+            serde_json::to_value(Page::default()).unwrap(),
             serde_json::json!({ "markers": [], "tracks": [], "renders": [] })
         );
-        assert!(statuses().is_empty());
     }
 
     #[test]
-    fn page_limit_and_arguments_are_checked() {
-        for limit in [0, PAGE_LIMIT + 1] {
-            let page = wait(timeline_page(
-                "p".into(),
-                "s".into(),
-                None,
-                None,
-                None,
-                Some(limit),
-            ));
-            assert_eq!(page.unwrap_err(), "limit");
-        }
+    fn arguments_are_checked() {
         // Only the listed fields are accepted from the webview.
         let mask = serde_json::json!({ "x": 0, "y": 0, "w": 1, "h": 0.1, "path": "/" });
         assert!(serde_json::from_value::<Mask>(mask).is_err());
@@ -561,5 +801,15 @@ mod tests {
                 seconds: 30
             }
         );
+        let many = vec![
+            Mask {
+                x: 0.0,
+                y: 0.0,
+                w: 0.1,
+                h: 0.1
+            };
+            capture::MAX_MASKS + 1
+        ];
+        assert_eq!(masks(many).unwrap_err(), "invalid");
     }
 }

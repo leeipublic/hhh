@@ -247,4 +247,85 @@ mod tests {
         marked(&projects, &session, &rows, written, Instant::now());
         assert!(!projects.items[0].view.tracking);
     }
+
+    /// A stop closes the windows' gates before it waits for saves in
+    /// flight: the writer is told to seal the run before the save settled
+    /// during the wait is passed on.
+    #[test]
+    fn window_recording_stops_before_the_wait_for_saves() {
+        use crate::media::service::{Link, Msg, Shared};
+        let tmp = tempfile::tempdir().unwrap();
+        let base = tmp.path().canonicalize().unwrap();
+        let (mut projects, id, file) = recording(&base);
+        let session = projects.journal.active[&id].id.clone();
+        let shared = std::sync::Arc::new(Shared::default());
+        let (tx, rx) = std::sync::mpsc::sync_channel(64);
+        projects.media = crate::media::hub::Hub::linked(Some(Link::test(shared.clone(), tx)));
+        let clock = crate::media::clock::RunClock::start(0);
+        let gate = std::sync::Arc::new(crate::media::gate::Gate::open(0, 9));
+        assert!(shared.admit_for_test(&id, &session, 0, gate.clone(), clock));
+        for _ in 0..20 {
+            projects.service_round();
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(
+            rx.try_recv().is_err(),
+            "a tracking project is never blocked"
+        );
+        crate::fixture::write_docx(&file, "saved just before the stop", "draft");
+        projects
+            .action(&id, "stop", Some(&session), None, None)
+            .unwrap();
+        assert!(!gate.is_open());
+        let messages: Vec<Msg> = rx.try_iter().collect();
+        assert!(
+            matches!(messages.first(), Some(Msg::Finalize(p, _)) if *p == id),
+            "the run is sealed first"
+        );
+        let saved: Vec<i64> = messages
+            .iter()
+            .filter_map(|m| match m {
+                Msg::Saved(s) => Some(s.row),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            saved, projects.journal.history[0].rows,
+            "then the settled save"
+        );
+        // Blocking again is harmless and sends nothing new.
+        projects
+            .media
+            .block(&id, crate::media::run::GapReason::Paused);
+        projects.service_round();
+        assert!(rx.try_iter().all(|m| !matches!(m, Msg::Finalize(..))));
+        assert!(!projects.journal.error);
+    }
+
+    #[test]
+    fn media_writes_need_the_running_session_and_its_scope() {
+        let tmp = tempfile::tempdir().unwrap();
+        let base = tmp.path().canonicalize().unwrap();
+        let (projects, id, _) = recording(&base);
+        let session = projects.journal.active[&id].id.clone();
+        let scope = projects.items[0].view.scope_revision;
+        assert!(projects.media_check(&id, &session, Some(scope)).is_ok());
+        assert_eq!(
+            projects.media_check(&id, "other", Some(scope)).unwrap_err(),
+            "session"
+        );
+        assert_eq!(
+            projects
+                .media_check(&id, &session, Some(scope + 1))
+                .unwrap_err(),
+            "stale"
+        );
+        assert_eq!(
+            projects.media_check("nope", &session, None).unwrap_err(),
+            "unknown_project"
+        );
+        let (_, rows) = projects.media_rows(&id, &session).unwrap();
+        assert!(rows.is_empty());
+        assert_eq!(projects.media_rows(&id, "other").unwrap_err(), "stale");
+    }
 }

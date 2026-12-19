@@ -185,7 +185,7 @@ async fn state(app: AppHandle, detail: Option<String>) -> Result<Snapshot> {
             autostart: app.autolaunch().is_enabled().unwrap_or(false),
             apps: running::apps(),
             app_recording,
-            media: media::commands::statuses(),
+            media: app.state::<media::service::Service>().statuses(),
             #[cfg(hhh_online)]
             extension: online::state(&app),
             #[cfg(not(hhh_online))]
@@ -396,16 +396,47 @@ async fn work_action(
     .await
 }
 #[tauri::command]
-async fn work_history(app: AppHandle, id: String) -> Result<Vec<journal::Session>> {
+async fn work_history(app: AppHandle, id: String) -> Result<Vec<serde_json::Value>> {
     background(move || {
-        app.state::<Host>().call(move |p| {
-            Ok(p.journal
+        let project = id.clone();
+        let (sessions, db) = app.state::<Host>().call(move |p| {
+            let sessions: Vec<journal::Session> = p
+                .journal
                 .history
                 .iter()
                 .filter(|s| s.project == id)
                 .cloned()
-                .collect())
-        })
+                .collect();
+            Ok((sessions, p.history_database(&id).ok()))
+        })?;
+        let media = app.state::<media::service::Service>();
+        // A build that records windows lists each session's runs, so the
+        // screen shows the timeline even for file-only sessions.
+        let runs = match db {
+            Some(db) if media.running() => {
+                let ids: Vec<String> = sessions.iter().map(|s| s.id.clone()).collect();
+                media
+                    .call(move |m| {
+                        Ok(ids
+                            .iter()
+                            .map(|s| m.runs(&project, s, &db))
+                            .collect::<Vec<_>>())
+                    })
+                    .ok()
+            }
+            _ => None,
+        };
+        sessions
+            .iter()
+            .enumerate()
+            .map(|(i, s)| {
+                let mut value = serde_json::to_value(s).map_err(|_| "journal")?;
+                if let Some(runs) = &runs {
+                    value["media"] = serde_json::json!(runs.get(i).cloned().unwrap_or_default());
+                }
+                Ok(value)
+            })
+            .collect()
     })
     .await
 }
@@ -618,11 +649,18 @@ pub fn run() {
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_autostart::Builder::new().build())
         .setup(|app| {
-            let (open, quit) = shell::tray_text("ko").ok_or("tray text")?;
+            let (open, quit, stop) = shell::tray_text("ko").ok_or("tray text")?;
             let open = MenuItem::with_id(app, "open", open, true, None::<&str>)?;
             let quit = MenuItem::with_id(app, "quit", quit, true, None::<&str>)?;
-            let menu = Menu::with_items(app, &[&open, &quit])?;
-            app.manage(shell::TrayText(open, quit));
+            // Only a build that records windows offers to stop them.
+            let stop = media::BUILT
+                .then(|| MenuItem::with_id(app, "stop_media", stop, true, None::<&str>))
+                .transpose()?;
+            let menu = match &stop {
+                Some(stop) => Menu::with_items(app, &[&open, stop, &quit])?,
+                None => Menu::with_items(app, &[&open, &quit])?,
+            };
+            app.manage(shell::TrayText(open, quit, stop));
             let icon = app
                 .default_window_icon()
                 .ok_or("missing tray icon")?
@@ -633,6 +671,8 @@ pub fn run() {
                 .menu(&menu)
                 .on_menu_event(|app, event| match event.id().as_ref() {
                     "open" => show(app),
+                    // Closes every window gate at once, with no queue.
+                    "stop_media" => app.state::<media::service::Service>().stop_all(),
                     "quit" => {
                         #[cfg(hhh_online)]
                         online::quit(app);
@@ -655,7 +695,10 @@ pub fn run() {
             ));
             // An extension build sets up after the host runs, with the same
             // records folder.
-            app.manage(Host::launch(directory.clone())?);
+            let media = media::service::launch(&directory)?;
+            let link = media.link();
+            app.manage(media);
+            app.manage(Host::launch(directory.clone(), link)?);
             #[cfg(hhh_online)]
             online::setup(app, &directory)?;
             Ok(())
@@ -672,10 +715,18 @@ pub fn run() {
         .build(context)
         .expect("failed to launch hhh")
         .run(|app, event| {
-            if matches!(event, tauri::RunEvent::Exit)
-                && let Some(host) = app.try_state::<Host>()
-            {
+            if !matches!(event, tauri::RunEvent::Exit) {
+                return;
+            }
+            // Windows stop first: their gates close before anything waits.
+            if let Some(media) = app.try_state::<media::service::Service>() {
+                media.stop_all();
+            }
+            if let Some(host) = app.try_state::<Host>() {
                 host.shutdown_sessions();
+            }
+            if let Some(media) = app.try_state::<media::service::Service>() {
+                media.shutdown();
             }
         });
 }

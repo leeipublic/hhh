@@ -541,6 +541,12 @@ impl Projects {
                 .iter()
                 .any(|p| p.view.id == id && p.view.tracking)
         });
+        // Tracker errors, lost folders, splits and reopen failures stop a
+        // project without a journal transition: its windows stop too.
+        for p in self.items.iter().filter(|p| !p.view.tracking) {
+            self.media
+                .block(&p.view.id, crate::media::run::GapReason::Paused);
+        }
         let n = self.items.len();
         if n == 0 {
             return;
@@ -1209,12 +1215,18 @@ type Request = Box<dyn FnOnce(&mut Projects) + Send>;
 pub(crate) struct Host(SyncSender<Request>);
 
 impl Host {
-    pub(crate) fn launch(directory: PathBuf) -> std::io::Result<Self> {
+    pub(crate) fn launch(
+        directory: PathBuf,
+        media: Option<crate::media::service::Link>,
+    ) -> std::io::Result<Self> {
         let (tx, rx) = mpsc::sync_channel::<Request>(16);
         thread::Builder::new()
             .name("hhh-tracking".into())
             .spawn(move || {
-                let mut projects = Projects::default();
+                let mut projects = Projects {
+                    media: crate::media::hub::Hub::linked(media),
+                    ..Projects::default()
+                };
                 if std::fs::create_dir_all(&directory).is_err() {
                     projects.journal.error = true;
                 }

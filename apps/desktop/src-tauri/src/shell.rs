@@ -1,7 +1,13 @@
 use std::sync::atomic::{AtomicBool, Ordering};
 use tauri::{WebviewWindow, Wry, menu::MenuItem};
 
-pub struct TrayText(pub MenuItem<Wry>, pub MenuItem<Wry>);
+/// The tray's open and quit items, and its stop-recording item in a build
+/// that records windows.
+pub struct TrayText(
+    pub MenuItem<Wry>,
+    pub MenuItem<Wry>,
+    pub Option<MenuItem<Wry>>,
+);
 static ENGLISH: AtomicBool = AtomicBool::new(false);
 
 /// Whether the app last switched its display language to English.
@@ -17,24 +23,26 @@ pub fn file_label() -> &'static str {
     }
 }
 
-/// Tray menu text in a display language: the open item, then the quit item.
-pub fn tray_text(language: &str) -> Option<(String, &'static str)> {
+/// Tray menu text in a display language: the open item, the quit item and
+/// the item that stops every window recording.
+pub fn tray_text(language: &str) -> Option<(String, &'static str, &'static str)> {
     use hhh_edition::APP_NAME;
     match language {
-        "ko" => Some((format!("{APP_NAME} 열기"), "종료")),
-        "en" => Some((format!("Open {APP_NAME}"), "Quit")),
+        "ko" => Some((format!("{APP_NAME} 열기"), "종료", "화면 녹화 중지")),
+        "en" => Some((format!("Open {APP_NAME}"), "Quit", "Stop window recording")),
         _ => None,
     }
 }
 
 #[tauri::command]
 pub fn set_language(state: tauri::State<'_, TrayText>, language: &str) -> Result<(), &'static str> {
-    let (open, quit) = tray_text(language).ok_or("language")?;
+    let (open, quit, stop) = tray_text(language).ok_or("language")?;
     ENGLISH.store(language == "en", Ordering::Relaxed);
     state
         .0
         .set_text(open)
         .and_then(|()| state.1.set_text(quit))
+        .and_then(|()| state.2.as_ref().map_or(Ok(()), |item| item.set_text(stop)))
         .map_err(|_| "menu")
 }
 
@@ -113,11 +121,15 @@ mod tests {
     fn tray_text_names_the_app_in_each_language() {
         assert_eq!(
             tray_text("ko"),
-            Some((APP_NAME.to_owned() + " 열기", "종료"))
+            Some((APP_NAME.to_owned() + " 열기", "종료", "화면 녹화 중지"))
         );
         assert_eq!(
             tray_text("en"),
-            Some(("Open ".to_owned() + APP_NAME, "Quit"))
+            Some((
+                "Open ".to_owned() + APP_NAME,
+                "Quit",
+                "Stop window recording"
+            ))
         );
         assert_eq!(tray_text("ja"), None);
         assert_eq!(tray_text(""), None);

@@ -377,7 +377,7 @@ impl Service {
         self.stop_all();
         let Some(link) = &self.link else { return };
         let (tx, rx) = mpsc::channel();
-        if link.tx.send(Msg::Shutdown(tx)).is_ok() {
+        if link.tx.try_send(Msg::Shutdown(tx)).is_ok() {
             let _ = rx.recv_timeout(Duration::from_secs(3));
         }
         if let Some(thread) = lock(&self.thread).take()

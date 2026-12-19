@@ -1,6 +1,9 @@
 use super::*;
 use crate::app_sessions::consent::Choice;
 use crate::journal::{self, Phase, Phase::*, Session, Settings};
+use crate::media::run::GapReason;
+use crate::media::service::RowInfo;
+use crate::media::timeline::MarkerSource;
 #[derive(serde::Deserialize)]
 pub(crate) struct Item {
     request: String,
@@ -12,6 +15,75 @@ pub(crate) struct Item {
     exclusions: Vec<PathBuf>,
 }
 impl Projects {
+    /// The check every window-recording write passes on this thread: the
+    /// project records now, `session` is its running work session and,
+    /// when given, its folder scope is the one the screen showed. Returns
+    /// the project's block count read here, and its history database.
+    pub(crate) fn media_check(
+        &self,
+        id: &str,
+        session: &str,
+        scope: Option<u64>,
+    ) -> Result<(u64, PathBuf)> {
+        let p = self
+            .items
+            .iter()
+            .find(|p| p.view.id == id)
+            .ok_or("unknown_project")?;
+        let running = self
+            .journal
+            .active
+            .get(id)
+            .is_some_and(|s| s.state == Running && s.id == session);
+        if !p.view.tracking || !running {
+            return Err("session");
+        }
+        if scope.is_some_and(|scope| scope != p.view.scope_revision) {
+            return Err("stale");
+        }
+        Ok((self.media.epoch(id), p.db.clone()))
+    }
+    /// A work session's saves for the timeline, with the first observation
+    /// the record holds, and the project's history database.
+    pub(crate) fn media_rows(&self, id: &str, session: &str) -> Result<(PathBuf, Vec<RowInfo>)> {
+        let p = self
+            .items
+            .iter()
+            .find(|p| p.view.id == id)
+            .ok_or("unknown_project")?;
+        let s = self
+            .journal
+            .active
+            .values()
+            .chain(&self.journal.history)
+            .find(|s| s.project == id && s.id == session)
+            .ok_or("stale")?;
+        let rows = s
+            .rows
+            .iter()
+            .map(|&row| {
+                let record = p
+                    .view
+                    .rows
+                    .iter()
+                    .find(|r| r["id"].as_i64() == Some(row))
+                    .map(|r| &r["record"]);
+                let source = match record
+                    .and_then(|r| r["observation"]["source"].as_str())
+                    .unwrap_or("local_snapshot")
+                {
+                    "rescan" => MarkerSource::Rescan,
+                    "historical_import" => MarkerSource::HistoricalImport,
+                    _ => MarkerSource::LocalSnapshot,
+                };
+                let at = record
+                    .and_then(|r| r["observed_at"].as_str())
+                    .and_then(crate::media::service::rfc3339_ms);
+                RowInfo { row, source, at }
+            })
+            .collect();
+        Ok((p.db.clone(), rows))
+    }
     pub(crate) fn batch(&mut self, item: Item) -> Result<()> {
         self.batch_checked(item, Project::check_folder)
     }
@@ -231,6 +303,7 @@ impl Projects {
         self.journal.active.insert(id.to_owned(), s);
         self.capture(id, apps.is_some_and(|c| c.enabled));
         if self.bind(id).and_then(|_| self.save(id)).is_err() {
+            self.media.block(id, GapReason::Paused);
             self.sessions.stop(id);
             let _ = self.tracking(id, false);
             self.journal.active.remove(id);
@@ -299,6 +372,7 @@ impl Projects {
         }
         let mut result = Ok(());
         if running {
+            self.media.block(id, GapReason::Paused);
             self.sessions.stop(id);
             if self
                 .items
@@ -339,6 +413,7 @@ impl Projects {
             self.save(id)
         };
         if saved.is_err() && next == Running {
+            self.media.block(id, GapReason::Paused);
             self.sessions.stop(id);
             let _ = self.tracking(id, false);
             if let Some(s) = self.journal.active.get_mut(id) {
@@ -431,6 +506,9 @@ impl Projects {
                 .get(id)
                 .is_some_and(|s| s.state == Running && Some(s.id.as_str()) == session)
         {
+            // Window recording stops at the request, before the bounded
+            // wait for saves in flight.
+            self.media.block(id, GapReason::Paused);
             self.settle(id);
         }
         if self.journal.active.get(id).map(|s| s.id.as_str()) != session {
