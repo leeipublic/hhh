@@ -488,6 +488,14 @@ export function App({ snapshot }: { snapshot?: Snapshot }) {
     journal: !!journal,
     view: flow.view,
     hideDrawer: () => toggle(false),
+    showProject: (id) => {
+      if (!data.projects.some((p) => p.id === id)) return;
+      area.show();
+      if (id !== current?.id && !flow.leaveProject()) return;
+      toggle(false);
+      select(id);
+      if (journal) flow.move({ screen: "record" }, true, id);
+    },
   };
   function openSettings(privacy = false) {
     privacyStart(privacy);

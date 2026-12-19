@@ -583,6 +583,43 @@ test("app frame: the rail end, album screens and a hidden work area", () => {
   expect(frame(local, {}, away)).not.toContain('class="studio"');
 });
 
+test("app frame: every part can bring a project into view", () => {
+  const seen: { showProject?: unknown }[] = [];
+  const keep = (place: { showProject?: unknown }) => {
+    seen.push(place);
+    return null;
+  };
+  const withJournal = { ...local, journal };
+  const plain = frame(withJournal);
+  const shown: unknown[] = [];
+  const area = { shown: false, show: () => shown.push("shown") };
+  expect(
+    frame(
+      withJournal,
+      { AppTop: keep, AppBody: keep, RailTop: keep, RailEnd: keep },
+      area,
+    ),
+  ).not.toContain("<i ");
+  expect(seen).toHaveLength(4);
+  expect(seen.every((p) => typeof p.showProject === "function")).toBe(true);
+  // An unknown project changes nothing, not even the work area.
+  (seen[0]!.showProject as (id: string) => void)("missing");
+  expect(shown).toEqual([]);
+  // A known one brings the work area back first. The panel reads the focus
+  // when it moves, so give it a page without one.
+  const g = globalThis as { document?: unknown; HTMLElement?: unknown };
+  g.document = { activeElement: null };
+  g.HTMLElement = class {};
+  try {
+    (seen[0]!.showProject as (id: string) => void)("p");
+  } finally {
+    delete g.document;
+    delete g.HTMLElement;
+  }
+  expect(shown).toEqual(["shown"]);
+  expect(frame(withJournal, {})).toBe(plain);
+});
+
 test("app frame: a project badge follows the name in the list and the title", () => {
   const plain = frame(local);
   const badge = '<i id="badge" data-project="p"></i>';

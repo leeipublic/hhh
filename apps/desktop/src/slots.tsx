@@ -37,6 +37,11 @@ export type AppPlace = {
   journal: boolean;
   view: View;
   hideDrawer: () => void;
+  /**
+   * Brings the work area into view with this project selected, as choosing
+   * it in the project list does. An unknown project changes nothing.
+   */
+  showProject: (projectId: string) => void;
 };
 export type RailEndPlace = AppPlace & {
   openSettings: (privacy?: boolean) => void;
