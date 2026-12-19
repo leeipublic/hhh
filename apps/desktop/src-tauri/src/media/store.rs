@@ -941,8 +941,10 @@ impl Store {
     }
 
     /// The samples a player needs for `range`: from the key frame at or
-    /// before the first sample showing in it through the last one starting
-    /// before its end. Only the chunks holding them are decrypted.
+    /// before the sample showing at its start through the last one starting
+    /// before its end. A sample shows until the next one or the segment's
+    /// end, however long it was captured for, and is returned with that as
+    /// its duration. Only the chunks holding them are decrypted.
     pub fn read_samples(&self, segment: i64, range: Span) -> Result<SegmentRead> {
         let (owner, span, name, len) = self.segment_row(segment)?;
         let mut blob = self.open_blob(&name, owner, len)?;
@@ -951,22 +953,17 @@ impl Store {
             return Err("damaged");
         }
         let metas = &header.samples;
-        let first = metas
-            .iter()
-            .position(|m| m.pts + m.duration.max(1) > range.start);
         let last = metas.iter().rposition(|m| m.pts < range.end);
-        let (Some(first), Some(last)) = (first, last) else {
+        let (Some(last), true) = (last, range.start < span.end) else {
             return Ok(SegmentRead {
                 format: header.format,
                 samples: Vec::new(),
             });
         };
-        if first > last {
-            return Ok(SegmentRead {
-                format: header.format,
-                samples: Vec::new(),
-            });
-        }
+        let first = metas
+            .iter()
+            .rposition(|m| m.pts <= range.start)
+            .unwrap_or(0);
         let from = metas[..=first]
             .iter()
             .rposition(|m| m.key)
@@ -976,11 +973,12 @@ impl Store {
         let data = self.read_data(&mut blob, owner, offset, end - offset)?;
         let samples = metas[from..=last]
             .iter()
-            .map(|m| {
+            .zip(metas[from + 1..].iter().map(|m| m.pts).chain([span.end]))
+            .map(|(m, until)| {
                 let at = usize::try_from(m.offset - offset).map_err(|_| "damaged")?;
                 Ok(EncodedSample {
                     pts_us: m.pts,
-                    duration_us: m.duration,
+                    duration_us: until - m.pts,
                     key: m.key,
                     data: data.get(at..at + m.len as usize).ok_or("damaged")?.to_vec(),
                 })

@@ -532,6 +532,9 @@ impl Stream {
             track: self.track,
             sample: EncodedSample {
                 pts_us: pts,
+                // Only the capture interval: a still or an idle window stays
+                // on screen until the next sample, which storage reads report
+                // as the duration (store `read_samples`).
                 duration_us: self.mode.frame_interval_us(),
                 key,
                 data,

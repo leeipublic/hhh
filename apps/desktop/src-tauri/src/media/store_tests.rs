@@ -196,6 +196,32 @@ fn reads_start_at_the_key_frame_before_the_range() {
 }
 
 #[test]
+fn a_still_shows_until_the_next_sample_or_the_segment_end() {
+    let mut f = fixture();
+    // Smart stills at 0 s and 60 s, each captured as a 250 ms frame.
+    let mut write = f.write(1, 0, 90_000);
+    write.samples = [0, 60_000]
+        .into_iter()
+        .map(|at| EncodedSample {
+            pts_us: ms(at),
+            duration_us: ms(250),
+            key: true,
+            data: vec![1; 10],
+        })
+        .collect();
+    let id = f.store.write_segment(write).unwrap();
+    let read = |from, to| f.store.read_samples(id, span(from, to)).unwrap();
+    // At 30 s the first still is on screen.
+    assert_eq!(pts(&read(30_000, 31_000)), [0]);
+    assert_eq!(pts(&read(30_000, 61_000)), [0, 60_000]);
+    assert_eq!(pts(&read(70_000, 71_000)), [60_000]);
+    // Durations are the time on screen.
+    let all = read(0, 90_000).samples;
+    let durations: Vec<_> = all.iter().map(|s| s.duration_us).collect();
+    assert_eq!(durations, [ms(60_000), ms(30_000)]);
+}
+
+#[test]
 fn samples_across_chunk_boundaries_decrypt_only_what_they_need() {
     let mut f = fixture();
     // 10 samples of 300 KB: about three chunks.
