@@ -32,12 +32,15 @@ pub(crate) struct Local {
     pub formats: Vec<&'static str>,
     pub key: [u8; 32],
 }
+fn key(project: &[u8; 32]) -> [u8; 32] {
+    mac(project, b"hhh:local:formats:1")
+}
 impl Local {
     pub(crate) fn new(policy: &LocalPolicy, project: &[u8; 32]) -> Option<Self> {
         let formats = policy.known();
         (!formats.is_empty()).then(|| Self {
             formats,
-            key: mac(project, b"hhh:local:formats:1"),
+            key: key(project),
         })
     }
     pub(crate) fn wants(&self, path: &Path) -> Option<&'static str> {
@@ -45,11 +48,78 @@ impl Local {
     }
 }
 
+/// `k` is the keyed path token of `idx.files`. `f` and `v` are sealed: what
+/// the basis was made from (a fixed-length [`Made`], to prune and pair by
+/// without unsealing the basis), and the basis. Nothing here is readable
+/// without the key.
 pub(crate) const TABLE: &str =
-    "CREATE TABLE IF NOT EXISTS idx.local(k BLOB PRIMARY KEY,f TEXT NOT NULL,v BLOB NOT NULL)";
+    "CREATE TABLE IF NOT EXISTS idx.local(k BLOB PRIMARY KEY,f BLOB NOT NULL,v BLOB NOT NULL)";
+const FORMAT: usize = 8;
+
+/// The format, catalog version and content a stored basis was made from.
+/// `version` digests the file identity, size and modification time.
+pub(crate) struct Made {
+    pub format: String,
+    pub version: [u8; 32],
+    pub content: [u8; 32],
+}
 
 fn tag(k: &[u8]) -> Vec<u8> {
     [b"local:".as_slice(), k].concat()
+}
+fn made_tag(k: &[u8]) -> Vec<u8> {
+    [b"local-made:".as_slice(), k].concat()
+}
+impl Made {
+    fn seal(&self, key: &[u8; 32], k: &[u8]) -> Result<Vec<u8>> {
+        let mut plain = [0u8; FORMAT + 64];
+        plain
+            .get_mut(..self.format.len())
+            .filter(|_| self.format.len() <= FORMAT)
+            .ok_or("encode")?
+            .copy_from_slice(self.format.as_bytes());
+        plain[FORMAT..FORMAT + 32].copy_from_slice(&self.version);
+        plain[FORMAT + 32..].copy_from_slice(&self.content);
+        seal(&cipher(key), &made_tag(k), &plain)
+    }
+    fn unseal(key: &[u8; 32], k: &[u8], blob: &[u8]) -> Option<Self> {
+        let plain = unseal(&cipher(key), &made_tag(k), blob).ok()?;
+        let (format, rest) = plain.split_first_chunk::<FORMAT>()?;
+        let (version, content) = rest.split_first_chunk::<32>()?;
+        Some(Self {
+            format: String::from_utf8(format.iter().copied().filter(|b| *b != 0).collect()).ok()?,
+            version: *version,
+            content: content.try_into().ok()?,
+        })
+    }
+}
+pub(crate) fn made(db: &Connection, key: &[u8; 32], k: &[u8]) -> Result<Option<Made>> {
+    Ok(db
+        .prepare_cached("SELECT f FROM idx.local WHERE k=?")
+        .map_err(storage)?
+        .query_row([k], |r| r.get::<_, Vec<u8>>(0))
+        .optional()
+        .map_err(storage)?
+        .and_then(|f| Made::unseal(key, k, &f)))
+}
+/// The stored basis, only if it was made from the version a save replaces:
+/// the same content when that version has a fingerprint, otherwise (a pass
+/// that could not read it) the same identity, size and time. A missed save
+/// therefore starts a new baseline.
+pub(crate) fn previous(
+    db: &Connection,
+    key: &[u8; 32],
+    k: &[u8],
+    hash: Option<[u8; 32]>,
+    version: [u8; 32],
+) -> Result<Option<Basis>> {
+    let Some(m) = made(db, key, k)? else {
+        return Ok(None);
+    };
+    if hash.map_or(m.version != version, |h| h != m.content) {
+        return Ok(None);
+    }
+    Ok(load(db, key, k)?.filter(|b| b.content == m.content && b.format == m.format))
 }
 pub(crate) fn load(db: &Connection, key: &[u8; 32], k: &[u8]) -> Result<Option<Basis>> {
     let Some(blob) = db
@@ -66,11 +136,23 @@ pub(crate) fn load(db: &Connection, key: &[u8; 32], k: &[u8]) -> Result<Option<B
         .ok()
         .and_then(|b| Basis::decode(&b)))
 }
-pub(crate) fn store(db: &Connection, key: &[u8; 32], k: &[u8], basis: &Basis) -> Result<()> {
+pub(crate) fn store(
+    db: &Connection,
+    key: &[u8; 32],
+    k: &[u8],
+    basis: &Basis,
+    version: [u8; 32],
+) -> Result<()> {
     let blob = seal(&cipher(key), &tag(k), &basis.encode()?)?;
+    let made = Made {
+        format: basis.format.clone(),
+        version,
+        content: basis.content,
+    }
+    .seal(key, k)?;
     db.prepare_cached("INSERT OR REPLACE INTO idx.local VALUES(?,?,?)")
         .map_err(storage)?
-        .execute(params![k, basis.format, blob])
+        .execute(params![k, made, blob])
         .map_err(storage)?;
     Ok(())
 }
@@ -81,29 +163,44 @@ pub(crate) fn forget(db: &Connection, k: &[u8]) -> Result<()> {
         .map_err(storage)?;
     Ok(())
 }
-/// Drop every basis of a format that is no longer enabled.
-pub(crate) fn prune(db: &Connection, enabled: &[&str]) -> Result<()> {
-    for f in local_formats().iter().filter(|f| !enabled.contains(f)) {
-        db.execute("DELETE FROM idx.local WHERE f=?", [f])
-            .map_err(storage)?;
+/// Drop every basis of a format that is no longer enabled, and any row that
+/// cannot be read with this project's key.
+pub(crate) fn prune(db: &Connection, project: &[u8; 32], enabled: &[&str]) -> Result<()> {
+    if enabled.is_empty() {
+        db.execute("DELETE FROM idx.local", []).map_err(storage)?;
+        return Ok(());
+    }
+    let key = key(project);
+    let mut stale = vec![];
+    {
+        let mut stmt = db.prepare("SELECT k,f FROM idx.local").map_err(storage)?;
+        let mut rows = stmt.query([]).map_err(storage)?;
+        while let Some(row) = rows.next().map_err(storage)? {
+            let k: Vec<u8> = row.get(0).map_err(storage)?;
+            let keep = row
+                .get::<_, Vec<u8>>(1)
+                .ok()
+                .and_then(|f| Made::unseal(&key, &k, &f))
+                .is_some_and(|m| enabled.contains(&m.format.as_str()));
+            if !keep {
+                stale.push(k);
+            }
+        }
+    }
+    for k in stale {
+        forget(db, &k)?;
     }
     Ok(())
 }
 
-/// Detail for one ledger event. `previous` must be the basis stored for the
-/// version this event replaces; it is used only when its content matches
-/// the previous fingerprint, so a missed save starts a new baseline.
-pub(crate) fn detail(
-    format: &str,
-    result: &Result<Basis>,
-    previous: Option<Basis>,
-    before: Option<[u8; 32]>,
-) -> Value {
+/// Detail for one ledger event. `previous` must come from [`previous`] for
+/// the version this event replaces.
+pub(crate) fn detail(format: &str, result: &Result<Basis>, previous: Option<Basis>) -> Value {
     let basis = match result {
         Ok(b) => b,
         Err(reason) => return json!({"format":format,"state":"unavailable","reason":reason}),
     };
-    match previous.filter(|p| Some(p.content) == before && p.format == basis.format) {
+    match previous.filter(|p| p.format == basis.format) {
         Some(p) => json!({"format":format,"state":"compared","metrics":basis.metrics(),
             "changes":crate::local::compare(&p, basis)}),
         None => json!({"format":format,"state":"baseline","metrics":basis.metrics()}),
@@ -199,7 +296,15 @@ mod tests {
         }
         /// A new tracking run: reopen and verify every file, as the inventory pass does.
         fn open(&self) -> Catalog {
+            self.pass(None)
+        }
+        /// The same with its own hashing budget; with none left, the pass
+        /// keeps metadata only, as for a file over the pass size limit.
+        fn pass(&self, budget: Option<u64>) -> Catalog {
             let mut cat = Catalog::open(&self.db, &self.scope, KEY).unwrap();
+            if let Some(b) = budget {
+                cat.budget = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(b));
+            }
             let mut files = vec![];
             for dir in [
                 self.scope.root().to_owned(),
@@ -326,6 +431,34 @@ mod tests {
     }
 
     #[test]
+    fn the_inventory_shows_no_format_and_still_prunes_by_it() {
+        let p = Project::new(&["txt", "md"]);
+        let mut cat = p.open();
+        p.save(&mut cat, "a.txt", b"one\n");
+        p.save(&mut cat, "b.md", b"# B\n\nx\n");
+        drop(cat);
+        assert_eq!(p.stored(), 2);
+        let rows: Vec<(String, i64)> = Connection::open(p.db.with_extension("inventory"))
+            .unwrap()
+            .prepare("SELECT typeof(f),length(f) FROM local")
+            .unwrap()
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+            .unwrap()
+            .map(|r| r.unwrap())
+            .collect();
+        // Sealed, and the same length for every format.
+        assert_eq!(rows[0].0, "blob", "{rows:?}");
+        assert_eq!(rows[0], rows[1], "{rows:?}");
+        // Turning one format off drops only its basis.
+        p.choose(&["md"]);
+        assert_eq!(p.stored(), 1);
+        let mut cat = p.open();
+        p.save(&mut cat, "b.md", b"# B\n\ny\n");
+        drop(cat);
+        assert_eq!(p.rows().last().unwrap()["local"]["state"], "compared");
+    }
+
+    #[test]
     fn a_failing_file_does_not_block_the_next_and_candidates_are_counted() {
         let p = Project::new(&["txt", "md", "png", "svg"]);
         let mut cat = p.open();
@@ -369,6 +502,29 @@ mod tests {
     }
 
     #[test]
+    fn a_pass_that_cannot_read_a_file_keeps_its_basis() {
+        let p = Project::new(&["md"]);
+        let mut cat = p.open();
+        p.save(&mut cat, "a.md", b"# A\n\na longer paragraph\n");
+        drop(cat);
+        // Unchanged, but not read: identity, size and time pair the basis.
+        let mut cat = p.pass(Some(0));
+        assert_eq!(p.stored(), 1);
+        p.save(&mut cat, "a.md", b"# A\n\na longer paragraph!\n");
+        drop(cat);
+        let rows = p.rows();
+        assert_eq!(rows[1]["local"]["state"], "compared", "{}", rows[1]);
+        assert_eq!(rows[1]["local"]["changes"]["characters_added"], 1);
+        // Changed while nothing could read it: no basis, a new baseline.
+        std::fs::write(p.scope.root().join("a.md"), b"# A\n\nzz\n").unwrap();
+        let mut cat = p.pass(Some(0));
+        assert_eq!(p.stored(), 0);
+        p.save(&mut cat, "a.md", b"# A\n\nzzz\n");
+        drop(cat);
+        assert_eq!(p.rows().last().unwrap()["local"]["state"], "baseline");
+    }
+
+    #[test]
     fn a_missed_save_starts_a_new_baseline() {
         let p = Project::new(&["md"]);
         let mut cat = p.open();
@@ -377,11 +533,11 @@ mod tests {
         // A change the catalog never saw: the stored basis no longer matches.
         let path = p.scope.root().join("a.md");
         let k = cat.token(Path::new("a.md")).unwrap();
-        let mut stale = load(&cat.db, &cat.local.as_ref().unwrap().key, &k)
-            .unwrap()
-            .unwrap();
+        let key = cat.local.as_ref().unwrap().key;
+        let mut stale = load(&cat.db, &key, &k).unwrap().unwrap();
         stale.content = [0; 32];
-        store(&cat.db, &cat.local.as_ref().unwrap().key, &k, &stale).unwrap();
+        let version = made(&cat.db, &key, &k).unwrap().unwrap().version;
+        store(&cat.db, &key, &k, &stale, version).unwrap();
         std::fs::write(&path, b"# A\n\nz\n").unwrap();
         let sample = cat.sample(&p.scope, &path, true);
         cat.transaction(|c| {

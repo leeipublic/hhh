@@ -158,6 +158,19 @@ fn hostile_inputs_fail_alone_and_quickly() {
     ] {
         assert!(inspect_bytes("svg", svg.as_bytes()).is_err(), "{svg}");
     }
+    // Attribute names are valid XML in any script; the handler check must
+    // not slice them at a byte index.
+    for svg in ["<svg 가나=\"1\"/>", "<svg a가=\"1\"/>", "<svg é=\"1\"/>"] {
+        assert_eq!(
+            inspect_bytes("svg", svg.as_bytes()).unwrap()["metrics"]["svg"],
+            1,
+            "{svg}"
+        );
+    }
+    assert_eq!(
+        inspect_bytes("svg", "<svg ON가=\"x()\"/>".as_bytes()).unwrap_err(),
+        "script"
+    );
     // A failure does not affect the next file.
     assert_eq!(
         inspect_bytes("svg", b"<svg><rect/></svg>").unwrap()["metrics"]["rect"],

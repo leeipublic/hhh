@@ -2,7 +2,8 @@
 //! run: a DOCTYPE, a custom entity or a script rejects the file, and external
 //! references are only counted. Element digests cover the kind and sorted
 //! attributes without `id`, with references to ids replaced by the target's
-//! position, so regenerated ids and attribute order are not changes.
+//! content (its subtree, with its own references left out), so regenerated
+//! ids, attribute order and unrelated new definitions are not changes.
 use crate::local::{Basis, Keyed, Result};
 use crate::reader::details::alignment;
 use quick_xml::{Reader, XmlVersion, events::Event};
@@ -46,6 +47,8 @@ struct Element {
     kind: u64,
     attributes: Vec<(String, String)>,
     text: String,
+    /// One past the last descendant, in document order.
+    end: usize,
 }
 
 /// Every element in document order, after the safety checks.
@@ -83,7 +86,8 @@ fn elements(bytes: &[u8], deadline: Instant) -> Result<Vec<Element>> {
                 for a in tag.attributes().with_checks(true) {
                     let a = a.map_err(|_| BAD)?;
                     let key: String = a.key.local_name().as_ref().to_owned();
-                    if key.len() > 2 && key[..2].eq_ignore_ascii_case("on") {
+                    // Bytes, not `&key[..2]`: names may start with any character.
+                    if key.len() > 2 && key.as_bytes()[..2].eq_ignore_ascii_case(b"on") {
                         return Err("script");
                     }
                     let value = a
@@ -96,10 +100,12 @@ fn elements(bytes: &[u8], deadline: Instant) -> Result<Vec<Element>> {
                     kind: kind(name),
                     attributes,
                     text: String::new(),
+                    end: 0,
                 });
             }
             Event::End(_) => {
-                open.pop().ok_or(BAD)?;
+                let i = open.pop().ok_or(BAD)?;
+                out[i].end = out.len();
             }
             Event::Text(t) => {
                 let t = t.xml_content(XmlVersion::Explicit1_0);
@@ -151,6 +157,38 @@ fn reference(value: &str) -> Option<&str> {
 
 pub(crate) fn read(bytes: &[u8], key: &[u8; 32], deadline: Instant) -> Result<Basis> {
     let all = elements(bytes, deadline)?;
+    // Each element on its own, references reduced to a marker, so a target's
+    // token never depends on where it sits or on anything it points to.
+    let own = Keyed::new(key, b"svg-own");
+    let alone: Vec<u64> = all
+        .iter()
+        .map(|e| {
+            let mut a: Vec<(&str, &str)> = e
+                .attributes
+                .iter()
+                .filter(|(k, _)| k != "id")
+                .map(|(k, v)| (k.as_str(), reference(v).map_or(v.as_str(), |_| "#")))
+                .collect();
+            a.sort();
+            let mut parts = vec![e.kind.to_le_bytes().to_vec()];
+            for (k, v) in a {
+                parts.push(k.as_bytes().to_vec());
+                parts.push(v.as_bytes().to_vec());
+            }
+            parts.push(e.text.as_bytes().to_vec());
+            own.digest(&parts.iter().map(Vec::as_slice).collect::<Vec<_>>())
+        })
+        .collect();
+    let subtree = Keyed::new(key, b"svg-target");
+    let mut targets: HashMap<usize, u64> = HashMap::new();
+    let mut target = |i: usize| {
+        *targets.entry(i).or_insert_with(|| {
+            let shape: Vec<u64> = (i..all[i].end)
+                .flat_map(|j| [alone[j], (all[j].end - j) as u64])
+                .collect();
+            subtree.numbers(&shape)
+        })
+    };
     let ids: HashMap<&str, usize> = all
         .iter()
         .enumerate()
@@ -175,7 +213,10 @@ pub(crate) fn read(bytes: &[u8], key: &[u8; 32], deadline: Instant) -> Result<Ba
                 continue;
             }
             let value = match reference(v) {
-                Some(target) => format!("#@{}", ids.get(target).map_or(-1, |&i| i as i64)),
+                Some(id) => match ids.get(id) {
+                    Some(&i) => format!("#@{:016x}", target(i)),
+                    None => "#@-".into(),
+                },
                 None if k == "href" && !v.trim_start().starts_with("data:") => {
                     external += 1;
                     v.clone()
@@ -308,6 +349,36 @@ mod tests {
         ] {
             assert_eq!(c[k], 0, "{k}: {c}");
         }
+    }
+
+    #[test]
+    fn a_new_definition_does_not_change_its_neighbours_users() {
+        let a = "<svg><defs><linearGradient id=\"g\"><stop offset=\"0\"/></linearGradient><circle id=\"c\" r=\"1\"/></defs><rect width=\"9\"/><use href=\"#c\"/><rect fill=\"url(#g)\"/><path d=\"M0 0\"/></svg>";
+        let b = a.replace("<circle id", "<rect width=\"2\"/><circle id");
+        let c = diff(a, &b);
+        assert_eq!(
+            (
+                c["elements_added"].as_u64(),
+                c["elements_removed"].as_u64(),
+                c["elements_changed"].as_u64(),
+                c["geometry_changed"].as_u64()
+            ),
+            (Some(1), Some(0), Some(0), Some(0)),
+            "{c}"
+        );
+        // Pointing at a different definition is still a change.
+        let b = a.replace("</defs>", "<circle id=\"d\" r=\"5\"/></defs>");
+        let c = diff(&b, &b.replace("href=\"#c\"", "href=\"#d\""));
+        assert_eq!(c["elements_changed"], 1, "{c}");
+        // So is a nested change inside the referenced definition.
+        let c = diff(a, &a.replace("offset=\"0\"", "offset=\"1\""));
+        assert!(c["elements_changed"].as_u64() >= Some(1), "{c}");
+    }
+
+    #[test]
+    fn reference_cycles_resolve() {
+        let a = "<svg><g id=\"a\"><use href=\"#b\"/></g><g id=\"b\"><use href=\"#a\"/></g><use href=\"#self\" id=\"self\"/></svg>";
+        assert_eq!(diff(a, a)["elements_changed"], 0);
     }
 
     #[test]
