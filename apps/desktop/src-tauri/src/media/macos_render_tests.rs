@@ -343,6 +343,39 @@ fn a_resized_window_renders_each_segment_at_its_own_size() {
 }
 
 #[test]
+fn a_picture_that_fails_to_decode_fails_the_render() {
+    let (info, mut samples) = synth(1, 0, 10, RED, (320, 180));
+    // The last sample is damaged: the lane fails on the picture the last
+    // frame draws, with no later decode to report it.
+    samples.last_mut().unwrap().data = vec![0, 0, 0, 4, 0x41, 0xff, 0xff, 0xff];
+    let fx = Fixture {
+        input: Input {
+            revision: 1,
+            tracks: vec![planned(&info, vec![])],
+            ..Input::default()
+        },
+        source: Memory {
+            tracks: vec![(info, samples)],
+            reads: RefCell::default(),
+        },
+    };
+    let mut settings = Settings::new(5_000_000, Layout::PerWindow);
+    settings.short_edge = 180;
+    let output = plan(&fx.input, &settings).unwrap().outputs[0].1.clone();
+    let mut sink = Collect::default();
+    let result = render(
+        &fx.source,
+        &output,
+        &mut Native::new(&output).unwrap(),
+        &mut sink,
+        &AtomicBool::new(false),
+        &mut |_, _| {},
+    );
+    assert!(matches!(result, Err(RenderError::Failed(_))), "{result:?}");
+    assert!(sink.aborted && sink.done.is_none());
+}
+
+#[test]
 fn cancelled_render_keeps_nothing() {
     let fx = fixture();
     let mut settings = Settings::new(15_000_000, Layout::Split);

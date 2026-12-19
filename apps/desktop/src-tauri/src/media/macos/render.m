@@ -171,7 +171,8 @@ int hhh_dec_decode(hhh_dec *dec, const uint8_t *data, size_t len, int64_t pts_us
 }
 
 // Makes the shown picture at `pts` current, waiting for it to be decoded,
-// and drops older ones. Returns 1 when there is a picture.
+// and drops older ones. Returns 1 when there is a picture, -1 when the
+// decoder failed or the picture never came.
 static int take(hhh_dec *dec, int64_t pts) {
     pthread_mutex_lock(&dec->lock);
     int i = -1;
@@ -192,7 +193,7 @@ static int take(hhh_dec *dec, int64_t pts) {
         VTDecompressionSessionWaitForAsynchronousFrames(dec->session);
         pthread_mutex_lock(&dec->lock);
     }
-    CVPixelBufferRef picture = i >= 0 ? dec->kept[i] : NULL;
+    CVPixelBufferRef picture = i >= 0 && !dec->failed ? dec->kept[i] : NULL;
     if (i > 0) {
         for (int k = 0; k < i; k++)
             if (dec->kept[k]) CVPixelBufferRelease(dec->kept[k]);
@@ -202,7 +203,7 @@ static int take(hhh_dec *dec, int64_t pts) {
     }
     set_picture(dec, picture);
     pthread_mutex_unlock(&dec->lock);
-    return picture ? 1 : 0;
+    return picture ? 1 : -1;
 }
 
 int hhh_dec_wait(hhh_dec *dec) {
@@ -359,9 +360,15 @@ int hhh_enc_frame(hhh_enc *enc, const hhh_layer *layers, size_t count, int64_t p
         double height = enc->height;
         for (size_t i = 0; i < count; i++) {
             const hhh_layer *layer = &layers[i];
-            if (!layer->dec || take(layer->dec, layer->pts_us) != 1) continue;
+            if (!layer->dec) continue;
+            // A missing picture fails the frame: drawing on without it would
+            // leave the window out of the result.
+            if (take(layer->dec, layer->pts_us) != 1) {
+                CVPixelBufferRelease(pb);
+                return -4;
+            }
             CVPixelBufferRef picture = layer->dec->picture;
-            if (!picture || !layer->src.w || !layer->src.h || !layer->dst.w || !layer->dst.h) continue;
+            if (!layer->src.w || !layer->src.h || !layer->dst.w || !layer->dst.h) continue;
             // Core Image counts y from the bottom.
             double source_h = CVPixelBufferGetHeight(picture);
             CGRect src = CGRectMake(layer->src.x, source_h - layer->src.y - layer->src.h, layer->src.w, layer->src.h);
