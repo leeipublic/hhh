@@ -477,3 +477,30 @@ fn a_build_without_window_recording_starts_no_thread() {
     assert!(!svc.support().available);
     assert!(!dir.path().join("media").exists());
 }
+
+/// On macOS 15.2 and later a screen-recording build offers recording and
+/// runs the media thread; earlier systems get the inert answer.
+#[cfg(all(target_os = "macos", feature = "screen-recording"))]
+#[test]
+fn a_screen_recording_build_offers_recording_from_macos_15_2() {
+    let dir = tempfile::tempdir().unwrap();
+    let svc = launch(&dir.path().join("records")).unwrap();
+    let support = svc.support();
+    assert!(support.built);
+    let version = std::process::Command::new("sw_vers")
+        .arg("-productVersion")
+        .output()
+        .unwrap();
+    let version = String::from_utf8_lossy(&version.stdout);
+    let mut parts = version.trim().split('.').map(|p| p.parse::<u32>().unwrap());
+    let recent = (parts.next().unwrap(), parts.next().unwrap_or(0)) >= (15, 2);
+    assert_eq!(macos_supported(), recent, "{version}");
+    assert_eq!(support.available, recent);
+    assert_eq!(svc.running(), macos_supported());
+    if !support.available {
+        assert_eq!(support.reason, Some("unsupported"));
+    }
+    // Nothing is created before a project records.
+    assert!(!dir.path().join("media").exists());
+    svc.shutdown();
+}
