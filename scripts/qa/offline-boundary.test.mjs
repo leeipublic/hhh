@@ -31,11 +31,46 @@ test("desktop ships only the local host and no online build switch", () => {
   );
 });
 const online =
-  /\b(?:reqwest|publish_action|publish_session_apps|share_work|TcpListener|TcpStream|XMLHttpRequest|WebSocket|EventSource)\b|\bfetch\s*\(|\/v1\/(?:auth|sessions|app-catalog)|https:\/\/hhh\.zone(?:\/|["'])/;
+  /\b(?:reqwest|publish_action|publish_session_apps|share_work|TcpListener|TcpStream|XMLHttpRequest|WebSocket|EventSource|tauri_plugin_updater|tauri_plugin_http|updater_builder)\b|\bfetch\s*\(|plugin:(?:updater|http)\||\/v1\/(?:auth|sessions|app-catalog|desktop-updates)|https:\/\/hhh\.zone(?:\/|["'])/;
 const sources = (dir, pattern) =>
   readdirSync(dir, { recursive: true })
     .filter((f) => pattern.test(f))
     .map((name) => [join(dir, name), read(join(dir, name))]);
+test("no in-app updater, its plugin or its endpoints", () => {
+  // The updater and HTTP plugins make their own requests, so neither may be
+  // built in, configured or called, by Rust or by the window.
+  const plugins = /tauri-plugin-(?:updater|http)\b/;
+  assert.doesNotMatch(read(join(native, "Cargo.toml")), plugins);
+  assert.doesNotMatch(
+    read(join(root, "Cargo.lock")),
+    /^name = "tauri-plugin-(?:updater|http)"$/m,
+  );
+  const config = JSON.parse(read(join(native, "tauri.conf.json")));
+  assert.equal(config.plugins?.updater, undefined);
+  assert.equal(config.bundle?.createUpdaterArtifacts, undefined);
+  for (const manifest of [
+    join(root, "package.json"),
+    join(desktop, "package.json"),
+  ]) {
+    assert.doesNotMatch(
+      read(manifest),
+      /@tauri-apps\/plugin-(?:updater|http)\b/,
+    );
+  }
+  for (const source of [
+    'tauri-plugin-updater = "2"',
+    "tauri_plugin_updater::Builder::new().build()",
+    "app.updater_builder().endpoints(urls)",
+    "tauri_plugin_http::init()",
+    'invoke("plugin:updater|check")',
+    "https://example.test/v1/desktop-updates/stable/darwin/aarch64/0.1.0",
+  ]) {
+    assert.ok(
+      plugins.test(source) || online.test(source),
+      `the guard sees ${source}`,
+    );
+  }
+});
 test("no account, remote delivery or network catalog in app sources", () => {
   for (const dir of [join(native, "src"), join(desktop, "src")]) {
     for (const [name, source] of sources(dir, /\.(rs|tsx?|mjs)$/)) {
@@ -481,8 +516,7 @@ test("interface slots stay empty here and their loader stays out of this build",
 });
 
 // Identifiers of other installations and builds.
-const names =
-  /zone\.hhh|hhh\.zone|hhh\.official|HHH_TEST_|local-integration/i;
+const names = /zone\.hhh|hhh\.zone|hhh\.official|HHH_TEST_|local-integration/i;
 test("shared screens and their slots hold no other edition's names or wording", () => {
   // These sentences are about the device's own sign-in and user account.
   const device = [
