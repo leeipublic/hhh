@@ -570,6 +570,48 @@ struct NormalSlot {
     ~NormalSlot() { release(); }
 };
 
+// Preserve small edits between the old decimation points. Average each
+// cell of the masked surface only for smart capture. Ignore row padding.
+using Thumbnail = std::array<uint8_t, 160*90*4>;
+void thumbnail(const uint8_t *pixels, uint32_t pitch, uint32_t width, uint32_t height,
+               bool smart, Thumbnail &out) {
+    for (uint32_t y = 0; y < 90; ++y) {
+        uint32_t top = y * height / 90;
+        uint32_t bottom = std::max(top + 1, (y+1) * height / 90);
+        for (uint32_t x = 0; x < 160; ++x) {
+            uint32_t left = x * width / 160;
+            auto cell = &out[(160*y+x)*4];
+            if (!smart) {
+                memcpy(cell, pixels + top*pitch + left*4, 4);
+                continue;
+            }
+            uint32_t right = std::max(left + 1, (x+1) * width / 160);
+            uint32_t count = (right - left) * (bottom - top);
+            uint32_t b = 0, g = 0, r = 0;
+            for (uint32_t j = top; j < bottom; ++j) {
+                auto row = pixels + j*pitch;
+                for (uint32_t i = left; i < right; ++i) {
+                    b += row[4*i];
+                    g += row[4*i+1];
+                    r += row[4*i+2];
+                }
+            }
+            cell[0] = uint8_t((b + count/2) / count);
+            cell[1] = uint8_t((g + count/2) / count);
+            cell[2] = uint8_t((r + count/2) / count);
+            cell[3] = 255;
+        }
+    }
+}
+
+// Real samples only. A single late compositor update should not shift
+// every subsequent deadline. Bound catch-up to one frame and never
+// accumulate an encoding backlog across a prolonged gap.
+int64_t nextDue(int64_t next, int64_t tick, int64_t interval, bool stills) {
+    if (stills || !next || tick > next + 2*interval) return tick + interval;
+    return std::max(next + interval, tick);
+}
+
 struct Pipeline {
     NormalSlot slot;
     Track &track;
@@ -580,7 +622,7 @@ struct Pipeline {
     bool formatted = false;
     int64_t measured = -1, heldPts = -1, due = 0, next = 0;
     std::vector<uint8_t> held;
-    std::array<uint8_t, 160*90*4> thumb{};
+    Thumbnail thumb{};
     Pipeline(Track &t, SessionGuard &guard) : track(t), session(guard), sink(t.sink) {}
     bool admitted() const {
         return !track.stop && track.target->valid() && track.target->visible() && session.valid();
@@ -655,18 +697,16 @@ struct Pipeline {
         }
         auto pts = sink.arrive(sink.ctx, tick);
         if (pts < 0) { frame.Close(); return; }
-        next = (track.config.stills || next == 0 || tick > next + interval ? tick : next) + interval;
+        next = nextDue(next, tick, interval, track.config.stills);
         g.transfer(frame, size, layout);
         Mapped surface(g);
         auto pixels = static_cast<const uint8_t *>(surface.data.pData);
         uint32_t pitch = surface.data.RowPitch;
         bool measure = measured < 0 || pts - measured >= track.config.measure_us;
         if (measure) {
-            for (uint32_t y = 0; y < 90; ++y) {
-                auto row = pixels + y * layout.height / 90 * pitch;
-                for (uint32_t x = 0; x < 160; ++x)
-                    memcpy(&thumb[(160*y+x)*4], row + x * layout.width / 160 * 4, 4);
-            }
+            // Interval mode has a minimum one-second cadence (sampler::Mode).
+            bool smart = track.config.stills && interval < 1'000'000;
+            thumbnail(pixels, pitch, layout.width, layout.height, smart, thumb);
             measured = pts;
         }
         // Transfer and Map can stall across a lock, revoke or stop. Do

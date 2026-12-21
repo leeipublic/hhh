@@ -3,12 +3,38 @@
 // Run without arguments for the lifecycle checks. For a throughput run,
 // use "normal 1800" or "stills 1800". The latter exercises smart-mode
 // pacing/keyframes with every candidate adopted, not the Rust classifier.
-// "guard" tests session messages on internal observer windows only.
+// "guard" tests downsampling and a hidden session observer without capture.
+// "four N" runs four 1080p tracks, "4k N" runs two UHD tracks for N seconds.
+// "4k-layered N" compares DWM layered backing with ordinary GDI paint.
 // No screenshots, video files or desktop contents are exported.
 #include "capture.cpp"
 #include <cstdio>
 
 namespace {
+int samplerChecks() {
+    constexpr uint32_t width=320, height=180, pitch=width*4+8;
+    std::vector<uint8_t> pixels(pitch*height, 255);
+    for (uint32_t y = 0; y < height; ++y)
+        memset(pixels.data()+y*pitch, 0, width*4);
+    pixels[(height-1)*pitch+(width-1)*4+2] = 255;
+    Thumbnail thumb{};
+    thumbnail(pixels.data(), pitch, width, height, false, thumb);
+    if (thumb[thumb.size()-2] != 0) return 21;
+    thumbnail(pixels.data(), pitch, width, height, true, thumb);
+    for (size_t i = 0; i < thumb.size(); i+=4) {
+        if (thumb[i] || thumb[i+1] || thumb[i+2] != (i+4 == thumb.size() ? 64 : 0) ||
+            thumb[i+3] != 255) return 22;
+    }
+    thumbnail(pixels.data(), pitch, 2, 2, true, thumb);
+    for (size_t i = 0; i < thumb.size(); i+=4)
+        if (thumb[i] || thumb[i+1] || thumb[i+2]) return 23;
+    if (nextDue(100000, 135000, 33333, false) != 135000 ||
+        nextDue(135000, 156000, 33333, false) != 168333 ||
+        nextDue(100000, 900000, 33333, false) != 933333 ||
+        nextDue(100000, 135000, 250000, true) != 385000) return 24;
+    printf("Masked smart thumbnail, row padding, tiny surface, cadence OK\n");
+    return 0;
+}
 int guardChecks() {
     // Simulate missed suspend/lock by delivering only a resume/unlock.
     // No OS state is changed and no capture item is created.
@@ -48,7 +74,7 @@ int guardChecks() {
     return 0;
 }
 int seconds = 0;
-bool stills = false;
+bool stills = false, four = false, uhd = false, layered = false;
 constexpr wchar_t testClass[] = L"hhh.native.capture.synthetic";
 LRESULT CALLBACK draw(HWND h, UINT msg, WPARAM w, LPARAM l) {
     switch (msg) {
@@ -81,13 +107,20 @@ int windows() {
     cls.hInstance = GetModuleHandleW(nullptr);
     cls.lpszClassName = testClass;
     if (!RegisterClassW(&cls)) return 1;
-    for (int i=1; i<=3; ++i) {
-        auto h = CreateWindowW(testClass, i==1 ? L"One" : i==2 ? L"Two" : L"Cover", WS_POPUP,
-            40+(i==1?0:i==2?430:200), 70, seconds && i<3 ? 1920 : 640, seconds && i<3 ? 1080 : 360, nullptr,nullptr,cls.hInstance,nullptr);
+    // Cover first so the synthetic stack stays behind other applications.
+    const wchar_t *titles[] = {L"One", L"Two", L"Four", L"Five"};
+    for (int i=-1; i<(four ? 4 : 2); ++i) {
+        int id = i<0 ? 3 : 1+i%2;
+        bool large = seconds && i>=0;
+        auto h = CreateWindowExW(large && layered ? WS_EX_LAYERED : 0, testClass,
+            i<0 ? L"Cover" : titles[i], WS_POPUP, 40+(id==1?0:id==2?430:200), 70,
+            large ? (uhd ? 3840 : 1920) : 640, large ? (uhd ? 2160 : 1080) : 360,
+            nullptr, nullptr, cls.hInstance, nullptr);
         if (!h) return 2;
-        SetWindowLongPtrW(h, GWLP_USERDATA, i);
+        if (large && layered && !SetLayeredWindowAttributes(h, 0, 255, LWA_ALPHA)) return 2;
+        SetWindowLongPtrW(h, GWLP_USERDATA, id);
         SetTimer(h, 1, 15, nullptr);
-        ShowWindow(h, SW_SHOWNOACTIVATE);
+        SetWindowPos(h, HWND_BOTTOM, 0,0,0,0, SWP_SHOWWINDOW|SWP_NOACTIVATE|SWP_NOMOVE|SWP_NOSIZE);
     }
     SetTimer(nullptr, 0, 30000+seconds*1000, [](HWND, UINT, UINT_PTR, DWORD){ PostQuitMessage(0); });
     MSG msg;
@@ -99,6 +132,18 @@ struct Stats {
     int id;
     std::atomic_int thumbs{}, samples{}, bad{}, stops{}, releases{}, resizes{}, gaps{};
     int hw = -1;
+    uint64_t maskErrors{}, forbiddenBlue{}, blackInside{}, blackOutside{}, other{};
+    std::array<bool,160*90> outside{};
+    void locate(HWND h) {
+        RECT r{};
+        if (!GetWindowRect(h, &r)) { ++bad; return; }
+        for (LONG y=0; y<90; ++y) {
+            for (LONG x=0; x<160; ++x) {
+                POINT p{r.left+x*(r.right-r.left)/160, r.top+y*(r.bottom-r.top)/90};
+                outside[y*160+x] = !MonitorFromPoint(p, MONITOR_DEFAULTTONULL);
+            }
+        }
+    }
     std::unique_ptr<hhh_dec, decltype(&hhh_dec_free)> decoder{nullptr, hhh_dec_free};
     unsigned decoded = 0;
     void inspect(int64_t pts, int key, const uint8_t *data, size_t n) {
@@ -137,9 +182,16 @@ struct Stats {
                 for (size_t i=0; i<n; i+=4) {
                     size_t x = (i/4)%160, y = i/640;
                     if (x > 43 && x < 117 && y > 25 && y < 65) {
-                        if (pixels[i] || pixels[i+1] || pixels[i+2]) ++s.bad;
+                        if (pixels[i] || pixels[i+1] || pixels[i+2]) { ++s.maskErrors; ++s.bad; }
                     } else if (y > 15 && y < 80 && (x<30 || x>130)) {
-                        if (pixels[i] || pixels[i+s.id] || pixels[i+3-s.id] < 250) ++s.bad;
+                        if (!(pixels[i] || pixels[i+s.id] || pixels[i+3-s.id] < 250)) continue;
+                        ++s.bad;
+                        if (!pixels[i] && !pixels[i+1] && !pixels[i+2]) {
+                            if (s.outside[i/4]) ++s.blackOutside;
+                            else ++s.blackInside;
+                        } else if (pixels[i]>160 && pixels[i+1]<80 && pixels[i+2]<80) {
+                            ++s.forbiddenBlue;
+                        } else ++s.other;
                     }
                 }
                 ++s.thumbs;
@@ -150,7 +202,7 @@ struct Stats {
                 auto &s = *static_cast<Stats *>(ctx);
                 s.hw = hw;
                 if (!seconds) s.decoder.reset(hhh_dec_new(config,n));
-                if (seconds && (w != 1920 || h != 1080)) ++s.formatErrors;
+                if (seconds && (w != (uhd ? 3840 : 1920) || h != (uhd ? 2160 : 1080))) ++s.formatErrors;
             },
             [](void *ctx,int64_t pts,int key,const uint8_t *data,size_t len) {
                 auto &s = *static_cast<Stats *>(ctx);
@@ -174,6 +226,8 @@ struct Stats {
             id,thumbs.load(),samples.load(),bad.load(),stops.load(),releases.load(),resizes.load(),gaps.load(),hw);
         printf("id=%d replaced=%d format_errors=%d bytes=%llu\n",
                id, replaced.load(), formatErrors.load(), bytes.load());
+        printf("id=%d mask_error=%llu forbidden_blue=%llu black_inside=%llu black_outside=%llu other=%llu\n",
+               id, maskErrors, forbiddenBlue, blackInside, blackOutside, other);
         if (!seconds) printf("id=%d decoded=%u\n",id,decoded);
         return (seconds || decoded == unsigned(samples.load())) && thumbs > 5 && samples > 5 && bad == 0 && releases == 1 && !formatErrors;
     }
@@ -225,6 +279,7 @@ Handle start(HWND h, DWORD pid, Stats &s) {
         testing = nullptr;
         if (result != Ok || picker.chosen != picker.choices[0].second) return {nullptr, hhh_media_stop};
     }
+    if (seconds) s.locate(h);
     picker.choices[0].second->pending = std::make_unique<PendingSession>();
     auto token = remember(picker.choices[0].second);
     Config config = stills ? Config{1,250000,500000,0} : Config{0,33333,66666,seconds?250000:0};
@@ -271,13 +326,21 @@ void report(const Stats &a, const Stats &b, int64_t start, int64_t finish) {
 int wmain(int argc, wchar_t **argv) try {
     setvbuf(stdout,nullptr,_IONBF,0);
     SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
-    if (argc==2 && !wcscmp(argv[1], L"guard")) return guardChecks();
-    if (argc==3) {
+    if (argc==2 && !wcscmp(argv[1], L"guard")) {
+        int result = samplerChecks();
+        return result ? result : guardChecks();
+    }
+    bool childMode = argc==4 && !wcscmp(argv[3], L"child");
+    const wchar_t *mode = argc==1 ? L"normal" : argv[1];
+    if (argc==3 || childMode) {
         seconds = _wtoi(argv[2]);
-        if (seconds < 0 || seconds > 32400) return 9;
-        if (!wcscmp(argv[1], L"child")) return windows();
-        stills = !wcscmp(argv[1], L"stills");
-        if ((!stills && wcscmp(argv[1], L"normal")) || seconds < 2) return 9;
+        if (seconds < (childMode ? 0 : 2) || seconds > 32400) return 9;
+        stills = !wcscmp(mode, L"stills");
+        four = !wcscmp(mode, L"four");
+        layered = !wcscmp(mode, L"4k-layered");
+        uhd = layered || !wcscmp(mode, L"4k");
+        if (!stills && !four && !uhd && wcscmp(mode, L"normal")) return 9;
+        if (childMode) return windows();
     } else if (argc != 1) return 9;
     printf("support %d unlocked %d\n",hhh_media_supported(),unlocked());
     Apartment apartment;
@@ -292,7 +355,7 @@ int wmain(int argc, wchar_t **argv) try {
     Child child;
     STARTUPINFOW si{};
     si.cb=sizeof si;
-    std::wstring cmd = std::wstring(L"\"")+argv[0]+L"\" child "+std::to_wstring(seconds);
+    std::wstring cmd = std::wstring(L"\"")+argv[0]+L"\" "+mode+L" "+std::to_wstring(seconds)+L" child";
     if (!CreateProcessW(nullptr, cmd.data(),nullptr,nullptr,FALSE,0,nullptr,nullptr,&si,&child.info)) return 3;
     WaitForInputIdle(child.info.hProcess,3000);
     for (int i=0; i<40 && !child.find(L"Cover"); ++i) Sleep(50);
@@ -303,8 +366,16 @@ int wmain(int argc, wchar_t **argv) try {
     if (!a) return 5;
     auto b = start(second,child.info.dwProcessId,green);
     if (!b) return 6;
-    SetWindowPos(cover,HWND_TOP,240,90,640,360,SWP_NOACTIVATE);
     if (seconds) {
+        Stats red2{1}, green2{2};
+        Handle c{nullptr, hhh_media_stop}, d{nullptr, hhh_media_stop};
+        if (four) {
+            auto third = child.find(L"Four"), fourth = child.find(L"Five");
+            if (!third || !fourth) return 4;
+            c = start(third, child.info.dwProcessId, red2);
+            d = start(fourth, child.info.dwProcessId, green2);
+            if (!c || !d) return 6;
+        }
         Sleep(1000);
         auto zero = hhh_media_tick();
         auto base = cpu();
@@ -324,6 +395,13 @@ int wmain(int argc, wchar_t **argv) try {
         b.reset();
         report(red,green,zero,finish);
         bool ok = red.ok();
+        if (four) {
+            c.reset();
+            d.reset();
+            report(red2, green2, zero, finish);
+            bool ok3 = red2.ok(), ok4 = green2.ok();
+            ok = ok && ok3 && ok4 && !red2.stops && !green2.stops && !red2.gaps && !green2.gaps;
+        }
         return green.ok() && ok && !red.stops && !green.stops && !red.gaps && !green.gaps &&
                finish-zero>=seconds*1000000LL ? 0 : 10;
     }

@@ -146,6 +146,47 @@ fn score(means: &[f32]) -> f32 {
     means.iter().copied().fold(0.0, f32::max) / 255.0
 }
 
+/// WGC averages the masked image into 160×90 cells. A small label may
+/// change just a few cells, too few to move a whole 10×10 tile. Look for
+/// two strokes on one row, separated by at least one column (a narrow
+/// blinking caret occupies at most two adjacent columns at 1080p).
+fn has_detail(before: &[u8], after: &[u8]) -> bool {
+    const ROW: usize = THUMB_W * 4;
+    for (old, new) in before.chunks_exact(ROW).zip(after.chunks_exact(ROW)) {
+        let mut recent = 0u16;
+        for (a, b) in old.chunks_exact(4).zip(new.chunks_exact(4)) {
+            recent <<= 1;
+            let diff = u16::from(a[0].abs_diff(b[0]))
+                + u16::from(a[1].abs_diff(b[1]))
+                + u16::from(a[2].abs_diff(b[2]));
+            if diff >= 3 * super::edit::SOFT as u16 {
+                // Another changed cell 2–9 columns back, even across tile edges.
+                if recent & 0x3fc != 0 {
+                    return true;
+                }
+                recent |= 1;
+            }
+        }
+    }
+    false
+}
+
+fn compare(mode: Mode, before: &[u8], after: &[u8]) -> (bool, f32) {
+    let Some(means) = tile_means(before, after) else {
+        return (true, 1.0);
+    };
+    let change = score(&means);
+    if changed(&means) {
+        return (true, change);
+    }
+    if cfg!(windows) && mode == Mode::Smart && change > 0.0 && has_detail(before, after) {
+        // Retain the minimum scene score for a confirmed local edit. This
+        // still passes through the normal held-frame confirmation below.
+        return (true, change.max(super::edit::SOFT / 255.0));
+    }
+    (false, change)
+}
+
 impl Sampler {
     pub fn new(mode: Mode) -> Self {
         Self {
@@ -193,9 +234,7 @@ impl Sampler {
             // The first frame of a segment is always kept.
             return self.adopt(pts, thumb, 0.0, decision);
         };
-        let means = tile_means(reference, thumb);
-        let moved = means.as_deref().is_none_or(changed);
-        let change = means.as_deref().map_or(1.0, score);
+        let (moved, change) = compare(self.mode, reference, thumb);
         match self.mode {
             Mode::Normal => {
                 // Every frame is video; the reference marks change points.
@@ -222,12 +261,11 @@ impl Sampler {
                         },
                     );
                     self.last_kept = Some(held.pts);
-                    let means = tile_means(&held.thumb, thumb);
+                    let (moved, change) = compare(self.mode, &held.thumb, thumb);
                     self.reference = Some(held.thumb);
-                    if !means.as_deref().is_none_or(changed) {
+                    if !moved {
                         return decision;
                     }
-                    let change = means.as_deref().map_or(1.0, score);
                     self.hold(pts, thumb, change, decision)
                 } else if moved {
                     self.hold(pts, thumb, change, decision)
@@ -370,6 +408,50 @@ mod tests {
             thumb
         });
         assert_eq!(run(Mode::Smart, 250, frames).len(), 1);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn smart_keeps_a_small_windows_label_without_counting_a_flash() {
+        // Two strokes from a 1080p clock after averaging masked 12×12 cells.
+        // Even across a tile boundary the 10×10 tile means are below 1.
+        let before = solid(220);
+        let mut label = before.clone();
+        paint(&mut label, 9, 1, 1, 1, 204);
+        paint(&mut label, 14, 1, 1, 1, 208);
+        assert!(!changed(&tile_means(&before, &label).unwrap()));
+        let kept = run(
+            Mode::Smart,
+            250,
+            [
+                before.clone(),
+                label.clone(),
+                before.clone(),
+                label.clone(),
+                label.clone(),
+                before.clone(),
+                before.clone(),
+            ],
+        );
+        let times: Vec<_> = kept.iter().map(|k| k.pts).collect();
+        assert_eq!(times, [0, ms(750), ms(1_250)]);
+        assert!(kept[1].change >= 8.0 / 255.0, "must start a new scene");
+        let mut normal = Sampler::new(Mode::Normal);
+        normal.frame(0, &before);
+        assert!(normal.frame(ms(250), &label).kept[0].unwrap().change < 8.0 / 255.0);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_detail_ignores_alpha_and_a_narrow_caret() {
+        let before = solid(180);
+        let mut after = before.clone();
+        for alpha in after.iter_mut().skip(3).step_by(4) {
+            *alpha = 0;
+        }
+        paint(&mut after, 9, 3, 2, 2, 100);
+        let kept = run(Mode::Smart, 250, [before, after.clone(), after]);
+        assert_eq!(kept.len(), 1);
     }
 
     #[test]
