@@ -152,9 +152,14 @@ fn score(means: &[f32]) -> f32 {
 /// blinking caret occupies at most two adjacent columns at 1080p).
 fn has_detail(before: &[u8], after: &[u8]) -> bool {
     const ROW: usize = THUMB_W * 4;
-    for (old, new) in before.chunks_exact(ROW).zip(after.chunks_exact(ROW)) {
+    for (old, new) in before
+        .as_chunks::<ROW>()
+        .0
+        .iter()
+        .zip(after.as_chunks::<ROW>().0)
+    {
         let mut recent = 0u16;
-        for (a, b) in old.chunks_exact(4).zip(new.chunks_exact(4)) {
+        for (a, b) in old.as_chunks::<4>().0.iter().zip(new.as_chunks::<4>().0) {
             recent <<= 1;
             let diff = u16::from(a[0].abs_diff(b[0]))
                 + u16::from(a[1].abs_diff(b[1]))
