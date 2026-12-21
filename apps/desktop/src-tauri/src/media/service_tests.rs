@@ -1196,3 +1196,27 @@ fn first_page_of_a_hundred_thousand_markers() {
     times.sort_unstable();
     eprintln!("marker page p95={}ms, samples={times:?}", times[18]);
 }
+
+#[test]
+fn stopping_during_signal_loss_seals_the_trailing_gap() {
+    let rig = rig();
+    let first = rig.start(rig.pick(SESSION), "r1").unwrap();
+    rig.frames(generation(&first), 40, 0, 5);
+    rig.wait(|s| s.tracks.first().is_some_and(|t| t.frames > 0));
+    rig.svc
+        .call(|m| {
+            let handle = m.runs[PROJECT].tracks[0].handle.as_ref().unwrap();
+            handle.stream().event(capture::kind::SIGNAL_LOST, 0, 0);
+            Ok(())
+        })
+        .unwrap();
+    assert_eq!(rig.status().tracks[0].state, "gap");
+    std::thread::sleep(Duration::from_millis(40));
+    rig.svc
+        .call(move |m| m.stop(PROJECT, &first.run, None))
+        .unwrap();
+    let page = rig.page(vec![]);
+    let gap = page.tracks[0].gaps.last().unwrap();
+    assert_eq!(gap.reason, GapReason::Signal);
+    assert!(gap.start < gap.end);
+}

@@ -153,9 +153,55 @@ bool protectedWindow(HWND window) {
     return false;
 }
 
+// Keep a session observer across the gap between the picker and start.
+// Hand over only after the capture thread has registered its own guard.
+struct PendingSession {
+    winrt::handle done{CreateEventW(nullptr, TRUE, FALSE, nullptr)};
+    bool valid = false;
+    std::thread worker;
+
+    PendingSession() {
+        if (!done) throw Paused;
+        std::promise<bool> ready;
+        auto result = ready.get_future();
+        worker = std::thread([this, signal = std::move(ready)]() mutable {
+            bool announced = false;
+            try {
+                SessionGuard guard;
+                signal.set_value(guard.valid());
+                announced = true;
+                HANDLE event = done.get();
+                while (guard.valid()) {
+                    auto r = MsgWaitForMultipleObjectsEx(1, &event, INFINITE, QS_ALLINPUT, MWMO_INPUTAVAILABLE);
+                    if (r == WAIT_OBJECT_0) {
+                        valid = guard.valid();
+                        return;
+                    }
+                    if (r != WAIT_OBJECT_0 + 1) return;
+                }
+            } catch (...) {
+                if (!announced) signal.set_value(false);
+            }
+        });
+        if (!result.get()) {
+            finish();
+            throw Paused;
+        }
+    }
+    bool finish() {
+        if (worker.joinable()) {
+            SetEvent(done.get());
+            worker.join();
+        }
+        return valid;
+    }
+    ~PendingSession() { finish(); }
+};
+
 struct Target {
     HWND window;
     DWORD pid{};
+    std::unique_ptr<PendingSession> pending;
     FILETIME born{};
     winrt::handle process;
     GraphicsCaptureItem item{nullptr};
@@ -203,6 +249,13 @@ struct Picker {
         if (!QueryFullProcessImageNameW(t->process.get(), 0, path, &n)) return;
         std::wstring image(path);
         auto name = image.substr(image.find_last_of(L"\\/") + 1);
+        // Bundle IDs are not Windows process names. Block other instances
+        // of this executable as well as the process checked above.
+        wchar_t own[1024]{};
+        DWORD length = GetModuleFileNameW(nullptr, own, ARRAYSIZE(own));
+        if (!length || length >= ARRAYSIZE(own)) return;
+        auto leaf = wcsrchr(own, L'\\');
+        if (!excluded.empty() && !_wcsicmp(name.c_str(), leaf ? leaf + 1 : own)) return;
         for (auto &id : excluded)
             if (!_wcsicmp(name.c_str(), id.c_str()) || !_wcsicmp(path, id.c_str())) return;
 
@@ -214,8 +267,12 @@ struct Picker {
             *flag = true;
         });
         auto title = t->item.DisplayName();
-        if (!title.empty() && t->valid())
-            choices.emplace_back(name + L"   |   " + title.c_str(), t);
+        RECT rect{};
+        if (title.empty() || !t->valid() || !GetWindowRect(h, &rect)) return;
+        auto position = L" [" + std::to_wstring(rect.left) + L", " + std::to_wstring(rect.top) +
+                        L" · " + std::to_wstring(rect.right - rect.left) + L"×" +
+                        std::to_wstring(rect.bottom - rect.top) + L"] ";
+        choices.emplace_back(name + position + title.c_str(), t);
     }
     static BOOL CALLBACK enumerate(HWND h, LPARAM context) noexcept {
         auto &picker = *reinterpret_cast<Picker *>(context);
@@ -276,6 +333,11 @@ struct Picker {
         return select();
     }
     int select() {
+        // Never invite a guess between identical overlapping windows.
+        std::map<std::wstring, unsigned> counts;
+        for (auto &entry : choices) ++counts[entry.first];
+        choices.erase(std::remove_if(choices.begin(), choices.end(),
+            [&](const auto &entry) { return counts.at(entry.first) > 1; }), choices.end());
         if (choices.empty()) return Refused;
         struct alignas(4) Dialog {
             DLGTEMPLATE view;
@@ -467,7 +529,30 @@ struct Track {
     void run();
 };
 
+// A software encoder may serve one normal recording alone. Do not
+// silently add another full-rate stream under hardware session pressure.
+struct NormalSlot {
+    inline static std::mutex mutex;
+    inline static unsigned count = 0;
+    inline static bool software = false;
+    bool held = false;
+    void acquire(bool hardware) {
+        std::lock_guard lock(mutex);
+        if (count && (!hardware || software)) throw CodecError;
+        ++count;
+        software = !hardware;
+        held = true;
+    }
+    void release() {
+        std::lock_guard lock(mutex);
+        if (held && --count == 0) software = false;
+        held = false;
+    }
+    ~NormalSlot() { release(); }
+};
+
 struct Pipeline {
+    NormalSlot slot;
     Track &track;
     SessionGuard &session;
     Sink &sink;
@@ -529,6 +614,7 @@ struct Pipeline {
         heldPts = measured = -1;
         next = 0;
         encoder.reset();
+        slot.release();
         formatted = false;
         track.notify(lost ? SignalLost : Boundary);
     }
@@ -538,6 +624,7 @@ struct Pipeline {
         auto bitrate = std::clamp(layout.width * layout.height * 5u, 1000000u, 12000000u);
         encoder.reset(hhh_enc_new(layout.width, layout.height, 30, bitrate, track.config.stills ? 1 : 60));
         if (!encoder) throw CodecError;
+        if (!track.config.stills) slot.acquire(hhh_enc_hardware(encoder.get()) != 0);
     }
     void process(Graphics &g, Direct3D11CaptureFrame frame, SizeInt32 size) {
         int64_t tick = frame.SystemRelativeTime().count()/10;
@@ -615,6 +702,8 @@ void Track::run() {
         Apartment apartment;
         SessionGuard guard;
         if (!guard.valid()) throw Paused;
+        if (target->pending && !target->pending->finish()) throw Paused;
+        target->pending.reset();
         if (!target->valid() || !target->visible()) throw TargetGone;
         auto deadline = hhh_media_tick() + 5000000;
         for (int attempt = 0; !stop; ++attempt) {
@@ -626,14 +715,14 @@ void Track::run() {
                 pipe.setup(graphics, size);
                 Source source(graphics, size, *this);
                 bool lost = false;
-                int64_t after = 0;
+                int64_t after = 0, lastFrame = hhh_media_tick();
                 while (!stop) {
                     HANDLE event = wake->get();
                     auto result = MsgWaitForMultipleObjectsEx(1, &event, 100, QS_ALLINPUT, MWMO_INPUTAVAILABLE);
                     if (result == WAIT_FAILED) winrt::throw_last_error();
                     if (!guard.valid()) throw Paused;
                     if (!target->valid()) throw TargetGone;
-                    if (!live && hhh_media_tick() > deadline) throw Permission;
+                    if (!live && hhh_media_tick() > deadline) throw HRESULT_FROM_WIN32(ERROR_TIMEOUT);
                     auto frame = source.latest(*this);
                     if (!target->visible()) {
                         if (frame) frame.Close();
@@ -646,6 +735,11 @@ void Track::run() {
                         if (pipe.heldPts >= 0 && hhh_media_tick() >= pipe.due)
                             pipe.apply(sink.confirm(sink.ctx, 0));
                         check_hresult(graphics.dev->GetDeviceRemovedReason());
+                        if (!lost && live && hhh_media_tick() - lastFrame > 5000000) {
+                            pipe.end(true);
+                            lost = true;
+                            after = hhh_media_tick();
+                        }
                         continue;
                     }
                     auto content = frame.ContentSize();
@@ -669,6 +763,7 @@ void Track::run() {
                         pipe.setup(graphics, size);
                         lost = false;
                     }
+                    lastFrame = hhh_media_tick();
                     pipe.process(graphics, frame, size);
                     // Never report a running track before one encoded sample.
                     if (!live && pipe.formatted) {
@@ -717,9 +812,11 @@ extern "C" int hhh_media_pick(const char *const *excluded, size_t count,
         if (!unlocked()) return Refused;
         Picker picker;
         for (size_t i = 0; i < count; ++i) picker.excluded.emplace_back(winrt::to_hstring(excluded[i]));
+        auto pending = std::make_unique<PendingSession>();
         auto result = picker.show();
         if (result != Ok) return result;
         if (!picker.chosen || !picker.chosen->valid() || !unlocked()) return Refused;
+        picker.chosen->pending = std::move(pending);
         *token = remember(picker.chosen);
         *alias = uint32_t(*token);
         return *token ? Ok : Busy;

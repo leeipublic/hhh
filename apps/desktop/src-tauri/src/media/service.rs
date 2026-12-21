@@ -535,6 +535,7 @@ struct Writer {
     id: i64,
     gate: Arc<Gate>,
     handle: Option<Handle>,
+    final_gap: Option<(Us, GapReason)>,
     ordinal: u32,
     alias: u32,
     started_ms: u64,
@@ -548,6 +549,16 @@ struct Writer {
     frames: u64,
     bytes: u64,
     masks: u32,
+}
+
+impl Writer {
+    fn release_capture(&mut self) {
+        if let Some(handle) = self.handle.take() {
+            let stream = handle.stream().clone();
+            handle.stop();
+            self.final_gap = stream.pending_gap();
+        }
+    }
 }
 
 struct Live {
@@ -1044,6 +1055,7 @@ impl Media {
             id,
             gate,
             handle: Some(handle),
+            final_gap: None,
             ordinal,
             alias: pending.alias,
             started_ms: utc(clock.origin_utc_ms(), at) as u64,
@@ -1123,9 +1135,7 @@ impl Media {
         }
         let stop = writer.gate.snapshot().stop;
         let gate = writer.gate.clone();
-        if let Some(handle) = writer.handle.take() {
-            handle.stop();
-        }
+        writer.release_capture();
         self.shared.forget_gate(project, &gate);
         self.settle_events(&[gate.snapshot().generation]);
         self.seal(project, i, stop, reason);
@@ -1178,6 +1188,11 @@ impl Media {
         writer.reason = reason;
         let id = writer.id;
         if let Some(store) = self.stores.get_mut(project) {
+            if let Some((from, reason)) = writer.final_gap.take()
+                && let Some(span) = Span::new(from, end)
+            {
+                let _ = store.add_gap(live.run, Some(id), span, reason);
+            }
             let _ = store.end_track(id, end);
         }
         self.dirty = true;
@@ -1202,9 +1217,7 @@ impl Media {
         for writer in &mut live.tracks {
             writer.gate.close(now);
             generations.push(writer.generation);
-            if let Some(handle) = writer.handle.take() {
-                handle.stop();
-            }
+            writer.release_capture();
         }
         self.settle_events(&generations);
         let count = self.runs.get(project).map_or(0, |l| l.tracks.len());
@@ -1354,7 +1367,7 @@ impl Media {
                 writer.gate.close(at);
                 let stop = writer.gate.snapshot().stop;
                 let gate = writer.gate.clone();
-                writer.handle = None;
+                writer.release_capture();
                 self.shared.forget_gate(&project, &gate);
                 self.seal(&project, i, stop, reason);
             }

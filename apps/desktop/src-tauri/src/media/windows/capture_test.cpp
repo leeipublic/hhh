@@ -186,6 +186,7 @@ Handle start(HWND h, DWORD pid, Stats &s) {
         testing = nullptr;
         if (result != Ok || picker.chosen != picker.choices[0].second) return {nullptr, hhh_media_stop};
     }
+    picker.choices[0].second->pending = std::make_unique<PendingSession>();
     auto token = remember(picker.choices[0].second);
     Config config = stills ? Config{1,250000,500000,0} : Config{0,33333,66666,seconds?250000:0};
     auto callbacks = s.callbacks();
@@ -240,6 +241,14 @@ int wmain(int argc, wchar_t **argv) try {
     } else if (argc != 1) return 9;
     printf("support %d unlocked %d\n",hhh_media_supported(),unlocked());
     Apartment apartment;
+    {
+        NormalSlot first, second;
+        first.acquire(true);
+        try { second.acquire(false); return 10; } catch (StopCode e) { if (e != CodecError) return 11; }
+        first.release();
+        second.acquire(false);
+        try { first.acquire(true); return 12; } catch (StopCode e) { if (e != CodecError) return 13; }
+    }
     Child child;
     STARTUPINFOW si{};
     si.cb=sizeof si;

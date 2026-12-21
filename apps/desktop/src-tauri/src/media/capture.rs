@@ -580,7 +580,11 @@ impl Stream {
     // Report a live interruption before its closing timestamp is known.
     // Only the complete interval goes into the persistent timeline.
     pub(super) fn interruption(&self) -> Option<GapReason> {
-        self.state().broken.map(|(_, reason)| reason)
+        self.pending_gap().map(|(_, reason)| reason)
+    }
+
+    pub(super) fn pending_gap(&self) -> Option<(Us, GapReason)> {
+        self.state().broken
     }
 
     pub fn stats(&self) -> Stats {
