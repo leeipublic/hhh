@@ -187,8 +187,8 @@ export function WindowCapture({
       </div>
       <small>
         {tr(
-          "파일 기록과 별도로, 직접 고른 창만 소리 없이 녹화해요. 앱 기록이나 중간 이미지 보관을 켜도 창 녹화는 켜지지 않아요.",
-          "Separately from file recording, only windows you choose are recorded, without sound. Turning on app recording or image keeping does not turn this on.",
+          "직접 고른 창만 소리 없이 녹화해요. 앱 활동이나 중간 이미지 보관과 별도로 켜야 해요.",
+          "Record only the windows you choose, without sound. Turn this on separately from app activity and progress images.",
         )}
       </small>
       {support && !available && (

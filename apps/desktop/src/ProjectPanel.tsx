@@ -103,6 +103,7 @@ export function usePanel(
     leaveProject,
     hasDraft,
     previous: entries.at(-2)?.view,
+    returnKey: entries.at(-1)?.focus,
   };
 }
 

@@ -523,9 +523,9 @@ test("the work timeline links saves and windows and builds a timelapse", async (
   await page.goto("/");
   await openSession(page);
   const fold = page.getByRole("button", { name: /작업 타임라인/ });
-  await expect(fold).toHaveAttribute("aria-expanded", "false");
-  // The existing tab keeps its exact name.
-  await expect(button(page, "타임라인")).toHaveCount(1);
+  await expect(fold).toHaveAttribute("aria-pressed", "false");
+  // Recording events, work and saves now share one timeline.
+  await expect(button(page, "타임라인")).toHaveCount(0);
   await fold.click();
   const panel = page.locator(".workTimeline");
   // App activity shows because this session recorded apps.
@@ -538,8 +538,9 @@ test("the work timeline links saves and windows and builds a timelapse", async (
   ]);
   await expect(panel.locator(".laneRail .gap")).toHaveCount(1);
   // Work time stays the union of running parts, not the sum of windows.
-  await expect(fold).toContainText("작업 시간 43:40");
-  await expect(fold).toContainText("창 녹화 15:20");
+  await expect(fold).toHaveAttribute("aria-pressed", "true");
+  await expect(panel).toContainText("작업 시간 43:40");
+  await expect(panel).toContainText("창 녹화 15:20");
   const list = panel.getByRole("list", { name: "시간순 목록" });
   await expect(list).toContainText("창 1 · 공백");
   await expect(list).toContainText("최소화됐거나 신호가 끊김");
@@ -550,6 +551,7 @@ test("the work timeline links saves and windows and builds a timelapse", async (
   await page.keyboard.press("ArrowRight");
   const moment = panel.getByRole("region", { name: "선택한 시각" });
   await expect(moment).toContainText("봄의 표지.psd");
+  await expect(moment.locator(".chips")).toContainText("레이어 4개");
   await expect(moment).toContainText("이 창에서 저장했다는 뜻은 아니에요");
   await expect(moment.getByRole("button", { name: "창 1 연결" })).toBeVisible();
   await expect(moment.getByRole("button", { name: "창 2 연결" })).toBeVisible();
@@ -577,6 +579,7 @@ test("the work timeline links saves and windows and builds a timelapse", async (
   await checkAccessibility(page, ".workTimeline");
 
   // Timelapse: estimate, build with progress, then export.
+  await panel.locator(".mediaTools > summary").first().click();
   const lapse = panel.getByRole("region", { name: "타임랩스" });
   await button(page, "30초").click();
   await expect(lapse).toContainText("예상 길이 약 0:30");
@@ -720,6 +723,7 @@ test("a typed length is kept and a render the status drops still finishes", asyn
   await page.goto("/");
   await openSession(page);
   await page.getByRole("button", { name: /작업 타임라인/ }).click();
+  await page.locator(".mediaTools > summary").first().click();
   const lapse = page
     .locator(".workTimeline")
     .getByRole("region", { name: "타임랩스" });
@@ -748,6 +752,7 @@ test("a per-window build follows every window's job until all are done", async (
   await page.goto("/");
   await openSession(page);
   await page.getByRole("button", { name: /작업 타임라인/ }).click();
+  await page.locator(".mediaTools > summary").first().click();
   const lapse = page
     .locator(".workTimeline")
     .getByRole("region", { name: "타임랩스" });
@@ -803,4 +808,38 @@ test("a per-window build follows every window's job until all are done", async (
   );
   // Polling has stopped once every job ended.
   expect(after - polls).toBeLessThanOrEqual(1);
+});
+
+test("reviewing a save keeps the list still and returns from the file to that moment", async ({
+  page,
+  host,
+}) => {
+  await host();
+  await mediaHost(page, { built: true, available: true });
+  await page.goto("/");
+  await openSession(page);
+  await button(page, "작업 타임라인").click();
+  const list = page.locator(".timeList"),
+    filter = page.getByRole("combobox", { name: "기록 종류" });
+  await expect(list.locator('[data-kind="running"]').first()).toBeVisible();
+  await filter.selectOption("recording");
+  await expect(list.locator('[data-kind="save"]')).toHaveCount(0);
+  await expect(list).toContainText("창 1");
+  await filter.selectOption("save");
+  await expect(list.locator("li")).toHaveCount(4);
+  const save = list.locator("button").first();
+  await save.scrollIntoViewIfNeeded();
+  const top = () => save.evaluate((el) => el.getBoundingClientRect().top);
+  const before = await top();
+  await save.click();
+  const file = button(page, "파일 보기");
+  await expect(file).toBeVisible();
+  expect(await top()).toBeCloseTo(before, 0);
+  const current = list.locator('[aria-current="true"]');
+  const text = await current.innerText();
+  await file.click();
+  await button(page, "돌아가기").click();
+  await expect(current).toHaveText(text);
+  await expect(file).toBeFocused();
+  await expect(filter).toHaveValue("save");
 });

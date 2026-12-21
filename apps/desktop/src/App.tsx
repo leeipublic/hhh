@@ -928,21 +928,21 @@ export function App({ snapshot }: { snapshot?: Snapshot }) {
                   </SessionControl>
                 )}
                 {journal && current && recordingScreen && (
-                  <OtherFiles
-                    key={"other-" + current.id + "-" + current.scopeRevision}
-                    p={current}
-                    active={activeSession}
-                    checked={checked}
-                    refresh={() => reload((v) => v + 1)}
-                  />
-                )}
-                {journal && current && recordingScreen && (
-                  <WindowCapture
-                    key={"media-" + current.id}
-                    p={current}
-                    active={activeSession}
-                    status={data.media?.[current.id]}
-                  />
+                  <div className="recordOptions">
+                    <OtherFiles
+                      key={"other-" + current.id + "-" + current.scopeRevision}
+                      p={current}
+                      active={activeSession}
+                      checked={checked}
+                      refresh={() => reload((v) => v + 1)}
+                    />
+                    <WindowCapture
+                      key={"media-" + current.id}
+                      p={current}
+                      active={activeSession}
+                      status={data.media?.[current.id]}
+                    />
+                  </div>
                 )}
                 {!journal && current && (
                   <Control
@@ -1110,7 +1110,7 @@ export function App({ snapshot }: { snapshot?: Snapshot }) {
                     </FileLog>
                   )
                 ) : (
-                  <section className="center">
+                  <section className="center firstProject">
                     <FolderArt />
                     <h1>
                       {tr(
@@ -1120,8 +1120,8 @@ export function App({ snapshot }: { snapshot?: Snapshot }) {
                     </h1>
                     <p>
                       {tr(
-                        "기록을 시작하면 파일을 저장할 때마다 바뀐 내용을 시간순으로 볼 수 있어요.",
-                        "Start recording to see what changes each time you save a file.",
+                        "작업 폴더를 선택한 뒤 기록을 시작하세요. 파일을 저장할 때마다 달라진 내용을 탐색에서 볼 수 있어요.",
+                        "Choose a project folder, then start recording. Review changes in Explore each time you save.",
                       )}
                     </p>
                     <div className="actions">
@@ -1130,6 +1130,7 @@ export function App({ snapshot }: { snapshot?: Snapshot }) {
                         aria-disabled={busy}
                         onClick={choose}
                       >
+                        <Icon name="folder" />
                         {tr("폴더 선택", "Choose folder")}
                       </button>
                       {importButton}

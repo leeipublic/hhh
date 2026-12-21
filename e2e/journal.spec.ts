@@ -74,9 +74,12 @@ test("local session, pause, resume, stop, inspect and export", async ({
     page.getByRole("status").filter({ hasText: "이 기기에 저장됨" }),
   ).toBeVisible();
   await expect(page.locator(".resultPage")).toContainText("파일 저장 0건");
-  await expect(page.locator(".resultPage")).toContainText(
-    "이 프로젝트의 지원 형식 파일(AI, BLEND",
-  );
+  await expect(button("타임라인")).toHaveAttribute("aria-pressed", "true");
+  const help = page.locator(".noSessionSaves details");
+  await expect(help.locator("p")).toBeHidden();
+  await help.locator("summary").click();
+  await expect(help.locator("p")).toBeVisible();
+  await expect(help).toContainText("이 프로젝트의 지원 형식 파일(AI, BLEND");
   await button("타임라인").click();
   await expect(page.locator(".trace")).toContainText("일시정지");
   // Without sharing, nothing on the result offers to send it anywhere.
@@ -185,6 +188,12 @@ test("from a session to a file version and back, and its apps", async ({
   await button(p, "이 세션 보기").first().click();
   await expect(p.locator(".sheetDetail h2")).toHaveText("봄 여행 원고 다듬기");
   for (let i = 0; i < 2; i++) await button(p, "돌아가기").click();
+  await button(p, "타임라인").click();
+  const entry = p.locator(".trace .entry").first();
+  await entry.click();
+  await button(p, "돌아가기").click();
+  await expect(button(p, "타임라인")).toHaveAttribute("aria-pressed", "true");
+  await expect(entry).toBeFocused();
   await button(p, "탐색으로").click();
   await button(p, "파일별").click();
   await p.getByLabel("파일 형식").selectOption("PSD");
