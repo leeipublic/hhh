@@ -1244,6 +1244,7 @@ impl Media {
                 excluded: Vec::new(),
                 pins: Vec::new(),
                 base_ms: 0,
+                hidden: Vec::new(),
                 short_edge: None,
             };
             let _ = self.build(project, &live.session, None, settings);
@@ -1795,6 +1796,11 @@ impl Media {
                 job: id_of(project, 'j', job.id),
                 state,
                 seconds: settings.seconds,
+                hidden: settings
+                    .hidden
+                    .into_iter()
+                    .map(|(start, end)| super::commands::Range { start, end })
+                    .collect(),
                 layout: settings.layout,
                 version: (state == "ready")
                     .then(|| job.output.map(|o| o.to_string()))

@@ -309,6 +309,7 @@ fn two_windows_a_save_stopping_one_then_all_and_an_auto_timelapse() {
                     excluded: Vec::new(),
                     pins: Vec::new(),
                     base_ms: 0,
+                    hidden: Vec::new(),
                     short_edge: None,
                 },
             )?;
@@ -1157,4 +1158,41 @@ fn emergency_stop_invalidates_a_pick_even_if_the_session_check_runs_later() {
     );
     assert_eq!(rig.start(token, "late").err(), Some("stale"));
     assert!(rig.status().tracks.is_empty());
+}
+
+#[test]
+#[ignore = "isolated 100k marker page measurement"]
+fn first_page_of_a_hundred_thousand_markers() {
+    let rig = rig();
+    rig.start(rig.pick(SESSION), "r").unwrap();
+    rig.svc.call(|m|{
+        let store=m.existing(PROJECT)?;
+        store.upsert_marker(MarkerWrite {
+            work: SESSION, row: 1, run: None, observed_us: None,
+            committed_at_ms: 1, source: MarkerSource::LocalSnapshot, basis: "manual",
+        })?;
+        store.db.execute_batch("WITH RECURSIVE rows(n) AS (VALUES(2) UNION ALL SELECT n+1 FROM rows WHERE n<100000)
+            INSERT INTO work_marker(work,row,committed_at,source,basis)
+            SELECT work,n,n,source,basis FROM work_marker CROSS JOIN rows WHERE row=1;").unwrap();
+        Ok(())
+    }).unwrap();
+    let mut times = Vec::new();
+    for _ in 0..20 {
+        let rows = (1..=100_000)
+            .rev()
+            .map(|row| RowInfo {
+                row,
+                source: MarkerSource::LocalSnapshot,
+                at: Some(row),
+            })
+            .collect();
+        let start = Instant::now();
+        let page = rig.page(rows);
+        times.push(start.elapsed().as_millis());
+        assert_eq!(page.markers.len(), PAGE_LIMIT);
+        assert_eq!(page.markers[0].row, 1);
+        assert_eq!(page.next, Some(PAGE_LIMIT.to_string()));
+    }
+    times.sort_unstable();
+    eprintln!("marker page p95={}ms, samples={times:?}", times[18]);
 }

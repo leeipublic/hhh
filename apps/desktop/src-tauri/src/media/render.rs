@@ -343,6 +343,8 @@ impl EditSpan {
 /// One video to render.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Output {
+    /// Session-axis intervals with no source pixels in the composite.
+    pub hidden: Vec<Span>,
     pub width: u32,
     pub height: u32,
     pub fps: u32,
@@ -740,6 +742,7 @@ fn build(
     }
     spans.sort_by_key(|s| (s.out_start, s.cell));
     Ok(Output {
+        hidden: Vec::new(),
         width,
         height,
         fps: settings.fps,
@@ -1197,6 +1200,15 @@ fn render_inner(
                 let Some(shown) = feed.shown else {
                     continue;
                 };
+                // Apply after decoding, before compositing. A smart still can
+                // outlive the interval in which its pixels were recorded.
+                if output
+                    .hidden
+                    .iter()
+                    .any(|r| r.contains(span.time(frame)) || r.contains(shown.pts))
+                {
+                    continue;
+                }
                 // A segment of another size is placed for its own size.
                 let place = output.place(span.cell, span.track).map(|planned| {
                     if shown.size == (track.width, track.height) {

@@ -37,6 +37,10 @@ pub struct BuildSettings {
     pub tracks: Option<Vec<i64>>,
     /// UTC ms ranges left out.
     pub excluded: Vec<(i64, i64)>,
+    /// Ranges hidden in the rendered copy, without shortening it. Empty
+    /// settings keep the exact identity of earlier jobs and team clips.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub hidden: Vec<(i64, i64)>,
     /// UTC ms instants kept.
     pub pins: Vec<i64>,
     /// The session axis origin: UTC ms of its earliest run.
@@ -678,10 +682,21 @@ fn run(task: Task, tx: &SyncSender<Msg>, renderer: Option<Renderer>) {
             return;
         }
     };
-    let Some((_, output)) = plan.outputs.into_iter().next() else {
+    let Some((_, mut output)) = plan.outputs.into_iter().next() else {
         let _ = tx.send(note(NoteKind::Failed("no_scenes")));
         return;
     };
+    let axis = |ms: i64| {
+        ms.saturating_sub(task.settings.base_ms)
+            .saturating_mul(1000)
+    };
+    for &(a, b) in &task.settings.hidden {
+        let Some(range) = Span::new(axis(a), axis(b)) else {
+            let _ = tx.send(note(NoteKind::Failed("invalid")));
+            return;
+        };
+        output.hidden.push(range);
+    }
     let spans = stored_spans(&output);
     let _ = tx.send(note(NoteKind::Planned {
         spans: spans.clone(),
@@ -987,10 +1002,12 @@ mod tests {
             excluded: vec![(0, 10)],
             pins: vec![],
             base_ms: 5,
+            hidden: Vec::new(),
             short_edge: None,
         };
         let sealed = serde_json::to_value(&settings).unwrap();
         assert!(sealed.get("short_edge").is_none());
+        assert!(sealed.get("hidden").is_none());
         let older: BuildSettings = serde_json::from_value(sealed).unwrap();
         assert_eq!(older, settings);
         assert_eq!(settings.plan_settings().short_edge, 1080);

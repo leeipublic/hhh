@@ -261,6 +261,48 @@ fn split_render_shows_each_window_at_its_planned_frame() {
 }
 
 #[test]
+fn a_hidden_range_keeps_time_and_replaces_both_windows_with_the_background() {
+    let fx = fixture();
+    let mut settings = Settings::new(3_000_000, Layout::Split);
+    settings.short_edge = 180;
+    let mut output = plan(&fx.input, &settings).unwrap().outputs.remove(0).1;
+    let hidden = Span::new(35_000_000, 52_000_000).unwrap();
+    output.hidden.push(hidden);
+    let mut engine = Native::new(&output).unwrap();
+    let mut sink = Collect::default();
+    render(
+        &fx.source,
+        &output,
+        &mut engine,
+        &mut sink,
+        &AtomicBool::new(false),
+        &mut |_, _| {},
+    )
+    .unwrap();
+    assert_eq!(sink.samples.len(), 90);
+    let mut dec = Decoder::new(&sink.done.unwrap().avcc).unwrap();
+    let mut masked = [false; 2];
+    let mut visible = [false; 2];
+    for (frame, sample) in sink.samples.iter().enumerate() {
+        dec.decode(sample, true).unwrap();
+        assert!(dec.wait().unwrap());
+        for (cell, track, at) in output.at(frame as u32) {
+            let rect = output.cells[cell];
+            let pixel = dec.pixel(rect.x + rect.w / 2, rect.y + rect.h / 2).unwrap();
+            if hidden.contains(at) {
+                assert!(pixel[..3].iter().all(|&v| v < 64), "{pixel:?}");
+                masked[cell] = true;
+            } else if at < hidden.start || at > hidden.end + STEP {
+                assert!(close(pixel, if track == 1 { RED } else { BLUE }));
+                visible[cell] = true;
+            }
+        }
+    }
+    assert_eq!(masked, [true, true]);
+    assert_eq!(visible, [true, true]);
+}
+
+#[test]
 fn per_window_and_active_renders() {
     let mut fx = fixture();
     let mut settings = Settings::new(5_000_000, Layout::PerWindow);

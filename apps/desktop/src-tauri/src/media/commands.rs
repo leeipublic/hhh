@@ -244,6 +244,8 @@ pub struct Render {
     pub state: &'static str,
     pub seconds: u32,
     pub layout: Layout,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub hidden: Vec<Range>,
     /// The stored result an export of this render must name.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub version: Option<String>,
@@ -611,6 +613,7 @@ pub(crate) async fn timelapse_build(
     layout: Layout,
     tracks: Option<Vec<String>>,
     excluded: Vec<Range>,
+    hidden: Option<Vec<Range>>,
     pins: Vec<i64>,
     aspect: Aspect,
 ) -> Result<Job> {
@@ -633,7 +636,12 @@ pub(crate) async fn timelapse_build(
             ),
             None => None,
         };
+        let hidden = hidden.unwrap_or_default();
+        if hidden.len() > 128 || hidden.iter().any(|r| r.start >= r.end) {
+            return Err("invalid");
+        }
         let settings = jobs::BuildSettings {
+            hidden: hidden.into_iter().map(|r| (r.start, r.end)).collect(),
             seconds,
             layout,
             aspect: match aspect {
