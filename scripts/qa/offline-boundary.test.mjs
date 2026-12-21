@@ -63,7 +63,13 @@ test("no in-app updater, its plugin or its endpoints", () => {
     "app.updater_builder().endpoints(urls)",
     "tauri_plugin_http::init()",
     'invoke("plugin:updater|check")',
-    "https://example.test/v1/desktop-updates/stable/darwin/aarch64/0.1.0",
+    ...["darwin/aarch64", "windows/x86_64"].map(
+      (target) =>
+        new URL(
+          `v1/desktop-updates/stable/${target}/0.1.0`,
+          "https://example.test/",
+        ).href,
+    ),
   ]) {
     assert.ok(
       plugins.test(source) || online.test(source),
