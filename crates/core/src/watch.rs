@@ -37,7 +37,7 @@ type Result<T> = std::result::Result<T, &'static str>;
 const QUIET: Duration = Duration::from_millis(750);
 // Only a live, small package with a verified index can use the early sample.
 // Even then, always reopen after VERIFY and keep both digest checks.
-#[cfg(target_os = "macos")]
+#[cfg(any(windows, target_os = "macos"))]
 const PACKAGE_QUIET: Duration = Duration::from_millis(50);
 const VERIFY: Duration = Duration::from_millis(250);
 /// A save whose notices keep coming for longer than this starts a new
@@ -132,9 +132,9 @@ struct Job {
     move_from: Option<(PathBuf, crate::scope::Stamp)>,
     #[cfg(debug_assertions)]
     progress: timing::Progress,
-    #[cfg(target_os = "macos")]
+    #[cfg(any(windows, target_os = "macos"))]
     queued: Instant,
-    #[cfg(target_os = "macos")]
+    #[cfg(any(windows, target_os = "macos"))]
     early: bool,
     first: Option<(crate::scope::Stamp, bool)>,
     worker: Option<Worker>,
@@ -145,7 +145,7 @@ struct Job {
     intent: Option<i64>,
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(any(windows, target_os = "macos"))]
 impl Job {
     fn defer(&mut self) {
         // Keep the admitted ticket, but discard BOTH samples and the worker.
@@ -815,19 +815,25 @@ impl Tracker {
     ) {
         let mut received = hint.map(|h| h.0);
         self.failed.remove(&path);
-        #[cfg(target_os = "macos")]
-        let mut early = source == Source::Live
+        // Windows reports a non-rename FILE_ACTION_MODIFIED as Any.
+        // Identity, package, stability and digest checks still apply.
+        #[cfg(any(windows, target_os = "macos"))]
+        let direct_write = match hint {
+            Some((
+                _,
+                EventKind::Create(_)
+                | EventKind::Modify(ModifyKind::Data(_) | ModifyKind::Metadata(_)),
+            )) => true,
+            #[cfg(windows)]
+            Some((_, EventKind::Modify(ModifyKind::Any))) => true,
+            _ => false,
+        };
+        #[cfg(any(windows, target_os = "macos"))]
+        let mut early = direct_write
+            && source == Source::Live
             && matches!(
                 crate::registry::format(&path),
                 Some("docx" | "hwpx" | "xlsx" | "pptx" | "kra")
-            )
-            && matches!(
-                hint,
-                Some((
-                    _,
-                    EventKind::Create(_)
-                        | EventKind::Modify(ModifyKind::Data(_) | ModifyKind::Metadata(_))
-                ))
             );
         #[cfg(windows)]
         let mut move_from = None;
@@ -845,7 +851,7 @@ impl Tracker {
                 move_from = old.move_from;
             }
             // A second data hint must not erase a rename, a rescan or a fallback.
-            #[cfg(target_os = "macos")]
+            #[cfg(any(windows, target_os = "macos"))]
             {
                 early &= old.early;
             }
@@ -869,9 +875,9 @@ impl Tracker {
             }
         }
         let queued = Instant::now();
-        #[cfg(target_os = "macos")]
+        #[cfg(any(windows, target_os = "macos"))]
         let quiet = if early { PACKAGE_QUIET } else { QUIET };
-        #[cfg(not(target_os = "macos"))]
+        #[cfg(not(any(windows, target_os = "macos")))]
         let quiet = QUIET;
         self.pending.insert_if_absent(
             path,
@@ -881,9 +887,9 @@ impl Tracker {
                 received: received.filter(|_| source == Source::Live),
                 #[cfg(debug_assertions)]
                 progress: Default::default(),
-                #[cfg(target_os = "macos")]
+                #[cfg(any(windows, target_os = "macos"))]
                 queued,
-                #[cfg(target_os = "macos")]
+                #[cfg(any(windows, target_os = "macos"))]
                 early,
                 sample: None,
                 detailed_change: false,
@@ -1556,7 +1562,7 @@ impl Tracker {
             // temporarily absent from the queue. It cannot prove a live date.
             newer.source = Source::Recovery;
             newer.received = None;
-            #[cfg(target_os = "macos")]
+            #[cfg(any(windows, target_os = "macos"))]
             if newer.early {
                 newer.defer();
             }
@@ -1575,7 +1581,7 @@ impl Tracker {
             return self.close_checkpoint();
         }
         match outcome {
-            #[cfg(target_os = "macos")]
+            #[cfg(any(windows, target_os = "macos"))]
             Err(
                 "defer" | "damaged" | "limited" | "unreadable" | "mismatch" | "unstable" | "read"
                 | "locked" | "unavailable",
@@ -1696,7 +1702,7 @@ impl Tracker {
             let file = self.scope.open(path)?;
             let size = file.file.metadata().map_err(|_| "read")?.len();
             let large = size >= hashing::THRESHOLD;
-            #[cfg(target_os = "macos")]
+            #[cfg(any(windows, target_os = "macos"))]
             if job.early
                 && (large
                     || size == 0
@@ -1753,7 +1759,7 @@ impl Tracker {
             return Err("unstable");
         }
         let destination = self.store.head(&opened.relative)?;
-        #[cfg(target_os = "macos")]
+        #[cfg(any(windows, target_os = "macos"))]
         if job.early
             && destination
                 .as_ref()
@@ -1787,7 +1793,7 @@ impl Tracker {
             .map(|(old, _)| old.clone());
         #[cfg(not(any(windows, target_os = "macos")))]
         let source: Option<PathBuf> = None;
-        #[cfg(target_os = "macos")]
+        #[cfg(any(windows, target_os = "macos"))]
         if job.early && source.is_some() {
             return Err("defer");
         }
@@ -1945,7 +1951,7 @@ impl Tracker {
     ) -> Result<()> {
         // A readable ZIP directory alone cannot establish a completed save.
         // All five package readers return a comparison basis on success.
-        #[cfg(target_os = "macos")]
+        #[cfg(any(windows, target_os = "macos"))]
         if job.early && write.tokens.is_none() {
             return Err("defer");
         }
@@ -2100,7 +2106,7 @@ pub fn history(root: &Path) -> Result<Vec<Value>> {
 mod callback_tests {
     use super::*;
     use notify::event::Flag;
-    #[cfg(target_os = "macos")]
+    #[cfg(any(windows, target_os = "macos"))]
     #[test]
     fn early_sampling_stays_with_small_live_packages_only() {
         use notify::event::{DataChange, MetadataKind};

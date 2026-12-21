@@ -1,6 +1,6 @@
-//! Real macOS notifications. Only the ignored checks impose a save deadline.
+//! Real Windows and macOS notifications. Only the ignored checks impose a save deadline.
 //! Run each with --ignored --nocapture --test-threads=1 on a local volume.
-#![cfg(target_os = "macos")]
+#![cfg(any(windows, target_os = "macos"))]
 
 #[path = "../../../fixtures/docx/mod.rs"]
 mod fixture;
@@ -238,4 +238,105 @@ fn a_readable_index_without_a_body_cannot_commit_early() {
     assert_eq!(rows.len(), 1);
     assert!(rows[0]["record"]["observation"]["metrics"].is_null());
     assert_eq!(trial.store().queue_status().unwrap().pending, 0);
+}
+
+#[test]
+#[ignore = "AT04 isolated 10k-file project, 100 independent DOCX saves"]
+fn hundred_docx_saves_in_large_project() {
+    let trial = Trial::new();
+    for n in 0..9_999 {
+        fs::File::create(trial.root.join(format!("fixture-{n}"))).unwrap();
+    }
+    let start = Instant::now();
+    let mut live = trial.start();
+    let opened = start.elapsed();
+    let mut ms = Vec::new();
+    for n in 0..100 {
+        let input = trial.db.with_extension("docx");
+        fixture::write_docx(&input, &format!("원고 {n}"), "test");
+        let bytes = fs::read(input).unwrap();
+        assert!(bytes.len() <= 5 * 1024 * 1024);
+        let start = Instant::now();
+        trial.write(&bytes);
+        finish(&mut live);
+        let elapsed = start.elapsed();
+        ms.push(elapsed.as_millis());
+        let head = trial.store().head(NAME).unwrap().unwrap();
+        assert_eq!(head.id, n + 1);
+        assert_eq!(
+            head.hash,
+            Sha256::digest(&bytes)
+                .iter()
+                .map(|b| format!("{b:02x}"))
+                .collect::<String>()
+        );
+        assert!(
+            live.take_saved()
+                .is_some_and(|s| s.received.is_some_and(|at| at >= start))
+        );
+    }
+    let rows = live.rows().unwrap();
+    assert_eq!(rows.len(), 100);
+    for pair in rows.windows(2) {
+        assert_eq!(pair[1]["previous"], pair[0]["id"]);
+    }
+    ms.sort_unstable();
+    eprintln!(
+        "DOCX files=10000 saves=100 open_ms={} p50_ms={} p95_ms={} max_ms={}",
+        opened.as_millis(),
+        ms[49],
+        ms[94],
+        ms[99]
+    );
+    assert!(ms[94] <= 3000);
+}
+
+/// Run explicitly with HHH_WATCH_SOAK_HOURS=168. Each pass must last the
+/// requested wall time and keep its own uninterrupted tracker and database.
+#[test]
+#[ignore = "isolated continuous watcher soak"]
+fn continuous_docx_watch() {
+    let hours: u64 = std::env::var("HHH_WATCH_SOAK_HOURS")
+        .expect("set the requested number of hours")
+        .parse()
+        .unwrap();
+    assert!((1..=168).contains(&hours));
+    let trial = Trial::new();
+    let mut live = trial.start();
+    let store = trial.store();
+    let start = Instant::now();
+    let mut worst = Duration::ZERO;
+    let mut count = 0;
+    while start.elapsed() < Duration::from_secs(hours * 3600) {
+        let at = Instant::now();
+        let input = trial.db.with_extension("docx");
+        fixture::write_docx(&input, &format!("draft {count}"), "fixture");
+        let bytes = fs::read(input).unwrap();
+        trial.write(&bytes);
+        finish(&mut live);
+        count += 1;
+        let head = store.head(NAME).unwrap().unwrap();
+        assert_eq!(head.id, count);
+        assert_eq!(
+            head.hash,
+            Sha256::digest(&bytes)
+                .iter()
+                .map(|b| format!("{b:02x}"))
+                .collect::<String>()
+        );
+        assert!(live.take_saved().is_some());
+        worst = worst.max(at.elapsed());
+        eprintln!(
+            "soak seconds={} saves={count} worst_ms={}",
+            start.elapsed().as_secs(),
+            worst.as_millis()
+        );
+        while at.elapsed() < Duration::from_secs(60) {
+            live.tick(Duration::from_millis(500)).unwrap();
+            assert!(live.issues().is_empty());
+            assert!(live.take_saved().is_none());
+        }
+        assert!(at.elapsed() < Duration::from_secs(70), "interrupted soak");
+    }
+    assert_eq!(live.rows().unwrap().len(), count as usize);
 }
