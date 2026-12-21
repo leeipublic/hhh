@@ -102,9 +102,11 @@ bool unlocked() {
 }
 
 bool suspended(UINT msg, WPARAM w) {
-    return (msg == WM_WTSSESSION_CHANGE && w != WTS_SESSION_UNLOCK) ||
-           (msg == WM_POWERBROADCAST && (w == PBT_APMSUSPEND || w == PBT_APMRESUMEAUTOMATIC)) ||
-           msg == WM_ENDSESSION;
+    // Even a resume/unlock alone invalidates consent. The worker could
+    // have missed the preceding transition while blocked in a driver.
+    return msg == WM_WTSSESSION_CHANGE || msg == WM_QUERYENDSESSION || msg == WM_ENDSESSION ||
+           (msg == WM_POWERBROADCAST && (w == PBT_APMSUSPEND || w == PBT_APMRESUMECRITICAL ||
+                                         w == PBT_APMRESUMESUSPEND || w == PBT_APMRESUMEAUTOMATIC));
 }
 
 // A top-level window receives suspend broadcasts even when WGC is silent.
@@ -123,7 +125,12 @@ struct SessionGuard {
             if (window) DestroyWindow(window);
             throw Paused;
         }
-        SetWindowLongPtrW(window, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(this));
+        SetLastError(ERROR_SUCCESS);
+        if (!SetWindowLongPtrW(window, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(this)) &&
+            GetLastError() != ERROR_SUCCESS) {
+            interrupted = true;
+            return;
+        }
         previous = reinterpret_cast<WNDPROC>(
             SetWindowLongPtrW(window, GWLP_WNDPROC, reinterpret_cast<LONG_PTR>(&proc)));
         if (!previous) interrupted = true;
@@ -134,7 +141,10 @@ struct SessionGuard {
             if (msg.message == WM_QUIT) interrupted = true;
             DispatchMessageW(&msg);
         }
-        return !interrupted && unlocked();
+        // Fail closed even if the input desktop changes only briefly,
+        // e.g. during encode, and no WTS message was delivered.
+        if (!interrupted && !unlocked()) interrupted = true;
+        return !interrupted;
     }
     ~SessionGuard() {
         WTSUnRegisterSessionNotification(window);
@@ -210,13 +220,17 @@ struct Target {
     int64_t expires{};
     explicit Target(HWND h) : window(h) {}
     bool valid() const {
+        if (*closed) return false;
         DWORD owner{};
         GetWindowThreadProcessId(window, &owner);
         FILETIME created{}, other{};
-        return !*closed && owner == pid && !protectedWindow(window) && WaitForSingleObject(process.get(), 0) == WAIT_TIMEOUT &&
-               GetProcessTimes(process.get(), &created, &other, &other, &other) &&
-               CompareFileTime(&born, &created) == 0 && GetAncestor(window, GA_ROOT) == window &&
-               !GetWindow(window, GW_OWNER);
+        // A transient loss of ownership or capture permission cancels
+        // the selection, including when detected in an encoder callback.
+        if (owner != pid || protectedWindow(window) || WaitForSingleObject(process.get(), 0) != WAIT_TIMEOUT ||
+            !GetProcessTimes(process.get(), &created, &other, &other, &other) ||
+            CompareFileTime(&born, &created) != 0 || GetAncestor(window, GA_ROOT) != window ||
+            GetWindow(window, GW_OWNER)) *closed = true;
+        return !*closed;
     }
     bool visible() const {
         DWORD cloaked = 0;
@@ -315,6 +329,7 @@ struct Picker {
         if (msg == WM_DESTROY) WTSUnRegisterSessionNotification(h);
         if (suspended(msg,w) || msg == WM_CLOSE || (msg == WM_COMMAND && LOWORD(w) == IDCANCEL)) {
             EndDialog(h, Cancelled);
+            if (msg == WM_QUERYENDSESSION) SetWindowLongPtrW(h, DWLP_MSGRESULT, TRUE);
             return TRUE;
         }
         if (msg != WM_COMMAND) return FALSE;
@@ -505,7 +520,11 @@ struct Mapped {
     D3D11_MAPPED_SUBRESOURCE data{};
     explicit Mapped(Graphics &graphics) : g(graphics) {
         check_hresult(g.context->Map(g.staging.get(), 0, D3D11_MAP_READ, 0, &data));
-        check_hresult(g.dev->GetDeviceRemovedReason());
+        HRESULT status = g.dev->GetDeviceRemovedReason();
+        if (FAILED(status)) {
+            g.context->Unmap(g.staging.get(), 0);
+            winrt::throw_hresult(status);
+        }
     }
     ~Mapped() { g.context->Unmap(g.staging.get(), 0); }
 };
@@ -576,6 +595,7 @@ struct Pipeline {
             size_t n = hhh_enc_avcc(enc, avcc.data(), avcc.size());
             if (!n || n > avcc.size()) return 1;
             s.format(s.ctx, avcc.data(), n, self.layout.width, self.layout.height, hhh_enc_hardware(enc));
+            if (!self.admitted()) return 1;
             self.formatted = true;
         }
         s.sample(s.ctx, pts, key, data, len);
@@ -649,6 +669,9 @@ struct Pipeline {
             }
             measured = pts;
         }
+        // Transfer and Map can stall across a lock, revoke or stop. Do
+        // not update the Rust sampler with pixels if admission changed.
+        if (!admitted()) return;
         auto flags = sink.decide(sink.ctx, pts, measure ? thumb.data() : nullptr, measure ? thumb.size() : 0);
         apply(flags, pixels, pitch, pts);
     }
@@ -667,6 +690,7 @@ struct Source {
             SetEvent(wake->get());
         });
         session = pool.CreateCaptureSession(track.target->item);
+        if (auto pointer = session.try_as<IGraphicsCaptureSession2>()) pointer.IsCursorCaptureEnabled(false);
         if (auto extra = session.try_as<IGraphicsCaptureSession6>()) extra.IncludeSecondaryWindows(false);
         if (auto timing = session.try_as<IGraphicsCaptureSession5>()) {
             // Keep accepting the newest frame on earlier systems too.
@@ -713,6 +737,9 @@ void Track::run() {
                 Graphics graphics;
                 Pipeline pipe(*this, guard);
                 pipe.setup(graphics, size);
+                if (stop) break;
+                if (!guard.valid()) throw Paused;
+                if (!target->valid()) throw TargetGone;
                 Source source(graphics, size, *this);
                 bool lost = false;
                 int64_t after = 0, lastFrame = hhh_media_tick();
@@ -720,6 +747,7 @@ void Track::run() {
                     HANDLE event = wake->get();
                     auto result = MsgWaitForMultipleObjectsEx(1, &event, 100, QS_ALLINPUT, MWMO_INPUTAVAILABLE);
                     if (result == WAIT_FAILED) winrt::throw_last_error();
+                    if (stop) break;
                     if (!guard.valid()) throw Paused;
                     if (!target->valid()) throw TargetGone;
                     if (!live && hhh_media_tick() > deadline) throw HRESULT_FROM_WIN32(ERROR_TIMEOUT);

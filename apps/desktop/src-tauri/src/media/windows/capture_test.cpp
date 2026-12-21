@@ -3,11 +3,50 @@
 // Run without arguments for the lifecycle checks. For a throughput run,
 // use "normal 1800" or "stills 1800". The latter exercises smart-mode
 // pacing/keyframes with every candidate adopted, not the Rust classifier.
+// "guard" tests session messages on internal observer windows only.
 // No screenshots, video files or desktop contents are exported.
 #include "capture.cpp"
 #include <cstdio>
 
 namespace {
+int guardChecks() {
+    // Simulate missed suspend/lock by delivering only a resume/unlock.
+    // No OS state is changed and no capture item is created.
+    struct Input { UINT msg; WPARAM param; };
+    const Input cases[] = {
+        {WM_WTSSESSION_CHANGE, WTS_SESSION_LOCK},
+        {WM_WTSSESSION_CHANGE, WTS_SESSION_UNLOCK},
+        {WM_WTSSESSION_CHANGE, WTS_CONSOLE_DISCONNECT},
+        {WM_WTSSESSION_CHANGE, WTS_REMOTE_CONNECT},
+        {WM_POWERBROADCAST, PBT_APMSUSPEND},
+        {WM_POWERBROADCAST, PBT_APMRESUMEAUTOMATIC},
+        {WM_POWERBROADCAST, PBT_APMRESUMESUSPEND},
+        {WM_POWERBROADCAST, PBT_APMRESUMECRITICAL},
+        {WM_QUERYENDSESSION, 0},
+        {WM_ENDSESSION, TRUE},
+    };
+    for (auto input : cases) {
+        SessionGuard guard;
+        if (!PostMessageW(guard.window, WM_POWERBROADCAST, PBT_APMPOWERSTATUSCHANGE, 0) ||
+            !guard.valid()) return 14;
+        if (!PostMessageW(guard.window, input.msg, input.param, 0) || guard.valid()) return 15;
+        if (!PostMessageW(guard.window, WM_WTSSESSION_CHANGE, WTS_SESSION_UNLOCK, 0) ||
+            guard.valid()) return 16;
+    }
+    // Revoke capture on our hidden, top-level test window. Even if
+    // the owner clears affinity, this exact target must stay cancelled.
+    SessionGuard observer;
+    Target target(observer.window);
+    target.pid = GetCurrentProcessId();
+    target.process.attach(OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION | SYNCHRONIZE, FALSE, target.pid));
+    FILETIME other{};
+    if (!target.process || !GetProcessTimes(target.process.get(), &target.born, &other, &other, &other) ||
+        !target.valid()) return 18;
+    if (!SetWindowDisplayAffinity(observer.window, WDA_MONITOR) || target.valid()) return 19;
+    if (!SetWindowDisplayAffinity(observer.window, WDA_NONE) || target.valid()) return 20;
+    printf("Session guard: %zu interruption cases, affinity change, no automatic resume\n", std::size(cases));
+    return 0;
+}
 int seconds = 0;
 bool stills = false;
 constexpr wchar_t testClass[] = L"hhh.native.capture.synthetic";
@@ -232,6 +271,7 @@ void report(const Stats &a, const Stats &b, int64_t start, int64_t finish) {
 int wmain(int argc, wchar_t **argv) try {
     setvbuf(stdout,nullptr,_IONBF,0);
     SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+    if (argc==2 && !wcscmp(argv[1], L"guard")) return guardChecks();
     if (argc==3) {
         seconds = _wtoi(argv[2]);
         if (seconds < 0 || seconds > 32400) return 9;
@@ -306,4 +346,7 @@ int wmain(int argc, wchar_t **argv) try {
 } catch (winrt::hresult_error &error) {
     printf("native failure %08x\n",unsigned(error.code()));
     return 8;
+} catch (StopCode code) {
+    printf("guard failed %d\n", int(code));
+    return 17;
 }
