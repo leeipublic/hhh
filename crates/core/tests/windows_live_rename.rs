@@ -105,3 +105,39 @@ fn a_live_temp_save_needs_a_complete_chain_and_an_existing_head() {
         assert_eq!(previous, (index == 0).then_some(before[index]), "{name}");
     }
 }
+
+#[test]
+fn changed_bytes_before_the_quiet_period_do_not_inherit_a_save_time() {
+    let tmp = tempfile::tempdir().unwrap();
+    let base = tmp.path().canonicalize().unwrap();
+    let root = base.join("draft");
+    fs::create_dir(&root).unwrap();
+    let mut t = Tracker::with_key(&root, &base.join("db"), &[], [38; 32]).unwrap();
+    let path = root.join("fast.tscn");
+    fs::write(
+        &path,
+        b"[gd_scene format=3]\n[node name=\"A\" type=\"Node\"]\n",
+    )
+    .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while t.pending() == 0 {
+        assert!(Instant::now() < deadline);
+        t.tick(Duration::from_millis(10)).unwrap();
+    }
+    let rewrite = Instant::now();
+    fs::write(
+        &path,
+        b"[gd_scene format=3]\n[node name=\"second\" type=\"Node\"]\n",
+    )
+    .unwrap();
+    let mut saves = Vec::new();
+    while t.pending() > 0 || rewrite.elapsed() < Duration::from_millis(1600) {
+        assert!(Instant::now() < deadline);
+        t.tick(Duration::from_millis(30)).unwrap();
+        if let Some(saved) = t.take_saved() {
+            saves.push(saved);
+        }
+    }
+    assert_eq!(saves.len(), 1);
+    assert!(saves[0].received.is_some_and(|at| at >= rewrite));
+}

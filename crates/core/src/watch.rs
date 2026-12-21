@@ -135,6 +135,8 @@ struct Job {
     move_from: Option<(PathBuf, crate::scope::Stamp)>,
     #[cfg(windows)]
     replace: Option<windows_replace::Proof>,
+    #[cfg(windows)]
+    admission: Option<crate::scope::Stamp>,
     #[cfg(debug_assertions)]
     progress: timing::Progress,
     #[cfg(any(windows, target_os = "macos"))]
@@ -846,6 +848,14 @@ impl Tracker {
             );
         #[cfg(windows)]
         let mut move_from = None;
+        // Windows can deliver another save before the first stability
+        // sample. Capture metadata only, never the file's contents here.
+        #[cfg(windows)]
+        let admission = if source == Source::Live && received.is_some() {
+            self.scope.open(&path).ok()
+        } else {
+            None
+        };
         if let Some(old) = self.pending.remove(&path) {
             #[cfg(windows)]
             if matches!(
@@ -874,7 +884,16 @@ impl Tracker {
             // sampled they are one generation dated by the earliest. A notice
             // after sampling is a rewrite: an unseen version's instant never
             // passes to the one that replaces it.
-            if old.first.is_none()
+            #[cfg(windows)]
+            let same_generation = old
+                .admission
+                .as_ref()
+                .zip(admission.as_ref())
+                .is_some_and(|(before, now)| before.matches(now));
+            #[cfg(not(windows))]
+            let same_generation = true;
+            if same_generation
+                && old.first.is_none()
                 && old.worker.is_none()
                 && old.retry == 0
                 && let (Some(earlier), Some(now)) = (old.received, received)
@@ -895,6 +914,8 @@ impl Tracker {
                 move_from,
                 #[cfg(windows)]
                 replace: None,
+                #[cfg(windows)]
+                admission: admission.map(|file| file.into_stamp()),
                 received: received.filter(|_| source == Source::Live),
                 #[cfg(debug_assertions)]
                 progress: Default::default(),

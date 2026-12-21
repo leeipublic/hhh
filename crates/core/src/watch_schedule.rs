@@ -121,6 +121,8 @@ mod tests {
             move_from: None,
             #[cfg(windows)]
             replace: None,
+            #[cfg(windows)]
+            admission: None,
             #[cfg(debug_assertions)]
             progress: Default::default(),
             #[cfg(any(windows, target_os = "macos"))]
