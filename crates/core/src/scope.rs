@@ -1538,6 +1538,36 @@ mod tests {
         assert!(scope.files().unwrap().is_empty());
     }
 
+    #[cfg(windows)]
+    #[test]
+    fn recheck_placeholder_state_between_listing_and_open() {
+        use std::os::windows::ffi::OsStrExt;
+        use windows_sys::Win32::Storage::FileSystem::{
+            FILE_ATTRIBUTE_NORMAL, FILE_ATTRIBUTE_OFFLINE, SetFileAttributesW,
+        };
+
+        // No cloud provider or network. Simulate a local file becoming
+        // unavailable after the watcher has already enumerated its name.
+        let tmp = workspace();
+        let path = tmp.path().join("local.docx");
+        std::fs::write(&path, b"synthetic").unwrap();
+        let scope = Scope::new(tmp.path(), &[]).unwrap();
+        let listed = scope.files().unwrap();
+        assert_eq!(listed.len(), 1);
+        let wide: Vec<_> = path.as_os_str().encode_wide().chain([0]).collect();
+        let set = |attr| {
+            // SAFETY: NUL-terminated name in this test's temporary directory.
+            assert_ne!(unsafe { SetFileAttributesW(wide.as_ptr(), attr) }, 0);
+        };
+        assert!(scope.open(&listed[0]).is_ok());
+        set(FILE_ATTRIBUTE_OFFLINE);
+        assert!(scope.open(&listed[0]).is_err());
+        assert!(scope.files().unwrap().is_empty());
+        set(FILE_ATTRIBUTE_NORMAL);
+        assert_eq!(scope.files().unwrap(), listed);
+        assert!(scope.open(&listed[0]).is_ok());
+    }
+
     #[test]
     fn automatic_candidates_use_final_extension_and_exclude_backups() {
         for extension in [

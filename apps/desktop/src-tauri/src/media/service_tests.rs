@@ -26,6 +26,10 @@ fn rig() -> Rig {
 fn rig_with(renderer: Option<Renderer>) -> Rig {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path().canonicalize().unwrap();
+    rig_at(dir, root, renderer)
+}
+
+fn rig_at(dir: tempfile::TempDir, root: PathBuf, renderer: Option<Renderer>) -> Rig {
     let fake = Arc::new(Fake::default());
     let svc = Service::launch(Setup {
         records: root.join("records"),
@@ -498,6 +502,123 @@ fn a_restart_recovers_footage_and_never_resumes_recording() {
     assert_eq!(state, RunState::Interrupted);
     assert!(svc.statuses().is_empty(), "nothing records after a restart");
     svc.shutdown();
+}
+
+/// Terminate the exact child while its writer owns a live SQLite connection.
+/// No service shutdown, drop or simulated crash hook runs in the child.
+#[cfg(windows)]
+#[test]
+fn forced_exit_recovers_only_committed_samples_without_restarting_capture() {
+    use std::{env, fs, process::Command};
+
+    const CHILD: &str = "HHH_TEST_MEDIA_WRITER";
+    if let Some(expected) = env::var_os(CHILD) {
+        let cwd = env::current_dir().unwrap().canonicalize().unwrap();
+        assert_eq!(cwd, PathBuf::from(expected));
+        // Always create a fresh project. Even the child never opens a
+        // caller-supplied records directory.
+        let dir = tempfile::tempdir_in(&cwd).unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let rig = rig_at(dir, root, None);
+        let started = rig.start(rig.pick(SESSION), "writer").unwrap();
+        // One complete fake encoder group. Leave the next keyframe
+        // buffered so an orderly shutdown would produce a second segment.
+        rig.frames(generation(&started), 40, 10, 30);
+        rig.frames(generation(&started), 60, 310, 30);
+        let status = rig.wait(|s| s.tracks[0].frames == 60);
+        assert_eq!(status.tracks[0].frames, 60);
+        rig.svc
+            .call(|m| {
+                m.flush(PROJECT, 0, None);
+                Ok(())
+            })
+            .unwrap();
+        rig.frames(generation(&started), 80, 610, 1);
+        let status = rig.wait(|s| s.tracks[0].frames == 61);
+        assert_eq!(status.tracks[0].frames, 61);
+        assert!(rig.gate(PROJECT, 0).is_open());
+        fs::write(rig.root.join("ready"), []).unwrap();
+        std::thread::sleep(Duration::from_secs(60));
+        panic!("parent did not terminate its test writer");
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let base = dir.path().canonicalize().unwrap();
+    let mut child = Command::new(env::current_exe().unwrap())
+        .current_dir(&base)
+        .env(CHILD, &base)
+        .args([
+            "--exact",
+            "media::service::tests::forced_exit_recovers_only_committed_samples_without_restarting_capture",
+        ])
+        .spawn()
+        .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(20);
+    let ready = loop {
+        if let Ok(mut entries) = fs::read_dir(&base)
+            && let Some(root) = entries.find_map(|entry| {
+                let root = entry.ok()?.path();
+                root.join("ready").is_file().then_some(root)
+            })
+        {
+            break Some(root);
+        }
+        if Instant::now() > deadline || !matches!(child.try_wait(), Ok(None)) {
+            break None;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    };
+    let killed = child.kill();
+    let status = child.wait().unwrap();
+    let root = ready.expect("test writer did not signal readiness");
+    killed.unwrap();
+    assert!(!status.success());
+
+    assert_eq!(root.canonicalize().unwrap().parent(), Some(base.as_path()));
+    let rig = rig_at(dir, root, None);
+    let db = rig.db();
+    let (report, runs, tracks, segment, samples) = rig
+        .svc
+        .call_timeout(Duration::from_secs(10), move |m| {
+            if m.runs(PROJECT, SESSION, &db).len() != 1 {
+                return Err("expected one interrupted session");
+            }
+            let store = m.existing(PROJECT)?;
+            let tracks = store.tracks_for_work(SESSION)?;
+            let [track] = tracks.as_slice() else {
+                return Err("expected one track");
+            };
+            let segments = store.segments_in(
+                track.id,
+                Span {
+                    start: 0,
+                    end: Us::MAX,
+                },
+            )?;
+            let [segment] = segments.as_slice() else {
+                return Err("expected one committed segment");
+            };
+            let samples = store.read_samples(segment.id, segment.span)?.samples;
+            Ok((
+                store.recovered(),
+                store.runs_for(SESSION)?,
+                tracks,
+                *segment,
+                samples,
+            ))
+        })
+        .unwrap();
+    assert_eq!(report.interrupted, 1);
+    assert_eq!(runs.len(), 1);
+    assert_eq!(runs[0].state, RunState::Interrupted);
+    assert_eq!(tracks.len(), 1);
+    assert_eq!(tracks[0].end_us, Some(segment.span.end));
+    assert_eq!(samples.len(), 60);
+    assert_eq!(samples[59].data, 600u32.to_le_bytes());
+    assert_eq!(rig.status().state, "off");
+    assert!(rig.svc.statuses().is_empty());
+    assert!(rig.fake.windows.lock().unwrap().is_empty());
+    rig.svc.shutdown();
 }
 
 #[test]
