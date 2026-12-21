@@ -666,9 +666,9 @@ pub fn run() {
     if let Some(message) = edition_mismatch(&context.config().identifier) {
         refuse_to_start(message);
     }
+    let builder = tauri::Builder::default();
     #[cfg(target_os = "macos")]
     hhh_core::vault::macos::defer_prompts();
-    let builder = tauri::Builder::default();
     #[cfg(not(hhh_online))]
     #[cfg(windows)]
     let builder = builder.plugin(
