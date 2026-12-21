@@ -1,0 +1,765 @@
+// One WGC item per explicit choice. Only the picker's native dialog sees
+// window names. The media service gets a single-use token, then encoded
+// samples and masked thumbnails via the same callbacks as on macOS.
+#define NOMINMAX
+#define WIN32_LEAN_AND_MEAN
+#include <windows.h>
+#include <dwmapi.h>
+#include <psapi.h>
+#include <wtsapi32.h>
+#include <d3d11.h>
+#include <d3dcompiler.h>
+#include <winrt/Windows.Foundation.h>
+#include <winrt/Windows.Graphics.Capture.h>
+#include <winrt/Windows.Graphics.DirectX.Direct3D11.h>
+#include <windows.graphics.capture.interop.h>
+#include <windows.graphics.directx.direct3d11.interop.h>
+#include <algorithm>
+#include <array>
+#include <atomic>
+#include <future>
+#include <map>
+#include <mutex>
+#include <vector>
+#include "codec.h"
+
+extern "C" int64_t hhh_media_tick() {
+    LARGE_INTEGER time{}, frequency{};
+    QueryPerformanceFrequency(&frequency);
+    QueryPerformanceCounter(&time);
+    return time.QuadPart / frequency.QuadPart * 1000000 +
+           time.QuadPart % frequency.QuadPart * 1000000 / frequency.QuadPart;
+}
+
+extern "C" uint64_t hhh_media_footprint() {
+    PROCESS_MEMORY_COUNTERS info{};
+    return GetProcessMemoryInfo(GetCurrentProcess(), &info, sizeof info) ? info.WorkingSetSize : 0;
+}
+
+namespace {
+using namespace winrt::Windows::Graphics::Capture;
+using winrt::Windows::Graphics::SizeInt32;
+using winrt::Windows::Graphics::DirectX::Direct3D11::IDirect3DDevice;
+using winrt::Windows::Graphics::DirectX::DirectXPixelFormat;
+using winrt::com_ptr;
+using winrt::check_hresult;
+
+struct Apartment {
+    Apartment() {
+        // WinRT caches agile factories. Keep the MTA alive between the
+        // support probe, a picker on another thread and the capture workers.
+        struct Lifetime {
+            CO_MTA_USAGE_COOKIE cookie{};
+            Lifetime() { check_hresult(CoIncrementMTAUsage(&cookie)); }
+            ~Lifetime() {
+                winrt::clear_factory_cache();
+                CoDecrementMTAUsage(cookie);
+            }
+        };
+        static Lifetime lifetime;
+        winrt::init_apartment();
+    }
+    ~Apartment() { winrt::uninit_apartment(); }
+};
+
+struct Layout {
+    uint32_t width, height, count, rects[16][4];
+};
+struct Sink {
+    void *ctx;
+    int64_t (*arrive)(void *, int64_t);
+    int (*layout)(void *, uint32_t, uint32_t, Layout *);
+    uint32_t (*decide)(void *, int64_t, const uint8_t *, size_t);
+    uint32_t (*confirm)(void *, int);
+    void (*format)(void *, const uint8_t *, size_t, uint32_t, uint32_t, int);
+    void (*sample)(void *, int64_t, int, const uint8_t *, size_t);
+    void (*event)(void *, uint32_t, int64_t, int64_t);
+    void (*release)(void *);
+};
+struct Config {
+    int stills;
+    int64_t frame_interval_us, confirm_us, measure_us;
+};
+enum { EmitHeld = 1, DropHeld = 2, Adopt = 4, Hold = 8, Key = 16 };
+enum { Boundary = 1, SignalLost, Stopped, EncoderFailure, Stale, Resize };
+enum { Ok, Cancelled, Unsupported, Refused, Busy, Unused, Expired, Failed };
+// Normalized stop codes understood by capture::stop_reason.
+enum StopCode { Permission = -3801, TargetGone = -3815, Paused = -3821, CodecError = -12900 };
+
+bool unlocked() {
+    LPWSTR data = nullptr;
+    DWORD size = 0;
+    if (!WTSQuerySessionInformationW(WTS_CURRENT_SERVER_HANDLE, WTS_CURRENT_SESSION,
+                                     WTSSessionInfoEx, &data, &size)) return false;
+    auto info = reinterpret_cast<WTSINFOEXW *>(data);
+    bool ok = size >= sizeof(*info) && info->Level == 1 &&
+              info->Data.WTSInfoExLevel1.SessionState == WTSActive &&
+              info->Data.WTSInfoExLevel1.SessionFlags == WTS_SESSIONSTATE_UNLOCK;
+    WTSFreeMemory(data);
+    BOOL active = FALSE;
+    return ok && GetUserObjectInformationW(GetThreadDesktop(GetCurrentThreadId()), UOI_IO,
+                                           &active, sizeof active, &size) && active;
+}
+
+bool suspended(UINT msg, WPARAM w) {
+    return (msg == WM_WTSSESSION_CHANGE && w != WTS_SESSION_UNLOCK) ||
+           (msg == WM_POWERBROADCAST && (w == PBT_APMSUSPEND || w == PBT_APMRESUMEAUTOMATIC)) ||
+           msg == WM_ENDSESSION;
+}
+
+// A top-level window receives suspend broadcasts even when WGC is silent.
+// Drain these before accepting output too, including after a long encode.
+struct SessionGuard {
+    HWND window = CreateWindowW(L"STATIC", L"", WS_POPUP, 0,0,0,0, nullptr, nullptr, nullptr, nullptr);
+    bool interrupted = false;
+    WNDPROC previous{};
+    static LRESULT CALLBACK proc(HWND h, UINT msg, WPARAM w, LPARAM l) {
+        auto self = reinterpret_cast<SessionGuard *>(GetWindowLongPtrW(h, GWLP_USERDATA));
+        if (suspended(msg, w)) self->interrupted = true;
+        return CallWindowProcW(self->previous, h, msg, w, l);
+    }
+    SessionGuard() {
+        if (!window || !WTSRegisterSessionNotification(window, NOTIFY_FOR_THIS_SESSION)) {
+            if (window) DestroyWindow(window);
+            throw Paused;
+        }
+        SetWindowLongPtrW(window, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(this));
+        previous = reinterpret_cast<WNDPROC>(
+            SetWindowLongPtrW(window, GWLP_WNDPROC, reinterpret_cast<LONG_PTR>(&proc)));
+        if (!previous) interrupted = true;
+    }
+    bool valid() {
+        MSG msg;
+        while (PeekMessageW(&msg, nullptr, 0, 0, PM_REMOVE)) {
+            if (msg.message == WM_QUIT) interrupted = true;
+            DispatchMessageW(&msg);
+        }
+        return !interrupted && unlocked();
+    }
+    ~SessionGuard() {
+        WTSUnRegisterSessionNotification(window);
+        DestroyWindow(window);
+    }
+};
+
+bool protectedWindow(HWND window) {
+    DWORD affinity{};
+    if (GetWindowDisplayAffinity(window, &affinity) && affinity != WDA_NONE) return true;
+    if (window == GetDesktopWindow() || window == GetShellWindow()) return true;
+    wchar_t cls[256]{};
+    if (!GetClassNameW(window, cls, ARRAYSIZE(cls))) return true;
+    for (auto name : {L"Progman", L"WorkerW", L"Shell_TrayWnd", L"Shell_SecondaryTrayWnd"})
+        if (!_wcsicmp(cls, name)) return true;
+    return false;
+}
+
+struct Target {
+    HWND window;
+    DWORD pid{};
+    FILETIME born{};
+    winrt::handle process;
+    GraphicsCaptureItem item{nullptr};
+    std::shared_ptr<std::atomic_bool> closed = std::make_shared<std::atomic_bool>(false);
+    GraphicsCaptureItem::Closed_revoker revoked;
+    int64_t expires{};
+    explicit Target(HWND h) : window(h) {}
+    bool valid() const {
+        DWORD owner{};
+        GetWindowThreadProcessId(window, &owner);
+        FILETIME created{}, other{};
+        return !*closed && owner == pid && !protectedWindow(window) && WaitForSingleObject(process.get(), 0) == WAIT_TIMEOUT &&
+               GetProcessTimes(process.get(), &created, &other, &other, &other) &&
+               CompareFileTime(&born, &created) == 0 && GetAncestor(window, GA_ROOT) == window &&
+               !GetWindow(window, GW_OWNER);
+    }
+    bool visible() const {
+        DWORD cloaked = 0;
+        return IsWindowVisible(window) && !IsIconic(window) &&
+               SUCCEEDED(DwmGetWindowAttribute(window, DWMWA_CLOAKED, &cloaked, sizeof cloaked)) && !cloaked;
+    }
+};
+
+using Choice = std::shared_ptr<Target>;
+using Factory = com_ptr<IGraphicsCaptureItemInterop>;
+Factory factory() {
+    return winrt::get_activation_factory<GraphicsCaptureItem, IGraphicsCaptureItemInterop>();
+}
+
+struct Picker {
+    Factory interop = factory();
+    std::vector<std::wstring> excluded;
+    std::vector<std::pair<std::wstring, Choice>> choices;
+    Choice chosen;
+    void add(HWND h) {
+        auto t = std::make_shared<Target>(h);
+        if (protectedWindow(h) || !t->visible() || GetWindow(h, GW_OWNER) || (GetWindowLongW(h, GWL_EXSTYLE) & WS_EX_TOOLWINDOW))
+            return;
+        if (!GetWindowThreadProcessId(h, &t->pid) || t->pid == GetCurrentProcessId()) return;
+        t->process.attach(OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION | SYNCHRONIZE, FALSE, t->pid));
+        FILETIME other{};
+        if (!t->process || !GetProcessTimes(t->process.get(), &t->born, &other, &other, &other)) return;
+        wchar_t path[1024]{};
+        DWORD n = ARRAYSIZE(path);
+        if (!QueryFullProcessImageNameW(t->process.get(), 0, path, &n)) return;
+        std::wstring image(path);
+        auto name = image.substr(image.find_last_of(L"\\/") + 1);
+        for (auto &id : excluded)
+            if (!_wcsicmp(name.c_str(), id.c_str()) || !_wcsicmp(path, id.c_str())) return;
+
+        // Bind before displaying the choice. Never resolve an HWND again
+        // to resume or recover. No session or frame pool exists at pick time.
+        check_hresult(interop->CreateForWindow(h, winrt::guid_of<GraphicsCaptureItem>(),
+                                              winrt::put_abi(t->item)));
+        t->revoked = t->item.Closed(winrt::auto_revoke, [flag = t->closed](auto&&, auto&&) {
+            *flag = true;
+        });
+        auto title = t->item.DisplayName();
+        if (!title.empty() && t->valid())
+            choices.emplace_back(name + L"   |   " + title.c_str(), t);
+    }
+    static BOOL CALLBACK enumerate(HWND h, LPARAM context) noexcept {
+        auto &picker = *reinterpret_cast<Picker *>(context);
+        try { picker.add(h); } catch (...) {} // unavailable or protected
+        return picker.choices.size() < 128;
+    }
+    static INT_PTR CALLBACK dialog(HWND h, UINT msg, WPARAM w, LPARAM l) noexcept {
+        if (msg == WM_INITDIALOG) {
+            auto p = reinterpret_cast<Picker *>(l);
+            if (!WTSRegisterSessionNotification(h, NOTIFY_FOR_THIS_SESSION)) {
+                EndDialog(h, Refused);
+                return TRUE;
+            }
+            SetWindowLongPtrW(h, DWLP_USER, l);
+            bool ko = PRIMARYLANGID(GetUserDefaultUILanguage()) == LANG_KOREAN;
+            SetWindowTextW(h, ko ? L"녹화할 창 하나 선택" : L"Choose one window to record");
+            auto control = [h](int id, const wchar_t *cls, const wchar_t *text, DWORD style, RECT r) {
+                MapDialogRect(h, &r);
+                HWND child = CreateWindowExW(0, cls, text, WS_CHILD | WS_VISIBLE | WS_TABSTOP | style,
+                    r.left, r.top, r.right - r.left, r.bottom - r.top, h,
+                    reinterpret_cast<HMENU>(INT_PTR(id)), GetModuleHandleW(nullptr), nullptr);
+                SendMessageW(child, WM_SETFONT, WPARAM(GetStockObject(DEFAULT_GUI_FONT)), TRUE);
+                return child;
+            };
+            auto list = control(10, L"LISTBOX", L"", WS_VSCROLL | WS_HSCROLL | WS_BORDER | LBS_NOTIFY,
+                                {8,8,332,146});
+            SendMessageW(list, LB_SETHORIZONTALEXTENT, 3000, 0);
+            for (auto &choice : p->choices)
+                if (SendMessageW(list, LB_ADDSTRING, 0, LPARAM(choice.first.c_str())) < 0) {
+                    EndDialog(h, Failed);
+                    return TRUE;
+                }
+            auto ok = control(IDOK, L"BUTTON", ko ? L"선택(&S)" : L"&Select",
+                              BS_DEFPUSHBUTTON, {218,150,272,166});
+            EnableWindow(ok, FALSE);
+            control(IDCANCEL, L"BUTTON", ko ? L"취소" : L"Cancel", 0, {278,150,332,166});
+            SetFocus(list);
+            return FALSE;
+        }
+        if (msg == WM_DESTROY) WTSUnRegisterSessionNotification(h);
+        if (suspended(msg,w) || msg == WM_CLOSE || (msg == WM_COMMAND && LOWORD(w) == IDCANCEL)) {
+            EndDialog(h, Cancelled);
+            return TRUE;
+        }
+        if (msg != WM_COMMAND) return FALSE;
+        auto p = reinterpret_cast<Picker *>(GetWindowLongPtrW(h, DWLP_USER));
+        auto index = size_t(SendDlgItemMessageW(h, 10, LB_GETCURSEL, 0, 0));
+        bool valid = p && index < p->choices.size() && p->choices[index].second->valid();
+        EnableWindow(GetDlgItem(h, IDOK), valid);
+        if (valid && LOWORD(w) == IDOK) {
+            p->chosen = p->choices[index].second;
+            EndDialog(h, Ok);
+        }
+        return TRUE;
+    }
+    int show() {
+        EnumWindows(enumerate, LPARAM(this));
+        return select();
+    }
+    int select() {
+        if (choices.empty()) return Refused;
+        struct alignas(4) Dialog {
+            DLGTEMPLATE view;
+            WORD menu, cls, title;
+        } form{{WS_POPUP | WS_CAPTION | WS_SYSMENU | DS_CENTER | DS_MODALFRAME,
+                0, 0, 0, 0, 340, 174}, 0, 0, 0};
+        auto result = DialogBoxIndirectParamW(GetModuleHandleW(nullptr), &form.view, nullptr, dialog, LPARAM(this));
+        return result < 0 ? Failed : int(result);
+    }
+};
+
+std::atomic_flag picking = ATOMIC_FLAG_INIT;
+struct Registry {
+    std::mutex mutex;
+    std::map<uint64_t, Choice> picks;
+    uint64_t nextChoice = 0;
+    PTP_TIMER timer = CreateThreadpoolTimer(expire, this, nullptr);
+    Registry() { if (!timer) winrt::throw_last_error(); }
+    ~Registry() {
+        SetThreadpoolTimer(timer, nullptr, 0, 0);
+        WaitForThreadpoolTimerCallbacks(timer, TRUE);
+        CloseThreadpoolTimer(timer);
+    }
+    // Cancelled picks must release the process and the WGC object even
+    // if there is no next request. No timer runs when the list is empty.
+    void schedule() {
+        if (picks.empty()) {
+            SetThreadpoolTimer(timer, nullptr, 0, 0);
+        } else {
+            LARGE_INTEGER due{};
+            due.QuadPart = -10 * std::max<int64_t>(1, picks.begin()->second->expires - hhh_media_tick());
+            FILETIME at{due.LowPart, DWORD(due.HighPart)};
+            SetThreadpoolTimer(timer, &at, 0, 0);
+        }
+    }
+    static void CALLBACK expire(PTP_CALLBACK_INSTANCE, void *context, PTP_TIMER) {
+        auto &r = *static_cast<Registry *>(context);
+        std::lock_guard lock(r.mutex);
+        while (!r.picks.empty() && r.picks.begin()->second->expires <= hhh_media_tick())
+            r.picks.erase(r.picks.begin());
+        r.schedule();
+    }
+};
+Registry &registry() {
+    static Registry instance;
+    return instance;
+}
+
+uint64_t remember(const Choice &choice) {
+    auto &r = registry();
+    std::lock_guard lock(r.mutex);
+    if (r.picks.size() >= 32) return 0;
+    choice->expires = hhh_media_tick() + 60000000;
+    r.picks.emplace(++r.nextChoice, choice);
+    r.schedule();
+    return r.nextChoice;
+}
+
+// Point samples never blend masked and unmasked pixels. Every output
+// pixel is written on every dispatch. No padding or old contents are read.
+constexpr char maskShader[] = R"(
+Texture2D<float4> source : register(t0);
+RWTexture2D<float4> masked : register(u0);
+cbuffer Geometry : register(b0) {
+    uint2 content, size;
+    uint count;
+    uint4 rects[16];
+};
+[numthreads(16,16,1)]
+void main(uint3 thread : SV_DispatchThreadID) {
+    uint2 p = thread.xy;
+    if (any(p >= size)) return;
+    for (uint i = 0; i < count; i++) {
+        if (all(p >= rects[i].xy) && all(p < rects[i].zw)) {
+            masked[p] = float4(0,0,0,1);
+            return;
+        }
+    }
+    uint2 loc = ((2*p+1)*content)/(2*size);
+    float4 color = source.Load(int3(loc, 0));
+    masked[p] = float4(color.bgr, 1);
+}
+)";
+
+struct Graphics {
+    com_ptr<ID3D11Device> dev;
+    com_ptr<ID3D11DeviceContext> context;
+    com_ptr<ID3D11ComputeShader> shader;
+    IDirect3DDevice direct{nullptr};
+    com_ptr<ID3D11Texture2D> input, output, staging;
+    com_ptr<ID3D11ShaderResourceView> srv;
+    com_ptr<ID3D11UnorderedAccessView> uav;
+    com_ptr<ID3D11Buffer> constants;
+    Graphics() {
+        constexpr D3D_FEATURE_LEVEL level = D3D_FEATURE_LEVEL_11_0;
+        check_hresult(D3D11CreateDevice(nullptr, D3D_DRIVER_TYPE_HARDWARE, nullptr,
+            D3D11_CREATE_DEVICE_BGRA_SUPPORT, &level, 1, D3D11_SDK_VERSION,
+            dev.put(), nullptr, context.put()));
+        com_ptr<::IInspectable> object;
+        check_hresult(CreateDirect3D11DeviceFromDXGIDevice(dev.as<IDXGIDevice>().get(), object.put()));
+        direct = object.as<IDirect3DDevice>();
+        com_ptr<ID3DBlob> compiled;
+        check_hresult(D3DCompile(maskShader, sizeof maskShader - 1, nullptr, nullptr, nullptr,
+                                 "main", "cs_5_0", 0, 0, compiled.put(), nullptr));
+        check_hresult(dev->CreateComputeShader(compiled->GetBufferPointer(), compiled->GetBufferSize(),
+                                                nullptr, shader.put()));
+        context->CSSetShader(shader.get(), nullptr, 0);
+    }
+    void setup(SizeInt32 size, const Layout &layout) {
+        struct Geometry {
+            uint32_t sourceWidth, sourceHeight, width, height, count, unused[3], rects[16][4];
+        } g{uint32_t(size.Width), uint32_t(size.Height), layout.width, layout.height, layout.count};
+        memcpy(g.rects, layout.rects, sizeof g.rects);
+        D3D11_SUBRESOURCE_DATA initial{&g};
+        D3D11_BUFFER_DESC cb{sizeof g, D3D11_USAGE_IMMUTABLE, D3D11_BIND_CONSTANT_BUFFER};
+        constants = nullptr;
+        check_hresult(dev->CreateBuffer(&cb, &initial, constants.put()));
+        auto buffer = constants.get();
+        context->CSSetConstantBuffers(0, 1, &buffer);
+        D3D11_TEXTURE2D_DESC desc{g.sourceWidth, g.sourceHeight, 1, 1,
+            DXGI_FORMAT_B8G8R8A8_UNORM, {1,0}, D3D11_USAGE_DEFAULT, D3D11_BIND_SHADER_RESOURCE};
+        input = output = staging = nullptr;
+        srv = nullptr;
+        uav = nullptr;
+        check_hresult(dev->CreateTexture2D(&desc, nullptr, input.put()));
+        check_hresult(dev->CreateShaderResourceView(input.get(), nullptr, srv.put()));
+        desc.Width = layout.width;
+        desc.Height = layout.height;
+        desc.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+        desc.BindFlags = D3D11_BIND_UNORDERED_ACCESS;
+        check_hresult(dev->CreateTexture2D(&desc, nullptr, output.put()));
+        check_hresult(dev->CreateUnorderedAccessView(output.get(), nullptr, uav.put()));
+        desc.Usage = D3D11_USAGE_STAGING;
+        desc.BindFlags = 0;
+        desc.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
+        check_hresult(dev->CreateTexture2D(&desc, nullptr, staging.put()));
+    }
+    void transfer(Direct3D11CaptureFrame frame, SizeInt32 size, const Layout &layout) {
+        auto access = frame.Surface().as<::Windows::Graphics::DirectX::Direct3D11::IDirect3DDxgiInterfaceAccess>();
+        com_ptr<ID3D11Texture2D> texture;
+        check_hresult(access->GetInterface(IID_PPV_ARGS(texture.put())));
+        D3D11_TEXTURE2D_DESC d{};
+        texture->GetDesc(&d);
+        if (d.Width < UINT(size.Width) || d.Height < UINT(size.Height) ||
+            d.Format != DXGI_FORMAT_B8G8R8A8_UNORM) winrt::throw_hresult(E_INVALIDARG);
+        // Copy the complete content only, into an exactly sized texture.
+        D3D11_BOX region{0,0,0,UINT(size.Width),UINT(size.Height),1};
+        context->CopySubresourceRegion(input.get(), 0, 0, 0, 0, texture.get(), 0, &region);
+        frame.Close();
+        auto source = srv.get();
+        auto destination = uav.get();
+        context->CSSetShaderResources(0, 1, &source);
+        context->CSSetUnorderedAccessViews(0, 1, &destination, nullptr);
+        context->Dispatch((layout.width + 15) / 16, (layout.height + 15) / 16, 1);
+        ID3D11ShaderResourceView *clear = nullptr;
+        ID3D11UnorderedAccessView *empty = nullptr;
+        context->CSSetShaderResources(0, 1, &clear);
+        context->CSSetUnorderedAccessViews(0, 1, &empty, nullptr);
+        context->CopyResource(staging.get(), output.get());
+    }
+};
+
+struct Mapped {
+    Graphics &g;
+    D3D11_MAPPED_SUBRESOURCE data{};
+    explicit Mapped(Graphics &graphics) : g(graphics) {
+        check_hresult(g.context->Map(g.staging.get(), 0, D3D11_MAP_READ, 0, &data));
+        check_hresult(g.dev->GetDeviceRemovedReason());
+    }
+    ~Mapped() { g.context->Unmap(g.staging.get(), 0); }
+};
+
+struct Track {
+    Choice target;
+    Config config;
+    Sink sink;
+    std::shared_ptr<winrt::handle> wake =
+        std::make_shared<winrt::handle>(CreateEventW(nullptr, FALSE, FALSE, nullptr));
+    std::atomic_bool stop{false};
+    std::thread worker;
+    std::promise<int64_t> started;
+    explicit Track(Choice item, Config c, Sink callbacks)
+        : target(std::move(item)), config(c), sink(callbacks) {
+        if (!*wake) winrt::throw_last_error();
+    }
+    void notify(uint32_t kind, int64_t code = 0) {
+        sink.event(sink.ctx, kind, hhh_media_tick(), code);
+    }
+    void run();
+};
+
+struct Pipeline {
+    Track &track;
+    SessionGuard &session;
+    Sink &sink;
+    Layout layout{};
+    std::unique_ptr<hhh_enc, decltype(&hhh_enc_free)> encoder{nullptr, hhh_enc_free};
+    bool formatted = false;
+    int64_t measured = -1, heldPts = -1, due = 0, next = 0;
+    std::vector<uint8_t> held;
+    std::array<uint8_t, 160*90*4> thumb{};
+    Pipeline(Track &t, SessionGuard &guard) : track(t), session(guard), sink(t.sink) {}
+    bool admitted() const {
+        return !track.stop && track.target->valid() && track.target->visible() && session.valid();
+    }
+    static int emit(void *ctx, const uint8_t *data, size_t len, int64_t pts, int64_t, int key) {
+        auto &self = *static_cast<Pipeline *>(ctx);
+        if (!self.admitted()) return 1;
+        auto &s = self.sink;
+        if (!self.formatted) {
+            std::array<uint8_t, 65536> avcc;
+            auto enc = self.encoder.get();
+            size_t n = hhh_enc_avcc(enc, avcc.data(), avcc.size());
+            if (!n || n > avcc.size()) return 1;
+            s.format(s.ctx, avcc.data(), n, self.layout.width, self.layout.height, hhh_enc_hardware(enc));
+            self.formatted = true;
+        }
+        s.sample(s.ctx, pts, key, data, len);
+        return 0;
+    }
+    void encode(const uint8_t *pixels, uint32_t pitch, int64_t pts, bool key) {
+        if (!admitted()) return;
+        if (hhh_enc_bgra(encoder.get(), pixels, pitch, pts, track.config.frame_interval_us, key, emit, this)) {
+            if (!admitted()) return;
+            track.notify(EncoderFailure);
+            throw CodecError;
+        }
+    }
+    void apply(uint32_t flags, const uint8_t *pixels = nullptr, uint32_t pitch = 0, int64_t pts = 0) {
+        bool key = (flags & Key) || track.config.stills;
+        if (flags & DropHeld) heldPts = -1;
+        uint32_t row = layout.width * 4;
+        if ((flags & EmitHeld) && heldPts >= 0) {
+            encode(held.data(), row, heldPts, key);
+            heldPts = -1;
+        }
+        if (pixels && (flags & Adopt)) encode(pixels, pitch, pts, key);
+        if (pixels && (flags & Hold)) {
+            held.resize(size_t(row)*layout.height);
+            for (uint32_t y = 0; y < layout.height; ++y)
+                memcpy(&held[y*row], pixels + y*pitch, row);
+            heldPts = pts;
+            due = hhh_media_tick() + track.config.confirm_us;
+        }
+    }
+    void end(bool lost) {
+        if (!lost && admitted()) {
+            apply(sink.confirm(sink.ctx, 1));
+            if (encoder && hhh_enc_finish(encoder.get(), emit, this) && admitted()) throw CodecError;
+        }
+        heldPts = measured = -1;
+        next = 0;
+        encoder.reset();
+        formatted = false;
+        track.notify(lost ? SignalLost : Boundary);
+    }
+    void setup(Graphics &g, SizeInt32 size) {
+        if (!sink.layout(sink.ctx, size.Width, size.Height, &layout) || layout.count > 16) throw TargetGone;
+        g.setup(size, layout);
+        auto bitrate = std::clamp(layout.width * layout.height * 5u, 1000000u, 12000000u);
+        encoder.reset(hhh_enc_new(layout.width, layout.height, 30, bitrate, track.config.stills ? 1 : 60));
+        if (!encoder) throw CodecError;
+    }
+    void process(Graphics &g, Direct3D11CaptureFrame frame, SizeInt32 size) {
+        int64_t tick = frame.SystemRelativeTime().count()/10;
+        auto interval = track.config.frame_interval_us;
+        if (tick < next - (track.config.stills ? 9000 : 2000)) {
+            frame.Close();
+            return;
+        }
+        auto pts = sink.arrive(sink.ctx, tick);
+        if (pts < 0) { frame.Close(); return; }
+        next = (track.config.stills || next == 0 || tick > next + interval ? tick : next) + interval;
+        g.transfer(frame, size, layout);
+        Mapped surface(g);
+        auto pixels = static_cast<const uint8_t *>(surface.data.pData);
+        uint32_t pitch = surface.data.RowPitch;
+        bool measure = measured < 0 || pts - measured >= track.config.measure_us;
+        if (measure) {
+            for (uint32_t y = 0; y < 90; ++y) {
+                auto row = pixels + y * layout.height / 90 * pitch;
+                for (uint32_t x = 0; x < 160; ++x)
+                    memcpy(&thumb[(160*y+x)*4], row + x * layout.width / 160 * 4, 4);
+            }
+            measured = pts;
+        }
+        auto flags = sink.decide(sink.ctx, pts, measure ? thumb.data() : nullptr, measure ? thumb.size() : 0);
+        apply(flags, pixels, pitch, pts);
+    }
+};
+
+// No caller or Rust context is held in the pool callback. At most the two
+// WGC buffers, one mapped output and one smart candidate can be pending.
+struct Source {
+    Direct3D11CaptureFramePool pool{nullptr};
+    GraphicsCaptureSession session{nullptr};
+    Direct3D11CaptureFramePool::FrameArrived_revoker arrival;
+    static constexpr auto format = DirectXPixelFormat::B8G8R8A8UIntNormalized;
+    Source(Graphics &g, SizeInt32 size, Track &track) {
+        pool = Direct3D11CaptureFramePool::CreateFreeThreaded(g.direct, format, 2, size);
+        arrival = pool.FrameArrived(winrt::auto_revoke, [wake = track.wake](auto&&, auto&&) {
+            SetEvent(wake->get());
+        });
+        session = pool.CreateCaptureSession(track.target->item);
+        if (auto extra = session.try_as<IGraphicsCaptureSession6>()) extra.IncludeSecondaryWindows(false);
+        if (auto timing = session.try_as<IGraphicsCaptureSession5>()) {
+            // Keep accepting the newest frame on earlier systems too.
+            // WGC rounds intervals up to compositor ticks. Request twice the
+            // target cadence, then cap on QPC before any readback.
+            auto interval = std::min<int64_t>(track.config.frame_interval_us / 2, 125000);
+            timing.MinUpdateInterval(std::chrono::microseconds(interval));
+        }
+        session.StartCapture();
+    }
+    ~Source() {
+        arrival.revoke();
+        try { session.Close(); } catch (...) {}
+        try { pool.Close(); } catch (...) {}
+    }
+    Direct3D11CaptureFrame latest(Track &track) {
+        auto frame = pool.TryGetNextFrame();
+        if (frame) {
+            if (auto newer = pool.TryGetNextFrame()) {
+                frame.Close();
+                track.notify(Stale);
+                return newer;
+            }
+        }
+        return frame;
+    }
+};
+
+void Track::run() {
+    int64_t outcome = 0;
+    bool live = false;
+    try {
+        Apartment apartment;
+        SessionGuard guard;
+        if (!guard.valid()) throw Paused;
+        if (!target->valid() || !target->visible()) throw TargetGone;
+        auto deadline = hhh_media_tick() + 5000000;
+        for (int attempt = 0; !stop; ++attempt) {
+            try {
+                auto size = target->item.Size();
+                if (size.Width < 2 || size.Height < 2) throw TargetGone;
+                Graphics graphics;
+                Pipeline pipe(*this, guard);
+                pipe.setup(graphics, size);
+                Source source(graphics, size, *this);
+                bool lost = false;
+                int64_t after = 0;
+                while (!stop) {
+                    HANDLE event = wake->get();
+                    auto result = MsgWaitForMultipleObjectsEx(1, &event, 100, QS_ALLINPUT, MWMO_INPUTAVAILABLE);
+                    if (result == WAIT_FAILED) winrt::throw_last_error();
+                    if (!guard.valid()) throw Paused;
+                    if (!target->valid()) throw TargetGone;
+                    if (!live && hhh_media_tick() > deadline) throw Permission;
+                    auto frame = source.latest(*this);
+                    if (!target->visible()) {
+                        if (frame) frame.Close();
+                        if (!lost) pipe.end(true);
+                        lost = true;
+                        after = hhh_media_tick();
+                        continue;
+                    }
+                    if (!frame) {
+                        if (pipe.heldPts >= 0 && hhh_media_tick() >= pipe.due)
+                            pipe.apply(sink.confirm(sink.ctx, 0));
+                        check_hresult(graphics.dev->GetDeviceRemovedReason());
+                        continue;
+                    }
+                    auto content = frame.ContentSize();
+                    if (content.Width < 2 || content.Height < 2) {
+                        frame.Close();
+                        if (!lost) pipe.end(true);
+                        lost = true;
+                        continue;
+                    }
+                    if (content.Width != size.Width || content.Height != size.Height) {
+                        frame.Close();
+                        notify(Resize);
+                        if (!lost) pipe.end(false);
+                        size = content;
+                        source.pool.Recreate(graphics.direct, Source::format, 2, size);
+                        lost = true;
+                        continue;
+                    }
+                    if (frame.SystemRelativeTime().count()/10 <= after) { frame.Close(); continue; }
+                    if (lost) {
+                        pipe.setup(graphics, size);
+                        lost = false;
+                    }
+                    pipe.process(graphics, frame, size);
+                    // Never report a running track before one encoded sample.
+                    if (!live && pipe.formatted) {
+                        started.set_value(0);
+                        live = true;
+                    }
+                }
+            } catch (const winrt::hresult_error &e) {
+                if (attempt || (e.code() != DXGI_ERROR_DEVICE_REMOVED &&
+                                e.code() != DXGI_ERROR_DEVICE_RESET)) throw;
+                if (!guard.valid()) throw Paused;
+                if (!target->valid()) throw TargetGone;
+                notify(SignalLost); // retry exactly this item once
+            }
+        }
+    } catch (StopCode code) {
+        outcome = code;
+    } catch (const winrt::hresult_error &e) {
+        outcome = e.code() == E_ACCESSDENIED ? int64_t(Permission) : int64_t(e.code());
+    } catch (...) {
+        outcome = E_FAIL;
+    }
+    if (!live) {
+        started.set_value(outcome ? outcome : E_FAIL);
+    } else {
+        if (!stop) notify(Stopped, outcome);
+        sink.release(sink.ctx);
+    }
+}
+} // namespace
+
+extern "C" int hhh_media_supported() noexcept {
+    try {
+        Apartment apartment;
+        return GraphicsCaptureSession::IsSupported() && factory();
+    } catch (...) { return 0; }
+}
+
+extern "C" int hhh_media_pick(const char *const *excluded, size_t count,
+                               uint64_t *token, uint32_t *alias) noexcept {
+    if (picking.test_and_set()) return Busy;
+    struct Done { ~Done() { picking.clear(); } } done;
+    try {
+        Apartment apartment;
+        if (!GraphicsCaptureSession::IsSupported()) return Unsupported;
+        if (!unlocked()) return Refused;
+        Picker picker;
+        for (size_t i = 0; i < count; ++i) picker.excluded.emplace_back(winrt::to_hstring(excluded[i]));
+        auto result = picker.show();
+        if (result != Ok) return result;
+        if (!picker.chosen || !picker.chosen->valid() || !unlocked()) return Refused;
+        *token = remember(picker.chosen);
+        *alias = uint32_t(*token);
+        return *token ? Ok : Busy;
+    } catch (...) { return Failed; }
+}
+
+extern "C" void *hhh_media_start(uint64_t token, const Config *config, const Sink *sink,
+                                  int *status, int64_t *code) noexcept {
+    *status = Failed;
+    *code = 0;
+    try {
+        Choice choice;
+        {
+            auto &r = registry();
+            std::lock_guard lock(r.mutex);
+            auto entry = r.picks.extract(token);
+            r.schedule();
+            if (entry.empty() || entry.mapped()->expires < hhh_media_tick()) {
+                *status = Expired;
+                return nullptr;
+            }
+            choice = std::move(entry.mapped());
+        }
+        auto track = std::make_unique<Track>(std::move(choice), *config, *sink);
+        auto started = track->started.get_future();
+        track->worker = std::thread(&Track::run, track.get());
+        *code = started.get();
+        if (*code) {
+            track->worker.join();
+            if (*code == Permission || *code == TargetGone || *code == Paused) *status = Refused;
+            return nullptr;
+        }
+        *status = Ok;
+        return track.release();
+    } catch (...) { return nullptr; }
+}
+
+extern "C" void hhh_media_stop(void *handle) noexcept {
+    std::unique_ptr<Track> track(static_cast<Track *>(handle));
+    track->stop = true;
+    SetEvent(track->wake->get());
+    track->worker.join();
+}

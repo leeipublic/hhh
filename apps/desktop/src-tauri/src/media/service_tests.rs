@@ -54,9 +54,10 @@ impl Rig {
 
     fn pick_in(&self, project: &str, session: &str) -> String {
         let picked = self.fake.pick(&[]).unwrap();
+        let epoch = self.svc.link().unwrap().epoch(project);
         let (db, project, session) = (self.db(), project.to_owned(), session.to_owned());
         self.svc
-            .call(move |m| m.register(picked, project, session, 3, db))
+            .call(move |m| m.register(picked, project, session, 3, db, epoch))
             .unwrap()
             .token
     }
@@ -157,7 +158,11 @@ impl Rig {
     }
 
     fn wait(&self, what: impl Fn(&MediaStatus) -> bool) -> MediaStatus {
-        let until = Instant::now() + Duration::from_secs(5);
+        self.wait_for(Duration::from_secs(5), what)
+    }
+
+    fn wait_for(&self, timeout: Duration, what: impl Fn(&MediaStatus) -> bool) -> MediaStatus {
+        let until = Instant::now() + timeout;
         loop {
             let status = self.status();
             if what(&status) || Instant::now() > until {
@@ -965,7 +970,7 @@ fn media_ids_carry_their_project_and_kind() {
     assert!(parse_id("/etc:t1", 't').is_err());
 }
 
-#[cfg(not(all(target_os = "macos", feature = "screen-recording")))]
+#[cfg(not(all(any(windows, target_os = "macos"), feature = "screen-recording")))]
 #[test]
 fn a_build_without_window_recording_starts_no_thread() {
     let dir = tempfile::tempdir().unwrap();
@@ -992,9 +997,9 @@ fn a_screen_recording_build_offers_recording_from_macos_15_2() {
     let version = String::from_utf8_lossy(&version.stdout);
     let mut parts = version.trim().split('.').map(|p| p.parse::<u32>().unwrap());
     let recent = (parts.next().unwrap(), parts.next().unwrap_or(0)) >= (15, 2);
-    assert_eq!(macos_supported(), recent, "{version}");
+    assert_eq!(platform_supported(), recent, "{version}");
     assert_eq!(support.available, recent);
-    assert_eq!(svc.running(), macos_supported());
+    assert_eq!(svc.running(), platform_supported());
     if !support.available {
         assert_eq!(support.reason, Some("unsupported"));
     }
@@ -1060,9 +1065,14 @@ fn a_rendered_timelapse_is_written_by_the_worker_and_committed() {
     }));
     let first = rig.start(rig.pick(SESSION), "r1").unwrap();
     rig.frames(generation(&first), 40, 0, 30);
+    // The fake delivers 290 ms of future frames in one burst. Closing admission
+    // before that interval elapses intentionally cuts off its tail.
     std::thread::sleep(Duration::from_millis(300));
+    // Also wait for the asynchronous writer under load.
+    let ready = |s: &MediaStatus| s.tracks.iter().any(|t| t.frames >= 4);
+    assert!(ready(&rig.wait_for(Duration::from_secs(20), ready)));
     rig.svc.link().unwrap().block(PROJECT, GapReason::Paused);
-    let status = rig.wait(|s| {
+    let status = rig.wait_for(Duration::from_secs(30), |s| {
         s.render
             .as_ref()
             .is_some_and(|r| matches!(r.state, "ready" | "failed"))
@@ -1112,4 +1122,39 @@ fn a_rendered_timelapse_is_written_by_the_worker_and_committed() {
     };
     assert_eq!(count("blob"), blobs);
     assert_eq!(count("part"), 0);
+}
+
+#[cfg(all(windows, feature = "screen-recording"))]
+#[test]
+fn windows_support_matches_the_native_probe_without_opening_a_project() {
+    let dir = tempfile::tempdir().unwrap();
+    let records = dir.path().join("records");
+    let svc = launch(&records).unwrap();
+    assert_eq!(svc.support().available, platform_supported());
+    assert_eq!(svc.running(), svc.support().available);
+    assert!(!records.exists());
+    svc.shutdown();
+}
+
+#[test]
+fn emergency_stop_invalidates_a_pick_even_if_the_session_check_runs_later() {
+    let rig = rig();
+    let token = rig.pick(SESSION);
+    let epoch = rig.svc.link().unwrap().epoch(PROJECT);
+    let picked = rig.fake.pick(&[]).unwrap();
+    let db = rig.db();
+    rig.svc.stop_all();
+    assert_eq!(
+        rig.svc
+            .call(move |m| m.register(picked, PROJECT.into(), SESSION.into(), 3, db, epoch))
+            .err(),
+        Some("stale")
+    );
+    let copy = token.clone();
+    assert_eq!(
+        rig.svc.call(move |m| m.peek(&copy, PROJECT)).err(),
+        Some("stale")
+    );
+    assert_eq!(rig.start(token, "late").err(), Some("stale"));
+    assert!(rig.status().tracks.is_empty());
 }

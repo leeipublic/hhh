@@ -1,10 +1,5 @@
-//! Window capture on macOS through `macos/capture.m`: the ScreenCaptureKit
-//! picker and streams, masking and VideoToolbox H.264.
-//!
-//! The native side owns every pixel buffer and calls back into a
-//! [`Stream`] for each decision. Its frameworks are linked from here, so a
-//! build without the `screen-recording` feature links none of them and
-//! never loads the native code.
+//! Native window capture. Each backend owns the pixels and passes masked
+//! thumbnails and encoded samples through the same admission and timing rules.
 
 use super::capture::{
     Capture, CaptureError, Event, Format, Handle, MAX_MASKS, Picked, Stream, StreamConfig, Token,
@@ -47,16 +42,22 @@ struct RawConfig {
 }
 
 // The frameworks capture.m uses, linked only with this module.
+#[cfg(target_os = "macos")]
 #[link(name = "ScreenCaptureKit", kind = "framework")]
 unsafe extern "C" {}
+#[cfg(target_os = "macos")]
 #[link(name = "VideoToolbox", kind = "framework")]
 unsafe extern "C" {}
+#[cfg(target_os = "macos")]
 #[link(name = "CoreMedia", kind = "framework")]
 unsafe extern "C" {}
+#[cfg(target_os = "macos")]
 #[link(name = "CoreVideo", kind = "framework")]
 unsafe extern "C" {}
+#[cfg(target_os = "macos")]
 #[link(name = "CoreGraphics", kind = "framework")]
 unsafe extern "C" {}
+#[cfg(target_os = "macos")]
 #[link(name = "AppKit", kind = "framework")]
 unsafe extern "C" {}
 
@@ -76,7 +77,9 @@ unsafe extern "C" {
     ) -> *mut c_void;
     fn hhh_media_stop(handle: *mut c_void);
     fn hhh_media_footprint() -> u64;
+    #[cfg(target_os = "macos")]
     fn mach_absolute_time() -> u64;
+    #[cfg(target_os = "macos")]
     fn mach_timebase_info(info: *mut [u32; 2]) -> i32;
 }
 
@@ -94,7 +97,33 @@ fn status(status: i32, code: i64) -> Result<(), CaptureError> {
     })
 }
 
+#[cfg(windows)]
+pub(super) fn supported() -> bool {
+    unsafe extern "C" {
+        fn hhh_media_supported() -> i32;
+    }
+    // SAFETY: the probe takes no arguments and retains no resources.
+    std::thread::Builder::new()
+        .name("media-probe".into())
+        .spawn(|| unsafe { hhh_media_supported() != 0 })
+        .is_ok_and(|worker| worker.join().unwrap_or(false))
+}
+
+#[cfg(windows)]
+fn host_clock(anchor_us: i64) -> Option<SourceClock> {
+    unsafe extern "C" {
+        fn hhh_media_tick() -> i64;
+    }
+    // SAFETY: reads the same QPC time base as SystemRelativeTime, in microseconds.
+    let now = unsafe { hhh_media_tick() };
+    if now <= 0 {
+        return None;
+    }
+    SourceClock::new(anchor_us, now, 1_000_000)
+}
+
 /// The host clock that ScreenCaptureKit stamps frames with, anchored now.
+#[cfg(target_os = "macos")]
 fn host_clock(anchor_us: i64) -> Option<SourceClock> {
     let mut base = [0u32; 2];
     // SAFETY: both calls only read the kernel clock into local memory.
@@ -107,7 +136,7 @@ fn host_clock(anchor_us: i64) -> Option<SourceClock> {
     SourceClock::new(anchor_us, i64::try_from(tick).ok()?, per_second)
 }
 
-/// Physical memory used by this process, as Activity Monitor counts it.
+/// Physical memory used by this process.
 pub fn footprint() -> u64 {
     // SAFETY: fills a local struct from task_info.
     unsafe { hhh_media_footprint() }
@@ -119,7 +148,7 @@ fn stream<'a>(ctx: *const c_void) -> &'a Stream {
     unsafe { &*ctx.cast::<Stream>() }
 }
 
-/// A panic must not cross into Objective-C; the callback then answers as if
+/// A panic must not cross the native boundary; the callback then answers as if
 /// the frame were refused.
 fn guard<T>(fallback: T, f: impl FnOnce() -> T) -> T {
     catch_unwind(AssertUnwindSafe(f)).unwrap_or(fallback)
@@ -219,15 +248,16 @@ struct Native(*mut c_void);
 // SAFETY: the native stream handle may be stopped from any thread.
 unsafe impl Send for Native {}
 
-/// ScreenCaptureKit window capture.
-pub struct Mac;
+pub struct Platform;
+#[cfg(all(test, target_os = "macos"))]
+pub use Platform as Mac;
 
-impl Capture for Mac {
+impl Capture for Platform {
     fn pick(&self, excluded: &[&str]) -> Result<Picked, CaptureError> {
         let ids: Vec<CString> = excluded
             .iter()
-            .filter_map(|id| CString::new(*id).ok())
-            .collect();
+            .map(|id| CString::new(*id).map_err(|_| CaptureError::Invalid))
+            .collect::<Result<_, _>>()?;
         let pointers: Vec<*const c_char> = ids.iter().map(|id| id.as_ptr()).collect();
         let (mut token, mut alias) = (0, 0);
         // SAFETY: the strings and output slots outlive the blocking call.
@@ -273,5 +303,6 @@ impl Capture for Mac {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, target_os = "macos"))]
+#[path = "macos/tests.rs"]
 pub(super) mod tests;

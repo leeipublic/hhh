@@ -435,12 +435,11 @@ impl Service {
     }
 }
 
-/// The service this build runs: the recording thread on macOS 15.2 or
-/// later in a build with window recording, an inert answer otherwise.
+/// Only start a media thread when both the build and OS support window recording.
 pub fn launch(records: &Path) -> std::io::Result<Service> {
-    #[cfg(all(target_os = "macos", feature = "screen-recording"))]
+    #[cfg(all(any(windows, target_os = "macos"), feature = "screen-recording"))]
     {
-        if !macos_supported() {
+        if !platform_supported() {
             return Ok(Service::inert("unsupported"));
         }
         Service::launch(Setup {
@@ -449,33 +448,38 @@ pub fn launch(records: &Path) -> std::io::Result<Service> {
             open: Box::new(|dir, db, project| {
                 Store::open(dir, hhh_core::vault::existing_project_key(db)?, project)
             }),
-            capture: Some(Arc::new(super::macos::Mac)),
+            capture: Some(Arc::new(super::native_capture::Platform)),
             renderer: Some(native_renderer()),
             reason: None,
         })
     }
-    #[cfg(not(all(target_os = "macos", feature = "screen-recording")))]
+    #[cfg(not(all(any(windows, target_os = "macos"), feature = "screen-recording")))]
     {
         let _ = records;
         Ok(Service::inert("unsupported"))
     }
 }
 
-/// VideoToolbox rendering and verification, as the app runs them.
-#[cfg(all(target_os = "macos", feature = "screen-recording"))]
+/// Native rendering and verification, as the app runs them.
+#[cfg(all(any(windows, target_os = "macos"), feature = "screen-recording"))]
 pub(super) fn native_renderer() -> Renderer {
     Renderer {
         engine: |output| {
-            Ok(Box::new(super::macos_render::Native::new(output)?)
+            Ok(Box::new(super::native_render::Native::new(output)?)
                 as Box<dyn super::render::Engine>)
         },
-        probe: || Box::new(super::macos_render::NativeProbe::default()),
+        probe: || Box::new(super::native_render::NativeProbe::default()),
     }
+}
+
+#[cfg(all(windows, feature = "screen-recording"))]
+fn platform_supported() -> bool {
+    super::native_capture::supported()
 }
 
 /// The picker can confirm which window was picked from macOS 15.2 on.
 #[cfg(all(target_os = "macos", feature = "screen-recording"))]
-fn macos_supported() -> bool {
+fn platform_supported() -> bool {
     let mut buffer = [0u8; 32];
     let mut len = buffer.len();
     // SAFETY: the name is NUL-terminated and the buffer outlives the call.
@@ -503,6 +507,7 @@ fn macos_supported() -> bool {
 // ---- the media thread ----
 
 struct Pending {
+    epoch: u64,
     token: String,
     capture: Token,
     project: String,
@@ -800,11 +805,16 @@ impl Media {
         session: String,
         scope: u64,
         db: PathBuf,
+        epoch: u64,
     ) -> Result<Picked> {
+        if self.shared.epoch(&project) != epoch {
+            return Err("stale");
+        }
         self.expire();
         let token = uuid::Uuid::new_v4().simple().to_string();
         let ttl = Duration::from_secs(capture::PICK_TTL_SECS);
         self.tokens.push(Pending {
+            epoch,
             token: token.clone(),
             capture: picked.token,
             project,
@@ -832,6 +842,9 @@ impl Media {
         if pending.project != project {
             return Err("expired");
         }
+        if pending.epoch != self.shared.epoch(project) {
+            return Err("stale");
+        }
         Ok((pending.session.clone(), pending.scope))
     }
 
@@ -845,7 +858,11 @@ impl Media {
         if self.tokens[at].session != session {
             return Err("session");
         }
-        Ok(self.tokens.remove(at))
+        let picked = self.tokens.remove(at);
+        if picked.epoch != self.shared.epoch(project) {
+            return Err("stale");
+        }
+        Ok(picked)
     }
 
     fn remembered(&self, request: &str) -> Option<Result<Started>> {
@@ -1498,21 +1515,34 @@ impl Media {
                 "ready"
             };
             status.auto_timelapse = live.auto;
-            status.warning = live.warning;
+            status.warning = live.warning.or_else(|| {
+                live.tracks
+                    .iter()
+                    .filter_map(|w| w.handle.as_ref())
+                    .any(|handle| {
+                        let stats = handle.stats();
+                        // Count real backpressure and late frames, never smart sampling.
+                        stats.full > 0 || stats.late > 0
+                    })
+                    .then_some("overload")
+            });
             status.tracks = live
                 .tracks
                 .iter()
-                .map(|w| TrackStatus {
-                    id: id_of(project, 't', w.id),
-                    alias: alias(w.alias),
-                    ordinal: w.ordinal,
-                    state: w.state,
-                    reason: w.reason,
-                    started_at: w.started_ms,
-                    ended_at: w.ended_ms,
-                    frames: w.frames,
-                    bytes: w.bytes,
-                    masks: w.masks,
+                .map(|w| {
+                    let gap = w.handle.as_ref().and_then(|h| h.stream().interruption());
+                    TrackStatus {
+                        id: id_of(project, 't', w.id),
+                        alias: alias(w.alias),
+                        ordinal: w.ordinal,
+                        state: if gap.is_some() { "gap" } else { w.state },
+                        reason: gap.or(w.reason),
+                        started_at: w.started_ms,
+                        ended_at: w.ended_ms,
+                        frames: w.frames,
+                        bytes: w.bytes,
+                        masks: w.masks,
+                    }
                 })
                 .collect();
             map.insert(project.clone(), status);
@@ -1542,7 +1572,7 @@ impl Media {
                 status.used_bytes = space.used;
                 status.limit_bytes = space.limit;
                 status.remaining_bytes = Some(space.limit.saturating_sub(space.used));
-                if space.warn && status.warning.is_none() {
+                if space.warn {
                     status.warning = Some("space_80");
                 }
             }

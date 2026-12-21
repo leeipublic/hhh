@@ -835,7 +835,7 @@ impl PlayerLink {
         true
     }
 
-    #[cfg(all(target_os = "macos", feature = "screen-recording"))]
+    #[cfg(all(any(windows, target_os = "macos"), feature = "screen-recording"))]
     pub fn launch() -> Result<Self> {
         let (tx, rx) = mpsc::sync_channel::<PlayerMsg>(8);
         std::thread::Builder::new()
@@ -845,7 +845,7 @@ impl PlayerLink {
         Ok(Self(tx))
     }
 
-    #[cfg(not(all(target_os = "macos", feature = "screen-recording")))]
+    #[cfg(not(all(any(windows, target_os = "macos"), feature = "screen-recording")))]
     pub fn launch() -> Result<Self> {
         Err("unsupported")
     }
@@ -904,9 +904,9 @@ fn from_axis(resolved: &Resolved, us: Us) -> i64 {
     }
 }
 
-#[cfg(all(target_os = "macos", feature = "screen-recording"))]
+#[cfg(all(any(windows, target_os = "macos"), feature = "screen-recording"))]
 fn native_player(rx: mpsc::Receiver<PlayerMsg>) {
-    use super::macos_render::NativeSurface;
+    use super::native_render::NativeSurface;
     use super::player::{Player, Surface};
     let mut player: Option<Player<NativeSurface>> = None;
     let mut current: Option<(Box<dyn SampleSource>, Resolved, u64)> = None;

@@ -149,6 +149,9 @@ fn main() {
                 .compile("hhh_render");
         }
         Ok("windows") => {
+            if cfg!(feature = "screen-recording") {
+                windows_media();
+            }
             println!("cargo:rerun-if-changed=src/icon.c");
             cc::Build::new().file("src/icon.c").compile("hhh_icons");
             println!("cargo:rustc-link-lib=shell32");
@@ -208,4 +211,53 @@ fn main() {
     let manifest = tauri_build::AppManifest::new().commands(commands.leak());
     tauri_build::try_build(tauri_build::Attributes::new().app_manifest(manifest))
         .expect("failed to build the desktop command manifest");
+}
+
+fn windows_media() {
+    println!("cargo:rerun-if-changed=src/media/windows");
+    println!("cargo:rerun-if-changed=src/media/macos/render.h");
+    let mut native = cc::Build::new();
+    native
+        .cpp(true)
+        .opt_level(2)
+        .std("c++17")
+        .flag("/EHsc")
+        .flag("/utf-8")
+        .flag("/bigobj");
+    // Older developer shells list the WinRT headers but omit the C++ projection.
+    for dir in std::env::split_paths(&std::env::var_os("INCLUDE").unwrap_or_default()) {
+        if let Some(sdk) = dir.parent() {
+            let projection = sdk.join("cppwinrt");
+            if projection
+                .join("winrt/Windows.Graphics.Capture.h")
+                .is_file()
+            {
+                native.include(projection);
+                break;
+            }
+        }
+    }
+    for module in ["capture", "codec", "mp4", "player"] {
+        native.file(format!("src/media/windows/{module}.cpp"));
+    }
+    native.compile("hhh_media");
+    for library in [
+        "d3d11",
+        "d3dcompiler",
+        "dxgi",
+        "windowsapp",
+        "dwmapi",
+        "user32",
+        "psapi",
+        "wtsapi32",
+        "mfreadwrite",
+        "shlwapi",
+        "mfplat",
+        "mfuuid",
+        "oleaut32",
+        "wmcodecdspuuid",
+        "uuid",
+    ] {
+        println!("cargo:rustc-link-lib={library}");
+    }
 }

@@ -1,0 +1,300 @@
+// Standalone, interactive Windows test. Build instead of capture.cpp and
+// link codec.cpp. The only accepted targets belong to our synthetic child.
+// Run without arguments for the lifecycle checks. For a throughput run,
+// use "normal 1800" or "stills 1800". The latter exercises smart-mode
+// pacing/keyframes with every candidate adopted, not the Rust classifier.
+// No screenshots, video files or desktop contents are exported.
+#include "capture.cpp"
+#include <cstdio>
+
+namespace {
+int seconds = 0;
+bool stills = false;
+constexpr wchar_t testClass[] = L"hhh.native.capture.synthetic";
+LRESULT CALLBACK draw(HWND h, UINT msg, WPARAM w, LPARAM l) {
+    switch (msg) {
+    case WM_TIMER:
+        InvalidateRect(h, nullptr, FALSE);
+        return 0;
+    case WM_PAINT: {
+        PAINTSTRUCT ps;
+        HDC dc = BeginPaint(h, &ps);
+        auto index = unsigned(GetWindowLongPtrW(h, GWLP_USERDATA));
+        HBRUSH color = CreateSolidBrush(RGB(index==1?255:0,index==2?255:0,index==3?255:0));
+        FillRect(dc, &ps.rcPaint, color);
+        DeleteObject(color);
+        wchar_t label[80];
+        static unsigned counter[4]{};
+        swprintf_s(label, L"Window %u    %llu ms    #%u", index, GetTickCount64(), ++counter[index]);
+        TextOutW(dc, 10, 10, label, int(wcslen(label)));
+        EndPaint(h, &ps);
+        return 0;
+    }
+    case WM_CLOSE:
+        DestroyWindow(h);
+        return 0;
+    }
+    return DefWindowProcW(h, msg, w, l);
+}
+int windows() {
+    WNDCLASSW cls{};
+    cls.lpfnWndProc = draw;
+    cls.hInstance = GetModuleHandleW(nullptr);
+    cls.lpszClassName = testClass;
+    if (!RegisterClassW(&cls)) return 1;
+    for (int i=1; i<=3; ++i) {
+        auto h = CreateWindowW(testClass, i==1 ? L"One" : i==2 ? L"Two" : L"Cover", WS_POPUP,
+            40+(i==1?0:i==2?430:200), 70, seconds && i<3 ? 1920 : 640, seconds && i<3 ? 1080 : 360, nullptr,nullptr,cls.hInstance,nullptr);
+        if (!h) return 2;
+        SetWindowLongPtrW(h, GWLP_USERDATA, i);
+        SetTimer(h, 1, 15, nullptr);
+        ShowWindow(h, SW_SHOWNOACTIVATE);
+    }
+    SetTimer(nullptr, 0, 30000+seconds*1000, [](HWND, UINT, UINT_PTR, DWORD){ PostQuitMessage(0); });
+    MSG msg;
+    while (GetMessageW(&msg,nullptr,0,0)>0) DispatchMessageW(&msg);
+    return 0;
+}
+
+struct Stats {
+    int id;
+    std::atomic_int thumbs{}, samples{}, bad{}, stops{}, releases{}, resizes{}, gaps{};
+    int hw = -1;
+    std::unique_ptr<hhh_dec, decltype(&hhh_dec_free)> decoder{nullptr, hhh_dec_free};
+    unsigned decoded = 0;
+    void inspect(int64_t pts, int key, const uint8_t *data, size_t n) {
+        auto dec = decoder.get();
+        if (!dec || hhh_dec_decode(dec,data,n,pts,33333,key,1)) { ++bad; return; }
+        uint32_t w{},h{};
+        auto pixels = hhh_dec_bgra(dec,&w,&h);
+        if (!pixels) { ++bad; return; }
+        for (unsigned y = 0; y < h; ++y) {
+            for (unsigned x = 0; x < w; ++x) {
+                auto p = pixels + 4*(x+w*y);
+                // No blue cover in either stream. Leave compression
+                // tolerance around text and around the mask border.
+                if (p[0] > 160 && p[1] < 80 && p[2] < 80) ++bad;
+                if (x > w/4+8 && x < w*3/4-8 && y > h/4+8 && y < h*3/4-8 &&
+                    (p[0] > 24 || p[1] > 24 || p[2] > 24)) ++bad;
+            }
+        }
+        ++decoded;
+    }
+    std::vector<int64_t> times;
+    std::atomic_int replaced{}, formatErrors{};
+    std::atomic_uint64_t bytes{};
+    explicit Stats(int index) : id(index) { times.reserve(size_t(seconds+20)*35); }
+    Sink callbacks() {
+        return {this,
+            [](void *, int64_t tick){return tick;},
+            [](void *, uint32_t w, uint32_t h, Layout *out) {
+                *out = {w,h,1,{{w/4,h/4,w*3/4,h*3/4}}};
+                return 1;
+            },
+            [](void *ctx, int64_t, const uint8_t *pixels, size_t n)->uint32_t {
+                auto &s = *static_cast<Stats *>(ctx);
+                if (!pixels && !n) return Adopt;
+                if (n != 160*90*4) { ++s.bad; return 0; }
+                for (size_t i=0; i<n; i+=4) {
+                    size_t x = (i/4)%160, y = i/640;
+                    if (x > 43 && x < 117 && y > 25 && y < 65) {
+                        if (pixels[i] || pixels[i+1] || pixels[i+2]) ++s.bad;
+                    } else if (y > 15 && y < 80 && (x<30 || x>130)) {
+                        if (pixels[i] || pixels[i+s.id] || pixels[i+3-s.id] < 250) ++s.bad;
+                    }
+                }
+                ++s.thumbs;
+                return Adopt;
+            },
+            [](void *,int)->uint32_t{return 0;},
+            [](void *ctx,const uint8_t *config,size_t n,uint32_t w,uint32_t h,int hw) {
+                auto &s = *static_cast<Stats *>(ctx);
+                s.hw = hw;
+                if (!seconds) s.decoder.reset(hhh_dec_new(config,n));
+                if (seconds && (w != 1920 || h != 1080)) ++s.formatErrors;
+            },
+            [](void *ctx,int64_t pts,int key,const uint8_t *data,size_t len) {
+                auto &s = *static_cast<Stats *>(ctx);
+                if ((!s.times.empty() && pts <= s.times.back()) || (stills && !key)) ++s.formatErrors;
+                if (!seconds) s.inspect(pts,key,data,len);
+                s.times.push_back(pts);
+                s.bytes += len;
+                ++s.samples;
+            },
+            [](void *ctx,uint32_t k,int64_t,int64_t code) {
+                auto &s = *static_cast<Stats *>(ctx);
+                if (k == Stopped) { ++s.stops; printf("end %d %lld\n",s.id,code); }
+                if (k == Stale) ++s.replaced;
+                if (k == Resize) ++s.resizes;
+                if (k == SignalLost) ++s.gaps;
+            },
+            [](void *ctx) { ++static_cast<Stats *>(ctx)->releases; }};
+    }
+    bool ok() {
+        printf("id=%d thumbs=%d samples=%d bad=%d stopped=%d freed=%d resize=%d gaps=%d hw=%d\n",
+            id,thumbs.load(),samples.load(),bad.load(),stops.load(),releases.load(),resizes.load(),gaps.load(),hw);
+        printf("id=%d replaced=%d format_errors=%d bytes=%llu\n",
+               id, replaced.load(), formatErrors.load(), bytes.load());
+        if (!seconds) printf("id=%d decoded=%u\n",id,decoded);
+        return (seconds || decoded == unsigned(samples.load())) && thumbs > 5 && samples > 5 && bad == 0 && releases == 1 && !formatErrors;
+    }
+};
+struct Child {
+    PROCESS_INFORMATION info{};
+    ~Child() {
+        if (info.hProcess) {
+            TerminateProcess(info.hProcess,0);
+            CloseHandle(info.hThread);
+            CloseHandle(info.hProcess);
+        }
+    }
+    HWND find(const wchar_t *name) {
+        HWND h = nullptr;
+        while ((h=FindWindowExW(nullptr,h,testClass,name)) != nullptr) {
+            DWORD pid{};
+            GetWindowThreadProcessId(h,&pid);
+            if (pid == info.dwProcessId) return h;
+        }
+        return nullptr;
+    }
+};
+// Operate only on this thread's own synthetic list. Never enumerate
+// personal titles or select a window outside our child process.
+thread_local Picker *testing = nullptr;
+void CALLBACK selectSynthetic(HWND, UINT, UINT_PTR, DWORD) {
+    HWND dialog = GetActiveWindow();
+    if (!dialog || !testing || reinterpret_cast<Picker *>(GetWindowLongPtrW(dialog,DWLP_USER)) != testing) return;
+    auto list = GetDlgItem(dialog,10);
+    SendMessageW(list,LB_SETCURSEL,0,0);
+    SendMessageW(dialog,WM_COMMAND,MAKEWPARAM(10,LBN_SELCHANGE),LPARAM(list));
+    SendMessageW(dialog,WM_COMMAND,IDOK,0);
+}
+using Handle = std::unique_ptr<void, decltype(&hhh_media_stop)>;
+Handle start(HWND h, DWORD pid, Stats &s) {
+    Picker picker;
+    picker.add(h);
+    if (picker.choices.size() != 1 || picker.choices.front().second->pid != pid) {
+        printf("choice failed %d\n",s.id);
+        return {nullptr, hhh_media_stop};
+    }
+    if (!seconds) {
+        testing = &picker;
+        auto timer = SetTimer(nullptr, 0, 100, selectSynthetic);
+        if (!timer) return {nullptr, hhh_media_stop};
+        int result = picker.select();
+        KillTimer(nullptr,timer);
+        testing = nullptr;
+        if (result != Ok || picker.chosen != picker.choices[0].second) return {nullptr, hhh_media_stop};
+    }
+    auto token = remember(picker.choices[0].second);
+    Config config = stills ? Config{1,250000,500000,0} : Config{0,33333,66666,seconds?250000:0};
+    auto callbacks = s.callbacks();
+    int status = 0;
+    int64_t code = 0;
+    auto result = hhh_media_start(token, &config,&callbacks,&status,&code);
+    printf("start %d status=%d code=%lld\n",s.id,status,code);
+    if (result) {
+        auto reused = hhh_media_start(token,&config,&callbacks,&status,&code);
+        if (reused || status != Expired) ++s.bad;
+        if (reused) hhh_media_stop(reused);
+    }
+    return {result, hhh_media_stop};
+}
+uint64_t cpu() {
+    FILETIME created{}, exited{}, kernel{}, user{};
+    GetProcessTimes(GetCurrentProcess(),&created,&exited,&kernel,&user);
+    auto ticks = [](FILETIME f){return (uint64_t(f.dwHighDateTime)<<32) | f.dwLowDateTime;};
+    return (ticks(kernel) + ticks(user)) / 10;
+}
+void report(const Stats &a, const Stats &b, int64_t start, int64_t finish) {
+    std::vector<int64_t> skew;
+    for (auto *s : {&a,&b}) {
+        auto &other = s==&a ? b.times : a.times;
+        int n=0;
+        for (auto t:s->times) {
+            if (t < start || t >= finish) continue;
+            ++n;
+            auto j=std::lower_bound(other.begin(),other.end(),t);
+            int64_t distance = j==other.end() ? INT64_MAX : *j-t;
+            if (j!=other.begin()) distance=std::min(distance,t-j[-1]);
+            skew.push_back(distance);
+        }
+        double fps = 1000000.0*n / (finish-start);
+        printf("id=%d interval_samples=%d fps=%.3f target_shortfall_pct=%.3f\n",s->id,n,fps,
+               std::max(0.,100.-100.*fps/(stills?4:30)));
+    }
+    std::sort(skew.begin(),skew.end());
+    if (!skew.empty()) printf("nearest_qpc_us_p95=%lld max=%lld\n",
+                              skew[(skew.size()-1)*95/100],skew.back());
+}
+}
+int wmain(int argc, wchar_t **argv) try {
+    setvbuf(stdout,nullptr,_IONBF,0);
+    SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+    if (argc==3) {
+        seconds = _wtoi(argv[2]);
+        if (seconds < 0 || seconds > 32400) return 9;
+        if (!wcscmp(argv[1], L"child")) return windows();
+        stills = !wcscmp(argv[1], L"stills");
+        if ((!stills && wcscmp(argv[1], L"normal")) || seconds < 2) return 9;
+    } else if (argc != 1) return 9;
+    printf("support %d unlocked %d\n",hhh_media_supported(),unlocked());
+    Apartment apartment;
+    Child child;
+    STARTUPINFOW si{};
+    si.cb=sizeof si;
+    std::wstring cmd = std::wstring(L"\"")+argv[0]+L"\" child "+std::to_wstring(seconds);
+    if (!CreateProcessW(nullptr, cmd.data(),nullptr,nullptr,FALSE,0,nullptr,nullptr,&si,&child.info)) return 3;
+    WaitForInputIdle(child.info.hProcess,3000);
+    for (int i=0; i<40 && !child.find(L"Cover"); ++i) Sleep(50);
+    auto first=child.find(L"One"), second=child.find(L"Two"), cover=child.find(L"Cover");
+    if (!first || !second || !cover) return 4;
+    Stats red{1}, green{2};
+    auto a = start(first,child.info.dwProcessId,red);
+    if (!a) return 5;
+    auto b = start(second,child.info.dwProcessId,green);
+    if (!b) return 6;
+    SetWindowPos(cover,HWND_TOP,240,90,640,360,SWP_NOACTIVATE);
+    if (seconds) {
+        Sleep(1000);
+        auto zero = hhh_media_tick();
+        auto base = cpu();
+        for (int i=0; i<seconds && !red.stops && !green.stops; ++i) {
+            Sleep(1000);
+            if (i % 10 == 0 || i+1==seconds) {
+                DWORD handles{};
+                GetProcessHandleCount(GetCurrentProcess(),&handles);
+                auto elapsed=hhh_media_tick()-zero;
+                printf("elapsed_us=%lld cpu_cores=%.3f working_bytes=%llu handles=%lu red=%d green=%d\n",
+                       elapsed,double(cpu()-base)/elapsed,hhh_media_footprint(),handles,
+                       red.samples.load(),green.samples.load());
+            }
+        }
+        auto finish = hhh_media_tick();
+        a.reset();
+        b.reset();
+        report(red,green,zero,finish);
+        bool ok = red.ok();
+        return green.ok() && ok && !red.stops && !green.stops && !red.gaps && !green.gaps &&
+               finish-zero>=seconds*1000000LL ? 0 : 10;
+    }
+    Sleep(1100);
+    SetWindowPos(first,nullptr,40,70,480,320,SWP_NOZORDER|SWP_NOACTIVATE);
+    Sleep(950);
+    ShowWindow(first,SW_SHOWMINNOACTIVE);
+    Sleep(550);
+    ShowWindow(first,SW_SHOWNOACTIVATE);
+    Sleep(950);
+    a.reset();
+    auto count = green.samples.load();
+    Sleep(1000);
+    PostMessageW(second,WM_CLOSE,0,0);
+    for (int i=0; i<20 && green.stops == 0; ++i) Sleep(100);
+    b.reset();
+    bool ok = red.ok();
+    return green.ok() && ok && green.samples > count && red.stops==0 && green.stops==1 &&
+           red.resizes>0 && red.gaps>0 ? 0 : 7;
+} catch (winrt::hresult_error &error) {
+    printf("native failure %08x\n",unsigned(error.code()));
+    return 8;
+}

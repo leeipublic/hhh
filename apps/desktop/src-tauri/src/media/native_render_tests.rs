@@ -472,6 +472,36 @@ fn the_player_surface_takes_a_seek() {
     assert!(!status.playing && status.at_us >= 3_210_000);
 }
 
+#[cfg(windows)]
+fn footprint() -> u64 {
+    crate::media::native_capture::footprint()
+}
+
+#[cfg(windows)]
+fn cpu_seconds() -> f64 {
+    use windows_sys::Win32::{
+        Foundation::FILETIME,
+        System::Threading::{GetCurrentProcess, GetProcessTimes},
+    };
+    let [mut start, mut end, mut kernel, mut user] = [FILETIME::default(); 4];
+    // SAFETY: valid current process pseudo-handle and initialized output slots.
+    assert_ne!(
+        unsafe {
+            GetProcessTimes(
+                GetCurrentProcess(),
+                &mut start,
+                &mut end,
+                &mut kernel,
+                &mut user,
+            )
+        },
+        0
+    );
+    let ticks = |t: FILETIME| (u64::from(t.dwHighDateTime) << 32) | u64::from(t.dwLowDateTime);
+    (ticks(kernel) + ticks(user)) as f64 / 10_000_000.0
+}
+
+#[cfg(target_os = "macos")]
 fn footprint() -> u64 {
     let mut info = std::mem::MaybeUninit::<libc::rusage_info_v2>::zeroed();
     // SAFETY: the buffer is a rusage_info_v2.
@@ -490,6 +520,7 @@ fn footprint() -> u64 {
     }
 }
 
+#[cfg(target_os = "macos")]
 fn cpu_seconds() -> f64 {
     let mut usage = std::mem::MaybeUninit::<libc::rusage>::zeroed();
     // SAFETY: the buffer is a rusage.
@@ -715,3 +746,7 @@ fn measure_worker_result_path() {
         base as f64 / 1e6,
     );
 }
+
+#[cfg(all(test, windows))]
+#[path = "windows/player_tests.rs"]
+mod player_tests;
