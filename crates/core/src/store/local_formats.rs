@@ -491,11 +491,13 @@ mod tests {
             local_candidates: Some(true),
             ..Default::default()
         });
+        let drafts = Path::new("drafts");
         assert_eq!(
             r["local"]["candidates"],
             json!([
                 {"folder":"","counts":{"md":1},"examples":["notes.md"]},
-                {"folder":"drafts","counts":{"svg":1,"txt":1},"examples":["drafts/bad.txt","drafts/evil.svg"]}
+                {"folder":"drafts","counts":{"svg":1,"txt":1},
+                 "examples":[drafts.join("bad.txt"), drafts.join("evil.svg")]}
             ]),
             "{r}"
         );
