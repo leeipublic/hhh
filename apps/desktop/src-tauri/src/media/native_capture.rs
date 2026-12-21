@@ -65,6 +65,7 @@ unsafe extern "C" {
     fn hhh_media_pick(
         excluded: *const *const c_char,
         count: usize,
+        #[cfg(target_os = "macos")] max_streams: usize,
         token: *mut u64,
         alias: *mut u32,
     ) -> i32;
@@ -261,8 +262,16 @@ impl Capture for Platform {
         let pointers: Vec<*const c_char> = ids.iter().map(|id| id.as_ptr()).collect();
         let (mut token, mut alias) = (0, 0);
         // SAFETY: the strings and output slots outlive the blocking call.
-        let result =
-            unsafe { hhh_media_pick(pointers.as_ptr(), pointers.len(), &mut token, &mut alias) };
+        let result = unsafe {
+            hhh_media_pick(
+                pointers.as_ptr(),
+                pointers.len(),
+                #[cfg(target_os = "macos")]
+                super::service::MAX_WINDOWS,
+                &mut token,
+                &mut alias,
+            )
+        };
         status(result, 0)?;
         Ok(Picked {
             token: Token(token),

@@ -17,7 +17,15 @@ fn picker_exclusions_are_unique_and_use_only_valid_window_ids() {
     assert_eq!(unsafe { hhh_media_test_picker_exclusions() }, 1);
 }
 
+#[test]
+fn picker_allows_the_services_simultaneous_window_limit() {
+    let limit = crate::media::service::MAX_WINDOWS;
+    // SAFETY: the test reads back and restores the picker cap without opening it.
+    assert_eq!(unsafe { hhh_media_test_picker_limit(limit) }, limit);
+}
+
 unsafe extern "C" {
+    fn hhh_media_test_picker_limit(limit: usize) -> usize;
     fn hhh_media_test_picker_exclusions() -> i32;
     fn hhh_media_pipe_open(config: *const RawConfig, sink: *const Sink) -> *mut c_void;
     fn hhh_media_pipe_feed(pipe: *mut c_void, w: u32, h: u32, level: u8, tick: i64) -> i32;

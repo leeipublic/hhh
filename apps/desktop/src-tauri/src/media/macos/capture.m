@@ -608,9 +608,16 @@ static void hhh_exclude_window(NSMutableOrderedSet<NSNumber *> *ids, NSInteger n
     if (number > 0 && number <= UINT32_MAX) [ids addObject:@((CGWindowID)number)];
 }
 
+// Control Center defaults to one stream. Each additional window still
+// needs its own single-window selection and explicit recording consent.
+static void hhh_set_picker_limit(SCContentSharingPicker *picker, size_t maxStreams) {
+    picker.maximumStreamCount = @(maxStreams);
+}
+
 // Shows the system picker for one window and waits for the answer. Called
 // on a blocking worker, never the main thread, which presents the picker.
-int32_t hhh_media_pick(const char *const *excluded, size_t count, uint64_t *token, uint32_t *alias) {
+int32_t hhh_media_pick(const char *const *excluded, size_t count, size_t maxStreams,
+                       uint64_t *token, uint32_t *alias) {
     if (NSThread.isMainThread) return HHH_MAIN_THREAD;
     if (@available(macOS 15.2, *)) {
     } else {
@@ -631,6 +638,7 @@ int32_t hhh_media_pick(const char *const *excluded, size_t count, uint64_t *toke
             NSMutableOrderedSet<NSNumber *> *own = [NSMutableOrderedSet new];
             for (NSWindow *window in NSApp.windows) hhh_exclude_window(own, window.windowNumber);
             config.excludedWindowIDs = own.array;
+            hhh_set_picker_limit(picker, maxStreams);
             picker.defaultConfiguration = config;
             [picker addObserver:observer];
             picker.active = YES;
@@ -767,6 +775,18 @@ uint64_t hhh_media_footprint(void) {
 }
 
 // ---- Test support: no screen, no picker. ----
+
+// Never activate or present the system picker in this test.
+size_t hhh_media_test_picker_limit(size_t limit) {
+    @autoreleasepool {
+        SCContentSharingPicker *picker = SCContentSharingPicker.sharedPicker;
+        NSNumber *previous = picker.maximumStreamCount;
+        hhh_set_picker_limit(picker, limit);
+        size_t applied = picker.maximumStreamCount.unsignedIntegerValue;
+        picker.maximumStreamCount = previous;
+        return applied;
+    }
+}
 
 int32_t hhh_media_test_picker_exclusions(void) {
     @autoreleasepool {
