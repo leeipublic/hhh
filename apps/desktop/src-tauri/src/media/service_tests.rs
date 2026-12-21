@@ -446,16 +446,18 @@ fn the_emergency_stop_closes_every_gate_without_the_queue() {
     assert!(gate.is_open());
     // Holding the media thread busy does not delay the gate.
     let (hold, release) = mpsc::channel::<()>();
+    let (entered, busy) = mpsc::channel();
     let svc = &rig.svc;
     std::thread::scope(|scope| {
         scope.spawn(|| {
             svc.call(move |_| {
+                entered.send(()).unwrap();
                 let _ = release.recv_timeout(Duration::from_secs(5));
                 Ok(())
             })
             .unwrap()
         });
-        std::thread::sleep(Duration::from_millis(50));
+        busy.recv_timeout(Duration::from_secs(5)).unwrap();
         svc.stop_all();
         assert!(!gate.is_open(), "closed while the writer is busy");
         hold.send(()).unwrap();
@@ -747,16 +749,18 @@ fn shutdown_is_not_lost_when_the_channel_is_full() {
     rig.frames(generation(&first), 10, 0, 20);
     std::thread::sleep(Duration::from_millis(300));
     let (hold, release) = mpsc::channel::<()>();
+    let (entered, busy) = mpsc::channel();
     let svc = &rig.svc;
     let link = svc.link().unwrap();
     std::thread::scope(|scope| {
         scope.spawn(|| {
             svc.call(move |_| {
+                entered.send(()).unwrap();
                 let _ = release.recv_timeout(Duration::from_secs(5));
                 Ok(())
             })
         });
-        std::thread::sleep(Duration::from_millis(50));
+        busy.recv_timeout(Duration::from_secs(5)).unwrap();
         let mut queued = 0;
         while link.tx.try_send(Msg::Call(Box::new(|_| {}))).is_ok() {
             queued += 1;
@@ -783,15 +787,17 @@ fn a_delete_queued_before_quitting_still_runs() {
     std::thread::sleep(Duration::from_millis(300));
     let (affected, _) = rig.delete(PROJECT, &first.track, None).unwrap();
     let (hold, release) = mpsc::channel::<()>();
+    let (entered, busy) = mpsc::channel();
     let svc = &rig.svc;
     std::thread::scope(|scope| {
         scope.spawn(|| {
             svc.call(move |_| {
+                entered.send(()).unwrap();
                 let _ = release.recv_timeout(Duration::from_secs(5));
                 Ok(())
             })
         });
-        std::thread::sleep(Duration::from_millis(50));
+        busy.recv_timeout(Duration::from_secs(5)).unwrap();
         let deleting = scope.spawn(|| rig.delete(PROJECT, &first.track, Some(affected.version)));
         std::thread::sleep(Duration::from_millis(50));
         let stopping = scope.spawn(|| svc.shutdown());
@@ -831,15 +837,17 @@ fn shutdown_does_not_wait_for_a_writer_that_is_gone() {
 fn a_busy_media_thread_does_not_hold_up_optional_reads() {
     let rig = rig();
     let (hold, release) = mpsc::channel::<()>();
+    let (entered, busy) = mpsc::channel();
     let svc = &rig.svc;
     std::thread::scope(|scope| {
         scope.spawn(|| {
             svc.call(move |_| {
+                entered.send(()).unwrap();
                 let _ = release.recv_timeout(Duration::from_secs(5));
                 Ok(())
             })
         });
-        std::thread::sleep(Duration::from_millis(50));
+        busy.recv_timeout(Duration::from_secs(5)).unwrap();
         let at = Instant::now();
         assert_eq!(
             svc.call_timeout(Duration::from_millis(100), |_| Ok(1))
