@@ -17,5 +17,5 @@
 
 - 최신 `main`에서 `codex/<기능명>` 브랜치와 전용 worktree를 만들어 작업한다.
 - 재현 자료는 합성 문서와 가상의 파일명으로 만든다. 그 밖의 기여 규칙은 [기여 안내](CONTRIBUTING.md)를 따른다.
-- [macOS와 Windows 검사](.github/workflows/offline.yml)에 해당하는 시험을 실행하고, 실제로 확인한 것과 확인하지 못한 것을 구분해 보고한다.
+- 병합·푸시 전에 현재 개발 장비에서 대상 커밋을 검사한다. Mac에서는 macOS 검사를 수행한다. 푸시 후 [macOS와 Windows 검사](.github/workflows/offline.yml)를 모두 확인한다. 배포 전에 동일 커밋의 로컬 검사와 두 원격 검사가 전부 통과해야 한다.
 - GitHub 푸시와 배포는 요청받은 범위에서만 한다.
