@@ -592,14 +592,20 @@ static int32_t hhh_verify(SCContentFilter *filter, NSArray<NSString *> *excluded
 }
 
 static NSArray<NSString *> *hhh_excluded(const char *const *ids, size_t count) {
-    NSMutableArray<NSString *> *list = [NSMutableArray new];
+    NSMutableOrderedSet<NSString *> *list = [NSMutableOrderedSet new];
     for (size_t i = 0; i < count; i++) {
         NSString *id = ids[i] ? [NSString stringWithUTF8String:ids[i]] : nil;
         if (id.length) [list addObject:id];
     }
     NSString *own = NSBundle.mainBundle.bundleIdentifier;
     if (own.length) [list addObject:own];
-    return list;
+    return list.array;
+}
+
+// AppKit can return -1 for a window without a window server number.
+// ScreenCaptureKit expects unique CGWindowIDs, never signed sentinels.
+static void hhh_exclude_window(NSMutableOrderedSet<NSNumber *> *ids, NSInteger number) {
+    if (number > 0 && number <= UINT32_MAX) [ids addObject:@((CGWindowID)number)];
 }
 
 // Shows the system picker for one window and waits for the answer. Called
@@ -622,9 +628,9 @@ int32_t hhh_media_pick(const char *const *excluded, size_t count, uint64_t *toke
             config.allowedPickerModes = SCContentSharingPickerModeSingleWindow;
             config.allowsChangingSelectedContent = NO;
             config.excludedBundleIDs = bundles;
-            NSMutableArray<NSNumber *> *own = [NSMutableArray new];
-            for (NSWindow *window in NSApp.windows) [own addObject:@(window.windowNumber)];
-            config.excludedWindowIDs = own;
+            NSMutableOrderedSet<NSNumber *> *own = [NSMutableOrderedSet new];
+            for (NSWindow *window in NSApp.windows) hhh_exclude_window(own, window.windowNumber);
+            config.excludedWindowIDs = own.array;
             picker.defaultConfiguration = config;
             [picker addObserver:observer];
             picker.active = YES;
@@ -761,6 +767,20 @@ uint64_t hhh_media_footprint(void) {
 }
 
 // ---- Test support: no screen, no picker. ----
+
+int32_t hhh_media_test_picker_exclusions(void) {
+    @autoreleasepool {
+        const char *excluded[] = {"fixture.app", "", "fixture.app"};
+        NSArray *bundles = hhh_excluded(excluded, 3);
+        if (bundles.count != [NSSet setWithArray:bundles].count ||
+            ![bundles.firstObject isEqual:@"fixture.app"] || [bundles containsObject:@""]) return 0;
+        NSMutableOrderedSet<NSNumber *> *ids = [NSMutableOrderedSet new];
+        for (NSNumber *number in @[@(-1), @0, @42, @42, @(UINT32_MAX + 1LL), @7]) {
+            hhh_exclude_window(ids, number.integerValue);
+        }
+        return [ids.array isEqualToArray:@[@42, @7]];
+    }
+}
 
 // A token for a window by id, skipping the picker. Tests only call it, and
 // only windows they own; it needs the screen-capture permission.

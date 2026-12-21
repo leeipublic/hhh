@@ -11,7 +11,14 @@ use crate::media::sampler::Mode;
 use std::sync::mpsc::{Receiver, sync_channel};
 use std::time::{Duration, Instant};
 
+#[test]
+fn picker_exclusions_are_unique_and_use_only_valid_window_ids() {
+    // SAFETY: the native check uses synthetic values and opens no picker.
+    assert_eq!(unsafe { hhh_media_test_picker_exclusions() }, 1);
+}
+
 unsafe extern "C" {
+    fn hhh_media_test_picker_exclusions() -> i32;
     fn hhh_media_pipe_open(config: *const RawConfig, sink: *const Sink) -> *mut c_void;
     fn hhh_media_pipe_feed(pipe: *mut c_void, w: u32, h: u32, level: u8, tick: i64) -> i32;
     fn hhh_media_pipe_idle(pipe: *mut c_void);
