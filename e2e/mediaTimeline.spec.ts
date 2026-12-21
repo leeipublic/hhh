@@ -46,6 +46,7 @@ async function mediaHost(
   options: {
     built: boolean;
     available: boolean;
+    reason?: string;
     paged?: boolean;
     forget?: boolean;
   },
@@ -162,7 +163,9 @@ async function mediaHost(
         return {
           built: true,
           available: options.available,
-          ...(options.available ? {} : { reason: "not_connected" }),
+          ...(options.available
+            ? {}
+            : { reason: options.reason ?? "not_connected" }),
           modes: ["smart", "interval", "normal"],
           maxWindows: 4,
           intervals: [1, 2, 5, 10],
@@ -412,6 +415,102 @@ test("windows are added, stopped one by one and all at once", async ({
   await expect(page.locator(".nowCard")).toContainText("기록 중");
   const calls = await page.evaluate(() => Reflect.get(window, "__media").calls);
   expect(calls).toContain("media_stop_all");
+});
+
+test("connecting, gaps and failure are distinct from recording", async ({
+  page,
+  host,
+}) => {
+  await host();
+  await mediaHost(page, { built: true, available: true });
+  await page.setViewportSize({ width: 780, height: 620 });
+  await page.goto("/");
+  const panel = page.locator(".windowCapture");
+  await button(page, "기록 시작").click();
+  await button(page, "파일만 기록").click();
+  await button(page, "창 추가").press("Enter");
+  await button(page, "선택한 창 녹화 시작").press("Enter");
+  await expect(panel).toContainText("창 1개 녹화 중");
+  const state = async (state: string, reason?: string) =>
+    page.evaluate(
+      ({ state, reason }) => {
+        const media = Reflect.get(window, "__media");
+        media.status = {
+          ...media.status,
+          tracks: [{ ...media.status.tracks[0], state, reason }],
+          warning: state === "gap" ? "overload" : undefined,
+        };
+      },
+      { state, reason },
+    );
+  const announced = panel.getByRole("listitem").getByRole("status");
+  await state("connecting");
+  await expect(announced).toContainText("창 1 · 연결 중");
+  await expect(panel).not.toContainText("창 1개 녹화 중");
+  await state("gap", "signal");
+  await expect(announced).toContainText("최소화");
+  await expect(panel).not.toContainText("꺼짐");
+  await expect(panel.getByRole("alert")).toContainText("창 수를 줄이");
+  await checkAccessibility(page, ".windowCapture");
+  await state("stopped", "permission");
+  await expect(announced).toContainText("권한 철회");
+  await expect(panel).toContainText("창을 다시 선택");
+  // The native session stays open when its last window has stopped.
+  await button(page, "창 추가").click();
+  await expect(page.getByRole("dialog").getByRole("radio")).toHaveCount(0);
+  await button(page, "선택한 창 녹화 시작").click();
+  await expect(panel.locator("li").nth(1)).toContainText("녹화 중");
+  const commands = await page.evaluate(
+    () => Reflect.get(window, "__media").calls,
+  );
+  expect(commands.filter((c: string) => c === "media_start")).toHaveLength(1);
+  expect(commands).toContain("media_add");
+});
+
+test("an emergency stop reaches the host even during a pending start", async ({
+  page,
+  host,
+}) => {
+  await host();
+  await mediaHost(page, { built: true, available: true });
+  await page.goto("/");
+  await button(page, "기록 시작").click();
+  await button(page, "파일만 기록").click();
+  await button(page, "창 추가").click();
+  await page.evaluate(() => (Reflect.get(window, "__media").hold = true));
+  await button(page, "선택한 창 녹화 시작").click();
+  const modal = page.getByRole("dialog", { name: "이 창을 녹화할까요?" });
+  await modal
+    .getByRole("button", { name: "모든 창 녹화 즉시 정지" })
+    .press("Enter");
+  await expect
+    .poll(() => page.evaluate(() => Reflect.get(window, "__media").calls))
+    .toContain("media_stop_all");
+  await page.evaluate(() => Reflect.get(window, "__media").release());
+  await expect(modal).toHaveCount(0);
+  await expect(page.locator(".windowCapture li")).toContainText("중지됨");
+  await expect(page.locator(".nowCard")).toContainText("기록 중");
+});
+
+test.describe("window capture in English", () => {
+  test.use({ locale: "en-US", colorScheme: "dark" });
+
+  test("an unsupported device still offers file recording", async ({
+    page,
+    host,
+  }) => {
+    await host();
+    await mediaHost(page, {
+      built: true,
+      available: false,
+      reason: "unsupported",
+    });
+    await page.goto("/");
+    const panel = page.getByRole("region", { name: "Window recording" });
+    await expect(panel.getByRole("status")).toContainText("this device");
+    await expect(button(page, "Add window")).toBeDisabled();
+    await checkAccessibility(page, ".windowCapture");
+  });
 });
 
 test("the work timeline links saves and windows and builds a timelapse", async ({
