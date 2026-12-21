@@ -93,3 +93,59 @@ for (const width of [320, 1024])
       expect(other.tracking).toBe(true);
     },
   );
+
+for (const width of [320, 1024])
+  test(
+    "locked keys wait for a deliberate request at " + width,
+    async ({ page }) => {
+      const calls: number[] = [];
+      let pending = 7;
+      await page.exposeFunction(
+        "bridge",
+        (cmd: string, args?: { ticket: number }) => {
+          if (cmd === "state")
+            return {
+              projects: [],
+              apps: [],
+              autostart: false,
+              restoreFailed: true,
+              keychain: pending
+                ? { count: pending, ticket: 8 - pending, project: true }
+                : undefined,
+            };
+          if (cmd === "authorize_keychain") {
+            calls.push(args!.ticket);
+            if (calls.length === 1) throw "key_unavailable";
+            pending = 0;
+            return;
+          }
+          throw Error(cmd);
+        },
+      );
+      await page.addInitScript(() =>
+        Object.assign(window, {
+          __TAURI_INTERNALS__: { invoke: Reflect.get(window, "bridge") },
+        }),
+      );
+      await page.setViewportSize({ width, height: 680 });
+      await page.goto("/");
+      const ask = page.getByRole("button", {
+        name: "키체인 항목 1개 허용하기",
+      });
+      await expect(ask).toBeVisible({ timeout: 3500 });
+      await expect(page.getByText(/키체인에서 7개/)).toBeVisible();
+      await expect(page.getByText(/항상 허용/)).toBeVisible();
+      await expect(
+        page.getByRole("button", { name: "이동한 폴더 다시 연결" }),
+      ).toHaveCount(0);
+      expect(calls).toEqual([]);
+      await ask.click();
+      await expect(ask).toBeEnabled();
+      await expect(page.getByRole("alert")).toContainText("잠금");
+      expect(calls).toEqual([1]);
+      await ask.click();
+      await expect(ask).toHaveCount(0);
+      await expect(page.getByText(/작업을 저장하고 앱을/)).toBeVisible();
+      expect(calls).toEqual([1, 1]);
+    },
+  );

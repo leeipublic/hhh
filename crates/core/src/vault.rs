@@ -1,4 +1,6 @@
 //! One local database per project. Acquire its key before SQLite creates the file.
+#[cfg(target_os = "macos")]
+pub mod macos;
 use crate::edition::{self, Edition};
 use sha2::{Digest, Sha256};
 use std::{path::Path, sync::Mutex};
@@ -13,14 +15,14 @@ pub fn project_key(db: &Path) -> Result<[u8; 32], &'static str> {
 pub fn project_key_in(edition: &Edition, db: &Path) -> Result<[u8; 32], &'static str> {
     static OPEN: Mutex<()> = Mutex::new(());
     let _guard = OPEN.lock().map_err(|_| "key_unavailable")?;
-    load(edition, db, &mut Native::of(edition))
+    load(edition, db, &mut Native::for_db(edition, db))
 }
 
 /// For diagnostics only. This path can never create a credential, even if
 /// the database disappears between the host's metadata check and this call.
 pub fn existing_project_key(db: &Path) -> Result<[u8; 32], &'static str> {
     let edition = edition::current()?;
-    existing(edition, db, &Native::of(edition))
+    existing(edition, db, &Native::for_db(edition, db))
 }
 fn existing(
     edition: &Edition,
@@ -104,12 +106,30 @@ fn load(
 
 /// The OS credential store under one keychain service.
 #[cfg_attr(not(any(windows, target_os = "macos")), allow(dead_code))]
-struct Native(&'static str);
+struct Native(&'static str, #[cfg(target_os = "macos")] bool);
 
 impl Native {
+    fn for_db(edition: &Edition, _db: &Path) -> Self {
+        #[cfg(target_os = "macos")]
+        {
+            let mut native = Self::of(edition);
+            native.1 = _db
+                .file_stem()
+                .and_then(|n| n.to_str())
+                .is_some_and(|s| s.len() == 64 && s.bytes().all(|c| c.is_ascii_hexdigit()));
+            native
+        }
+        #[cfg(not(target_os = "macos"))]
+        Self::of(edition)
+    }
+
     /// The only way to name the service, so it always comes from the edition.
     fn of(edition: &Edition) -> Self {
-        Self(edition.keychain_service)
+        Self(
+            edition.keychain_service,
+            #[cfg(target_os = "macos")]
+            false,
+        )
     }
 }
 
@@ -139,18 +159,25 @@ impl Native {
 #[cfg(any(windows, target_os = "macos"))]
 impl Credentials for Native {
     fn read(&self, id: &str) -> Result<Option<Vec<u8>>, &'static str> {
-        match self.entry(id)?.get_secret() {
+        let read = || match self.entry(id)?.get_secret() {
             Ok(bytes) => Ok(Some(bytes)),
             Err(keyring::Error::NoEntry) => Ok(None),
+            #[cfg(target_os = "macos")]
+            Err(error) => Err(macos::error(error)),
+            #[cfg(windows)]
             Err(_) => Err("key_unavailable"),
-        }
+        };
+        #[cfg(target_os = "macos")]
+        return macos::access(self, id, read);
+        #[cfg(windows)]
+        read()
     }
 
     #[cfg(target_os = "macos")]
     fn write(&mut self, id: &str, key: &[u8; 32]) -> Result<(), &'static str> {
-        self.entry(id)?
-            .set_secret(key)
-            .map_err(|_| "key_unavailable")
+        macos::access(self, id, || {
+            self.entry(id)?.set_secret(key).map_err(macos::error)
+        })
     }
 
     #[cfg(windows)]
@@ -350,6 +377,8 @@ mod tests {
     #[test]
     #[ignore = "opt-in: writes and deletes one disposable hhh credential"]
     fn disposable_native_credential_round_trip() {
+        #[cfg(target_os = "macos")]
+        macos::defer_prompts();
         let dir = tempfile::tempdir().unwrap();
         let mut nonce = [0; 16];
         getrandom::fill(&mut nonce).unwrap();

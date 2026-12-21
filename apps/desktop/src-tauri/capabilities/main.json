@@ -26,6 +26,7 @@
     "allow-cancel-split",
     "allow-retire-child",
     "allow-reconnect-folder",
+    "allow-authorize-keychain",
     "allow-set-app-recording-preference",
     "allow-stop-session-apps",
     "allow-app-icon",

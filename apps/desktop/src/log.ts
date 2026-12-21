@@ -220,6 +220,7 @@ export type Snapshot = {
   apps: (string | { name: string; iconKey?: string | null })[];
   autostart: boolean;
   restoreFailed?: boolean;
+  keychain?: { count: number; ticket: number; project: boolean };
   // Window recording by project, absent when nothing is recorded.
   media?: Record<string, MediaStatus>;
 };

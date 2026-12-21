@@ -86,6 +86,7 @@ export function App({ snapshot }: { snapshot?: Snapshot }) {
     if (drawer) requestAnimationFrame(() => drawerButton.current?.focus());
   }
   const [restored, reconnect] = useState("");
+  const [keychainChanged, setKeychainChanged] = useState(false);
   const [failure, fail] = useState<{ command: string; code: unknown }>();
   const error = !failure
     ? ""
@@ -286,6 +287,7 @@ export function App({ snapshot }: { snapshot?: Snapshot }) {
     fail(undefined);
     try {
       const selected = await invoke<unknown>(name, args);
+      if (name === "authorize_keychain") setKeychainChanged(true);
       if (
         name === "work_action" &&
         args?.kind === "stop" &&
@@ -432,7 +434,10 @@ export function App({ snapshot }: { snapshot?: Snapshot }) {
         "Cannot connect. Reopen hhh.",
       )) ||
     (current?.error && message(current.error)) ||
-    (data.restoreFailed && messages().restore_failed);
+    (data.restoreFailed &&
+      !data.keychain &&
+      !keychainChanged &&
+      messages().restore_failed);
   const setup = (
     <button
       className="gear"
@@ -1056,23 +1061,70 @@ export function App({ snapshot }: { snapshot?: Snapshot }) {
                       }
                     />
                   )}
-                {data.restoreFailed && !offline && (
+                {data.keychain && !offline ? (
                   <div className={s.recovery}>
-                    <p id="reconnect-info">
+                    <p id="keychain-info">
                       {tr(
-                        "이동한 원본 폴더만 연결할 수 있습니다. 이력은 이 기기의 데이터베이스 폴더에 별도 복구 파일로 자동 백업되며 일시정지 상태로 연결됩니다. 작업 기록 시작을 눌러 주세요.",
-                        "Only the original moved folder can reconnect. A recovery copy of the history is saved automatically in the local database folder. Recording stays paused until you start it.",
+                        `키체인에서 ${data.keychain.count}개 항목이 잠겨 있어요.`,
+                        `Locked Keychain items: ${data.keychain.count}.`,
+                      )}{" "}
+                      {data.keychain.project
+                        ? tr(
+                            "다음 항목은 프로젝트 기록용입니다.",
+                            "The next item protects project history.",
+                          )
+                        : tr(
+                            "다음 항목은 앱 데이터용입니다.",
+                            "The next item protects app data.",
+                          )}{" "}
+                      {tr(
+                        "macOS 창에서 요청한 앱이 맞는지 확인하세요. ‘항상 허용’을 선택하면 이 항목은 다음 실행 때 다시 묻지 않아요.",
+                        "Check the requesting app in the macOS dialog. Always Allow remembers access to this item for future launches.",
                       )}
                     </p>
                     <button
-                      className={s.secondary}
-                      aria-describedby="reconnect-info"
+                      type="button"
+                      aria-describedby="keychain-info"
                       disabled={busy}
-                      onClick={() => act("reconnect_folder")}
+                      onClick={() =>
+                        act("authorize_keychain", {
+                          ticket: data.keychain?.ticket,
+                        })
+                      }
                     >
-                      {tr("이동한 폴더 다시 연결", "Reconnect moved folder")}
+                      {tr(
+                        "키체인 항목 1개 허용하기",
+                        "Allow one Keychain item",
+                      )}
                     </button>
                   </div>
+                ) : keychainChanged && !offline ? (
+                  <p role="status" className={s.problem}>
+                    {tr(
+                      "키체인 접근을 확인했어요. 작업을 저장하고 앱을 완전히 종료한 뒤 다시 열어 기존 기록을 불러오세요.",
+                      "Keychain access verified. Save your work, quit the app and reopen it to restore your history.",
+                    )}
+                  </p>
+                ) : (
+                  data.restoreFailed &&
+                  !offline && (
+                    <div className={s.recovery}>
+                      <p id="reconnect-info">
+                        {tr(
+                          "이동한 원본 폴더만 연결할 수 있습니다. 이력은 이 기기의 데이터베이스 폴더에 별도 복구 파일로 자동 백업되며 일시정지 상태로 연결됩니다. 작업 기록 시작을 눌러 주세요.",
+                          "Only the original moved folder can reconnect. A recovery copy of the history is saved automatically in the local database folder. Recording stays paused until you start it.",
+                        )}
+                      </p>
+                      <button
+                        className={s.secondary}
+                        aria-describedby="reconnect-info"
+                        disabled={busy}
+                        onClick={() => act("reconnect_folder")}
+                      >
+                        {tr("이동한 폴더 다시 연결", "Reconnect moved folder")}
+                      </button>
+                    </div>
+                  )
                 )}
                 {current && restored === current.id && !current.tracking && (
                   <p className={s.problem} role="status">

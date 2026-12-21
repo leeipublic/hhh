@@ -22,6 +22,7 @@ const COMMANDS: &[&str] = &[
     "cancel_split",
     "retire_child",
     "reconnect_folder",
+    "authorize_keychain",
     "set_app_recording_preference",
     "stop_session_apps",
     "app_icon",

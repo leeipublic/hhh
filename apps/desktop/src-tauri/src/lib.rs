@@ -61,6 +61,9 @@ struct Snapshot {
     scenes: bool,
     inspection: bool,
     restore_failed: bool,
+    #[cfg(target_os = "macos")]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    keychain: Option<hhh_core::vault::macos::Pending>,
     projects: Vec<View>,
     autostart: bool,
     apps: Vec<native_icons::Entry>,
@@ -182,6 +185,8 @@ async fn state(app: AppHandle, detail: Option<String>) -> Result<Snapshot> {
             inspection: cfg!(feature = "local-inspection"),
             projects,
             restore_failed,
+            #[cfg(target_os = "macos")]
+            keychain: hhh_core::vault::macos::pending(),
             autostart: app.autolaunch().is_enabled().unwrap_or(false),
             apps: running::apps(),
             app_recording,
@@ -234,6 +239,16 @@ async fn pending_page(
     .await
 }
 
+#[tauri::command]
+async fn authorize_keychain(ticket: u32) -> Result<()> {
+    #[cfg(target_os = "macos")]
+    return background(move || hhh_core::vault::macos::authorize(ticket)).await;
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = ticket;
+        Err("unavailable")
+    }
+}
 #[tauri::command]
 async fn reconnect_folder(app: AppHandle) -> Result<Option<String>> {
     background(move || {
@@ -576,6 +591,7 @@ fn local_commands() -> impl Fn(tauri::ipc::Invoke) -> bool + Send + Sync + 'stat
         cancel_split,
         retire_child,
         reconnect_folder,
+        authorize_keychain,
         set_app_recording_preference,
         stop_session_apps,
         project_files,
@@ -650,6 +666,8 @@ pub fn run() {
     if let Some(message) = edition_mismatch(&context.config().identifier) {
         refuse_to_start(message);
     }
+    #[cfg(target_os = "macos")]
+    hhh_core::vault::macos::defer_prompts();
     let builder = tauri::Builder::default();
     #[cfg(not(hhh_online))]
     #[cfg(windows)]

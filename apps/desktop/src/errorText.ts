@@ -206,6 +206,10 @@ export const messages: () => Record<string, string> = () => ({
     "저장 키가 없습니다. 이 기기의 원래 사용자로 로그인하세요.",
     "Storage key missing. Sign in as the original device user.",
   ),
+  key_once: tr(
+    "한 번만 허용한 항목은 다시 잠깁니다. 다음 요청에서 앱과 항목을 확인하고 ‘항상 허용’을 선택해 주세요.",
+    "One-time access expired. Verify the app and item before choosing Always Allow on the next request.",
+  ),
   key_unavailable: tr(
     "자격 증명 저장소를 잠금 해제하세요.",
     "Unlock your credential store.",

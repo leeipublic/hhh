@@ -1624,6 +1624,7 @@ dependencies = [
  "png",
  "quick-xml",
  "rusqlite",
+ "security-framework 3.7.0",
  "serde",
  "serde_json",
  "sha2",
@@ -1632,6 +1633,7 @@ dependencies = [
  "unicode-normalization",
  "unicode-segmentation",
  "windows-sys 0.61.2",
+ "zeroize",
  "zip",
 ]
 
