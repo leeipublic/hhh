@@ -2,6 +2,8 @@
 //! or per-sample clock values leave this module. Do not use a WTSActive
 //! snapshot as proof that the user is unlocked or has not switched sessions.
 pub(crate) mod app_observer;
+#[cfg(not(hhh_online))]
+pub(crate) mod webview_policy;
 use std::{ptr, sync::OnceLock};
 use windows_sys::Win32::{
     System::{

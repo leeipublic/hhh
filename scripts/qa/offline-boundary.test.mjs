@@ -244,7 +244,7 @@ test("shared app code names the edition only through its identifier files", () =
   const lib = read(join(native, "src/lib.rs"));
   assert.match(
     lib,
-    /pub fn run\(\) \{\s*let context = tauri::generate_context!\(\);\s*if let Some\(message\) = edition_mismatch\(&context\.config\(\)\.identifier\) \{\s*refuse_to_start\(message\);\s*\}\s*tauri::Builder::default\(\)/,
+    /pub fn run\(\) \{\s*let context = tauri::generate_context!\(\);\s*if let Some\(message\) = edition_mismatch\(&context\.config\(\)\.identifier\) \{\s*refuse_to_start\(message\);\s*\}\s*let builder = tauri::Builder::default\(\);/,
   );
   assert.equal(lib.split("generate_context!").length - 1, 1);
   assert.match(lib, /\.build\(context\)/);
@@ -427,7 +427,11 @@ test("online extension points are absent here and pinned in shared sources", () 
     "src/lib.rs: use online::service_key;",
     "src/runtime.rs: mod online_ext = src/online/runtime.rs",
   ]);
-  assert.equal(defaults, 7);
+  assert.equal(defaults, 9);
+  const lib = read(join(native, "src/lib.rs"));
+  assert.match(lib, /#\[cfg\(not\(hhh_online\)\)\]\s*#\[cfg\(windows\)\]\s*let builder = builder\.plugin\([\s\S]*?\.on_navigation\(\|_, url\| windows::webview_policy::local_page\(url\)\)/);
+  const main = read(join(native, "src/main.rs"));
+  assert.match(main, /if let Some\(exit\) = hhh_desktop::command_line\(\) \{\s*return exit;\s*\}\s*hhh_desktop::run\(\)/);
 });
 test("interface slots stay empty here and their loader stays out of this build", () => {
   // Another edition's parts load only in a `--mode online` build. The loader

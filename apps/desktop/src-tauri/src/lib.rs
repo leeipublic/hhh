@@ -537,6 +537,11 @@ pub use online::edition;
 /// Answers a command-line request that opens no window, before [`run`].
 #[cfg(not(hhh_online))]
 pub fn command_line() -> Option<std::process::ExitCode> {
+    #[cfg(windows)]
+    {
+        windows::webview_policy::preflight(std::env::args_os().skip(1))
+    }
+    #[cfg(not(windows))]
     None
 }
 #[cfg(hhh_online)]
@@ -645,7 +650,15 @@ pub fn run() {
     if let Some(message) = edition_mismatch(&context.config().identifier) {
         refuse_to_start(message);
     }
-    tauri::Builder::default()
+    let builder = tauri::Builder::default();
+    #[cfg(not(hhh_online))]
+    #[cfg(windows)]
+    let builder = builder.plugin(
+        tauri::plugin::Builder::<tauri::Wry>::new("local-navigation")
+            .on_navigation(|_, url| windows::webview_policy::local_page(url))
+            .build(),
+    );
+    builder
         .plugin(tauri_plugin_single_instance::init(|app, _, _| show(app)))
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_autostart::Builder::new().build())
