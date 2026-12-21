@@ -49,3 +49,59 @@ fn proven_live_moves_keep_a_single_history_and_copies_do_not() {
     assert_eq!(t.rows().unwrap().len(), 3);
     assert!(!t.location_changed());
 }
+
+#[test]
+fn a_live_temp_save_needs_a_complete_chain_and_an_existing_head() {
+    use hhh_core::store::Store;
+    let tmp = tempfile::tempdir().unwrap();
+    let base = tmp.path().canonicalize().unwrap();
+    let root = base.join("draft");
+    fs::create_dir_all(root.join("inner")).unwrap();
+    let db = base.join("db");
+    let mut t = Tracker::with_key(&root, &db, &[], [37; 32]).unwrap();
+    let store = Store::open(&db, &root, [37; 32]).unwrap();
+    let conn =
+        rusqlite::Connection::open_with_flags(&db, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
+            .unwrap();
+    let old = b"[gd_scene format=3]\n[node name=\"A\" type=\"Node\"]\n";
+    let new = b"[gd_scene format=3]\n[node name=\"B\" type=\"Node\"]\n";
+    let names = [
+        "live.tscn",
+        "direct.tscn",
+        "stale.tscn",
+        "other.tscn",
+        "copy.tscn",
+        "disabled.tscn",
+    ];
+    for name in names {
+        fs::write(root.join(name), old).unwrap();
+    }
+    fs::write(root.join("stale.tmp"), new).unwrap();
+    settle(&mut t);
+    let id = |name| store.head(name).unwrap().unwrap().id;
+    let before = names.map(id);
+    let swap = |from: &str, dest: &str| {
+        fs::write(root.join(from), new).unwrap();
+        fs::rename(root.join(from), root.join(dest)).unwrap();
+    };
+    swap("new.tmp", names[0]);
+    fs::remove_file(root.join(names[1])).unwrap();
+    fs::write(root.join(names[1]), new).unwrap();
+    fs::rename(root.join("stale.tmp"), root.join(names[2])).unwrap();
+    swap("inner/cross.tmp", names[3]);
+    swap("copy.bak", names[4]);
+    settle(&mut t);
+    t.disable_replacement_links();
+    swap("disabled.tmp", names[5]);
+    settle(&mut t);
+    for (index, name) in names.iter().enumerate() {
+        let now = id(name);
+        assert_ne!(now, before[index], "{name}");
+        let previous: Option<i64> = conn
+            .query_row("SELECT previous FROM versions WHERE id=?", [now], |row| {
+                row.get(0)
+            })
+            .unwrap();
+        assert_eq!(previous, (index == 0).then_some(before[index]), "{name}");
+    }
+}
