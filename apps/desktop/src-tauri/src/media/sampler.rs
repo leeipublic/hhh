@@ -57,6 +57,15 @@ impl Mode {
         }
     }
 
+    /// Earliest spacing the sampler admits, including capture jitter.
+    pub(super) fn minimum_spacing_us(self) -> Us {
+        match self {
+            Self::Normal => 0,
+            Self::Smart => self.frame_interval_us() - SMART_SLACK_US,
+            Self::Interval(_) => self.frame_interval_us() - INTERVAL_SLACK_US,
+        }
+    }
+
     /// Interval and smart samples are stored as independent compressed
     /// images: every kept frame is a keyframe of the same H.264 stream type
     /// as normal video, so playback, rendering and export share one decoder
@@ -219,11 +228,7 @@ impl Sampler {
     /// [`Mode::measure_us`]); it is kept with no change score.
     pub fn frame(&mut self, pts: Us, thumb: &[u8]) -> Decision {
         let mut decision = Decision::default();
-        let spacing = match self.mode {
-            Mode::Normal => 0,
-            Mode::Smart => self.mode.frame_interval_us() - SMART_SLACK_US,
-            Mode::Interval(_) => self.mode.frame_interval_us() - INTERVAL_SLACK_US,
-        };
+        let spacing = self.mode.minimum_spacing_us();
         let base = match self.mode {
             Mode::Interval(_) => self.last_kept,
             _ => self.last_checked,

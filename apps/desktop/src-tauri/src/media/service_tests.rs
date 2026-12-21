@@ -1349,3 +1349,84 @@ fn stopping_during_signal_loss_seals_the_trailing_gap() {
     assert_eq!(gap.reason, GapReason::Signal);
     assert!(gap.start < gap.end);
 }
+
+#[test]
+fn a_slightly_early_still_after_a_timer_flush_keeps_the_whole_next_segment() {
+    let rig = rig();
+    let epoch = rig.svc.link().unwrap().epoch(PROJECT);
+    let token = rig.pick(SESSION);
+    let start = Start {
+        project: PROJECT.into(),
+        session: SESSION.into(),
+        token,
+        consent: CONSENT,
+        mode: Mode::Smart,
+        interval: None,
+        masks: vec![],
+        auto: AutoTimelapse {
+            enabled: false,
+            seconds: 10,
+        },
+        request: "early-still".into(),
+    };
+    let track = rig
+        .svc
+        .call(move |m| m.start(start, epoch))
+        .unwrap()
+        .generation;
+    // Model a delayed delivery. Both timestamps precede the writer's wall clock.
+    let first = rig
+        .svc
+        .call(|m| Ok(m.runs[PROJECT].clock.now_us()))
+        .unwrap();
+    std::thread::sleep(Duration::from_millis(270));
+    rig.svc
+        .call(move |m| {
+            m.event(Event::Segment {
+                track,
+                format: capture::Format {
+                    avcc: vec![1],
+                    width: 640,
+                    height: 360,
+                    hardware: false,
+                },
+            });
+            let frame = |pts_us| Event::Sample {
+                track,
+                change: 1.0,
+                sample: EncodedSample {
+                    pts_us,
+                    duration_us: 250_000,
+                    key: true,
+                    data: vec![1],
+                },
+            };
+            m.event(frame(first));
+            m.flush(PROJECT, 0, None);
+            m.event(frame(first + 249_500));
+            m.event(frame(first + 499_500));
+            m.flush(PROJECT, 0, None);
+            let id = m.runs[PROJECT].tracks[0].id;
+            let store = m.existing(PROJECT)?;
+            let segments = store.segments_in(
+                id,
+                Span {
+                    start: 0,
+                    end: Us::MAX,
+                },
+            )?;
+            assert_eq!(segments.len(), 2, "gaps: {:?}", store.gaps_for_track(id)?);
+            assert!(segments[0].span.end <= segments[1].span.start);
+            assert_eq!(segments[1].span.start, first + 249_500);
+            assert_eq!(
+                store
+                    .read_samples(segments[1].id, segments[1].span)?
+                    .samples
+                    .len(),
+                2
+            );
+            assert!(store.gaps_for_track(id)?.is_empty());
+            Ok(())
+        })
+        .unwrap();
+}

@@ -1411,7 +1411,17 @@ impl Media {
         let stop = writer.gate.snapshot().stop;
         let first = buffer.samples[0].pts_us;
         let last = buffer.samples.last().unwrap();
-        let mut end = next.unwrap_or(last.pts_us + last.duration_us.max(1));
+        // A timer can commit a still before the next image arrives. Its
+        // nominal duration includes jitter that the sampler accepts early.
+        // Claiming that time would make the store reject the next segment.
+        let mut end = next.unwrap_or_else(|| {
+            let duration = if live.stills && gate.is_open() {
+                last.duration_us.min(live.sampler.minimum_spacing_us())
+            } else {
+                last.duration_us
+            };
+            last.pts_us.saturating_add(duration.max(1))
+        });
         end = end.min(stop).min(now.max(last.pts_us + 1));
         let end = end.max(last.pts_us + 1);
         let Some(span) = Span::new(first, end) else {
