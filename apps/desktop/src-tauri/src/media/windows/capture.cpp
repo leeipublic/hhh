@@ -245,6 +245,46 @@ Factory factory() {
     return winrt::get_activation_factory<GraphicsCaptureItem, IGraphicsCaptureItemInterop>();
 }
 
+// Compare the visible physical frame with the union of actual monitors.
+// A virtual-screen bounding box would also include holes in an L-shaped
+// desktop. Use no window DC and do not move or restyle the target.
+struct Uncovered {
+    HRGN region;
+    explicit Uncovered(const RECT &bounds) : region(CreateRectRgnIndirect(&bounds)) {}
+    Uncovered(const Uncovered &) = delete;
+    Uncovered &operator=(const Uncovered &) = delete;
+    ~Uncovered() { if (region) DeleteObject(region); }
+    bool subtract(const RECT &display) {
+        auto covered = CreateRectRgnIndirect(&display);
+        if (!covered) return false;
+        int result = CombineRgn(region, region, covered, RGN_DIFF);
+        DeleteObject(covered);
+        return result != ERROR;
+    }
+    static BOOL CALLBACK visit(HMONITOR, HDC, LPRECT display, LPARAM param) {
+        return reinterpret_cast<Uncovered *>(param)->subtract(*display);
+    }
+    bool remains() const {
+        RECT box{};
+        int result = GetRgnBox(region, &box);
+        return result == SIMPLEREGION || result == COMPLEXREGION;
+    }
+};
+
+bool extendsOffscreen(HWND target) {
+    auto previous = SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+    if (!previous) return false;
+    RECT bounds{};
+    bool known = SUCCEEDED(DwmGetWindowAttribute(target, DWMWA_EXTENDED_FRAME_BOUNDS,
+                                                &bounds, sizeof bounds)) || GetWindowRect(target, &bounds);
+    Uncovered outside(bounds);
+    bool warning = known && outside.region &&
+                   EnumDisplayMonitors(nullptr, nullptr, Uncovered::visit, LPARAM(&outside)) &&
+                   outside.remains();
+    SetThreadDpiAwarenessContext(previous);
+    return warning;
+}
+
 struct Picker {
     Factory interop = factory();
     std::vector<std::wstring> excluded;
@@ -305,13 +345,13 @@ struct Picker {
             SetWindowTextW(h, ko ? L"녹화할 창 하나 선택" : L"Choose one window to record");
             auto control = [h](int id, const wchar_t *cls, const wchar_t *text, DWORD style, RECT r) {
                 MapDialogRect(h, &r);
-                HWND child = CreateWindowExW(0, cls, text, WS_CHILD | WS_VISIBLE | WS_TABSTOP | style,
+                HWND child = CreateWindowExW(0, cls, text, WS_CHILD | WS_VISIBLE | style,
                     r.left, r.top, r.right - r.left, r.bottom - r.top, h,
                     reinterpret_cast<HMENU>(INT_PTR(id)), GetModuleHandleW(nullptr), nullptr);
                 SendMessageW(child, WM_SETFONT, WPARAM(GetStockObject(DEFAULT_GUI_FONT)), TRUE);
                 return child;
             };
-            auto list = control(10, L"LISTBOX", L"", WS_VSCROLL | WS_HSCROLL | WS_BORDER | LBS_NOTIFY,
+            auto list = control(10, L"LISTBOX", L"", WS_TABSTOP | WS_VSCROLL | WS_HSCROLL | WS_BORDER | LBS_NOTIFY,
                                 {8,8,332,146});
             SendMessageW(list, LB_SETHORIZONTALEXTENT, 3000, 0);
             for (auto &choice : p->choices)
@@ -319,25 +359,37 @@ struct Picker {
                     EndDialog(h, Failed);
                     return TRUE;
                 }
+            control(11, L"STATIC", ko
+                ? L"창의 일부가 화면 밖에 있어 검게 녹화될 수 있습니다. 창을 옮기거나 크기를 줄이세요."
+                : L"Off-screen areas may record as black. Move or resize the window to fit your displays.",
+                SS_LEFT | SS_NOPREFIX, {8,150,332,174});
+            ShowWindow(GetDlgItem(h, 11), SW_HIDE);
+            SetTimer(h, 1, 500, nullptr);
             auto ok = control(IDOK, L"BUTTON", ko ? L"선택(&S)" : L"&Select",
-                              BS_DEFPUSHBUTTON, {218,150,272,166});
+                              WS_TABSTOP | BS_DEFPUSHBUTTON, {218,178,272,194});
             EnableWindow(ok, FALSE);
-            control(IDCANCEL, L"BUTTON", ko ? L"취소" : L"Cancel", 0, {278,150,332,166});
+            control(IDCANCEL, L"BUTTON", ko ? L"취소" : L"Cancel", WS_TABSTOP, {278,178,332,194});
             SetFocus(list);
             return FALSE;
         }
-        if (msg == WM_DESTROY) WTSUnRegisterSessionNotification(h);
+        if (msg == WM_DESTROY) {
+            KillTimer(h, 1);
+            WTSUnRegisterSessionNotification(h);
+        }
         if (suspended(msg,w) || msg == WM_CLOSE || (msg == WM_COMMAND && LOWORD(w) == IDCANCEL)) {
             EndDialog(h, Cancelled);
             if (msg == WM_QUERYENDSESSION) SetWindowLongPtrW(h, DWLP_MSGRESULT, TRUE);
             return TRUE;
         }
-        if (msg != WM_COMMAND) return FALSE;
+        if (msg != WM_COMMAND && !(msg == WM_TIMER && w == 1)) return FALSE;
         auto p = reinterpret_cast<Picker *>(GetWindowLongPtrW(h, DWLP_USER));
         auto index = size_t(SendDlgItemMessageW(h, 10, LB_GETCURSEL, 0, 0));
         bool valid = p && index < p->choices.size() && p->choices[index].second->valid();
         EnableWindow(GetDlgItem(h, IDOK), valid);
-        if (valid && LOWORD(w) == IDOK) {
+        bool warn = valid && extendsOffscreen(p->choices[index].second->window);
+        auto label = GetDlgItem(h, 11);
+        if (warn != bool(IsWindowVisible(label))) ShowWindow(label, warn ? SW_SHOWNA : SW_HIDE);
+        if (msg == WM_COMMAND && valid && LOWORD(w) == IDOK) {
             p->chosen = p->choices[index].second;
             EndDialog(h, Ok);
         }
@@ -358,7 +410,7 @@ struct Picker {
             DLGTEMPLATE view;
             WORD menu, cls, title;
         } form{{WS_POPUP | WS_CAPTION | WS_SYSMENU | DS_CENTER | DS_MODALFRAME,
-                0, 0, 0, 0, 340, 174}, 0, 0, 0};
+                0, 0, 0, 0, 340, 202}, 0, 0, 0};
         auto result = DialogBoxIndirectParamW(GetModuleHandleW(nullptr), &form.view, nullptr, dialog, LPARAM(this));
         return result < 0 ? Failed : int(result);
     }

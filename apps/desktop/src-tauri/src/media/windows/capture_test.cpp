@@ -36,6 +36,14 @@ int samplerChecks() {
     return 0;
 }
 int guardChecks() {
+    // Adjacent displays with a negative origin cover the entire window.
+    // Moving one display down leaves a hole in the virtual desktop.
+    Uncovered spanning({-720, 0, 640, 900}), hole({-720, 0, 640, 900});
+    RECT left{-1920, 0, 0, 1080};
+    if (!spanning.region || !spanning.subtract(left) || !spanning.subtract({0, 0, 3840, 2160}) ||
+        spanning.remains() || !hole.region || !hole.subtract(left) ||
+        !hole.subtract({0, 140, 3840, 2300}) || !hole.remains()) return 25;
+    printf("Display coverage: negative origin, spanning displays and desktop gap OK\n");
     // Simulate missed suspend/lock by delivering only a resume/unlock.
     // No OS state is changed and no capture item is created.
     struct Input { UINT msg; WPARAM param; };
