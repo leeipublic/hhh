@@ -123,16 +123,25 @@ async function desktop(
   };
 }
 
-async function activateByKeyboard(page: Page, target: Locator) {
+async function focusByKeyboard(
+  page: Page,
+  target: Locator,
+  key: "Tab" | "Shift+Tab" = "Tab",
+) {
   await expect(target).toBeVisible();
   for (
     let i = 0;
     i < 20 && !(await target.evaluate((el) => el.matches(":focus")));
     i++
   ) {
-    await page.keyboard.press("Tab");
+    await page.keyboard.press(key);
   }
   await expect(target).toBeFocused();
+}
+
+async function activateByKeyboard(page: Page, target: Locator) {
+  await focusByKeyboard(page, target);
+  await expect(target).toBeEnabled();
   await page.keyboard.press("Enter");
 }
 
@@ -160,13 +169,19 @@ test("keyboard-only start, pause and resume label the gap as a rescan", async ({
   await checkAccessibility(page);
   await activateByKeyboard(page, choose);
   await activateByKeyboard(page, start);
-  await page.getByRole("button", { name: "실행 중인 앱 도움말" }).focus();
+  // The host refreshes the controls asynchronously after the start command.
+  await expect(pause).toBeEnabled();
+  const help = page.getByRole("button", { name: "실행 중인 앱 도움말" });
+  await focusByKeyboard(page, help, "Shift+Tab");
   await expect(page.getByRole("tooltip")).toContainText(
     "목록에 보여도 사용 시간이 자동으로 기록되지는 않아요.",
   );
   await page.keyboard.press("Escape");
+  await expect(page.getByRole("tooltip")).toBeHidden();
+  await expect(help).toBeFocused();
   await expect(pause).toHaveAccessibleDescription(/프로젝트 전체/);
   await activateByKeyboard(page, pause);
+  await expect(start).toBeEnabled();
   await expect(log).not.toContainText("재검사");
   await activateByKeyboard(page, start);
   await expect(log).toContainText("재검사");
