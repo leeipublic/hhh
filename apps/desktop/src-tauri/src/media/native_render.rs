@@ -124,7 +124,8 @@ unsafe extern "C" {
         height: *mut u32,
     ) -> c_int;
 
-    fn hhh_player_new(window: c_int, title: *const c_char) -> *mut PlayerHandle;
+    fn hhh_player_new(parent: usize) -> *mut PlayerHandle;
+    fn hhh_player_place(player: *mut PlayerHandle, bounds: *const f64);
     fn hhh_player_format(player: *mut PlayerHandle, avcc: *const u8, len: usize) -> c_int;
     fn hhh_player_flush(player: *mut PlayerHandle);
     fn hhh_player_enqueue(
@@ -636,7 +637,7 @@ fn check_mp4(path: &Path, info: &TrackInfo, frames: u64) -> Result<(), ExportErr
     Ok(())
 }
 
-/// The native player panel.
+/// The embedded native video surface.
 pub struct NativeSurface(NonNull<PlayerHandle>);
 
 // SAFETY: AppKit work inside is sent to the main queue; the layer and
@@ -644,22 +645,20 @@ pub struct NativeSurface(NonNull<PlayerHandle>);
 unsafe impl Send for NativeSurface {}
 
 impl NativeSurface {
-    /// Opens the panel. Call only from an explicit user command.
-    pub fn open(title: &str) -> Result<Self, String> {
-        Self::new(true, title)
-    }
-
-    /// The display layer without a window, for tests.
     pub fn headless() -> Result<Self, String> {
-        Self::new(false, "")
+        Self::open(0)
     }
 
-    fn new(window: bool, title: &str) -> Result<Self, String> {
-        let title = CString::new(title.replace('\0', "")).map_err(|_| "bad title")?;
-        // SAFETY: the title is read during the call only.
-        NonNull::new(unsafe { hhh_player_new(c_int::from(window), title.as_ptr()) })
+    pub fn open(parent: usize) -> Result<Self, String> {
+        // SAFETY: the backend checks that the identifier names a live window.
+        NonNull::new(unsafe { hhh_player_new(parent) })
             .map(Self)
             .ok_or_else(|| "the player is not available".into())
+    }
+
+    pub fn place(&self, bounds: &[f64; 8]) {
+        // SAFETY: eight values are consumed or copied within this call.
+        unsafe { hhh_player_place(self.0.as_ptr(), bounds.as_ptr()) }
     }
 
     /// Whether the layer failed to show what it was given.

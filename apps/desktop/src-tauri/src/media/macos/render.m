@@ -581,17 +581,22 @@ int hhh_mp4_inspect(const char *path, int64_t *frames, int64_t *duration_us, uin
 
 // MARK: player
 
+// Keep controls, keyboard focus and scroll events in the webview. No pixels
+// or file URLs cross the boundary. The container clips without rescaling.
 @interface HHHPlayerView : NSView
-@property(nonatomic, assign) hhh_player *player;
+@end
+@implementation HHHPlayerView
+- (NSView *)hitTest:(NSPoint)point {
+    (void)point;
+    return nil;
+}
 @end
 
 struct hhh_player {
     AVSampleBufferDisplayLayer *layer;
     CMTimebaseRef clock;
     CMVideoFormatDescriptionRef format;
-    NSPanel *panel;
-    id delegate;
-    _Atomic int closed;
+    HHHPlayerView *view;
 };
 
 static void on_main(void (^block)(void)) {
@@ -599,98 +604,58 @@ static void on_main(void (^block)(void)) {
     else dispatch_sync(dispatch_get_main_queue(), block);
 }
 
-@implementation HHHPlayerView
-- (BOOL)acceptsFirstResponder {
-    return YES;
-}
-- (void)keyDown:(NSEvent *)event {
-    hhh_player *player = self.player;
-    if (!player) return;
-    if ([event.charactersIgnoringModifiers isEqualToString:@" "]) {
-        // Space plays and pauses; the Rust side reads the clock back.
-        Float64 rate = CMTimebaseGetRate(player->clock);
-        CMTimebaseSetRate(player->clock, rate > 0 ? 0 : 1);
-    } else if (event.keyCode == 53) {
-        [self.window performClose:nil];
-    } else {
-        [super keyDown:event];
-    }
-}
-@end
-
-@interface HHHPlayerDelegate : NSObject <NSWindowDelegate>
-@property(nonatomic, assign) hhh_player *player;
-@end
-
-@implementation HHHPlayerDelegate
-- (void)windowWillClose:(NSNotification *)note {
-    (void)note;
-    if (self.player) {
-        self.player->closed = 1;
-        CMTimebaseSetRate(self.player->clock, 0);
-    }
-}
-@end
-
-hhh_player *hhh_player_new(int window, const char *title) {
+hhh_player *hhh_player_new(uintptr_t parent) {
     CMTimebaseRef clock = NULL;
-    if (@available(macOS 12.0, *)) {
-        if (CMTimebaseCreateWithSourceClock(kCFAllocatorDefault, CMClockGetHostTimeClock(), &clock)) return NULL;
-    } else {
-        return NULL;
-    }
+    if (CMTimebaseCreateWithSourceClock(kCFAllocatorDefault, CMClockGetHostTimeClock(), &clock)) return NULL;
     CMTimebaseSetRate(clock, 0);
     CMTimebaseSetTime(clock, kCMTimeZero);
     hhh_player *player = calloc(1, sizeof(hhh_player));
+    if (!player) { CFRelease(clock); return NULL; }
     player->clock = clock;
-    NSString *name = title ? [NSString stringWithUTF8String:title] : @"";
-    __block BOOL ok = YES;
     void (^build)(void) = ^{
-      AVSampleBufferDisplayLayer *layer = [AVSampleBufferDisplayLayer layer];
-      layer.videoGravity = AVLayerVideoGravityResizeAspect;
-      layer.backgroundColor = CGColorGetConstantColor(kCGColorBlack);
-      layer.controlTimebase = clock;
-      player->layer = layer;
-      if (!window) return;
-      NSPanel *panel = [[NSPanel alloc] initWithContentRect:NSMakeRect(0, 0, 960, 540)
-                                                  styleMask:NSWindowStyleMaskTitled | NSWindowStyleMaskClosable |
-                                                            NSWindowStyleMaskResizable |
-                                                            NSWindowStyleMaskMiniaturizable
-                                                    backing:NSBackingStoreBuffered
-                                                      defer:NO];
-      if (!panel) {
-          ok = NO;
-          return;
-      }
-      panel.title = name;
-      panel.releasedWhenClosed = NO;
-      panel.hidesOnDeactivate = NO;
-      panel.contentMinSize = NSMakeSize(320, 180);
-      HHHPlayerView *view = [[HHHPlayerView alloc] initWithFrame:panel.contentView.bounds];
-      view.player = player;
-      view.wantsLayer = YES;
-      view.layer = [CALayer layer];
-      layer.frame = view.bounds;
-      layer.autoresizingMask = kCALayerWidthSizable | kCALayerHeightSizable;
-      [view.layer addSublayer:layer];
-      view.autoresizingMask = NSViewWidthSizable | NSViewHeightSizable;
-      panel.contentView = view;
-      HHHPlayerDelegate *delegate = [HHHPlayerDelegate new];
-      delegate.player = player;
-      panel.delegate = delegate;
-      player->delegate = delegate;
-      player->panel = panel;
-      [panel center];
-      [panel makeKeyAndOrderFront:nil];
-      [panel makeFirstResponder:view];
+        AVSampleBufferDisplayLayer *layer = [AVSampleBufferDisplayLayer layer];
+        layer.videoGravity = AVLayerVideoGravityResizeAspect;
+        layer.backgroundColor = CGColorGetConstantColor(kCGColorBlack);
+        layer.controlTimebase = clock;
+        player->layer = layer;
+        if (!parent) return;
+        // Match a live window instead of dereferencing a possibly stale pointer.
+        for (NSWindow *candidate in NSApp.windows) {
+            if ((uintptr_t)(__bridge void *)candidate != parent || !candidate.contentView) continue;
+            HHHPlayerView *view = [[HHHPlayerView alloc] initWithFrame:NSZeroRect];
+            view.wantsLayer = YES;
+            view.hidden = YES;
+            view.layer.masksToBounds = YES;
+            [view.layer addSublayer:layer];
+            [candidate.contentView addSubview:view positioned:NSWindowAbove relativeTo:nil];
+            player->view = view;
+            break;
+        }
     };
-    if (window) on_main(build);
+    if (parent) on_main(build);
     else build();
-    if (!ok) {
+    if (parent && !player->view) {
         hhh_player_free(player);
         return NULL;
     }
     return player;
+}
+
+void hhh_player_place(hhh_player *player, const double *box) {
+    on_main(^{
+        NSView *view = player->view;
+        NSView *host = view.superview;
+        if (!host) return;
+        CGFloat w = host.bounds.size.width, h = host.bounds.size.height;
+        [CATransaction begin];
+        [CATransaction setDisableActions:YES];
+        view.hidden = box[6] <= 0 || box[7] <= 0;
+        view.frame = NSMakeRect(box[4] * w, (host.isFlipped ? box[5] : 1 - box[5] - box[7]) * h,
+                                box[6] * w, box[7] * h);
+        player->layer.frame = CGRectMake((box[0] - box[4]) * w,
+            (box[5] + box[7] - box[1] - box[3]) * h, box[2] * w, box[3] * h);
+        [CATransaction commit];
+    });
 }
 
 int hhh_player_format(hhh_player *player, const uint8_t *avcc, size_t len) {
@@ -724,7 +689,6 @@ void hhh_player_set_clock(hhh_player *player, int64_t at_us, float rate) {
 }
 
 int hhh_player_clock(hhh_player *player, int64_t *at_us, float *rate) {
-    if (player->closed) return 0;
     *at_us = to_us(CMTimebaseGetTime(player->clock));
     *rate = (float)CMTimebaseGetRate(player->clock);
     return 1;
@@ -751,31 +715,14 @@ int hhh_player_status(hhh_player *player) {
 
 void hhh_player_free(hhh_player *player) {
     if (!player) return;
-    if (player->panel) {
-        // Every AppKit reference is taken and dropped on the main thread, so
-        // the panel, its view and layers are never deallocated elsewhere,
-        // and nothing there points at `player` once it is freed.
+    if (player->view) {
         on_main(^{
-          NSPanel *panel = player->panel;
-          AVSampleBufferDisplayLayer *layer = player->layer;
-          HHHPlayerDelegate *delegate = player->delegate;
-          player->panel = nil;
-          player->layer = nil;
-          player->delegate = nil;
-          if ([panel.contentView isKindOfClass:HHHPlayerView.class]) ((HHHPlayerView *)panel.contentView).player = NULL;
-          delegate.player = NULL;
-          panel.delegate = nil;
-          [panel close];
-          if (@available(macOS 14.0, *)) [layer.sampleBufferRenderer flushWithRemovalOfDisplayedImage:YES completionHandler:nil];
-          panel.contentView = nil;
-          panel = nil;
-          layer = nil;
-          delegate = nil;
+            [player->view removeFromSuperview];
+            [player->layer removeFromSuperlayer];
+            player->view = nil;
+            player->layer = nil;
         });
-    } else {
-        player->layer = nil;
-        player->delegate = nil;
-    }
+    } else player->layer = nil;
     if (player->format) CFRelease(player->format);
     if (player->clock) CFRelease(player->clock);
     free(player);

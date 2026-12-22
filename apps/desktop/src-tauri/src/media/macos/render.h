@@ -63,15 +63,16 @@ void hhh_mp4_free(hhh_mp4 *mp4);
 int hhh_mp4_inspect(const char *path, int64_t *frames, int64_t *duration_us,
                     uint32_t *width, uint32_t *height);
 
-// With `window`, opens a panel titled `title` on the main thread; without,
-// keeps only the display layer (tests).
-hhh_player *hhh_player_new(int window, const char *title);
+// parent is the native host of the main webview; zero is headless.
+// box: full and visible rectangles (x, y, width, height), in viewport fractions.
+hhh_player *hhh_player_new(uintptr_t parent);
+void hhh_player_place(hhh_player *player, const double *box);
 int hhh_player_format(hhh_player *player, const uint8_t *avcc, size_t len);
 void hhh_player_flush(hhh_player *player);
 int hhh_player_enqueue(hhh_player *player, const uint8_t *data, size_t len, int64_t pts_us,
                        int64_t duration_us, int key, int show);
 void hhh_player_set_clock(hhh_player *player, int64_t at_us, float rate);
-// Returns 0 once the panel was closed.
+// Returns 0 once the surface was closed.
 int hhh_player_clock(hhh_player *player, int64_t *at_us, float *rate);
 int hhh_player_ready(hhh_player *player);
 // 1 while rendering, 2 after a failure, 0 before the first sample.

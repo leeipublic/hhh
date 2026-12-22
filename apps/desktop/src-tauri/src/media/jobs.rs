@@ -822,10 +822,9 @@ pub fn resolve(store: &Store, shown: &Shown) -> Result<Resolved> {
 pub struct PlayerRequest {
     pub track: Option<String>,
     pub render: Option<String>,
-    /// `Some` seeks to this UTC ms; `None` keeps the position.
-    pub at: Option<i64>,
-    pub playing: Option<bool>,
+    pub at: i64,
     pub seq: u64,
+    pub parent: usize,
 }
 
 pub struct Played {
@@ -834,25 +833,28 @@ pub struct Played {
     pub seq: u64,
 }
 
-type PlayerMsg = (
-    String,
-    Store,
-    Resolved,
-    PlayerRequest,
-    mpsc::Sender<Result<Played>>,
-);
+pub struct Control {
+    pub owner: u64,
+    pub seq: u64,
+    pub playing: Option<bool>,
+    pub bounds: Option<[f64; 8]>,
+    pub close: bool,
+}
 
-/// The player thread, started on the first explicit seek or play.
-pub struct PlayerLink(SyncSender<PlayerMsg>);
+enum PlayerMsg {
+    Seek(Box<(Store, Resolved, PlayerRequest)>),
+    Control(Control),
+}
+
+type Reply = mpsc::Sender<Result<Played>>;
+
+/// Only a seek opens a reader. Layout and clock updates reuse it.
+pub struct PlayerLink(SyncSender<(PlayerMsg, Reply)>);
 
 impl PlayerLink {
-    pub fn alive(&self) -> bool {
-        true
-    }
-
     #[cfg(all(any(windows, target_os = "macos"), feature = "screen-recording"))]
     pub fn launch() -> Result<Self> {
-        let (tx, rx) = mpsc::sync_channel::<PlayerMsg>(8);
+        let (tx, rx) = mpsc::sync_channel(8);
         std::thread::Builder::new()
             .name("hhh-media-player".into())
             .spawn(move || native_player(rx))
@@ -865,18 +867,21 @@ impl PlayerLink {
         Err("unsupported")
     }
 
-    pub fn send(
+    fn send(&self, message: PlayerMsg) -> Result<mpsc::Receiver<Result<Played>>> {
+        let (tx, rx) = mpsc::channel();
+        self.0.try_send((message, tx)).map_err(|_| "busy")?;
+        Ok(rx)
+    }
+    pub fn seek(
         &self,
-        project: String,
         store: Store,
         resolved: Resolved,
         request: PlayerRequest,
     ) -> Result<mpsc::Receiver<Result<Played>>> {
-        let (tx, rx) = mpsc::channel();
-        self.0
-            .try_send((project, store, resolved, request, tx))
-            .map_err(|_| "busy")?;
-        Ok(rx)
+        self.send(PlayerMsg::Seek(Box::new((store, resolved, request))))
+    }
+    pub fn control(&self, control: Control) -> Result<mpsc::Receiver<Result<Played>>> {
+        self.send(PlayerMsg::Control(control))
     }
 }
 
@@ -920,14 +925,37 @@ fn from_axis(resolved: &Resolved, us: Us) -> i64 {
 }
 
 #[cfg(all(any(windows, target_os = "macos"), feature = "screen-recording"))]
-fn native_player(rx: mpsc::Receiver<PlayerMsg>) {
+fn native_player(rx: mpsc::Receiver<(PlayerMsg, Reply)>) {
     use super::native_render::NativeSurface;
-    use super::player::{Player, Surface};
+    use super::player::Player;
     let mut player: Option<Player<NativeSurface>> = None;
-    let mut current: Option<(Box<dyn SampleSource>, Resolved, u64)> = None;
+    let mut current: Option<(Box<dyn SampleSource>, Resolved)> = None;
+    // Only the seek which owns this surface can move or close it. Late
+    // cleanup of an old session must never hide a newer selection.
+    let mut owner = 0;
+    let mut last_control = 0;
     loop {
-        match rx.recv_timeout(std::time::Duration::from_millis(80)) {
-            Ok((_project, store, resolved, request, reply)) => {
+        // A closed or paused viewer has no work until the next command.
+        let message = if player
+            .as_ref()
+            .and_then(Player::status)
+            .is_some_and(|s| s.playing)
+        {
+            rx.recv_timeout(std::time::Duration::from_millis(80))
+        } else {
+            rx.recv().map_err(|_| mpsc::RecvTimeoutError::Disconnected)
+        };
+        match message {
+            Ok((PlayerMsg::Seek(data), reply)) => {
+                let (store, resolved, request) = *data;
+                if request.seq <= owner {
+                    let _ = reply.send(Err("stale"));
+                    continue;
+                }
+                owner = request.seq;
+                last_control = owner;
+                current = None;
+                player = None;
                 let answer = (|| {
                     let (source, track): (Box<dyn SampleSource>, u64) = match &resolved {
                         Resolved::Track { id, .. } => (
@@ -942,45 +970,73 @@ fn native_player(rx: mpsc::Receiver<PlayerMsg>) {
                             RESULT,
                         ),
                     };
-                    if player.is_none() {
-                        let title = if super::super::shell::english() {
-                            "Recording"
-                        } else {
-                            "녹화 보기"
-                        };
-                        player = Some(Player::new(
-                            NativeSurface::open(title).map_err(|_| "player")?,
-                        ));
+                    // Created hidden until the requesting view accepts the answer.
+                    let mut p =
+                        Player::new(NativeSurface::open(request.parent).map_err(|_| "player")?);
+                    let status = p
+                        .seek(
+                            source.as_ref(),
+                            track,
+                            to_axis(&resolved, request.at),
+                            owner,
+                        )
+                        .map_err(|_| "player")?
+                        .ok_or("stale")?;
+                    let at = from_axis(&resolved, status.at_us);
+                    current = Some((source, resolved));
+                    player = Some(p);
+                    Ok(Played {
+                        at,
+                        playing: false,
+                        seq: owner,
+                    })
+                })();
+                if reply.send(answer).is_err() {
+                    player = None;
+                    current = None;
+                }
+            }
+            Ok((PlayerMsg::Control(c), reply)) => {
+                let answer = (|| {
+                    if c.owner != owner || c.seq <= last_control {
+                        return Err("stale");
+                    }
+                    last_control = c.seq;
+                    if c.close {
+                        player = None;
+                        current = None;
+                        return Ok(Played {
+                            at: 0,
+                            playing: false,
+                            seq: c.seq,
+                        });
                     }
                     let p = player.as_mut().ok_or("player")?;
-                    let status = match request.at {
-                        Some(at) => p
-                            .seek(source.as_ref(), track, to_axis(&resolved, at), request.seq)
-                            .map_err(|_| "player")?,
-                        None => p.play(request.playing.unwrap_or(false), request.seq),
+                    let (_, resolved) = current.as_ref().ok_or("player")?;
+                    if let Some(bounds) = c.bounds {
+                        p.surface().place(&bounds);
                     }
-                    .ok_or("stale")?;
-                    let played = Played {
-                        at: from_axis(&resolved, status.at_us),
+                    let status = match c.playing {
+                        Some(play) => p.play(play, c.seq),
+                        None => p.status(),
+                    }
+                    .ok_or("player")?;
+                    Ok(Played {
+                        at: from_axis(resolved, status.at_us),
                         playing: status.playing,
-                        seq: request.seq,
-                    };
-                    current = Some((source, resolved, track));
-                    Ok(played)
+                        seq: c.seq,
+                    })
                 })();
                 let _ = reply.send(answer);
             }
             Err(mpsc::RecvTimeoutError::Timeout) => {}
             Err(mpsc::RecvTimeoutError::Disconnected) => return,
         }
-        if let (Some(p), Some((source, _, _))) = (player.as_mut(), current.as_ref()) {
-            if p.surface().clock().is_none() {
-                // The person closed the panel.
-                player = None;
-                current = None;
-                continue;
-            }
-            let _ = p.pump(source.as_ref());
+        if let (Some(p), Some((source, _))) = (player.as_mut(), current.as_ref())
+            && (p.surface().failed() || !matches!(p.pump(source.as_ref()), Ok(Some(_))))
+        {
+            player = None;
+            current = None;
         }
     }
 }

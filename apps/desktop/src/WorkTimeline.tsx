@@ -47,6 +47,7 @@ import {
   type Entry,
 } from "./timeline";
 import { DeleteMedia, Timelapse, layoutText } from "./Timelapse";
+import { usePlayback } from "./usePlayback";
 import "./timeline.css";
 
 type Selection = { at: number; row?: number; event?: string };
@@ -66,12 +67,6 @@ const kindText = () => ({
   auto: tr("자동 일시정지", "Auto-pause"),
   gap: tr("확인 불가", "Unknown"),
 });
-
-const playerText = (state: string) =>
-  ({
-    playing: tr("재생 중", "Playing"),
-    paused: tr("멈춤", "Paused"),
-  })[state] ?? tr("준비 중", "Preparing");
 
 const name = (r?: Row) =>
   r ? currentPath(r).split("/").at(-1)! : tr("저장", "Save");
@@ -125,11 +120,10 @@ export function WorkTimeline({
   });
   const [view, setView] = useState<Layout>("split");
   const [single, pickTrack] = useState<string>();
-  const [position, setPosition] = useState<string>();
+
   const [apps, setApps] = useState<Range[]>([]);
   const [reloads, reload] = useState(0);
 
-  const seeks = useRef(sequence());
   const pages = useRef(sequence());
   const whole = { start: s.parts[0].at, end: s.parts.at(-1)!.to };
   const axis = zoomed ?? whole;
@@ -137,7 +131,7 @@ export function WorkTimeline({
   useEffect(() => {
     if (!open) {
       pages.current.next();
-      seeks.current.next();
+
       return;
     }
     const n = pages.current.next();
@@ -198,10 +192,13 @@ export function WorkTimeline({
   const covered = useMemo(() => coveredMs(page?.tracks ?? []), [page]);
   const renders = page?.renders ?? [];
   const ready = renders.filter((r) => r.state === "ready" && r.frames?.length);
-  const shown =
-    view === "single"
-      ? tracks.filter((t) => t.id === (single ?? tracks[0]?.id))
-      : tracks;
+  const shown = useMemo(
+    () =>
+      view === "single"
+        ? tracks.filter((t) => t.id === (single ?? tracks[0]?.id))
+        : tracks,
+    [view, tracks, single],
+  );
   const alias = (id?: string | null) =>
     tracks.find((t) => t.id === id)?.alias ?? tr("창", "Window");
   const current =
@@ -238,32 +235,40 @@ export function WorkTimeline({
     else if (item.bottom > bounds.bottom)
       el.scrollTop += item.bottom - bounds.bottom;
   }, [chosen, visibleFilter, open, axis.start, axis.end, page]);
-  // The player shows the chosen layout's result, else one window: the one
-  // the person linked, the chosen one, or the first with footage.
-  const target = (at: number, row?: number) => {
-    const render = ready.find((r) => r.layout === view);
-    if (view !== "single" && render) return { render: render.job };
-    const linked = markers.find((m) => m.row === row)?.linked;
-    const track = linked ?? single ?? covering(shown, at)[0]?.id;
-    return track ? { track } : undefined;
-  };
-  // Moves the native player; only the newest answer is shown.
-  function seekTo(at: number, row?: number, event?: string) {
+  const result =
+    view === "single" ? undefined : ready.findLast((r) => r.layout === view);
+  const resultTimes = useMemo(() => included(result?.frames ?? []), [result]);
+  const at = chosen?.at;
+  const linked = current >= 0 ? markers[current].linked : undefined;
+  const windows = useMemo(
+    () => (at == null ? [] : covering(shown, at)),
+    [at, shown],
+  );
+  const source = windows.find((t) => t.id === linked) ?? windows[0];
+  const useResult =
+    at != null &&
+    result &&
+    resultTimes.some((r) => r.start <= at && at < r.end);
+  const target = useResult
+    ? { render: result.job }
+    : source
+      ? { track: source.id }
+      : undefined;
+  const player = usePlayback(open ? chosen : undefined, target);
+  const cursor = player.status?.at ?? at;
+  const playing = player.status?.state === "playing";
+  const next = useMemo(() => nextScene(shown, at ?? -Infinity), [shown, at]);
+  const label = useResult
+    ? tr("타임랩스", "Timelapse") + " · " + layoutText(result.layout)
+    : source?.alias;
+  const viewer = useRef<HTMLDivElement>(null);
+  function seekTo(at: number, row?: number, event?: string, fromList = false) {
     if (zoomed && (at < axis.start || at > axis.end))
       zoom(around(at, whole, axis.end - axis.start));
     if (row != null && filter === "recording") setFilter("all");
     select({ at, row, event });
-    const seq = seeks.current.next();
-    const goal = target(at, row);
-    setPosition(undefined);
-    if (!goal) return;
-    media("media_seek", { target: goal, at, seq }).then(
-      (v) => {
-        if (seeks.current.current(seq) && v?.seq === seq)
-          setPosition(clock(v.at) + " · " + playerText(v.state));
-      },
-      () => seeks.current.current(seq) && setPosition(undefined),
-    );
+    if (!fromList && !viewer.current?.contains(document.activeElement))
+      viewer.current?.scrollIntoView({ block: "nearest" });
   }
   const move = (dir: 1 | -1) => {
     const i = step(markers, current >= 0 ? current : undefined, dir);
@@ -362,6 +367,98 @@ export function WorkTimeline({
               </button>
             </div>
           )}
+          {!!tracks.length && (
+            <div
+              className="inlineRecording"
+              ref={viewer}
+              role="group"
+              aria-label={tr("녹화 보기", "Recording viewer")}
+            >
+              <div className="recordingSurface" ref={player.surface}>
+                {!target && (
+                  <>
+                    <span>
+                      {chosen
+                        ? tr(
+                            "이 시각에는 녹화가 없어요.",
+                            "No recording at this time.",
+                          )
+                        : tr(
+                            "저장 표시를 선택해 그 순간을 확인하세요.",
+                            "Select a save marker to see that moment.",
+                          )}
+                    </span>
+                    {next != null && (
+                      <button onClick={() => seekTo(next)}>
+                        <Icon name="play" />
+                        {chosen
+                          ? tr("다음 장면 보기", "View next scene")
+                          : tr("첫 장면 보기", "View first scene")}
+                      </button>
+                    )}
+                  </>
+                )}
+                {player.status?.state === "loading" && (
+                  <span role="status">
+                    {tr("장면을 불러오는 중…", "Loading scene…")}
+                  </span>
+                )}
+                {player.status?.state === "error" && (
+                  <>
+                    <span role="alert">
+                      {tr(
+                        "녹화를 열지 못했어요.",
+                        "Could not open the recording.",
+                      )}
+                    </span>
+                    <button onClick={player.retry}>
+                      {tr("다시 시도", "Retry")}
+                    </button>
+                  </>
+                )}
+              </div>
+              <div className="transport">
+                <button
+                  disabled={
+                    !["paused", "playing"].includes(player.status?.state ?? "")
+                  }
+                  onClick={player.toggle}
+                  aria-label={
+                    playing
+                      ? tr("녹화 일시정지", "Pause recording playback")
+                      : tr("녹화 재생", "Play recording")
+                  }
+                >
+                  <Icon name={playing ? "pause" : "play"} />
+                </button>
+                {label && <span>{label}</span>}
+                {tracks.length > 0 && (
+                  <label className="position">
+                    {tr("재생 위치", "Playback position")}
+                    <input
+                      type="range"
+                      aria-label={tr("재생 위치", "Playback position")}
+                      aria-valuetext={clock(
+                        Math.max(
+                          axis.start,
+                          Math.min(cursor ?? axis.start, axis.end),
+                        ),
+                      )}
+                      min={axis.start}
+                      max={axis.end}
+                      step={1000}
+                      value={Math.min(
+                        axis.end,
+                        Math.max(axis.start, cursor ?? axis.start),
+                      )}
+                      onChange={(e) => seekTo(+e.target.value)}
+                    />
+                    <small>{clock(cursor ?? axis.start)}</small>
+                  </label>
+                )}
+              </div>
+            </div>
+          )}
           <div className="timelineTools">
             <div
               role="group"
@@ -445,7 +542,10 @@ export function WorkTimeline({
               "Work timeline. Use the left and right arrows to move between saves.",
             )}
             onKeyDown={(e) => {
-              if (e.key === "ArrowRight" || e.key === "ArrowLeft") {
+              if (e.key === " " && e.target === e.currentTarget && target) {
+                e.preventDefault();
+                player.toggle();
+              } else if (e.key === "ArrowRight" || e.key === "ArrowLeft") {
                 e.preventDefault();
                 move(e.key === "ArrowRight" ? 1 : -1);
               } else if (e.key === "Home" || e.key === "End") {
@@ -457,8 +557,6 @@ export function WorkTimeline({
                 e.preventDefault();
                 select(undefined);
                 zoom(undefined);
-                seeks.current.next();
-                setPosition(undefined);
               }
             }}
           >
@@ -590,12 +688,12 @@ export function WorkTimeline({
                   })}
                 </Lane>
               )}
-              {chosen && point(chosen.at, axis) != null && (
+              {cursor != null && point(cursor, axis) != null && (
                 // The rails start after the 88px names and an 8px gap.
                 <span
                   className="cursor"
                   style={{
-                    left: `calc(96px + (100% - 96px) * ${point(chosen.at, axis)! / 100})`,
+                    left: `calc(96px + (100% - 96px) * ${point(cursor, axis)! / 100})`,
                   }}
                 />
               )}
@@ -610,30 +708,6 @@ export function WorkTimeline({
                   )}
             </p>
           </div>
-          {tracks.length > 0 && (
-            <label className="position">
-              {tr("재생 위치", "Playback position")}
-              <input
-                type="range"
-                aria-label={tr("재생 위치", "Playback position")}
-                aria-valuetext={clock(
-                  Math.max(
-                    axis.start,
-                    Math.min(chosen?.at ?? axis.start, axis.end),
-                  ),
-                )}
-                min={axis.start}
-                max={axis.end}
-                step={1000}
-                value={Math.min(
-                  axis.end,
-                  Math.max(axis.start, chosen?.at ?? axis.start),
-                )}
-                onChange={(e) => seekTo(+e.target.value)}
-              />
-              <small>{position ?? clock(chosen?.at ?? axis.start)}</small>
-            </label>
-          )}
           <div className="timelineReview">
             <div className="eventColumn">
               <div className="eventHeader">
@@ -676,8 +750,8 @@ export function WorkTimeline({
                     <button
                       onClick={() =>
                         e.kind === "save"
-                          ? seekTo(e.at, e.marker.row)
-                          : seekTo(e.at, undefined, eventId(e))
+                          ? seekTo(e.at, e.marker.row, undefined, true)
+                          : seekTo(e.at, undefined, eventId(e), true)
                       }
                     >
                       {describe(e)}
@@ -720,13 +794,24 @@ export function WorkTimeline({
                 >
                   <div className="spread">
                     <strong>{clock(chosen.at)}</strong>
+                    {target && (
+                      <button
+                        onClick={() => {
+                          viewer.current?.scrollIntoView({ block: "start" });
+                          viewer.current
+                            ?.querySelector<HTMLInputElement>("input")
+                            ?.focus({ preventScroll: true });
+                        }}
+                      >
+                        {tr("장면 보기", "View scene")}
+                      </button>
+                    )}
                     <button
                       className="clearMoment"
                       aria-label={tr("시각 선택 해제", "Clear selection")}
                       onClick={() => {
                         select(undefined);
-                        seeks.current.next();
-                        setPosition(undefined);
+
                         lanes.current?.focus({ preventScroll: true });
                       }}
                     >
