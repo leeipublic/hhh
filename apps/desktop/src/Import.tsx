@@ -1536,11 +1536,12 @@ function WorkLinks({ row, project }: { row: Row; project: Project }) {
   const [busy, block] = useState(false);
   const [error, fail] = useState("");
   const [kind, setKind] = useState("");
+  const [opened, expand] = useState(false);
   const [target, select] = useState("");
-  const candidates = project.rows.filter(
-    (item) => liveVersion(item) && currentPath(item) !== currentPath(row),
-  );
-  if (!candidates.length) return null;
+  const other = (item: Row) =>
+    liveVersion(item) && currentPath(item) !== currentPath(row);
+  if (!project.rows.some(other)) return null;
+  const candidates = opened ? project.rows.filter(other) : [];
   const paths = new Map(candidates.map((item) => [item.id, currentPath(item)]));
   const linked = new Set(links.map((l) => paths.get(l.target)));
   const choices = Array.from(
@@ -1576,71 +1577,76 @@ function WorkLinks({ row, project }: { row: Row; project: Project }) {
   return (
     <details
       onToggle={(e) => {
+        expand(e.currentTarget.open);
         if (e.currentTarget.open) void update("list");
       }}
     >
       <summary>{tr("작품 연결", "Related files")}</summary>
-      <div className={s.sample}>
-        {links.map(
-          (l) =>
-            paths.has(l.target) && (
-              <div key={l.target}>
-                {labels[l.kind]} · {paths.get(l.target)}
-                <button
-                  className={s.secondary}
-                  disabled={busy}
-                  onClick={() => void update("unlink", l.target)}
-                >
-                  {tr("작품 연결 해제", "Unlink file")}
-                </button>
-              </div>
-            ),
-        )}
-        {!!choices.length && (
-          <>
-            <select
-              style={{ width: "100%" }}
-              aria-label={tr("관계", "Relationship")}
-              value={kind}
-              onChange={(e) => setKind(e.target.value)}
-              disabled={busy}
-            >
-              <option value="">{tr("관계 선택", "Choose relationship")}</option>
-              {Object.entries(labels).map(([v, label]) => (
-                <option key={v} value={v}>
-                  {label}
+      {opened && (
+        <div className={s.sample}>
+          {links.map(
+            (l) =>
+              paths.has(l.target) && (
+                <div key={l.target}>
+                  {labels[l.kind]} · {paths.get(l.target)}
+                  <button
+                    className={s.secondary}
+                    disabled={busy}
+                    onClick={() => void update("unlink", l.target)}
+                  >
+                    {tr("작품 연결 해제", "Unlink file")}
+                  </button>
+                </div>
+              ),
+          )}
+          {!!choices.length && (
+            <>
+              <select
+                style={{ width: "100%" }}
+                aria-label={tr("관계", "Relationship")}
+                value={kind}
+                onChange={(e) => setKind(e.target.value)}
+                disabled={busy}
+              >
+                <option value="">
+                  {tr("관계 선택", "Choose relationship")}
                 </option>
-              ))}
-            </select>
-            <select
-              style={{ width: "100%" }}
-              aria-label={tr("상대 파일", "Other file")}
-              value={target}
-              onChange={(e) => select(e.target.value)}
-              disabled={busy}
-            >
-              <option value="">{tr("파일 선택", "Choose file")}</option>
-              {choices.map(([path, id]) => (
-                <option key={id} value={id}>
-                  {path}
-                </option>
-              ))}
-            </select>
-            <button
-              className={s.primary}
-              disabled={
-                busy ||
-                !kind ||
-                !choices.some(([, id]) => String(id) === target)
-              }
-              onClick={() => void update(kind, Number(target))}
-            >
-              {tr("연결", "Link")}
-            </button>
-          </>
-        )}
-        {error && <p role="alert">{error}</p>}
-      </div>
+                {Object.entries(labels).map(([v, label]) => (
+                  <option key={v} value={v}>
+                    {label}
+                  </option>
+                ))}
+              </select>
+              <select
+                style={{ width: "100%" }}
+                aria-label={tr("상대 파일", "Other file")}
+                value={target}
+                onChange={(e) => select(e.target.value)}
+                disabled={busy}
+              >
+                <option value="">{tr("파일 선택", "Choose file")}</option>
+                {choices.map(([path, id]) => (
+                  <option key={id} value={id}>
+                    {path}
+                  </option>
+                ))}
+              </select>
+              <button
+                className={s.primary}
+                disabled={
+                  busy ||
+                  !kind ||
+                  !choices.some(([, id]) => String(id) === target)
+                }
+                onClick={() => void update(kind, Number(target))}
+              >
+                {tr("연결", "Link")}
+              </button>
+            </>
+          )}
+          {error && <p role="alert">{error}</p>}
+        </div>
+      )}
     </details>
   );
 }
