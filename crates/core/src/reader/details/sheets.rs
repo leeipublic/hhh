@@ -1,7 +1,11 @@
 //! Only inspect validated, explicitly listed OOXML parts. Ignore formula
 //! caches and never evaluate expressions. No text, addresses or part names
 //! survive the invocation.
-use super::{BAD, LIMIT, Result, Snapshot, Tag, tag};
+use super::{
+    BAD, LIMIT, Result, Snapshot, Tag,
+    shapes::{self, Shape},
+    tag,
+};
 use crate::{
     office,
     package::{Package, get},
@@ -26,9 +30,11 @@ const MAX_TRACKED_CELLS: usize = 4096;
 pub(crate) struct Cell(Tag, (bool, Tag), #[serde(default)] Option<(Tag, Tag)>);
 type Cells = Vec<Cell>;
 #[derive(Serialize, Deserialize)]
+pub(crate) struct Slide(Tag, Tag, Tag, #[serde(default)] Option<Vec<Shape>>);
+#[derive(Serialize, Deserialize)]
 pub(crate) enum Contents {
     Book(Vec<(Tag, Cells)>),
-    Deck(Vec<(Tag, Tag, Tag)>),
+    Deck(Vec<Slide>),
 }
 
 impl Contents {
@@ -45,7 +51,13 @@ impl Contents {
                 Self::Book(v) => {
                     v.iter().map(|(_, cells)| cells.len()).sum::<usize>() <= MAX_TRACKED_CELLS
                 }
-                Self::Deck(_) => true,
+                Self::Deck(x) => {
+                    x.iter()
+                        .filter_map(|s| s.3.as_ref())
+                        .map(Vec::len)
+                        .sum::<usize>()
+                        <= MAX_TRACKED_CELLS
+                }
             }
     }
 
@@ -65,7 +77,13 @@ impl Contents {
                 }
             }
             Self::Deck(v) => {
-                for (id, text, objects) in v {
+                for Slide(id, text, objects, shapes) in v {
+                    for Shape(key, p, image) in shapes.iter_mut().flatten() {
+                        protect(key);
+                        for tag in p.iter_mut().chain(image.iter_mut()) {
+                            protect(tag);
+                        }
+                    }
                     protect(id);
                     protect(text);
                     protect(objects);
@@ -119,7 +137,7 @@ pub(super) fn read(file: &File, ext: &str, key: &Tag, out: &mut Snapshot) -> Res
     Ok(())
 }
 
-fn part(package: &mut Package, path: &str) -> Result<String> {
+pub(super) fn part(package: &mut Package, path: &str) -> Result<String> {
     let mut xml = String::new();
     package.read(path, |input, _| {
         if input
@@ -144,6 +162,7 @@ fn parse(
 ) -> Result<Contents> {
     let mut package = Package::open(file)?;
     let mut deck = Vec::new();
+    let mut media = HashMap::new();
     let mut book = Vec::new();
     let strings = match manifest.strings.as_slice() {
         [] => vec![],
@@ -164,7 +183,13 @@ fn parse(
             for count in counts {
                 objects.update(count.to_be_bytes());
             }
-            deck.push((id, h.finalize().into(), objects.finalize().into()));
+            let shapes = shapes::read(&mut package, &path, &xml, &mut media, &mut remaining);
+            deck.push(Slide(
+                id,
+                h.finalize().into(),
+                objects.finalize().into(),
+                shapes,
+            ));
         } else {
             let mut cells = Cells::new();
             sheet(&xml, key, &id, &strings, &mut cells, &mut remaining)?;
@@ -546,18 +571,37 @@ pub(crate) fn compare(a: &Contents, b: &Contents, out: &mut BTreeMap<&'static st
             let old: HashMap<_, _> = x
                 .iter()
                 .enumerate()
-                .map(|(i, (id, text, objects))| (id, (i, text, objects)))
+                .map(|(i, Slide(id, text, objects, shapes))| (id, (i, text, objects, shapes)))
                 .collect();
             let mut order = Vec::with_capacity(y.len());
             let mut edits = 0;
             let mut changed_objects = 0;
-            for (id, text, objects) in y {
-                let Some(&(index, before, previous_objects)) = old.get(id) else {
+            let (mut moved, mut replaced, mut complete) = (0, 0, true);
+            for Slide(id, text, objects, shapes) in y {
+                let Some(&(index, before, previous_objects, prior)) = old.get(id) else {
                     return false;
                 };
+                if let (Some(a), Some(b)) = (prior, shapes) {
+                    let positions: HashMap<_, _> =
+                        a.iter().map(|Shape(id, p, img)| (id, (p, img))).collect();
+                    for Shape(id, p, img) in b {
+                        if let Some(&(old, media)) = positions.get(id) {
+                            moved += i64::from(old.is_some() && p.is_some() && old != p);
+                            replaced += i64::from(media.is_some() && img.is_some() && media != img);
+                        }
+                    }
+                } else {
+                    complete = false;
+                }
                 edits += i64::from(before != text);
                 changed_objects += i64::from(previous_objects != objects);
                 order.push(index);
+            }
+            if complete && moved > 0 {
+                out.insert("objects_moved", moved);
+            }
+            if complete && replaced > 0 {
+                out.insert("picture_parts_changed", replaced);
             }
             let kept = super::paragraphs::increasing(order).len();
             out.insert("slide_moves", (y.len() - kept) as i64);

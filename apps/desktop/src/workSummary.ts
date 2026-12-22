@@ -454,6 +454,8 @@ const detailLabels = () => ({
     "Slides with text changes",
   ),
   slide_moves: tr("슬라이드 이동", "Slides moved"),
+  objects_moved: tr("개체 이동", "Objects moved"),
+  picture_parts_changed: tr("그림 파일 변경", "Embedded images changed"),
   slides_with_changed_object_counts: tr(
     "도형·개체 수가 달라진 슬라이드",
     "Slides with shape or object count changes",
@@ -491,6 +493,8 @@ function localDetail(row: Row) {
         ? ([
             "slides_with_changed_text_runs",
             "slide_moves",
+            "objects_moved",
+            "picture_parts_changed",
             "slides_with_changed_object_counts",
           ] as const)
         : [];

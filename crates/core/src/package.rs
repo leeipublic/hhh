@@ -154,6 +154,7 @@ impl<'a> Package<'a> {
             if entry.is_file()
                 && (name.ends_with(".xml")
                     || name.ends_with(".rels")
+                    || name.starts_with("ppt/media/")
                     || name == "Contents/content.hpf")
             {
                 entries.insert(name.to_owned(), entry);

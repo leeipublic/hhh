@@ -254,6 +254,7 @@ fn read(file: &File, ext: &str, key: &[u8; 32]) -> Result<Snapshot> {
     Ok(result)
 }
 mod music;
+mod shapes;
 
 // Adobe PSD v1, three 8-bit RGB planes. Row lengths include PackBits controls.
 // Decode once, sharing row validation between tracking, inspection and scenes.

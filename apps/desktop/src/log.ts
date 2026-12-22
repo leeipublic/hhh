@@ -103,6 +103,8 @@ export type Row = {
     cells_removed?: number;
     slides_with_changed_text_runs?: number;
     slide_moves?: number;
+    objects_moved?: number;
+    picture_parts_changed?: number;
     slides_with_changed_object_counts?: number;
     composite_changed?: boolean;
     /** 64-pixel regions changed in the composite, when both versions had them. */

@@ -669,3 +669,36 @@ fn inserting_a_row_does_not_rewrite_unique_values() {
     assert_eq!(detail["cells_added"], 1);
     assert_eq!(detail["cells_removed"], 0);
 }
+
+#[test]
+fn presentation_object_positions_and_picture_contents_are_independent() {
+    let deck = |x: u32, link: &str, bytes: &str| {
+        let mut p = slides(false);
+        edit(
+            &mut p,
+            "ppt/slides/a.xml",
+            "<p:cSld/>",
+            &format!(
+                r#"<p:cSld xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" xmlns:r="{REL}"><p:spTree><p:sp><p:nvSpPr><p:cNvPr id="5"/></p:nvSpPr><p:spPr><a:xfrm><a:off x="{x}" y="100"/></a:xfrm></p:spPr></p:sp><p:pic><p:nvPicPr><p:cNvPr id="6"/></p:nvPicPr><p:blipFill><a:blip r:embed="{link}"/></p:blipFill></p:pic></p:spTree></p:cSld>"#
+            ),
+        );
+        p.push(("ppt/slides/_rels/a.xml.rels",format!(r#"<Relationships xmlns="{PKG}"><Relationship Id="{link}" Type="{REL}/image" Target="../media/a.png"/></Relationships>"#)));
+        p.push(("ppt/media/a.png", bytes.into()));
+        p
+    };
+    let rows = track_office(
+        "work.pptx",
+        vec![
+            deck(0, "a", "first"),
+            deck(42, "b", "first"),
+            deck(42, "b", "second"),
+        ],
+    );
+    assert_eq!(rows[1]["local_changes"]["objects_moved"], 1);
+    assert!(
+        rows[1]["local_changes"]
+            .get("picture_parts_changed")
+            .is_none()
+    );
+    assert_eq!(rows[2]["local_changes"]["picture_parts_changed"], 1);
+}
