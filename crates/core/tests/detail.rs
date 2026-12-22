@@ -159,3 +159,36 @@ fn late_after_revoke() {
     sql.execute_batch("DROP TABLE recording_detail").unwrap();
     assert_eq!(open().rows().unwrap(), prior);
 }
+#[test]
+fn rle_matches_raw() {
+    let a = psd(129, 65, false, 0);
+    for last in [0, 1] {
+        let b = psd(129, 65, true, last);
+        let result = compare("psd", &a, &b);
+        let changes = &result["changes"];
+        assert_eq!(changes["changed_sample_area_upper_bound"], last, "{result}");
+        assert_eq!(changes["changed_pixels"], last);
+        assert_eq!(changes["total_pixels"], 8385);
+    }
+}
+
+#[test]
+fn no_pixel_claim_on_bad_rows_or_changed_profile() {
+    let a = psd(64, 64, true, 0);
+    let mut trailing = a.clone();
+    trailing.push(1);
+    let mut run = a.clone();
+    run[40 + 64 * 6] = 192;
+    let mut profile = a.clone();
+    profile[30..34].copy_from_slice(&14u32.to_be_bytes());
+    profile.splice(34..34, *b"8BIM\x04\x11\0\0\0\0\0\x01\x01\0");
+    for b in [&a[..50], &a[..a.len() - 1], &trailing, &run, &profile] {
+        let result = compare("psd", &a, b);
+        assert!(result["changes"].get("changed_pixels").is_none());
+        assert!(
+            result["changes"]
+                .get("changed_sample_area_upper_bound")
+                .is_none()
+        );
+    }
+}

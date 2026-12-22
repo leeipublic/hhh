@@ -49,10 +49,7 @@ impl Basis {
             ChildReader::Kra => crate::kra::read_kra(file).map(Self::Kra),
             ChildReader::Psd => {
                 let mut data = psd::read_psd(file)?;
-                data.rgb = details::rgb_digest(file);
-                if data.rgb.is_some() {
-                    data.tiles = details::raw_rgb(file);
-                }
+                details::track_rgb(file, &mut data);
                 Ok(Self::Psd(data))
             }
         }
@@ -97,7 +94,7 @@ impl Basis {
             // Manually linked imports use only the v1 metrics.
             match self {
                 Self::Office(data) => *self = Self::total(data),
-                Self::Psd(p) => (p.rgb, p.tiles) = (None, None),
+                Self::Psd(p) => (p.rgb, p.tiles, p.profile) = (None, None, None),
                 Self::Kra(k) => k.tiles = None,
                 _ => (),
             }
@@ -114,6 +111,9 @@ impl Basis {
         match self {
             Self::Office(data) => data.protect(protect),
             Self::Psd(p) => {
+                if let Some(profile) = &mut p.profile {
+                    protect(profile);
+                }
                 if let Some((_, _, digest)) = &mut p.rgb {
                     protect(digest);
                 }
@@ -148,7 +148,11 @@ impl Basis {
                 sheets::compare(a, b, &mut changes).then(|| json!(changes))
             }
             (Self::Psd(a), Self::Psd(b)) => match (a.rgb, b.rgb) {
-                (Some((w, h, x)), Some((width, height, y))) if (w, h) == (width, height) => {
+                (Some((w, h, x)), Some((width, height, y)))
+                    if (w, h) == (width, height)
+                        && a.profile.is_some()
+                        && a.profile == b.profile =>
+                {
                     let mut local = json!({"composite_changed":x!=y});
                     if let (Some(p), Some(q)) = (&a.tiles, &b.tiles)
                         && let Some(Value::Object(tiles)) = crate::raster::tile_changes(p, q)

@@ -40,6 +40,7 @@ const MAX_INPUT: u64 = 128 * 1024 * 1024;
 struct Snapshot {
     office: Option<sheets::Contents>,
     samples: Option<tiles::TileSet>,
+    composite: Option<Composite>,
     paragraphs: Option<(Tag, Vec<Tag>)>,
     metrics: BTreeMap<&'static str, u64>,
     limits: BTreeSet<&'static str>,
@@ -154,7 +155,17 @@ pub fn inspect(scope: &Scope, current: &Path, previous: Option<&Path>) -> Result
             }
         }
         if let (Some(a), Some(b)) = (&then.samples, &now.samples) {
-            if let Some((area, _)) = tiles::upper_bound(a, b) {
+            if let (Some(x), Some(y)) = (&then.composite, &now.composite)
+                && x.profile != y.profile
+            {
+                now.limit("sample_profile_changed");
+            } else if let Some((area, _)) = tiles::upper_bound(a, b) {
+                if let (Some(x), Some(y)) = (&then.composite, &now.composite)
+                    && let Some((n, total)) = pixel_diff(x, y)
+                {
+                    changes.insert("changed_pixels", n as i64);
+                    changes.insert("total_pixels", total as i64);
+                }
                 changes.insert("changed_sample_area_upper_bound", area as i64);
             } else {
                 now.limit("sample_geometry_changed");
@@ -201,7 +212,8 @@ fn read(file: &File, ext: &str, key: &[u8; 32]) -> Result<Snapshot> {
             } else {
                 let data = crate::psd::read_psd(file)?;
                 result.count("layers", data.layers);
-                result.samples = raw_rgb(file);
+                result.composite = composite(file);
+                result.samples = result.composite.as_ref().and_then(Composite::tiles);
             }
             if let Some(samples) = &result.samples {
                 let (width, height) = samples.dimensions();
@@ -242,20 +254,35 @@ fn read(file: &File, ext: &str, key: &[u8; 32]) -> Result<Snapshot> {
 }
 mod music;
 
-// Adobe PSD v1, raw RGB8. Additional channels may be spot colors, not alpha.
-// Compare encoded channel samples, without inferring rendered color or edits.
-pub(super) fn raw_rgb(file: &File) -> Option<tiles::TileSet> {
-    let (width, height, rgba) = rgb_pixels(file)?;
-    tiles::tiles(width, height, 2, rgba.chunks_exact(width * 4), || false)
+// Adobe PSD v1, three 8-bit RGB planes. Row lengths include PackBits controls.
+// Decode once, sharing row validation between tracking, inspection and scenes.
+struct Composite {
+    width: usize,
+    height: usize,
+    pixels: Vec<u8>,
+    digest: Tag,
+    profile: Tag,
 }
-fn rgb_layout(mut file: &File) -> Option<(usize, usize)> {
+impl Composite {
+    fn tiles(&self) -> Option<tiles::TileSet> {
+        tiles::tiles(
+            self.width,
+            self.height,
+            2,
+            self.pixels.chunks_exact(self.width * 4),
+            super::cancelled,
+        )
+    }
+}
+fn composite(mut file: &File) -> Option<Composite> {
+    let end = file.metadata().ok()?.len();
+    if end > MAX_INPUT {
+        return None;
+    }
     file.rewind().ok()?;
     let mut header = [0; 26];
     file.read_exact(&mut header).ok()?;
-    if &header[..12] != b"8BPS\0\x01\0\0\0\0\0\0"
-        || header[12..14] != [0, 3]
-        || header[22..26] != [0, 8, 0, 3]
-    {
+    if &header[..14] != b"8BPS\0\x01\0\0\0\0\0\0\0\x03" || header[22..] != [0, 8, 0, 3] {
         return None;
     }
     let height = u32::from_be_bytes(header[14..18].try_into().ok()?) as usize;
@@ -264,56 +291,98 @@ fn rgb_layout(mut file: &File) -> Option<(usize, usize)> {
     if count == 0 || count > 16 * 1024 * 1024 || width > 16384 || height > 16384 {
         return None;
     }
-    for _ in 0..3 {
-        let mut length = [0; 4];
-        file.read_exact(&mut length).ok()?;
-        file.seek_relative(i64::from(u32::from_be_bytes(length)))
-            .ok()?;
-    }
+    let profile = crate::psd::composite_profile(file)?;
     let mut method = [0; 2];
     file.read_exact(&mut method).ok()?;
-    if method != [0; 2]
-        || file.stream_position().ok()? + (count * 3) as u64 != file.metadata().ok()?.len()
+    let rows = height * 3;
+    let sizes = match u16::from_be_bytes(method) {
+        0 => vec![width; rows],
+        1 => {
+            let mut table = vec![0; rows * 2];
+            file.read_exact(&mut table).ok()?;
+            table
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .map(|&len| usize::from(u16::from_be_bytes(len)))
+                .collect()
+        }
+        _ => return None,
+    };
+    if sizes.contains(&0)
+        || file.stream_position().ok()? + sizes.iter().sum::<usize>() as u64 != end
     {
         return None;
     }
-    Some((width, height))
-}
-
-// Tracking needs only equality of three complete channel planes. Stream
-// them in file order without allocating another full canvas for the reader.
-pub(super) fn rgb_digest(mut file: &File) -> Option<(u32, u32, Tag)> {
-    if file.metadata().ok()?.len() > MAX_INPUT {
-        return None;
-    }
-    let (width, height) = rgb_layout(file)?;
-    let mut remaining = width * height * 3;
+    let mut reader = std::io::BufReader::new(file);
+    let mut encoded = vec![0; *sizes.iter().max()?];
+    let mut row = vec![0; width];
+    let mut pixels = vec![255; count * 4];
     let mut hash = Sha256::new();
-    let mut buffer = [0; 65536];
-    while remaining != 0 {
+    for (index, n) in sizes.into_iter().enumerate() {
         if super::cancelled() {
             return None;
         }
-        let len = remaining.min(buffer.len());
-        file.read_exact(&mut buffer[..len]).ok()?;
-        hash.update(&buffer[..len]);
-        remaining -= len;
-    }
-    Some((width as u32, height as u32, hash.finalize().into()))
-}
-
-pub(crate) fn rgb_pixels(mut file: &File) -> Option<(usize, usize, Vec<u8>)> {
-    let (width, height) = rgb_layout(file)?;
-    let count = width * height;
-    let mut rgba = vec![255; count * 4];
-    let mut plane = vec![0; count];
-    for channel in 0..3 {
-        file.read_exact(&mut plane).ok()?;
-        for (pixel, &value) in rgba.as_chunks_mut::<4>().0.iter_mut().zip(&plane) {
-            pixel[channel] = value;
+        let bytes = &mut encoded[..n];
+        reader.read_exact(bytes).ok()?;
+        let data = if method[1] == 1 {
+            crate::psd::unpack(bytes, &mut row)?;
+            &row[..]
+        } else {
+            &bytes[..]
+        };
+        hash.update(data);
+        let start = (index % height) * width * 4;
+        for (p, &sample) in pixels[start..start + width * 4]
+            .as_chunks_mut::<4>()
+            .0
+            .iter_mut()
+            .zip(data)
+        {
+            p[index / height] = sample;
         }
     }
-    Some((width, height, rgba))
+    Some(Composite {
+        width,
+        height,
+        pixels,
+        digest: hash.finalize().into(),
+        profile,
+    })
+}
+pub(super) fn track_rgb(file: &File, data: &mut crate::psd::Snapshot) {
+    if let Some(image) = composite(file) {
+        data.rgb = Some((image.width as u32, image.height as u32, image.digest));
+        data.profile = Some(image.profile);
+        data.tiles = image.tiles();
+    }
+}
+pub(crate) fn rgb_pixels(file: &File) -> Option<(usize, usize, Vec<u8>)> {
+    let image = composite(file)?;
+    Some((image.width, image.height, image.pixels))
+}
+fn pixel_diff(a: &Composite, b: &Composite) -> Option<(usize, usize)> {
+    if (a.width, a.height, a.profile) != (b.width, b.height, b.profile) {
+        return None;
+    }
+    let mut changed = 0;
+    for (p, q) in a
+        .pixels
+        .chunks_exact(a.width * 4)
+        .zip(b.pixels.chunks_exact(b.width * 4))
+    {
+        if super::cancelled() {
+            return None;
+        }
+        changed += p
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .zip(q.as_chunks::<4>().0)
+            .filter(|(x, y)| x != y)
+            .count();
+    }
+    Some((changed, b.width * b.height))
 }
 
 /// The parent process must authorize the handle and recheck the path's identity.

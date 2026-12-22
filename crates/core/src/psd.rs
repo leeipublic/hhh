@@ -28,8 +28,10 @@ pub struct Snapshot {
     pub history: Vec<String>,
     masks: BTreeMap<u32, Mask>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) profile: Option<[u8; 32]>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) rgb: Option<(u32, u32, [u8; 32])>,
-    /// Local-only 64x64 regions of a raw RGB composite. Older caches have none.
+    /// Local-only 64x64 regions of an RGB composite. Older caches have none.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) tiles: Option<crate::reader::details::tiles::TileSet>,
 }
@@ -115,6 +117,7 @@ fn inspect(mut file: &File) -> Result<Snapshot> {
         return Err(BAD);
     }
     let mut result = Snapshot {
+        profile: None,
         rgb: None,
         tiles: None,
         layers: 0,
@@ -314,7 +317,7 @@ fn fingerprint(settings: [u8; 18], mut bytes: &[u8], budget: &mut usize) -> Opti
 }
 
 /// PackBits restarts at each row. Never accept a run crossing its boundary.
-fn unpack(mut bytes: &[u8], mut row: &mut [u8]) -> Option<()> {
+pub(crate) fn unpack(mut bytes: &[u8], mut row: &mut [u8]) -> Option<()> {
     while let Some(control) = bytes.split_off_first() {
         match *control {
             128 => {}
@@ -333,11 +336,54 @@ fn unpack(mut bytes: &[u8], mut row: &mut [u8]) -> Option<()> {
 
 // Image resource 1060 is XMP. Reject duplicate XMP packets, untrusted
 // natural language history and embedded histories of other resources.
-fn resource_history(mut bytes: &[u8]) -> Option<Vec<String>> {
+fn resource_history(bytes: &[u8]) -> Option<Vec<String>> {
     let mut xmp = None;
+    resources(bytes, |kind, field| {
+        if kind == 1060 && xmp.replace(field).is_some() {
+            return None;
+        }
+        Some(())
+    })?;
+    history(xmp?)
+}
+
+// Called immediately after the validated RGB header. Ignore unrelated
+// metadata and decline comparison when the merged image is a placeholder.
+pub(crate) fn composite_profile(mut file: &File) -> Option<[u8; 32]> {
+    if length(&mut file).ok()? != 0 {
+        return None;
+    }
+    let n = length(&mut file).ok()? as usize;
+    let bytes = bounded(&mut file, n, &mut (4 * 1024 * 1024)).ok()?;
+    let mut profile = None;
+    let mut untagged = None;
+    let mut version = None;
+    resources(&bytes, |kind, field| {
+        match kind {
+            1039 if field.is_empty() || profile.replace(field).is_some() => return None,
+            1041 if !matches!(field, [0] | [1]) || untagged.replace(field[0]).is_some() => {
+                return None;
+            }
+            1057 if field.get(4) != Some(&1) || version.replace(()).is_some() => return None,
+            _ => (),
+        }
+        Some(())
+    })?;
+    let bundle = length(&mut file).ok()?;
+    file.seek_relative(bundle.into()).ok()?;
+    let mut h = Sha256::new();
+    h.update([untagged.unwrap_or(0)]);
+    h.update(profile.unwrap_or_default());
+    Some(h.finalize().into())
+}
+
+fn resources<'a>(
+    mut bytes: &'a [u8],
+    mut visit: impl FnMut(u16, &'a [u8]) -> Option<()>,
+) -> Option<()> {
     for _ in 0..MAX_ENTRIES {
         if bytes.is_empty() {
-            return history(xmp?);
+            return Some(());
         }
         if &read::<4>(&mut bytes).ok()? != b"8BIM" {
             return None;
@@ -349,9 +395,7 @@ fn resource_history(mut bytes: &[u8]) -> Option<Vec<String>> {
         if field.len() % 2 == 1 {
             bytes.split_off_first()?;
         }
-        if kind == 1060 && xmp.replace(field).is_some() {
-            return None;
-        }
+        visit(kind, field)?;
     }
     None
 }
