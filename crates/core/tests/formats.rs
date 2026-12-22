@@ -83,7 +83,14 @@ fn concurrent_versions() {
             }
             #[cfg(debug_assertions)]
             for (name, since) in missing {
-                sample.missed(watcher.save_stage(&input.join(name), since));
+                let path = input.join(name);
+                let stage = watcher.save_stage(&path, since);
+                eprintln!(
+                    "miss interval={ms} state={state} format={} stage={stage:?} hint_wait_fallback={:?}",
+                    path.extension().unwrap().to_string_lossy(),
+                    watcher.save_wait(&path, since)
+                );
+                sample.missed(stage);
             }
             if state == 2 {
                 for (name, hash) in expected {

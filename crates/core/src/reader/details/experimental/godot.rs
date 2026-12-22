@@ -64,28 +64,88 @@ impl Source {
         );
     }
 }
+// Join only bracket-delimited continuations. Keep the first line's indentation
+// so a closing delimiter in column zero cannot terminate a function body.
+fn statements(text: &str) -> Result<String> {
+    let mut output = String::with_capacity(text.len());
+    let mut stack = Vec::new();
+    for line in text.lines() {
+        let continuation = !stack.is_empty();
+        let mut quote = None;
+        let mut chars = line.char_indices();
+        let mut end = line.len();
+        while let Some((i, c)) = chars.next() {
+            if let Some(q) = quote {
+                if c == '\\' {
+                    chars.next().ok_or(BAD)?;
+                } else if c == q {
+                    quote = None;
+                }
+                continue;
+            }
+            match c {
+                '#' => {
+                    end = i;
+                    break;
+                }
+                '\'' | '"' => {
+                    let tail = &line[i..];
+                    if tail.starts_with("\"\"\"") || tail.starts_with("'''") {
+                        return Err("unsupported");
+                    }
+                    quote = Some(c);
+                }
+                '(' => stack.push(')'),
+                '{' => stack.push('}'),
+                '[' => stack.push(']'),
+                ')' | '}' | ']' => {
+                    if stack.pop() != Some(c) {
+                        return Err(BAD);
+                    }
+                }
+                '\\' => return Err("unsupported"),
+                _ => (),
+            }
+            if stack.len() > 128 {
+                return Err(LIMIT);
+            }
+        }
+        if quote.is_some() {
+            return Err(BAD);
+        }
+        let code = line[..end].trim_end();
+        if code.is_empty() {
+            continue;
+        }
+        if continuation {
+            output.push(' ');
+            output.push_str(code.trim_start());
+        } else {
+            output.push_str(code);
+        }
+        if stack.is_empty() {
+            output.push('\n');
+        }
+    }
+    if !stack.is_empty() {
+        return Err(BAD);
+    }
+    Ok(output)
+}
+
 fn functions(text: &str, key: &Tag, src: &mut Source) -> Result<()> {
     let mut name = None;
     let mut body = String::new();
-    for line in text.lines() {
-        if line.trim_start().starts_with('#') {
-            continue;
-        }
-        if line.contains("\"\"\"")
-            || line.contains("'''")
-            || line.ends_with('\\')
-            || line.contains('\0')
-        {
-            return Err("unsupported");
-        }
+    if text.contains('\0') {
+        return Err(BAD);
+    }
+    let logical = statements(text)?;
+    for line in logical.lines() {
         if line.starts_with([' ', '\t']) {
             if name.is_some() {
                 body.push_str(line.trim_end());
                 body.push('\n');
             }
-            continue;
-        }
-        if line.is_empty() {
             continue;
         }
         if let Some(n) = name.take() {

@@ -52,11 +52,14 @@ impl Trial {
     fn write(&self, bytes: &[u8]) {
         fs::write(self.root.join(NAME), bytes).unwrap()
     }
-    fn matches(&self, store: &Store, i: usize) -> bool {
-        let hash = Sha256::digest(&self.doc[i])
+    fn hash(&self, i: usize) -> String {
+        Sha256::digest(&self.doc[i])
             .iter()
             .map(|b| format!("{b:02x}"))
-            .collect::<String>();
+            .collect()
+    }
+    fn matches(&self, store: &Store, i: usize) -> bool {
+        let hash = self.hash(i);
         store
             .head(NAME)
             .unwrap()
@@ -358,6 +361,8 @@ fn paced_acceptance() {
                     pump(&mut live, Instant::now() + Duration::from_millis(600));
                 }
                 for (i, bytes) in trial.doc.iter().enumerate() {
+                    #[cfg(debug_assertions)]
+                    let since = Instant::now();
                     trial.write(bytes);
                     if i == 2 {
                         finish(&mut live);
@@ -378,6 +383,16 @@ fn paced_acceptance() {
                         } else {
                             matched += 1;
                         }
+                    } else {
+                        #[cfg(debug_assertions)]
+                        {
+                            let path = trial.root.join(NAME);
+                            eprintln!(
+                                "miss warm={warm} interval={ms} state={i} stage={:?} hint_wait_fallback={:?}",
+                                live.save_stage(&path, since),
+                                live.save_wait(&path, since)
+                            );
+                        }
                     }
                 }
                 assert!(live.rows().unwrap().len() <= 3);
@@ -390,4 +405,46 @@ fn paced_acceptance() {
             }
         }
     }
+}
+
+#[test]
+#[ignore = "native delayed delivery, incomplete package followed by two complete saves"]
+fn repaired_package_does_not_delay_the_next_complete_generation() {
+    for initial_len in [0, 12] {
+        verify_repair(initial_len);
+    }
+}
+
+fn verify_repair(initial_len: usize) {
+    let trial = Trial::new();
+    let mut live = trial.start();
+    let store = trial.store();
+    #[cfg(debug_assertions)]
+    let path = trial.root.join(NAME);
+    pump(&mut live, Instant::now() + Duration::from_millis(600));
+    trial.write(&trial.doc[0][..initial_len]);
+    pump(&mut live, Instant::now() + Duration::from_millis(475));
+    assert!(live.rows().unwrap().is_empty());
+    #[cfg(debug_assertions)]
+    assert!(
+        live.save_wait(&path, Instant::now() - Duration::from_secs(2))
+            .is_some_and(|(_, _, fallback)| fallback)
+    );
+    let start = Instant::now();
+    trial.write(&trial.doc[1]);
+    pump(&mut live, start + Duration::from_millis(500));
+    let first = store.head(NAME).unwrap();
+    #[cfg(debug_assertions)]
+    eprintln!(
+        "after repair stage={:?} hint_wait_fallback={:?}",
+        live.save_stage(&path, start),
+        live.save_wait(&path, start)
+    );
+    trial.write(&trial.doc[2]);
+    finish(&mut live);
+    let rows = live.rows().unwrap();
+    assert_eq!(rows.len(), 2, "first complete save was overwritten");
+    assert_eq!(first.unwrap().hash, trial.hash(1));
+    assert_eq!(rows[1]["previous"], rows[0]["id"]);
+    assert_eq!(store.head(NAME).unwrap().unwrap().hash, trial.hash(2));
 }

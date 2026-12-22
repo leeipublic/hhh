@@ -668,6 +668,21 @@ fn inserting_a_row_does_not_rewrite_unique_values() {
     assert_eq!(detail["cell_values_changed"], 0);
     assert_eq!(detail["cells_added"], 1);
     assert_eq!(detail["cells_removed"], 0);
+    assert!(detail.get("address_compared_sheets").is_none());
+
+    let repeated = track_office(
+        "work.xlsx",
+        vec![revision(&[1, 1, 2]), revision(&[4, 1, 1, 2])],
+    );
+    let detail = &repeated[1]["local_changes"];
+    assert_eq!(detail["address_compared_sheets"], 1);
+    assert_eq!(detail["cell_values_changed"], 2);
+    assert_eq!(detail["cells_added"], 1);
+    assert!(
+        !repeated[1]["record"]
+            .to_string()
+            .contains("address_compared_sheets")
+    );
 }
 
 #[test]

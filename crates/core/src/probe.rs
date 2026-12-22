@@ -23,24 +23,30 @@ const MAX_INDEX_BYTES: usize = 8 * 1024 * 1024;
 
 /// Do not leave subsequent digest or format readers at a different offset.
 /// Callers serialize access to the file during this check.
-pub fn probe(mut file: &File, format: &str) -> Probe {
+pub fn probe(file: &File, format: &str) -> Probe {
+    version_probe(file, format).0
+}
+
+// Retain the normal signature verdict for imports and ordinary saves. The
+// live watcher can additionally decline a speculative read of a bare header.
+pub(crate) fn version_probe(mut file: &File, format: &str) -> (Probe, bool) {
     if !crate::registry::supported_formats()
         .iter()
         .any(|rule| rule.extension == format)
     {
-        return Mismatch;
+        return (Mismatch, false);
     }
     let Ok(start) = file.stream_position() else {
-        return Mismatch;
+        return (Mismatch, false);
     };
-    let result = inspect(file, format).unwrap_or(Mismatch);
+    let result = inspect(file, format).unwrap_or((Mismatch, false));
     if file.seek(SeekFrom::Start(start)).is_err() {
-        return Mismatch;
+        return (Mismatch, false);
     }
     result
 }
 
-fn inspect(mut file: &File, format: &str) -> io::Result<Probe> {
+fn inspect(mut file: &File, format: &str) -> io::Result<(Probe, bool)> {
     file.rewind()?;
     let mut prefix = Vec::with_capacity(HEADER);
     file.take(HEADER as u64).read_to_end(&mut prefix)?;
@@ -92,7 +98,21 @@ fn inspect(mut file: &File, format: &str) -> io::Result<Probe> {
         "rpp" if text == b"<REAPER_PROJECT" || tag(text, b"<REAPER_PROJECT", b'>') => rpp(file)?,
         _ => Mismatch,
     };
-    Ok(result)
+    let header_only = result == Unconfirmed
+        && match format {
+            "ai" => !text
+                .splitn(2, |&b| b == b'\n' || b == b'\r')
+                .nth(1)
+                .is_some_and(|rest| !rest.trim_ascii().is_empty()),
+            "clip" => bytes.len() == 8,
+            "dwg" => bytes[6..].trim_ascii().is_empty(),
+            "blend" if bytes.starts_with(b"BLENDER") => bytes[12..].trim_ascii().is_empty(),
+            "blend" if bytes.starts_with(b"\x28\xb5\x2f\xfd") => bytes.len() == 4,
+            "blend" | "prproj" if bytes.starts_with(b"\x1f\x8b\x08") => bytes.len() == 10,
+            "prproj" => text.trim_ascii_end().ends_with(b"<PremiereData>"),
+            _ => false,
+        };
+    Ok((result, header_only))
 }
 
 // Only block delimiters at the start of a trimmed line change depth.

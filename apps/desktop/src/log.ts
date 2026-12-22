@@ -97,6 +97,7 @@ export type Row = {
   // Local-only, authenticated by the host. Never copy into a publication.
   local_changes?: {
     worksheets_changed?: number;
+    address_compared_sheets?: number;
     cell_values_changed?: number;
     formulas_changed?: number;
     cells_added?: number;

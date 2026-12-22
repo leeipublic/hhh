@@ -14,6 +14,10 @@ test("independent recording, failure retry, selection and local byte report", as
       if (cmd === "index_report")
         return {
           policy: { enabled: true, skip: true },
+          local: {
+            formats: ["md"],
+            candidates: [{ folder: "", counts: { txt: 2 }, examples: [] }],
+          },
           totals: { changed: 1 },
           minus: "0",
           plus: "256",
@@ -138,6 +142,19 @@ test("independent recording, failure retry, selection and local byte report", as
     .click();
   await expect(page.locator(".otherFiles")).toContainText("순증감 +256 B");
   await expect(page.locator(".changeLine")).toContainText("audio/take.wav");
+  const choices = page.getByRole("group", {
+    name: "이 기기에서만 자세히 비교",
+  });
+  await expect(choices.getByLabel(".txt · 2")).not.toBeChecked();
+  await expect(choices.getByLabel(".md · 0")).toBeChecked();
+  await expect(choices.getByRole("checkbox")).toHaveCount(2);
+  const show = choices.getByRole("button", { name: "전체 보기" });
+  await show.click();
+  await expect(choices.getByRole("checkbox")).toHaveCount(4);
+  await expect(choices.getByLabel(".png · 0")).not.toBeChecked();
+  await choices.getByRole("button", { name: "접기" }).press("Enter");
+  await expect(show).toBeFocused();
+  await expect(choices.getByRole("checkbox")).toHaveCount(2);
   await page.setViewportSize({ width: 320, height: 480 });
   expect(
     await page

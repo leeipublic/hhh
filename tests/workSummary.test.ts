@@ -333,3 +333,17 @@ test("document body edits are shown apart from moves only for the selected pair"
   row.previous = 1;
   expect(localDetailText(row)).toBe("");
 });
+
+test("only changed sheets with ambiguous rows identify address-based comparison", () => {
+  const text = (address_compared_sheets: number, worksheets_changed = 1) =>
+    localDetailText({
+      record: { observation: { format: "xlsx" } },
+      local_changes: { worksheets_changed, address_compared_sheets },
+    } as unknown as Row);
+  expect(text(1)).toContain("셀 주소 기준");
+  expect(text(1, 2)).toContain("1개 시트는 셀 주소 기준");
+  expect(text(1, 0)).toBe("");
+  for (const invalid of [0, -1, 0.5, 2, 257, NaN]) {
+    expect(text(invalid)).not.toContain("셀 주소 기준");
+  }
+});

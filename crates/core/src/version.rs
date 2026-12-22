@@ -1,6 +1,6 @@
 //! Preserve a version even when a content measurement is unavailable.
 use crate::{
-    probe::{Probe, probe},
+    probe::{Probe, version_probe},
     reader::{self, ReaderJob},
     registry::{ReaderRoute, format, reader_route},
     scope::Opened,
@@ -28,6 +28,8 @@ pub(crate) struct Version {
     reader: Option<ReaderJob>,
     prepared: Option<Result<reader::Basis, &'static str>>,
     pub format: &'static str,
+    #[cfg(any(windows, target_os = "macos"))]
+    pub(crate) header_only: bool,
     uncertain: bool,
     reason: &'static str,
 }
@@ -35,7 +37,7 @@ pub(crate) struct Version {
 impl Version {
     pub fn inspect(path: &Path, file: &File) -> Result<Self, &'static str> {
         let format = format(path).ok_or("unsupported")?;
-        let check = probe(file, format);
+        let (check, _header_only) = version_probe(file, format);
         let (uncertain, reason) = match check {
             Probe::Mismatch => return Err("mismatch"),
             Probe::Damaged => return Err("damaged"),
@@ -51,6 +53,8 @@ impl Version {
             reader: None,
             prepared: None,
             reason,
+            #[cfg(any(windows, target_os = "macos"))]
+            header_only: _header_only,
             uncertain,
         })
     }

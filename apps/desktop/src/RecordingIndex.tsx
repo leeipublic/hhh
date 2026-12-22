@@ -384,6 +384,7 @@ export function OtherFiles({
   const [retire, confirmRetire] = useState(false),
     [reinclude, include] = useState(false);
   const [report, set] = useState<Detailed>(),
+    [showAll, setShowAll] = useState(false),
     [candidates, count] = useState<LocalChoice["candidates"]>(),
     [open, expand] = useState(false),
     [error, fail] = useState(false),
@@ -501,7 +502,11 @@ export function OtherFiles({
   // Per-folder candidates read the whole index once, so not on every poll.
   const tracking = report?.policy.enabled === true;
   useEffect(() => {
-    if (!open || !tracking) return;
+    if (!open || !tracking) {
+      setShowAll(false);
+      count(undefined);
+      return;
+    }
     let disposed = false;
     void invoke<Detailed>("index_report", {
       ...args,
@@ -540,6 +545,13 @@ export function OtherFiles({
   };
   const policy = report?.policy ?? { enabled: false, skip: true };
   const formats = report?.local?.formats ?? [];
+  const choices = LOCAL_FORMATS.map((format) => ({
+    format,
+    found: candidates?.reduce((n, c) => n + (c.counts[format] ?? 0), 0),
+  }));
+  const suggested = choices.filter(
+    ({ format, found }) => found || formats.includes(format),
+  );
   const summary = report?.summary;
   const locked = !!p.index?.ticket || p.tracking;
   const unavailable = p.inventory?.untrackedOther ?? 0;
@@ -677,11 +689,7 @@ export function OtherFiles({
                 "Selected formats are compared by paragraph, region or element. Results stay in this device’s index and never enter record files, exports or posts.",
               )}
             </small>
-            {LOCAL_FORMATS.map((f) => {
-              const found = (candidates ?? []).reduce(
-                (n, c) => n + (c.counts[f] ?? 0),
-                0,
-              );
+            {(showAll ? choices : suggested).map(({ format: f, found }) => {
               return (
                 <label key={f}>
                   <input
@@ -699,10 +707,21 @@ export function OtherFiles({
                     }
                   />
                   .{f}
-                  {candidates && " · " + found.toLocaleString()}
+                  {found !== undefined && " · " + found.toLocaleString()}
                 </label>
               );
             })}
+            {suggested.length < choices.length && (
+              <button
+                type="button"
+                aria-expanded={showAll}
+                onClick={() => setShowAll((v) => !v)}
+              >
+                {showAll
+                  ? tr("접기", "Show less")
+                  : tr("전체 보기", "Show all")}
+              </button>
+            )}
             {!!candidates?.length && (
               <div>
                 {candidates.map((c) => (

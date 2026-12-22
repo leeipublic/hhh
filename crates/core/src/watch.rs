@@ -38,7 +38,7 @@ const QUIET: Duration = Duration::from_millis(750);
 // Only a live, small package with a verified index can use the early sample.
 // Even then, always reopen after VERIFY and keep both digest checks.
 #[cfg(any(windows, target_os = "macos"))]
-const PACKAGE_QUIET: Duration = Duration::from_millis(50);
+const PACKAGE_QUIET: Duration = Duration::from_millis(10);
 const VERIFY: Duration = Duration::from_millis(250);
 /// A save whose notices keep coming for longer than this starts a new
 /// generation, so a file written without pause cannot keep an old instant.
@@ -123,6 +123,15 @@ impl Source {
     }
 }
 
+#[cfg(any(windows, target_os = "macos"))]
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Early {
+    Package,
+    // Only the first metadata sample overlaps the quiet period. No bytes
+    // are read and no version can commit before the full quiet period.
+    Version,
+}
+
 struct Job {
     detailed_change: bool,
     // First notice of this save generation; live jobs only.
@@ -135,7 +144,11 @@ struct Job {
     #[cfg(any(windows, target_os = "macos"))]
     queued: Instant,
     #[cfg(any(windows, target_os = "macos"))]
-    early: bool,
+    early: Option<Early>,
+    // An interrupted write can be sampled early again only if
+    // a later notice leads to changed metadata on the very same file.
+    #[cfg(any(windows, target_os = "macos"))]
+    interrupted: Option<crate::scope::Stamp>,
     first: Option<(crate::scope::Stamp, bool)>,
     worker: Option<Worker>,
     due: Instant,
@@ -149,7 +162,12 @@ struct Job {
 impl Job {
     fn defer(&mut self) {
         // Keep the admitted ticket, but discard BOTH samples and the worker.
-        self.early = false;
+        self.early = None;
+        self.sample = None;
+        #[cfg(debug_assertions)]
+        {
+            self.progress.deferred = true;
+        }
         self.first = None;
         self.worker = None;
         self.due = self.queued + QUIET;
@@ -835,12 +853,22 @@ impl Tracker {
             _ => false,
         };
         #[cfg(any(windows, target_os = "macos"))]
-        let mut early = direct_write
-            && source == Source::Live
-            && matches!(
-                crate::registry::format(&path),
-                Some("docx" | "hwpx" | "xlsx" | "pptx" | "kra")
-            );
+        let mut interrupted = None;
+        #[cfg(any(windows, target_os = "macos"))]
+        let mut early = if direct_write && source == Source::Live {
+            match crate::registry::format(&path) {
+                Some("docx" | "hwpx" | "xlsx" | "pptx" | "kra") => Some(Early::Package),
+                Some(ext)
+                    if crate::registry::reader_route(ext)
+                        == Some(crate::registry::ReaderRoute::VersionOnly) =>
+                {
+                    Some(Early::Version)
+                }
+                _ => None,
+            }
+        } else {
+            None
+        };
         #[cfg(windows)]
         let mut move_from = None;
         if let Some(old) = self.pending.remove(&path) {
@@ -856,10 +884,23 @@ impl Tracker {
             ) {
                 move_from = old.move_from;
             }
-            // A second data hint must not erase a rename, a rescan or a fallback.
+            // Keep rename/recovery/identity guards across a burst. A failed
+            // sample has a separate witness checked at the next sample.
             #[cfg(any(windows, target_os = "macos"))]
-            {
-                early &= old.early;
+            let prior_notice = if old.claimed || old.interrupted.is_some() && old.early.is_none() {
+                None
+            } else {
+                old.received
+            };
+            #[cfg(not(any(windows, target_os = "macos")))]
+            let prior_notice = old.received;
+            #[cfg(any(windows, target_os = "macos"))]
+            if early.is_some() {
+                let repaired = old.interrupted.is_some() && old.retry == 0;
+                if !repaired && early != old.early {
+                    early = None;
+                }
+                interrupted = old.interrupted;
             }
             // A delayed startup hint cannot date an unobserved save. A live
             // save arriving during an ordinary periodic scan does supersede it.
@@ -874,7 +915,7 @@ impl Tracker {
             if old.first.is_none()
                 && old.worker.is_none()
                 && old.retry == 0
-                && let (Some(earlier), Some(now)) = (old.received, received)
+                && let (Some(earlier), Some(now)) = (prior_notice, received)
                 && now.saturating_duration_since(earlier) <= BURST
             {
                 received = Some(earlier);
@@ -882,9 +923,18 @@ impl Tracker {
         }
         let queued = Instant::now();
         #[cfg(any(windows, target_os = "macos"))]
-        let quiet = if early { PACKAGE_QUIET } else { QUIET };
+        let due = {
+            // Count quiet time already spent in the callback queue. The
+            // timeline's first notice and rename pairing clock stay separate.
+            let latest = hint.map_or(queued, |h| h.0.min(queued));
+            match early {
+                Some(Early::Package) => latest + PACKAGE_QUIET,
+                Some(Early::Version) => latest + (QUIET - VERIFY),
+                None => queued + QUIET,
+            }
+        };
         #[cfg(not(any(windows, target_os = "macos")))]
-        let quiet = QUIET;
+        let due = queued + QUIET;
         self.pending.insert_if_absent(
             path,
             Job {
@@ -892,16 +942,21 @@ impl Tracker {
                 move_from,
                 received: received.filter(|_| source == Source::Live),
                 #[cfg(debug_assertions)]
-                progress: Default::default(),
+                progress: timing::Progress {
+                    latest: hint.map(|h| h.0).filter(|_| source == Source::Live),
+                    ..Default::default()
+                },
                 #[cfg(any(windows, target_os = "macos"))]
                 queued,
                 #[cfg(any(windows, target_os = "macos"))]
                 early,
+                #[cfg(any(windows, target_os = "macos"))]
+                interrupted,
                 sample: None,
                 detailed_change: false,
                 first: None,
                 worker: None,
-                due: queued + quiet,
+                due,
                 claimed: false,
                 retry: 0,
                 source,
@@ -1569,7 +1624,7 @@ impl Tracker {
             newer.source = Source::Recovery;
             newer.received = None;
             #[cfg(any(windows, target_os = "macos"))]
-            if newer.early {
+            if newer.early.is_some() {
                 newer.defer();
             }
             #[cfg(debug_assertions)]
@@ -1589,10 +1644,22 @@ impl Tracker {
         match outcome {
             #[cfg(any(windows, target_os = "macos"))]
             Err(
-                "defer" | "damaged" | "limited" | "unreadable" | "mismatch" | "unstable" | "read"
-                | "locked" | "unavailable",
-            ) if job.early => {
+                reason @ ("defer" | "damaged" | "limited" | "unreadable" | "mismatch" | "unstable"
+                | "read" | "locked" | "unavailable" | "incomplete_sample"),
+            ) if job.early.is_some() => {
                 // A partial ZIP at the speculative deadline is not a failed save.
+                if reason == "unstable" {
+                    // No later callback may arrive. This stamp disproved the
+                    // sampled generation, so it cannot date its replacement.
+                    job.received = None;
+                }
+                job.interrupted = match reason {
+                    "unstable" | "incomplete_sample" => job.sample.take(),
+                    "damaged" | "mismatch" if job.early == Some(Early::Package) => {
+                        job.sample.take()
+                    }
+                    _ => None,
+                };
                 job.defer();
                 self.pending.insert_if_absent(path, job);
             }
@@ -1709,16 +1776,32 @@ impl Tracker {
             let size = file.file.metadata().map_err(|_| "read")?.len();
             let large = size >= hashing::THRESHOLD;
             #[cfg(any(windows, target_os = "macos"))]
-            if job.early
+            if job.early.is_some()
                 && (large
-                    || size == 0
                     || job.retry > 0
+                    || job
+                        .interrupted
+                        .as_ref()
+                        .is_some_and(|prior| !prior.same_file(&file))
                     || self
                         .present
                         .get(path)
                         .is_some_and(|old| old.as_ref().is_none_or(|s| !s.same_file(&file))))
             {
                 return Err("defer");
+            }
+            #[cfg(any(windows, target_os = "macos"))]
+            if job.early.is_some()
+                && (size == 0
+                    || job
+                        .interrupted
+                        .as_ref()
+                        .is_some_and(|prior| prior.matches(&file)))
+            {
+                // A duplicate notice for a partial write is not a repair.
+                // Keep the witness until the same file actually changes.
+                job.sample = Some(file.into_stamp());
+                return Err("incomplete_sample");
             }
             #[cfg(debug_assertions)]
             {
@@ -1729,6 +1812,12 @@ impl Tracker {
         };
         let opened = self.scope.open(path)?;
         if !stamp.matches(&opened) {
+            // Overwrite can precede its OS notice. Keep the first identity
+            // to distinguish a later write from a replacement at this path.
+            #[cfg(any(windows, target_os = "macos"))]
+            if job.early.is_some() {
+                job.sample = Some(stamp);
+            }
             return Err("unstable");
         }
         #[cfg(debug_assertions)]
@@ -1764,9 +1853,13 @@ impl Tracker {
         if !opened.unchanged(&self.scope.open(path)?) {
             return Err("unstable");
         }
+        #[cfg(any(windows, target_os = "macos"))]
+        if job.early == Some(Early::Version) && version.header_only {
+            return Err("incomplete_sample");
+        }
         let destination = self.store.head(&opened.relative)?;
         #[cfg(any(windows, target_os = "macos"))]
-        if job.early
+        if job.early.is_some()
             && destination
                 .as_ref()
                 .is_some_and(|h| h.identity != opened.identity)
@@ -1800,7 +1893,7 @@ impl Tracker {
         #[cfg(not(any(windows, target_os = "macos")))]
         let source: Option<PathBuf> = None;
         #[cfg(any(windows, target_os = "macos"))]
-        if job.early && source.is_some() {
+        if job.early.is_some() && source.is_some() {
             return Err("defer");
         }
         let source = source.filter(|_| self.staged.is_none());
@@ -1962,8 +2055,8 @@ impl Tracker {
         // A readable ZIP directory alone cannot establish a completed save.
         // All five package readers return a comparison basis on success.
         #[cfg(any(windows, target_os = "macos"))]
-        if job.early && write.tokens.is_none() {
-            return Err("defer");
+        if job.early == Some(Early::Package) && write.tokens.is_none() {
+            return Err("incomplete_sample");
         }
         self.drain(Some(path))?;
         if self.epoch != write.epoch || self.pending.jobs.contains_key(path) {
@@ -2118,7 +2211,215 @@ mod callback_tests {
     use notify::event::Flag;
     #[cfg(any(windows, target_os = "macos"))]
     #[test]
-    fn early_sampling_stays_with_small_live_packages_only() {
+    fn next_notice_after_an_interrupted_sample_gets_its_own_deadline_and_marker() {
+        for (name, mode, replace) in [
+            ("draft.blend", Early::Version, false),
+            ("draft.docx", Early::Package, false),
+            ("draft.docx", Early::Package, true),
+        ] {
+            let tmp = tempfile::tempdir().unwrap();
+            let root = tmp.path().canonicalize().unwrap().join("root");
+            std::fs::create_dir(&root).unwrap();
+            let mut t = Tracker::with_key(&root, &tmp.path().join("db"), &[], [25; 32]).unwrap();
+            t.ignore_before = Some(Instant::now() + Duration::from_secs(60));
+            let file = root.join(name);
+            let kind = EventKind::Create(notify::event::CreateKind::File);
+            std::fs::write(&file, b"first").unwrap();
+            t.schedule(
+                file.clone(),
+                Source::Live,
+                None,
+                Some((Instant::now() - QUIET, kind)),
+            );
+            t.tick(Duration::ZERO).unwrap();
+            assert!(t.pending.jobs[&file].first.is_some());
+            // The second write is visible on disk before the watcher delivers
+            // its notice. Force the recheck now without relying on wall time.
+            if replace {
+                std::fs::rename(&file, root.join("backup")).unwrap();
+            }
+            std::fs::write(&file, b"second").unwrap();
+            let mut first = t.pending.remove(&file).unwrap();
+            first.due = Instant::now();
+            t.pending.insert_if_absent(file.clone(), first);
+            t.tick(Duration::ZERO).unwrap();
+            assert!(t.pending.jobs[&file].early.is_none());
+            let new = Instant::now();
+            t.schedule(file.clone(), Source::Live, None, Some((new, kind)));
+            let mut job = t.pending.remove(&file).unwrap();
+            assert_eq!(job.received, Some(new));
+            assert!(
+                job.early == Some(mode),
+                "{name} was delayed by the previous generation"
+            );
+            if replace {
+                assert_eq!(t.prepare(&file, &mut job), Err("defer"));
+            } else {
+                assert_eq!(
+                    job.due,
+                    new + if mode == Early::Package {
+                        PACKAGE_QUIET
+                    } else {
+                        QUIET - VERIFY
+                    }
+                );
+                assert_eq!(t.prepare(&file, &mut job), Err("checking"));
+            }
+            assert!(t.rows().unwrap().is_empty());
+        }
+    }
+
+    #[cfg(any(windows, target_os = "macos"))]
+    #[test]
+    fn duplicate_partial_notice_keeps_the_repair_witness() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().canonicalize().unwrap().join("root");
+        std::fs::create_dir(&root).unwrap();
+        let mut t = Tracker::with_key(&root, &tmp.path().join("db"), &[], [26; 32]).unwrap();
+        t.ignore_before = Some(Instant::now() + Duration::from_secs(60));
+        let file = root.join("draft.docx");
+        let kind = EventKind::Create(notify::event::CreateKind::File);
+        std::fs::write(&file, []).unwrap();
+        for _ in 0..2 {
+            t.schedule(
+                file.clone(),
+                Source::Live,
+                None,
+                Some((Instant::now() - PACKAGE_QUIET, kind)),
+            );
+            t.tick(Duration::ZERO).unwrap();
+            assert!(t.pending.jobs[&file].interrupted.is_some());
+        }
+        std::fs::write(&file, b"changed").unwrap();
+        let next = Instant::now();
+        t.schedule(file.clone(), Source::Live, None, Some((next, kind)));
+        let mut job = t.pending.remove(&file).unwrap();
+        assert!(job.early == Some(Early::Package));
+        assert_eq!(job.received, Some(next));
+        assert_eq!(t.prepare(&file, &mut job), Err("checking"));
+    }
+
+    #[cfg(any(windows, target_os = "macos"))]
+    #[test]
+    fn bare_headers_wait_for_the_ordinary_sample() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().canonicalize().unwrap().join("root");
+        std::fs::create_dir(&root).unwrap();
+        let mut t = Tracker::with_key(&root, &tmp.path().join("db"), &[], [27; 32]).unwrap();
+        t.ignore_before = Some(Instant::now() + Duration::from_secs(60));
+        let kind = EventKind::Create(notify::event::CreateKind::File);
+        for (name, bytes) in [
+            ("frame.clip", &b"CSFCHUNK"[..]),
+            ("art.ai", b"%PDF-1.7\n"),
+            ("a.blend", b"\x1f\x8b\x08\0\0\0\0\0\0\0"),
+            ("b.blend", b"\x28\xb5\x2f\xfd"),
+            ("video.prproj", b"<PremiereData>\n"),
+        ] {
+            let file = root.join(name);
+            std::fs::write(&file, bytes).unwrap();
+            t.schedule(
+                file.clone(),
+                Source::Live,
+                None,
+                Some((Instant::now() - QUIET, kind)),
+            );
+            let mut job = t.pending.remove(&file).unwrap();
+            assert_eq!(t.observe(&file, &mut job), Err("checking"));
+            let deadline = Instant::now() + Duration::from_secs(10);
+            loop {
+                assert!(Instant::now() < deadline);
+                let result = t.observe(&file, &mut job);
+                if result != Err("reader_busy") {
+                    assert_eq!(result, Err("incomplete_sample"), "{name}");
+                    break;
+                }
+                std::thread::yield_now();
+            }
+            assert!(t.rows().unwrap().is_empty());
+        }
+    }
+
+    #[cfg(any(windows, target_os = "macos"))]
+    #[test]
+    fn small_version_headers_start_verification_inside_the_quiet_window() {
+        let tmp = tempfile::tempdir().unwrap();
+        let base = tmp.path().canonicalize().unwrap();
+        let root = base.join("root");
+        std::fs::create_dir(&root).unwrap();
+        let mut t = Tracker::with_key(&root, &base.join("db"), &[], [24; 32]).unwrap();
+        let data = EventKind::Modify(ModifyKind::Data(notify::event::DataChange::Content));
+        for ext in ["ai", "blend", "clip", "prproj", "dwg", "rpp"] {
+            let file = root.join(format!("draft.{ext}"));
+            let at = Instant::now() - Duration::from_millis(200);
+            t.schedule(file.clone(), Source::Live, None, Some((at, data)));
+            let job = &t.pending.jobs[&file];
+            assert_eq!(job.due + VERIFY, at + QUIET);
+            t.schedule(
+                file.clone(),
+                Source::Live,
+                None,
+                Some((
+                    Instant::now(),
+                    EventKind::Modify(ModifyKind::Name(RenameMode::Any)),
+                )),
+            );
+            t.schedule(
+                file.clone(),
+                Source::Live,
+                None,
+                Some((Instant::now(), data)),
+            );
+            let job = &t.pending.jobs[&file];
+            assert_eq!(job.due, job.queued + QUIET);
+        }
+        let path = root.join("big.blend");
+        std::fs::File::create(&path)
+            .unwrap()
+            .set_len(hashing::THRESHOLD)
+            .unwrap();
+        t.schedule(
+            path.clone(),
+            Source::Live,
+            None,
+            Some((Instant::now(), data)),
+        );
+        let mut job = t.pending.remove(&path).unwrap();
+        assert_eq!(t.prepare(&path, &mut job), Err("defer"));
+        job.defer();
+        assert_eq!(job.due, job.queued + QUIET);
+    }
+
+    #[cfg(any(windows, target_os = "macos"))]
+    #[test]
+    fn package_quiet_time_counts_from_latest_callback_even_when_the_owner_is_busy() {
+        let tmp = tempfile::tempdir().unwrap();
+        let base = tmp.path().canonicalize().unwrap();
+        let root = base.join("root");
+        std::fs::create_dir(&root).unwrap();
+        let mut t = Tracker::with_key(&root, &base.join("db"), &[], [24; 32]).unwrap();
+        let file = root.join("draft.docx");
+        let at = Instant::now() - Duration::from_millis(120);
+        let later = at + Duration::from_millis(50);
+        for event in [at, later] {
+            t.schedule(
+                file.clone(),
+                Source::Live,
+                None,
+                Some((event, EventKind::Create(notify::event::CreateKind::File))),
+            );
+        }
+        let job = &t.pending.jobs[&file];
+        assert_eq!(job.received, Some(at));
+        assert_eq!(job.due, later + PACKAGE_QUIET);
+        // With a callback 200 ms into the 500 ms interval, leave time
+        // for both reads and a commit after the full verification gap.
+        let next_write = later + Duration::from_millis(300);
+        assert!(job.due + VERIFY < next_write);
+    }
+
+    #[cfg(any(windows, target_os = "macos"))]
+    #[test]
+    fn early_package_reads_stay_with_small_live_packages_only() {
         use notify::event::{DataChange, MetadataKind};
         use std::fs;
         let tmp = tempfile::tempdir().unwrap();
@@ -2139,39 +2440,43 @@ mod callback_tests {
         };
         let file = root.join("draft.DOCX");
         for kind in [meta, data] {
-            send(&mut t, &file, kind);
+            let at = Instant::now();
+            t.schedule(file.clone(), Source::Live, None, Some((at, kind)));
             let job = &t.pending.jobs[&file];
-            assert!(job.early);
-            assert_eq!(job.due, job.queued + PACKAGE_QUIET);
+            assert!(job.early == Some(Early::Package));
+            assert_eq!(job.due, at + PACKAGE_QUIET);
         }
         for kind in [rename, meta, data] {
             send(&mut t, &file, kind);
             let job = &t.pending.jobs[&file];
-            assert!(!job.early);
+            assert!(job.early.is_none());
             assert_eq!(job.due, job.queued + QUIET);
         }
         for (name, source) in [("a.pptx", Source::Recovery), ("b.kra", Source::Periodic)] {
             let path = root.join(name);
             t.queue(path.clone(), source, None);
-            assert!(!t.pending.jobs[&path].early);
+            assert!(t.pending.jobs[&path].early.is_none());
         }
         let scene = root.join("scene.tscn");
         send(&mut t, &scene, data);
-        assert!(!t.pending.jobs[&scene].early);
+        assert!(t.pending.jobs[&scene].early.is_none());
         for size in [0, hashing::THRESHOLD - 1, hashing::THRESHOLD] {
             let path = root.join(format!("draft{size}.xlsx"));
             fs::File::create(&path).unwrap().set_len(size).unwrap();
             send(&mut t, &path, data);
             let mut job = t.pending.remove(&path).unwrap();
-            assert!(job.early);
+            assert!(job.early == Some(Early::Package));
             let result = t.prepare(&path, &mut job);
-            if size == hashing::THRESHOLD - 1 {
+            if size == 0 {
+                assert_eq!(result, Err("incomplete_sample"));
+                assert!(job.sample.is_some());
+            } else if size == hashing::THRESHOLD - 1 {
                 assert_eq!(result, Err("checking"));
             } else {
                 assert_eq!(result, Err("defer"));
             }
             job.defer();
-            assert!(job.first.is_none() && job.worker.is_none() && !job.early);
+            assert!(job.first.is_none() && job.worker.is_none() && job.early.is_none());
             assert_eq!(job.due, job.queued + QUIET);
         }
     }

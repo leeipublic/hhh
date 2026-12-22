@@ -124,7 +124,9 @@ mod tests {
             #[cfg(any(windows, target_os = "macos"))]
             queued: Instant::now(),
             #[cfg(any(windows, target_os = "macos"))]
-            early: false,
+            early: None,
+            #[cfg(any(windows, target_os = "macos"))]
+            interrupted: None,
             first: None,
             worker: None,
             due,
@@ -240,6 +242,21 @@ mod tests {
         seq
     }
 
+    #[cfg(debug_assertions)]
+    #[test]
+    fn a_merged_hint_is_current_even_when_the_marker_stays_earlier() {
+        use crate::watch::SaveStage;
+        let tmp = tempfile::tempdir().unwrap();
+        let (mut t, file) = tracked(&tmp);
+        let first = Instant::now();
+        let boundary = first + Duration::from_millis(10);
+        notice(&mut t, &file, first);
+        assert_eq!(t.save_stage(&file, boundary), SaveStage::NoCurrentHint);
+        notice(&mut t, &file, boundary);
+        assert_eq!(t.pending.jobs[&file].received, Some(first));
+        assert_eq!(t.save_stage(&file, boundary), SaveStage::Waiting);
+    }
+
     #[test]
     fn one_burst_keeps_its_first_notice_and_a_rewrite_after_sampling_does_not() {
         let tmp = tempfile::tempdir().unwrap();
@@ -299,6 +316,57 @@ mod tests {
         assert!(t.pending.jobs.values().all(|job| job.received.is_none()));
         t.reconcile().unwrap();
         assert_eq!(t.take_saved(), None, "same bytes commit no version");
+    }
+
+    #[test]
+    fn late_result_never_replaces_new_generation() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (mut t, file) = tracked(&tmp);
+        // Supply the notices ourselves so delivery timing cannot decide the race.
+        t.ignore_before = Some(Instant::now() + Duration::from_secs(60));
+        let scene =
+            |name: &str| format!("[gd_scene format=3]\n[node name=\"{name}\" type=\"Node\"]\n");
+        fs::write(&file, scene("X")).unwrap();
+        notice(&mut t, &file, Instant::now());
+        let mut job = t.pending.remove(&file).unwrap();
+        t.claim(&file, &mut job).unwrap();
+        assert_eq!(t.observe(&file, &mut job), Err("checking"));
+        let deadline = Instant::now() + Duration::from_secs(10);
+        for _ in 0..2 {
+            assert_eq!(t.observe(&file, &mut job), Err("reader_busy"));
+            while !job.worker.as_ref().unwrap().ready() {
+                assert!(Instant::now() < deadline);
+                std::thread::yield_now();
+            }
+        }
+        // Hold the completed result until an equal-length save is queued.
+        let crate::watch::Phase::Verified(opened, write) =
+            job.worker.as_mut().unwrap().take().unwrap()
+        else {
+            panic!("verification did not finish")
+        };
+        fs::write(&file, scene("Y")).unwrap();
+        let at = Instant::now();
+        let next = notice(&mut t, &file, at);
+        t.finish(&file, &mut job, opened, write).unwrap();
+        assert_eq!(t.pending.jobs[&file].intent, Some(next));
+        assert_eq!(t.rows().unwrap().len(), 1);
+        assert!(t.take_saved().is_none());
+        drop(job);
+        while t.pending() > 0 {
+            assert!(Instant::now() < deadline);
+            t.tick(Duration::from_millis(20)).unwrap();
+        }
+        let saved = t.take_saved().unwrap();
+        assert_eq!((saved.generation, saved.received), (Some(next), Some(at)));
+        assert!(t.take_saved().is_none());
+        let rows = t.rows().unwrap();
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[1]["previous"], rows[0]["id"]);
+        assert_eq!(
+            t.store.head("a.tscn").unwrap().unwrap().hash,
+            crate::export::digest(&fs::File::open(file).unwrap()).unwrap()
+        );
     }
 
     #[test]
