@@ -2235,10 +2235,13 @@ impl Media {
         let source = jobs::resolve(store, &target)?;
         let reader = store.reader()?;
         let link = match &mut self.player {
-            Some(link) if link.alive() => link,
+            Some(link) => link,
             slot => slot.insert(jobs::PlayerLink::launch()?),
         };
-        link.send(project, reader, source, request)
+        link.seek(reader, source, request)
+    }
+    pub fn control(&self, control: jobs::Control) -> Result<mpsc::Receiver<Result<jobs::Played>>> {
+        self.player.as_ref().ok_or("stale")?.control(control)
     }
 }
 

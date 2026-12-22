@@ -7,6 +7,7 @@
 #endif
 #include <windows.h>
 #include <algorithm>
+#include <array>
 #include <chrono>
 #include <condition_variable>
 #include <deque>
@@ -39,6 +40,8 @@ struct hhh_player {
     std::condition_variable started;
     bool open = false, closed = false, seeking = false, playing = false;
     int status = 0;
+    std::array<double, 8> bounds{};
+    bool moved = false;
     uint64_t generation = 0;
     int64_t anchor = 0;
     Clock::time_point origin;
@@ -127,23 +130,10 @@ struct Panel {
                 return 0;
             case WM_ERASEBKGND:
                 return 1;
-            case WM_KEYDOWN:
-                if (key == VK_SPACE && !(data & (1LL << 30))) {
-                    Lock lock(p->player.mutex);
-                    if (!p->player.seeking) p->player.set(p->player.now(), !p->player.playing);
-                    return 0;
-                }
-                if (key == VK_ESCAPE) {
-                    DestroyWindow(hwnd);
-                    return 0;
-                }
-                break;
-            case WM_DPICHANGED: {
-                auto r = reinterpret_cast<RECT *>(data);
-                SetWindowPos(hwnd, nullptr, r->left, r->top, r->right - r->left, r->bottom - r->top,
-                             SWP_NOACTIVATE | SWP_NOZORDER);
-                return 0;
-            }
+            case WM_NCHITTEST:
+                return HTTRANSPARENT;
+            case WM_MOUSEACTIVATE:
+                return MA_NOACTIVATE;
             case WM_NCDESTROY: {
                 SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
                 Lock lock(p->player.mutex);
@@ -156,7 +146,7 @@ struct Panel {
         return DefWindowProcW(hwnd, msg, key, data);
     }
 
-    bool create(const wchar_t *title) {
+    bool create(HWND parent) {
         static const ATOM atom = [] {
             WNDCLASSW cls{};
             cls.hInstance = GetModuleHandleW(nullptr);
@@ -166,9 +156,30 @@ struct Panel {
             cls.hCursor = LoadCursorW(nullptr, MAKEINTRESOURCEW(32512));
             return RegisterClassW(&cls);
         }();
-        return atom && CreateWindowExW(0, MAKEINTRESOURCEW(atom), title, WS_OVERLAPPEDWINDOW | WS_VISIBLE,
-                                      CW_USEDEFAULT, CW_USEDEFAULT, 960, 540, nullptr, nullptr,
-                                      GetModuleHandleW(nullptr), this);
+        DWORD pid = 0;
+        if (!GetWindowThreadProcessId(parent, &pid) || pid != GetCurrentProcessId()) return false;
+        return atom && CreateWindowExW(WS_EX_NOACTIVATE, MAKEINTRESOURCEW(atom), L"", WS_CHILD,
+                                      0, 0, 0, 0, parent, nullptr, GetModuleHandleW(nullptr), this);
+    }
+
+    void place(const std::array<double, 8> &b) {
+        RECT client{};
+        if (!window || !GetClientRect(GetParent(window), &client)) return;
+        if (!b[6] || !b[7]) {
+            ShowWindow(window, SW_HIDE);
+            return;
+        }
+        const int w = client.right, h = client.bottom;
+        const int x = int(b[0] * w), y = int(b[1] * h);
+        auto clip = CreateRectRgn(int(b[4]*w)-x, int(b[5]*h)-y,
+                                  int((b[4]+b[6])*w)-x, int((b[5]+b[7])*h)-y);
+        if (!clip || !SetWindowRgn(window, clip, FALSE)) {
+            if (clip) DeleteObject(clip);
+            ShowWindow(window, SW_HIDE);
+            return;
+        }
+        SetWindowPos(window, HWND_TOP, x, y, int(b[2]*w), int(b[3]*h), SWP_NOACTIVATE | SWP_SHOWWINDOW);
+        InvalidateRect(window, nullptr, FALSE);
     }
 
     bool decode(const Packet &s) {
@@ -197,6 +208,13 @@ struct Panel {
             }
             std::unique_lock lock(p.mutex);
             if (p.closed) return;
+            if (p.moved) {
+                auto bounds = p.bounds;
+                p.moved = false;
+                lock.unlock();
+                place(bounds);
+                continue;
+            }
             if (generation != p.generation) {
                 generation = p.generation;
                 display(false);
@@ -237,10 +255,10 @@ struct Panel {
     }
 };
 
-void play(hhh_player *p, bool window, std::wstring title) {
+void play(hhh_player *p, HWND parent) {
     try {
         Panel panel{*p};
-        const bool ok = !window || panel.create(title.c_str());
+        const bool ok = !parent || panel.create(parent);
         {
             Lock lock(p->mutex);
             p->open = ok;
@@ -258,15 +276,17 @@ void play(hhh_player *p, bool window, std::wstring title) {
 }
 } // namespace
 
-hhh_player *hhh_player_new(int window, const char *title) try {
-    const int n = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, title, -1, nullptr, 0);
-    if (!n) return nullptr;
-    std::wstring name(n, 0);
-    if (!MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, title, -1, name.data(), n))
-        return nullptr;
+void hhh_player_place(hhh_player *p, const double *box) {
+    Lock lock(p->mutex);
+    std::copy_n(box, p->bounds.size(), p->bounds.begin());
+    p->moved = true;
+    SetEvent(p->changed);
+}
+
+hhh_player *hhh_player_new(uintptr_t parent) try {
     auto p = std::make_unique<hhh_player>();
     if (!p->changed) return nullptr;
-    p->worker = std::thread(play, p.get(), window != 0, std::move(name));
+    p->worker = std::thread(play, p.get(), reinterpret_cast<HWND>(parent));
     std::unique_lock lock(p->mutex);
     p->started.wait(lock, [&] { return p->open || p->closed; });
     return p->closed ? nullptr : p.release();

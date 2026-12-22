@@ -191,8 +191,14 @@ type Commands = {
     { at: number; seq: number; state: string },
   ];
   media_play: [
-    { target: Target; playing: boolean; seq: number },
-    { state: string; seq: number },
+    {
+      owner: number;
+      seq: number;
+      playing?: boolean;
+      bounds?: number[];
+      close: boolean;
+    },
+    { at: number; state: string; seq: number },
   ];
   timelapse_build: [
     {

@@ -603,3 +603,59 @@
     transition: transform 150ms ease-out;
   }
 }
+
+.v3 .studio .workTimeline {
+  .inlineRecording {
+    min-width: 0;
+    scroll-margin-block: 14px;
+  }
+  .recordingSurface {
+    display: flex;
+    flex-flow: column;
+    align-items: center;
+    justify-content: center;
+    text-align: center;
+    gap: 10px;
+    height: clamp(144px, min(31vh, 53cqw), 400px);
+    color: #d3d4d6;
+    background: #101113;
+    font-size: 13px;
+  }
+  .recordingSurface button {
+    display: inline-flex;
+    gap: 6px;
+    align-items: center;
+    background: #303236;
+    color: white;
+    border: 1px solid #51545a;
+    padding: 7px 12px;
+    min-height: 34px;
+  }
+  .recordingSurface button:hover {
+    background: #41444a;
+  }
+  .transport {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    font-size: 13px;
+    flex-wrap: wrap;
+    padding-block: 6px;
+    border-bottom: 1px solid var(--divider);
+  }
+  .transport button {
+    display: grid;
+    place-content: center;
+    width: 36px;
+    height: 36px;
+    padding: 0;
+  }
+  .transport .position {
+    flex: 1 1 240px;
+    gap: 8px;
+  }
+  .transport .position small {
+    min-width: 0;
+    font-variant-numeric: tabular-nums;
+  }
+}

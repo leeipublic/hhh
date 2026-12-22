@@ -1,12 +1,12 @@
 //! The Rust side of the native player.
 //!
-//! Video never reaches the webview: a native surface (a panel opened only by
+//! Video never reaches the webview: a native surface (embedded in the timeline by
 //! an explicit user command) shows the samples this side feeds it. A seek
 //! flushes the surface and enqueues from the keyframe before the target,
 //! with the earlier pictures decoded but not shown. Requests carry a rising
 //! sequence number, so an answer to an older seek never moves the player.
 //!
-//! A player lives as long as its panel, longer than any one timeline in the
+//! The player thread can outlive any one timeline in the
 //! webview, so the numbers must rise for its whole life: the webview takes
 //! them from one page-wide counter that starts at the clock in microseconds
 //! (`sequence` in timeline.ts), which keeps rising when a timeline is opened
@@ -24,8 +24,8 @@ pub trait Surface {
     fn enqueue(&mut self, sample: &EncodedSample, show: bool) -> Result<(), String>;
     /// Moves the clock to `at` and runs it at `rate` (0 paused, 1 playing).
     fn set_clock(&mut self, at: Us, rate: f32);
-    /// The clock and its rate, which the panel's own keys may change, or
-    /// `None` once the user closed the panel.
+    /// The clock and its rate, or
+    /// `None` once the surface closed.
     fn clock(&self) -> Option<(Us, f32)>;
     fn ready(&self) -> bool;
 }
@@ -107,7 +107,7 @@ impl<S: Surface> Player<S> {
         Ok(())
     }
 
-    fn status(&self) -> Option<Status> {
+    pub fn status(&self) -> Option<Status> {
         let track = self.track.as_ref()?;
         let (at_us, rate) = self.surface.clock()?;
         Some(Status {
@@ -169,7 +169,7 @@ impl<S: Surface> Player<S> {
     }
 
     /// Keeps samples queued ahead of a running clock and pauses at the end
-    /// of the track. Called periodically while the panel is open.
+    /// of the track. Called periodically while the surface is open.
     pub fn pump(&mut self, source: &dyn SampleSource) -> Result<Option<Status>, String> {
         let Some(info) = self.track.clone() else {
             return Ok(None);

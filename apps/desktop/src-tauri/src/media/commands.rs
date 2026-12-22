@@ -271,12 +271,6 @@ pub struct Seeked {
 }
 
 #[derive(Debug, Serialize)]
-pub struct Played {
-    pub state: &'static str,
-    pub seq: u64,
-}
-
-#[derive(Debug, Serialize)]
 pub struct Linked {
     pub revision: u64,
 }
@@ -546,26 +540,15 @@ pub(crate) async fn timeline_link(
     .await
 }
 
-fn play(
-    app: AppHandle,
-    target: Target,
-    at: Option<i64>,
-    playing: Option<bool>,
-    seq: u64,
-) -> Result<jobs::Played> {
-    let svc = service(&app);
-    svc.capture()?;
-    let request = jobs::PlayerRequest {
-        track: target.track,
-        render: target.render,
-        at,
-        playing,
-        seq,
-    };
-    let reply = svc.call(move |m| m.player(request))?;
-    reply
+fn playback(reply: std::sync::mpsc::Receiver<Result<jobs::Played>>) -> Result<Seeked> {
+    let played = reply
         .recv_timeout(std::time::Duration::from_secs(10))
-        .map_err(|_| "busy")?
+        .map_err(|_| "busy")??;
+    Ok(Seeked {
+        at: played.at,
+        seq: played.seq,
+        state: if played.playing { "playing" } else { "paused" },
+    })
 }
 
 #[tauri::command]
@@ -576,31 +559,76 @@ pub(crate) async fn media_seek(
     seq: u64,
 ) -> Result<Seeked> {
     background(move || {
-        let played = play(app, target, Some(at), None, seq)?;
-        Ok(Seeked {
-            at: played.at,
-            seq: played.seq,
-            state: if played.playing { "playing" } else { "paused" },
-        })
+        let svc = service(&app);
+        svc.capture()?;
+        if !(0..=253_402_300_799_999).contains(&at) {
+            return Err("invalid");
+        }
+        #[cfg(any(windows, target_os = "macos"))]
+        let window = app.get_webview_window("main").ok_or("window")?;
+        #[cfg(windows)]
+        let parent = window.hwnd().map_err(|_| "window")?.0 as usize;
+        #[cfg(target_os = "macos")]
+        let parent = window.ns_window().map_err(|_| "window")? as usize;
+        #[cfg(not(any(windows, target_os = "macos")))]
+        let parent = 0;
+        let request = jobs::PlayerRequest {
+            track: target.track,
+            render: target.render,
+            at,
+            seq,
+            parent,
+        };
+        playback(svc.call(move |m| m.player(request))?)
     })
     .await
+}
+
+fn valid_bounds(b: [f64; 8]) -> bool {
+    let [x, y, w, h, left, top, width, height] = b;
+    const EPS: f64 = 0.000001;
+    b.iter().all(|v| v.is_finite() && v.abs() <= 4.0)
+        && b[2..].iter().all(|v| *v >= 0.)
+        && left + width <= 1. + EPS
+        && top + height <= 1. + EPS
+        && left + EPS >= x
+        && top + EPS >= y
+        && left + width <= x + w + EPS
+        && top + height <= y + h + EPS
 }
 
 #[tauri::command]
 pub(crate) async fn media_play(
     app: AppHandle,
-    target: Target,
-    playing: bool,
+    owner: u64,
     seq: u64,
-) -> Result<Played> {
+    playing: Option<bool>,
+    bounds: Option<[f64; 8]>,
+    close: bool,
+) -> Result<Seeked> {
     background(move || {
-        let played = play(app, target, None, Some(playing), seq)?;
-        Ok(Played {
-            state: if played.playing { "playing" } else { "paused" },
-            seq: played.seq,
-        })
+        if bounds.is_some_and(|b| !valid_bounds(b)) {
+            return Err("invalid");
+        }
+        let request = jobs::Control {
+            owner,
+            seq,
+            playing,
+            bounds,
+            close,
+        };
+        playback(service(&app).call(move |m| m.control(request))?)
     })
     .await
+}
+
+#[test]
+fn embedded_player_is_clipped_to_the_viewport() {
+    assert!(valid_bounds([0.; 8]));
+    assert!(valid_bounds([0.1, -0.2, 0.8, 0.5, 0.1, 0., 0.8, 0.3]));
+    assert!(!valid_bounds([0.1, -0.2, 0.8, 0.5, 0.1, 0., 0.8, 0.5]));
+    assert!(!valid_bounds([f64::NAN; 8]));
+    assert!(!valid_bounds([0., 0., 1., 2., 0., 0., 1., 2.]));
 }
 
 #[allow(clippy::too_many_arguments)]

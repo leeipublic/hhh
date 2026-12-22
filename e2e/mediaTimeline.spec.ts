@@ -268,8 +268,24 @@ async function mediaHost(
         media.revision++;
         return { revision: media.revision };
       }
-      if (cmd === "media_seek")
+      if (cmd === "media_seek") {
+        if (media.failSeek) throw "player";
+        media.viewer = { ...args, playing: false };
         return { at: args.at, seq: args.seq, state: "paused" };
+      }
+      if (cmd === "media_play") {
+        const v = media.viewer;
+        if (v?.seq !== args.owner) throw "stale";
+        if (args.close) media.viewer = undefined;
+        if (args.bounds) v.bounds = args.bounds;
+        if (args.playing != null) v.playing = args.playing;
+        if (v.playing) v.at += 1000;
+        return {
+          at: v.at,
+          state: v.playing ? "playing" : "paused",
+          seq: args.seq,
+        };
+      }
       if (cmd === "timelapse_build") {
         media.build = args;
         const tracks =
@@ -549,6 +565,36 @@ test("the work timeline links saves and windows and builds a timelapse", async (
   await lanes.focus();
   await page.keyboard.press("ArrowRight");
   await page.keyboard.press("ArrowRight");
+  const viewer = panel.getByRole("group", { name: "녹화 보기" });
+  const play = viewer.getByRole("button", { name: "녹화 재생" });
+  await expect(play).toBeEnabled();
+  const readViewer = () =>
+    page.evaluate(() => Reflect.get(window, "__media").viewer);
+  expect((await readViewer()).target).toEqual({ track: "t1" });
+  await expect
+    .poll(async () => (await readViewer()).bounds[6])
+    .toBeGreaterThan(0);
+  await page.setViewportSize({ width: 1100, height: 740 });
+  await viewer.scrollIntoViewIfNeeded();
+  await expect
+    .poll(async () => (await readViewer()).bounds[7])
+    .toBeGreaterThan(0);
+  const slider = viewer.getByRole("slider");
+  const before = Number(await slider.inputValue());
+  await page.keyboard.press("Space");
+  await expect
+    .poll(async () => Number(await slider.inputValue()))
+    .toBeGreaterThan(before);
+  await viewer.getByRole("button", { name: "녹화 일시정지" }).click();
+  await page.evaluate(() =>
+    document.body.appendChild(document.createElement("dialog")).showModal(),
+  );
+  await expect.poll(async () => (await readViewer()).bounds[6]).toBe(0);
+  await page.keyboard.press("Escape");
+  await expect
+    .poll(async () => (await readViewer()).bounds[6])
+    .toBeGreaterThan(0);
+  await expect(play).toBeEnabled();
   const moment = panel.getByRole("region", { name: "선택한 시각" });
   await expect(moment).toContainText("봄의 표지.psd");
   await expect(moment.locator(".chips")).toContainText("레이어 4개");
@@ -565,6 +611,13 @@ test("the work timeline links saves and windows and builds a timelapse", async (
   await expect(moment.getByRole("button", { name: "창 1 연결" })).toBeVisible();
   await page.keyboard.press("Escape");
   await expect(moment).toHaveCount(0);
+  await expect.poll(readViewer).toBeUndefined();
+  await page.evaluate(() => (Reflect.get(window, "__media").failSeek = true));
+  await viewer.getByRole("button", { name: "첫 장면 보기" }).click();
+  await expect(viewer.getByRole("alert")).toBeVisible();
+  await page.evaluate(() => (Reflect.get(window, "__media").failSeek = false));
+  await viewer.getByRole("button", { name: "다시 시도" }).click();
+  await expect(play).toBeEnabled();
   await expect(page.locator(".resultPage")).toBeVisible();
   // A moment in a video finds the saves around it.
   await list.getByRole("button", { name: /창 1 · 공백/ }).click();
@@ -592,11 +645,18 @@ test("the work timeline links saves and windows and builds a timelapse", async (
   await expect(panel.locator(".laneRail .kept").first()).toBeVisible();
   await lapse.getByRole("slider", { name: "결과 위치" }).fill("900");
   await expect(lapse).toContainText("원래 시각");
+  await lapse.getByRole("button", { name: "타임라인에서 보기" }).click();
+  await expect
+    .poll(async () => (await readViewer())?.target?.render)
+    .toBeTruthy();
   await button(page, "MP4로 내보내기…").click();
   await expect(lapse).toContainText("MP4로 내보냈어요");
   // Selecting a skipped moment says it is not in the timelapse.
   await list.getByRole("button", { name: /창 2 · 녹화 끝/ }).click();
   await expect(moment).toContainText("타임랩스에 포함되지 않음");
+  await slider.fill((await slider.getAttribute("max")) as string);
+  await expect(viewer).toContainText("이 시각에는 녹화가 없어요");
+  await expect.poll(readViewer).toBeUndefined();
   await checkAccessibility(page, ".workTimeline");
 
   // Delete shows what goes with it before anything is removed.
