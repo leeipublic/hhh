@@ -535,3 +535,54 @@ for (const bad of [undefined, 2]) {
     },
   );
 }
+
+test("adjacent comparisons stay on verified edges and preserve the opening row", async ({
+  page,
+}) => {
+  const rows = [
+    docx(1, "14T08:00:00"),
+    docx(2, "14T08:01:00", 10),
+    docx(3, "14T08:02:00", 8),
+  ];
+  await page.setViewportSize({ width: 320, height: 760 });
+  const { log } = await open(page, rows);
+  await log
+    .getByRole("button", { name: /저장 2건 · 파일 내용 변경 2건/ })
+    .press("Enter");
+  const trigger = log
+    .locator('[data-observation="3"]')
+    .getByRole("button", { name: "저장본 비교" });
+  await trigger.press("Enter");
+  const dlg = page.getByRole("dialog");
+  const back = dlg.getByRole("button", { name: "이전 변경" });
+  const next = dlg.getByRole("button", { name: "다음 변경" });
+  await expect(next).toBeDisabled();
+  await back.press("Enter");
+  await expect(dlg).toContainText("비교 기준 · 기록 1");
+  await expect(dlg).toContainText("선택 · 기록 2");
+  await expect(next).toBeFocused();
+  rows.push(docx(4, "14T08:03:00", 1));
+  rows[2].detail_v2 = {
+    source: "live",
+    state: "compared",
+    basis: 2,
+    revision: 0,
+    facts: {
+      paragraph_moves: 1,
+      edit_characters_added: 1,
+      edit_characters_removed: 0,
+    },
+  };
+  await expect(log.locator('[data-observation="3"]')).toContainText(
+    "이동 제외 +1자 −0자",
+  );
+  await expect(dlg).toContainText("선택 · 기록 2");
+  await expect(dlg).not.toContainText("이동 제외");
+  await next.press("Enter");
+  await expect(dlg).toContainText("이동 제외 +1자 −0자");
+  await expect(next).toBeEnabled();
+  expect(await noOverflow(dlg)).toBe(0);
+  await back.press("Enter");
+  await page.keyboard.press("Escape");
+  await expect(trigger).toBeFocused();
+});

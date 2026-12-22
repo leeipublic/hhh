@@ -418,13 +418,25 @@ export function CompareDialog({
   current,
   previous,
   group,
+  older,
+  newer,
   close,
 }: {
+  older?: () => void;
+  newer?: () => void;
   close: () => void;
   project: string;
   scenes: ReadonlyMap<number, { id: number }[]>;
 } & Comparison) {
   const ref = useRef<HTMLDialogElement>(null);
+  const olderButton = useRef<HTMLButtonElement>(null);
+  const newerButton = useRef<HTMLButtonElement>(null);
+  const lastStep = useRef<"older" | "newer" | undefined>(undefined);
+  useLayoutEffect(() => {
+    if (lastStep.current === "older" && !older) newerButton.current?.focus();
+    if (lastStep.current === "newer" && !newer) olderButton.current?.focus();
+    lastStep.current = undefined;
+  }, [current.id, older, newer]);
   const singleFrame = (id: number) => {
     const frames = scenes.get(id);
     return frames?.length === 1 ? frames[0].id : undefined;
@@ -453,6 +465,39 @@ export function CompareDialog({
         </button>
       </header>
       <strong>{current.relative}</strong>
+      {(older || newer) && (
+        <div className={a.steps}>
+          <button
+            type="button"
+            ref={olderButton}
+            aria-label={tr("이전 변경", "Previous change")}
+            title={tr("이전 변경", "Previous change")}
+            disabled={!older}
+            onClick={() => {
+              lastStep.current = "older";
+              older?.();
+            }}
+          >
+            <Icon name="arrow" />
+          </button>
+          <span aria-live="polite">
+            {group.ids.indexOf(current.id) + 1} / {group.ids.length}
+          </span>
+          <button
+            type="button"
+            ref={newerButton}
+            aria-label={tr("다음 변경", "Next change")}
+            title={tr("다음 변경", "Next change")}
+            disabled={!newer}
+            onClick={() => {
+              lastStep.current = "newer";
+              newer?.();
+            }}
+          >
+            <Icon name="arrow" />
+          </button>
+        </div>
+      )}
       <div className={a.comparison}>
         {[previous, current].map((row, index) => (
           <div className={s.sample} key={row.id}>

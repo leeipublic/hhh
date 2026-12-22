@@ -431,3 +431,17 @@
     grid-template-columns: minmax(0, 1fr);
   }
 }
+.steps {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  font-variant-numeric: tabular-nums;
+}
+.steps button {
+  width: 44px;
+  height: 44px;
+}
+.steps button:first-child svg {
+  transform: rotate(180deg);
+}
