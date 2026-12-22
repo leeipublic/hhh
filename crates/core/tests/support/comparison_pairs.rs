@@ -127,11 +127,10 @@ fn replay_eight_pairs() {
         let (first, last) = (id(&old), id(&new));
         store.confirm_edge(first, last).unwrap();
         let rows = store.rows().unwrap();
-        check(
-            case,
-            rows.iter().find(|r| r["id"] == last).unwrap(),
-            "historical_import",
-        );
+        let linked = rows.iter().find(|r| r["id"] == last).unwrap();
+        assert_eq!(linked["earlier"], first);
+        assert_eq!(linked["link_basis"], "creator_assigned");
+        check(case, linked, "historical_import");
         for live in [true, false] {
             let dir = base.join(if live { "live" } else { "rescan" });
             fs::create_dir(&dir).unwrap();

@@ -887,7 +887,7 @@ impl Tracker {
             // Keep rename/recovery/identity guards across a burst. A failed
             // package read has a separate witness checked at the next sample.
             #[cfg(any(windows, target_os = "macos"))]
-            let prior_notice = if old.early.is_none() && old.incomplete.is_some() {
+            let prior_notice = if old.claimed || old.incomplete.is_some() && old.early.is_none() {
                 None
             } else {
                 old.received
@@ -1649,6 +1649,11 @@ impl Tracker {
                 | "read" | "locked" | "unavailable" | "incomplete_package"),
             ) if job.early.is_some() => {
                 // A partial ZIP at the speculative deadline is not a failed save.
+                if reason == "unstable" {
+                    // No later callback may arrive. This stamp disproved the
+                    // sampled generation, so it cannot date its replacement.
+                    job.received = None;
+                }
                 job.incomplete = match reason {
                     "incomplete_package" | "damaged" | "mismatch"
                         if job.early == Some(Early::Package) =>
@@ -1779,7 +1784,7 @@ impl Tracker {
                     || job
                         .incomplete
                         .as_ref()
-                        .is_some_and(|prior| !prior.same_file(&file) || prior.matches(&file))
+                        .is_some_and(|prior| !prior.same_file(&file))
                     || self
                         .present
                         .get(path)
@@ -1788,15 +1793,20 @@ impl Tracker {
                 return Err("defer");
             }
             #[cfg(any(windows, target_os = "macos"))]
-            if let Some(early) = job.early
-                && size == 0
+            if job.early == Some(Early::Package)
+                && (size == 0
+                    || job
+                        .incomplete
+                        .as_ref()
+                        .is_some_and(|prior| prior.matches(&file)))
             {
-                if early == Early::Package {
-                    // Truncation is an incomplete save. Remember identity only,
-                    // never send empty content to the speculative reader.
-                    job.sample = Some(file.into_stamp());
-                    return Err("incomplete_package");
-                }
+                // A duplicate notice for a partial write is not a repair.
+                // Keep the witness until the same file actually changes.
+                job.sample = Some(file.into_stamp());
+                return Err("incomplete_package");
+            }
+            #[cfg(any(windows, target_os = "macos"))]
+            if job.early.is_some() && size == 0 {
                 return Err("defer");
             }
             #[cfg(debug_assertions)]
@@ -1842,6 +1852,10 @@ impl Tracker {
         };
         if !opened.unchanged(&self.scope.open(path)?) {
             return Err("unstable");
+        }
+        #[cfg(any(windows, target_os = "macos"))]
+        if job.early == Some(Early::Version) && version.header_only {
+            return Err("defer");
         }
         let destination = self.store.head(&opened.relative)?;
         #[cfg(any(windows, target_os = "macos"))]
@@ -2195,6 +2209,104 @@ pub fn history(root: &Path) -> Result<Vec<Value>> {
 mod callback_tests {
     use super::*;
     use notify::event::Flag;
+    #[cfg(any(windows, target_os = "macos"))]
+    #[test]
+    fn deferred_version_cannot_lend_its_marker_to_the_next_write() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().canonicalize().unwrap().join("root");
+        std::fs::create_dir(&root).unwrap();
+        let mut t = Tracker::with_key(&root, &tmp.path().join("db"), &[], [25; 32]).unwrap();
+        t.ignore_before = Some(Instant::now() + Duration::from_secs(60));
+        let file = root.join("draft.blend");
+        let kind = EventKind::Create(notify::event::CreateKind::File);
+        std::fs::write(&file, b"BLENDER-v405a").unwrap();
+        t.schedule(
+            file.clone(),
+            Source::Live,
+            None,
+            Some((Instant::now() - QUIET, kind)),
+        );
+        t.tick(Duration::ZERO).unwrap();
+        assert!(t.pending.jobs[&file].first.is_some());
+        std::fs::write(&file, b"BLENDER-v405bb").unwrap();
+        std::thread::sleep(VERIFY);
+        t.tick(Duration::ZERO).unwrap();
+        assert!(t.pending.jobs[&file].early.is_none());
+        let new = Instant::now();
+        t.schedule(file.clone(), Source::Live, None, Some((new, kind)));
+        assert_eq!(t.pending.jobs[&file].received, Some(new));
+    }
+
+    #[cfg(any(windows, target_os = "macos"))]
+    #[test]
+    fn duplicate_partial_notice_keeps_the_repair_witness() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().canonicalize().unwrap().join("root");
+        std::fs::create_dir(&root).unwrap();
+        let mut t = Tracker::with_key(&root, &tmp.path().join("db"), &[], [26; 32]).unwrap();
+        t.ignore_before = Some(Instant::now() + Duration::from_secs(60));
+        let file = root.join("draft.docx");
+        let kind = EventKind::Create(notify::event::CreateKind::File);
+        std::fs::write(&file, []).unwrap();
+        for _ in 0..2 {
+            t.schedule(
+                file.clone(),
+                Source::Live,
+                None,
+                Some((Instant::now() - PACKAGE_QUIET, kind)),
+            );
+            t.tick(Duration::ZERO).unwrap();
+            assert!(t.pending.jobs[&file].incomplete.is_some());
+        }
+        std::fs::write(&file, b"changed").unwrap();
+        let next = Instant::now();
+        t.schedule(file.clone(), Source::Live, None, Some((next, kind)));
+        let mut job = t.pending.remove(&file).unwrap();
+        assert!(job.early == Some(Early::Package));
+        assert_eq!(job.received, Some(next));
+        assert_eq!(t.prepare(&file, &mut job), Err("checking"));
+    }
+
+    #[cfg(any(windows, target_os = "macos"))]
+    #[test]
+    fn bare_headers_wait_for_the_ordinary_sample() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().canonicalize().unwrap().join("root");
+        std::fs::create_dir(&root).unwrap();
+        let mut t = Tracker::with_key(&root, &tmp.path().join("db"), &[], [27; 32]).unwrap();
+        t.ignore_before = Some(Instant::now() + Duration::from_secs(60));
+        let kind = EventKind::Create(notify::event::CreateKind::File);
+        for (name, bytes) in [
+            ("frame.clip", &b"CSFCHUNK"[..]),
+            ("art.ai", b"%PDF-1.7\n"),
+            ("a.blend", b"\x1f\x8b\x08\0\0\0\0\0\0\0"),
+            ("b.blend", b"\x28\xb5\x2f\xfd"),
+            ("video.prproj", b"<PremiereData>\n"),
+        ] {
+            let file = root.join(name);
+            std::fs::write(&file, bytes).unwrap();
+            t.schedule(
+                file.clone(),
+                Source::Live,
+                None,
+                Some((Instant::now() - QUIET, kind)),
+            );
+            let mut job = t.pending.remove(&file).unwrap();
+            assert_eq!(t.observe(&file, &mut job), Err("checking"));
+            let deadline = Instant::now() + Duration::from_secs(10);
+            loop {
+                assert!(Instant::now() < deadline);
+                let result = t.observe(&file, &mut job);
+                if result != Err("reader_busy") {
+                    assert_eq!(result, Err("defer"), "{name}");
+                    break;
+                }
+                std::thread::yield_now();
+            }
+            assert!(t.rows().unwrap().is_empty());
+        }
+    }
+
     #[cfg(any(windows, target_os = "macos"))]
     #[test]
     fn small_version_headers_start_verification_inside_the_quiet_window() {
