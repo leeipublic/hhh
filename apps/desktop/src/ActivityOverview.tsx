@@ -1,3 +1,4 @@
+import { invoke } from "@tauri-apps/api/core";
 import { tr, displayDate, locale } from "./i18n.js";
 import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import { Icon } from "./Icons";
@@ -5,6 +6,8 @@ import { type Project, type Row, summary } from "./log";
 import {
   formatChange,
   localDetailText,
+  regionLabel,
+  type RegionGrid,
   rowTime,
   type Group,
 } from "./workSummary";
@@ -417,6 +420,17 @@ export function CompareDialog({
       </div>
       <Values current={current} previous={previous} group={group} />
       <strong>{comparisonText(current)}</strong>
+      {previous.id === current.detail_v2?.basis && (
+        <RegionMap
+          key={JSON.stringify([
+            project,
+            current.id,
+            current.detail_v2.revision,
+          ])}
+          project={project}
+          row={current}
+        />
+      )}
       {localDetailText(current) && (
         <span>
           {tr("기기 전용 ·", "Local only ·")} {localDetailText(current)}
@@ -433,5 +447,83 @@ export function CompareDialog({
         {tr("활동 내역으로", "Back to activity")}
       </button>
     </dialog>
+  );
+}
+
+function RegionMap({ project, row }: { project: string; row: Row }) {
+  const detail = row.detail_v2;
+  const revision = detail?.revision;
+  const basisId = detail?.basis;
+  const enabled = detail?.regions && basisId === row.previous && !!basisId;
+  const [grid, set] = useState<RegionGrid>();
+  useEffect(() => {
+    set(undefined);
+    if (!enabled) return;
+    let active = true;
+    void invoke<RegionGrid>("comparison_regions", {
+      projectId: project,
+      rowId: row.id,
+      basisId,
+      revision,
+    })
+      .then((g) => {
+        if (active) set(g);
+      })
+      .catch(() => {});
+    return () => {
+      active = false;
+    };
+  }, [project, row.id, enabled, basisId, revision]);
+  if (!enabled || !grid || !detail) return null;
+  const label = regionLabel(
+    grid,
+    detail.facts.tiles_total,
+    detail.facts.tiles_changed,
+  );
+  if (!label) return null;
+  const { columns, rows, changed } = grid;
+  return (
+    <svg
+      role="img"
+      aria-label={label}
+      className={a.regionMap}
+      viewBox={`0 0 ${columns} ${rows}`}
+    >
+      <defs>
+        <pattern
+          id="region-lines"
+          width="1"
+          height="1"
+          patternUnits="userSpaceOnUse"
+        >
+          <path
+            d="M1 0H0V1"
+            fill="none"
+            stroke="currentColor"
+            strokeWidth=".035"
+            opacity=".45"
+          />
+        </pattern>
+        <pattern
+          id="region-mark"
+          width=".2"
+          height=".2"
+          patternUnits="userSpaceOnUse"
+        >
+          <rect width=".2" height=".2" fill="currentColor" opacity=".35" />
+          <path d="M0 .2L.2 0" stroke="currentColor" strokeWidth=".04" />
+        </pattern>
+      </defs>
+      <rect width={columns} height={rows} fill="url(#region-lines)" />
+      <path
+        fill="url(#region-mark)"
+        d={changed
+          .map(
+            (i) =>
+              "M" + (i % columns) + " " + Math.floor(i / columns) + "h1v1h-1Z",
+          )
+          .join("")}
+      />
+    </svg>
   );
 }

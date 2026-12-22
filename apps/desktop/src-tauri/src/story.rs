@@ -44,3 +44,34 @@ fn handle(app: AppHandle, id: String, input: Command) -> Result<Value> {
     }
     Ok(json!(store.scenes()?))
 }
+
+#[tauri::command]
+pub(crate) async fn comparison_regions(
+    app: AppHandle,
+    project_id: String,
+    row_id: i64,
+    basis_id: i64,
+    revision: i64,
+) -> Result<Value> {
+    background(move || {
+        app.state::<Host>().call(move |projects| {
+            projects
+                .album(&project_id, "image", hhh_core::vault::existing_project_key)?
+                .comparison_regions(row_id, basis_id, revision)
+        })
+    })
+    .await
+}
+
+#[tauri::command]
+pub(crate) async fn comparison_policy(
+    app: AppHandle,
+    project_id: String,
+    action: String,
+) -> Result<bool> {
+    background(move || {
+        app.state::<Host>()
+            .call(move |projects| projects.comparison_policy(&project_id, &action))
+    })
+    .await
+}

@@ -267,3 +267,12 @@ test("image detail names changed regions but never marks a zero as changed", () 
     localDetailText(image("kra", { tiles_changed: 5, tiles_total: 4 })),
   ).toBe("");
 });
+
+test("a map must match the count, dimensions, order and exact baseline", async () => {
+  const { regionLabel } = await import("../apps/desktop/src/workSummary.js");
+  const grid = { columns: 2, rows: 2, changed: [3] };
+  expect(regionLabel(grid, 4, 1)).toBe("4구역 중 오른쪽 아래 1곳 변경");
+  expect(regionLabel(grid, 3, 1)).toBe("");
+  expect(regionLabel({ ...grid, changed: [4] }, 4, 1)).toBe("");
+  expect(regionLabel({ ...grid, changed: [2, 2] }, 4, 2)).toBe("");
+});

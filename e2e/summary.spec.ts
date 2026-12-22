@@ -37,6 +37,15 @@ function docx(id: number, when: string, delta?: number): Row {
 async function open(page: Page, rows: Row[]) {
   const exported: unknown[] = [];
   await page.exposeFunction("summaryHost", (cmd: string, args: unknown) => {
+    if (cmd === "comparison_regions") {
+      expect(args).toEqual({
+        projectId: "local",
+        rowId: 3,
+        basisId: 2,
+        revision: 1,
+      });
+      return { columns: 2, rows: 2, changed: [3] };
+    }
     if (cmd === "export_record") return void exported.push(args);
     if (cmd !== "state") throw new Error(cmd);
     return {
@@ -321,4 +330,52 @@ test("unchanged worksheet counts still show file edits and keep local cell chang
   expect(await noOverflow(log)).toBe(0);
   expect(await noOverflow(overview)).toBe(0);
   await page.screenshot({ path: info.outputPath("worksheets.png") });
+});
+
+test("map follows the selected save and disappears on revocation", async ({
+  page,
+}) => {
+  const rows = [
+    docx(1, "14T08:00:00"),
+    docx(2, "14T08:01:00", 0),
+    docx(3, "14T08:02:00", 0),
+  ];
+  for (const row of rows) {
+    row.relative = "그림.psd";
+    row.record.analyzer!.id = "hhh.psd";
+    row.record.observation.format = "psd";
+    if (row.id === 1) continue;
+    row.record.observation.changes = { layers_net_change: 0 };
+    row.local_changes = {
+      composite_changed: true,
+      tiles_total: 4,
+      tiles_changed: 1,
+    };
+  }
+  rows[2].detail_v2 = {
+    source: "live",
+    state: "compared",
+    basis: 2,
+    revision: 1,
+    regions: true,
+    facts: { tiles_total: 4, tiles_changed: 1 },
+  };
+  await page.setViewportSize({ width: 320, height: 760 });
+  const { log } = await open(page, rows);
+  await log
+    .getByRole("button", { name: /저장 2건 · 파일 내용 변경 2건/ })
+    .press("Enter");
+  const third = log.locator('[data-observation="3"]');
+  const button = third.getByRole("button", { name: "저장본 비교" });
+  await button.press("Enter");
+  const dialog = page.getByRole("dialog");
+  const grid = dialog.getByRole("img", {
+    name: "4구역 중 오른쪽 아래 1곳 변경",
+  });
+  await expect(grid).toBeVisible();
+  expect(await noOverflow(dialog)).toBe(0);
+  delete rows[2].detail_v2;
+  await expect(grid).toHaveCount(0);
+  await page.keyboard.press("Escape");
+  await expect(button).toBeFocused();
 });

@@ -33,3 +33,12 @@ test("only local scene actions are exposed", () => {
     /publish_action|publish_session_apps|share_work/,
   );
 });
+
+test("only explicit, local comparison actions can read regions", () => {
+  for (const name of ["comparison_regions", "comparison_policy"]) {
+    expect(read("build.rs")).toContain('"' + name + '"');
+    expect(read("capabilities/main.json")).toContain(
+      "allow-" + name.replaceAll("_", "-"),
+    );
+  }
+});

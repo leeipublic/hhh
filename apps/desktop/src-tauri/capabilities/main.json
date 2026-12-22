@@ -19,6 +19,8 @@
     "allow-activity-revoke",
     "allow-activity-delete",
     "allow-activity-reset",
+    "allow-comparison-regions",
+    "allow-comparison-policy",
     "allow-scene-action",
     "allow-import-history",
     "allow-choose-folder",

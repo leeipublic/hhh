@@ -132,7 +132,10 @@ test("independent recording, failure retry, selection and local byte report", as
   await expect(page.locator(".otherFiles")).toContainText(
     "원본은 저장하지 않아요",
   );
-  await page.locator(".otherFiles summary").click();
+  await page
+    .locator(".otherFiles summary")
+    .filter({ hasText: "변경 내역과 제외 폴더" })
+    .click();
   await expect(page.locator(".otherFiles")).toContainText("순증감 +256 B");
   await expect(page.locator(".changeLine")).toContainText("audio/take.wav");
   await page.setViewportSize({ width: 320, height: 480 });

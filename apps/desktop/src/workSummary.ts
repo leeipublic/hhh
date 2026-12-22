@@ -855,3 +855,33 @@ export function formatChange(change: Change | null) {
     (change.changed ? tr(" · 마스크 변경", " · Mask changed") : "")
   );
 }
+
+export type RegionGrid = { columns: number; rows: number; changed: number[] };
+export function regionLabel(grid: RegionGrid, total: number, count: number) {
+  const { columns, rows, changed } = grid;
+  if (
+    ![columns, rows].every((v) => Number.isInteger(v) && v > 0 && v <= 256) ||
+    columns * rows !== total ||
+    !Array.isArray(changed) ||
+    changed.length !== count ||
+    !count ||
+    changed.some(
+      (v, i) =>
+        !Number.isInteger(v) ||
+        v < 0 ||
+        v >= total ||
+        (i > 0 && v <= changed[i - 1]),
+    )
+  )
+    return "";
+  if (columns === 2 && rows === 2 && count === 1) {
+    const pos = [
+      tr("왼쪽 위", "top left"),
+      tr("오른쪽 위", "top right"),
+      tr("왼쪽 아래", "bottom left"),
+      tr("오른쪽 아래", "bottom right"),
+    ][changed[0]];
+    return tr(`4구역 중 ${pos} 1곳 변경`, `1 of 4 regions changed, ${pos}`);
+  }
+  return regionText(count, total);
+}

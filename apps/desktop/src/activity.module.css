@@ -410,3 +410,16 @@
     grid-template-columns: minmax(0, 1fr);
   }
 }
+
+.regionMap {
+  display: block;
+  width: min(100%, 14rem);
+  max-height: 14rem;
+  margin: 0.5rem auto;
+  border: 1px solid currentColor;
+}
+@media (max-width: 400px) {
+  .comparison {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}

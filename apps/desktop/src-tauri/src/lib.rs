@@ -578,6 +578,8 @@ fn local_commands() -> impl Fn(tauri::ipc::Invoke) -> bool + Send + Sync + 'stat
         shell::window_control,
         state,
         history_storage,
+        story::comparison_regions,
+        story::comparison_policy,
         story::scene_action,
         pending_page,
         inspect_record,

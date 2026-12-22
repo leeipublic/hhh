@@ -82,7 +82,16 @@ export type Status = {
   active: string[];
   error?: boolean;
 };
+type DetailV2 = {
+  source: "live" | "rescan";
+  state: "baseline" | "compared" | "partial" | "unavailable";
+  basis: number | null;
+  revision: number;
+  facts: Record<string, number>;
+  regions?: boolean;
+};
 export type Row = {
+  detail_v2?: DetailV2;
   id: number;
   relative: string;
   // Local-only, authenticated by the host. Never copy into a publication.
@@ -545,6 +554,7 @@ export function unionMs(sessions: Session[]) {
 /** Local-only comparison attached to an other-file change. Counts and
  * flags only; never part of a record, export or publication. */
 export type LocalFileDetail = {
+  detail_v2?: DetailV2;
   format: string;
   state: "unavailable" | "baseline" | "compared";
   reason?: string;

@@ -548,6 +548,7 @@ export function OtherFiles({
   const title = tr("다른 파일의 변경도 기록", "Track changes to other files");
   return (
     <div className="otherFiles">
+      <ComparisonSettings key={p.id} projectId={p.id} refresh={refresh} />
       {!p.tracking && progress != null && summary && (
         <small>
           {tr("이전 색인", "Previous index")} ·{" "}
@@ -924,5 +925,89 @@ export function OtherFiles({
         )}
       </details>
     </div>
+  );
+}
+
+function ComparisonSettings({
+  projectId,
+  refresh,
+}: {
+  projectId: string;
+  refresh: () => void;
+}) {
+  const [keep, setKeep] = useState<boolean>();
+  const [busy, setBusy] = useState(false);
+  const [confirm, ask] = useState(false);
+  const [failed, fail] = useState(false);
+  const [erased, done] = useState(false);
+  async function act(action: "read" | "enable" | "disable" | "erase") {
+    if (busy) return;
+    setBusy(true);
+    fail(false);
+    ask(false);
+    try {
+      const result = await invoke<boolean>("comparison_policy", {
+        projectId,
+        action,
+      });
+      if (typeof result !== "boolean") throw Error();
+      setKeep(result);
+      done(action === "erase");
+      if (action !== "read") refresh();
+    } catch {
+      fail(true);
+    } finally {
+      setBusy(false);
+    }
+  }
+  return (
+    <details
+      onToggle={(e) => {
+        ask(false);
+        if (e.currentTarget.open) void act("read");
+      }}
+    >
+      <summary>{tr("자세히 비교", "Detailed comparisons")}</summary>
+      <label>
+        <input
+          type="checkbox"
+          checked={keep ?? false}
+          disabled={busy || keep === undefined}
+          onChange={(e) => void act(e.target.checked ? "enable" : "disable")}
+        />
+        {tr("그림 변경 위치 보관", "Keep image change maps")}
+      </label>
+      <small>
+        {tr("이 기기에만 · PSD, KRA", "Only on this device · PSD, KRA")}
+      </small>
+      {confirm ? (
+        <div>
+          <p>
+            {tr(
+              "이 프로젝트의 지도만 모두 지울까요?",
+              "Delete all maps for this project?",
+            )}
+          </p>
+          <button disabled={busy} onClick={() => ask(false)}>
+            {tr("취소", "Cancel")}
+          </button>
+          <button disabled={busy} onClick={() => void act("erase")}>
+            {tr("모두 삭제", "Delete all")}
+          </button>
+        </div>
+      ) : (
+        <button disabled={busy || keep === undefined} onClick={() => ask(true)}>
+          {tr("지도 삭제", "Delete maps")}
+        </button>
+      )}
+      {erased && (
+        <small role="status">{tr("지도를 삭제했어요", "Maps deleted")}</small>
+      )}
+      {failed && (
+        <button onClick={() => void act("read")}>
+          {tr("다시 확인", "Retry")}
+        </button>
+      )}
+    </details>
   );
 }

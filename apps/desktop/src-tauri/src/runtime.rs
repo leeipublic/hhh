@@ -1035,6 +1035,34 @@ impl Projects {
             .ok_or("not_tracking")?
             .verify_inspection(&task, row_id)
     }
+    pub(crate) fn comparison_policy(&mut self, id: &str, action: &str) -> Result<bool> {
+        let mut store = self.album(
+            id,
+            if action == "read" { "list" } else { "policy" },
+            hhh_core::vault::existing_project_key,
+        )?;
+        let keep = match action {
+            "read" => return store.retain_regions(),
+            "enable" => true,
+            "disable" => false,
+            "erase" => store.retain_regions()?,
+            _ => return Err("invalid"),
+        };
+        store.set_region_retention(keep, action == "erase")?;
+        let p = self
+            .items
+            .iter_mut()
+            .find(|p| p.view.id == id)
+            .ok_or("unknown_project")?;
+        // Fail closed if a projection cannot be refreshed after revocation.
+        for row in &mut p.view.rows {
+            if let Some(item) = row.as_object_mut() {
+                item.remove("detail_v2");
+            }
+        }
+        p.view.rows = store.rows()?;
+        Ok(keep)
+    }
     pub(crate) fn album(
         &mut self,
         id: &str,
