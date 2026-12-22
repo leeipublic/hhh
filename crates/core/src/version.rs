@@ -146,6 +146,7 @@ impl Version {
             }
         };
         basis.prepare_cache(key, source != "historical_import");
+        self.extra.layers = basis.take_layers();
         if let reader::Basis::Psd(p) = &basis
             && let Some((w, h, d)) = p.rgb
             && let Some(profile) = p.profile

@@ -383,3 +383,35 @@ fn raw_psd_channels_match_the_visible_pixel_oracle_and_reject_incomplete_planes(
     }
     assert_eq!(std::fs::read(root.join("before.psd")).unwrap(), original);
 }
+
+#[test]
+fn match_layers_only_with_unique_ids() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().canonicalize().unwrap().join("selected");
+    std::fs::create_dir(&root).unwrap();
+    let mut t =
+        hhh_core::watch::Tracker::with_key(&root, &tmp.path().join("history"), &[], [3; 32])
+            .unwrap();
+    for (i, ids) in [[1, 2, 3], [2, 1, 4], [1, 1, 4]].into_iter().enumerate() {
+        let mut file = drawing(&ids.map(paint), "");
+        if i == 1 {
+            let at = file.windows(8).position(|b| b == b"8BIMnorm").unwrap();
+            file[at + 8] = 120;
+            file[at + 10] = 0;
+        }
+        std::fs::write(root.join("draft.psd"), file).unwrap();
+        t.reconcile().unwrap();
+    }
+    let rows = t.rows().unwrap();
+    let facts = &rows[1]["detail_v2"]["facts"];
+    for field in [
+        "layers_added",
+        "layers_removed",
+        "layer_moves",
+        "visibility_changes",
+        "opacity_changes",
+    ] {
+        assert_eq!(facts[field], 1, "{field}");
+    }
+    assert!(rows[2]["detail_v2"]["facts"]["layers_added"].is_null());
+}

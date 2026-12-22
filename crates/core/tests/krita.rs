@@ -367,3 +367,26 @@ fn tile_reader_rejects_extra_short_over_budget_and_cancelled_bands() {
     assert!(tiles::tiles(64, 128, 1, rows, || consumed.get() == 64).is_none());
     assert_eq!(consumed.get(), 64);
 }
+
+#[test]
+fn visibility_without_a_merged_image() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().canonicalize().unwrap().join("selected");
+    std::fs::create_dir(&root).unwrap();
+    let mut t =
+        hhh_core::watch::Tracker::with_key(&root, &tmp.path().join("history"), &[], [3; 32])
+            .unwrap();
+    for visible in [0, 1] {
+        let mut zip = ZipWriter::new(std::fs::File::create(root.join("draft.kra")).unwrap());
+        zip.start_file("mimetype", SimpleFileOptions::default())
+            .unwrap();
+        zip.write_all(b"application/x-krita").unwrap();
+        zip.start_file("maindoc.xml", SimpleFileOptions::default())
+            .unwrap();
+        write!(zip,r#"<DOC xmlns="http://www.calligra.org/DTD/krita"><IMAGE><layers><layer nodetype="paintlayer" uuid="{{4ce122ec-1392-423f-883c-779fa155876e}}" opacity="255" visible="{visible}"/></layers></IMAGE></DOC>"#).unwrap();
+        zip.finish().unwrap();
+        t.reconcile().unwrap();
+    }
+    let rows = t.rows().unwrap();
+    assert_eq!(rows[1]["detail_v2"]["facts"]["visibility_changes"], 1);
+}

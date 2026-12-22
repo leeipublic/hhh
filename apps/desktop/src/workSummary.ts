@@ -534,8 +534,29 @@ export function localDetailText(row: Row) {
       .filter(Boolean)
       .join(" · ");
   }
+  const layers: string[] = [];
+  if (
+    v?.state === "compared" &&
+    row.previous &&
+    v.basis === row.previous &&
+    !row.correction &&
+    (format === "kra" || format === "psd")
+  ) {
+    for (const [field, label] of Object.entries({
+      layers_added: tr("레이어 추가", "Layers added"),
+      layers_removed: tr("레이어 삭제", "Layers removed"),
+      layer_moves: tr("레이어 순서 변경", "Layer order changes"),
+      visibility_changes: tr("레이어 표시 변경", "Layer visibility changes"),
+      opacity_changes: tr("불투명도 변경", "Opacity changes"),
+      layer_position_changes: tr("레이어 위치 변경", "Layer position changes"),
+    })) {
+      const n = v.facts[field];
+      if (count(n) && n > 0 && n <= 10000)
+        layers.push(label + " " + n + tr("개", ""));
+    }
+  }
   const detail = localDetail(row);
-  if (!detail) return "";
+  if (!detail) return layers.join(" · ");
   const regions =
     detail.tiles_total !== undefined
       ? regionText(detail.tiles_changed!, detail.tiles_total)
@@ -548,6 +569,7 @@ export function localDetailText(row: Row) {
           ? tr("합성 이미지 변경", "Composite changed")
           : tr("합성 이미지 동일", "Composite unchanged"),
       regions,
+      ...layers,
     ]
       .filter(Boolean)
       .join(" · ");

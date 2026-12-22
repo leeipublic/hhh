@@ -18,6 +18,7 @@ mod candidates;
 mod creative;
 pub use candidates::suggest;
 mod geometry;
+pub(crate) mod layers;
 pub(crate) mod paragraphs;
 pub(crate) mod sheets;
 pub(crate) mod tiles;

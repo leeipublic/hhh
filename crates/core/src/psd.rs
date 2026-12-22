@@ -23,6 +23,8 @@ const MAX_ENTRIES: usize = 10_000;
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Snapshot {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) attributes: Option<Vec<crate::reader::details::layers::Item>>,
     pub layers: u32,
     /// In source order. Only recognized action kinds, for local display.
     pub history: Vec<String>,
@@ -117,6 +119,7 @@ fn inspect(mut file: &File) -> Result<Snapshot> {
         return Err(BAD);
     }
     let mut result = Snapshot {
+        attributes: Some(Vec::new()),
         profile: None,
         rgb: None,
         tiles: None,
@@ -170,7 +173,18 @@ fn inspect(mut file: &File) -> Result<Snapshot> {
             continue;
         }
         result.layers += 1;
-        let Some(id) = layer.id else { continue };
+        let Some(id) = layer.id else {
+            result.attributes = None;
+            continue;
+        };
+        if let Some(items) = &mut result.attributes {
+            items.push(crate::reader::details::layers::Item::new(
+                &id.to_be_bytes(),
+                Some(&layer.origin),
+                layer.visible,
+                layer.opacity,
+            ));
+        }
         if let Some(previous) = result.masks.get_mut(&id) {
             *previous = Mask::Unknown;
             continue;
@@ -190,6 +204,7 @@ fn inspect(mut file: &File) -> Result<Snapshot> {
     }
     for id in divider_ids {
         if let Some(mask) = result.masks.get_mut(&id) {
+            result.attributes = None;
             *mask = Mask::Unknown
         }
     }
@@ -201,6 +216,9 @@ fn inspect(mut file: &File) -> Result<Snapshot> {
 
 #[derive(Default)]
 struct Layer {
+    origin: [u8; 8],
+    opacity: u8,
+    visible: bool,
     id: Option<u32>,
     divider: bool,
     bytes: u64,
@@ -210,7 +228,8 @@ struct Layer {
 }
 fn layer(input: &mut impl Read, budget: &mut usize, tags: &mut usize) -> Result<Layer> {
     let mut layer = Layer::default();
-    read::<16>(input)?;
+    layer.origin = read(input)?;
+    read::<8>(input)?;
     let count = word(input)?;
     if count > 59 {
         return Err(LIMIT);
@@ -228,7 +247,9 @@ fn layer(input: &mut impl Read, budget: &mut usize, tags: &mut usize) -> Result<
     if &read::<4>(input)? != b"8BIM" {
         return Err(BAD);
     }
-    read::<8>(input)?;
+    let style = read::<8>(input)?;
+    layer.opacity = style[4];
+    layer.visible = style[6] & 2 == 0;
     let n = length(input)?;
     let extra = bounded(input, n as usize, budget)?;
     let mut data = extra.as_slice();

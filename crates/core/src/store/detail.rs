@@ -62,6 +62,7 @@ pub(super) fn invalidate(db: &Connection, c: &Aes256Gcm) -> Result<()> {
 
 #[derive(Default)]
 pub(crate) struct Extras {
+    pub layers: Option<Vec<crate::reader::details::layers::Item>>,
     pub paragraphs: Option<Paragraphs>,
     pub pixels: Option<Tag>,
     pub legacy: Option<Value>,
@@ -231,6 +232,7 @@ struct Mark {
 }
 #[derive(Default, Serialize, Deserialize)]
 struct Trail {
+    layers: Option<Vec<crate::reader::details::layers::Item>>,
     paragraphs: Option<Paragraphs>,
     marks: Vec<Mark>,
 }
@@ -299,6 +301,10 @@ impl Store {
             facts.insert("paragraphs_added".into(), delta.added as i64);
             facts.insert("paragraphs_removed".into(), delta.removed as i64);
         }
+        if let (Some(a), Some(b)) = (&trail.layers, &x.layers) {
+            crate::reader::details::layers::compare(a, b, facts);
+        }
+        trail.layers = x.layers.clone();
         trail.paragraphs = x.paragraphs.clone();
         let observation = &input.record["observation"];
         if observation["source"] != "local_snapshot" {

@@ -87,6 +87,13 @@ impl Basis {
         }
     }
 
+    pub(crate) fn take_layers(&mut self) -> Option<Vec<details::layers::Item>> {
+        match self {
+            Self::Psd(p) => p.attributes.take(),
+            Self::Kra(k) => k.attributes.take(),
+            _ => None,
+        }
+    }
     // A parser child never receives the project key. Its transient tags
     // become project-specific before they reach the sealed comparison cache.
     pub(crate) fn prepare_cache(&mut self, key: &[u8; 32], live: bool) {
@@ -111,6 +118,9 @@ impl Basis {
         match self {
             Self::Office(data) => data.protect(protect),
             Self::Psd(p) => {
+                for item in p.attributes.iter_mut().flatten() {
+                    item.protect(protect);
+                }
                 if let Some(profile) = &mut p.profile {
                     protect(profile);
                 }
@@ -122,6 +132,9 @@ impl Basis {
                 }
             }
             Self::Kra(k) => {
+                for item in k.attributes.iter_mut().flatten() {
+                    item.protect(protect);
+                }
                 if let Some(tiles) = &mut k.tiles {
                     tiles.protect(protect);
                 }

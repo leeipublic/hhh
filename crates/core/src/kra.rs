@@ -1,4 +1,4 @@
-//! Local Krita archive reader. Only documentinfo.xml and mergedimage.png
+//! Local Krita archive reader. maindoc.xml, documentinfo.xml and mergedimage.png
 //! supply measurements. The main document and MIME declaration are validated. Layer content, author fields and thumbnails are not saved.
 //! https://docs.krita.org/en/general_concepts/file_formats/file_kra.html
 use quick_xml::{
@@ -25,6 +25,8 @@ const MAX_PNG: usize = 128 * MIB;
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Snapshot {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) attributes: Option<Vec<crate::reader::details::layers::Item>>,
     /// Value in this save, never an interval or a sum over saves.
     pub editor_seconds: Option<u32>,
     /// Local comparison cache only. The digest does not identify a file.
@@ -123,11 +125,13 @@ fn read(mut file: &File, mut samples: Samples) -> Result<Snapshot, &'static str>
         return Err(BAD);
     }
     document(&data, deadline)?;
+    let attributes = crate::reader::details::layers::kra(&data);
     drop(data);
 
     // Limit both compressed input and decompressed bytes. A bad optional
     // part must not manufacture a zero or invalidate an independent field.
     let mut result = Snapshot {
+        attributes,
         editor_seconds: None,
         composite: None,
         tiles: None,

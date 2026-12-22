@@ -292,3 +292,17 @@ test("show confirmed movement only on the compared document", () => {
   row.previous = null;
   expect(localDetailText(row)).toBe("");
 });
+
+test("hidden layers can change while the composite stays the same", () => {
+  const row = {
+    id: 3,
+    previous: 2,
+    record: { observation: { format: "kra" } },
+    detail_v2: {
+      state: "compared",
+      basis: 2,
+      facts: { visibility_changes: 1 },
+    },
+  } as unknown as Row;
+  expect(localDetailText(row)).toBe("레이어 표시 변경 1개");
+});
