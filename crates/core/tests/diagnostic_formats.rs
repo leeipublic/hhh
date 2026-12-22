@@ -162,3 +162,47 @@ fn groups_move_once_and_zoom_is_ignored() {
     );
     assert!(pair("sketch", &a, &a[..60]).is_err());
 }
+
+fn hwp(body: &str, flags: u32) -> Vec<u8> {
+    use std::io::{Cursor, Write};
+    let mut file = cfb::CompoundFile::create(Cursor::new(Vec::new())).unwrap();
+    let mut header = [0u8; 256];
+    header[..17].copy_from_slice(b"HWP Document File");
+    header[35] = 5;
+    header[36..40].copy_from_slice(&flags.to_le_bytes());
+    file.create_stream("/FileHeader")
+        .unwrap()
+        .write_all(&header)
+        .unwrap();
+    file.create_storage("/BodyText").unwrap();
+    let text: Vec<u8> = body
+        .encode_utf16()
+        .chain([13])
+        .flat_map(u16::to_le_bytes)
+        .collect();
+    let mut data = (66u32 | (22 << 20)).to_le_bytes().to_vec();
+    data.extend(((text.len() / 2) as u32).to_le_bytes());
+    data.extend([0; 18]);
+    data.extend((67u32 | (1 << 10) | ((text.len() as u32) << 20)).to_le_bytes());
+    data.extend(text);
+    if flags & 1 != 0 {
+        let mut enc = flate2::write::DeflateEncoder::new(Vec::new(), Default::default());
+        enc.write_all(&data).unwrap();
+        data = enc.finish().unwrap();
+    }
+    file.create_stream("/BodyText/Section0")
+        .unwrap()
+        .write_all(&data)
+        .unwrap();
+    file.into_inner().into_inner()
+}
+#[test]
+fn binary_hwp_requires_an_ordinary_body() {
+    let a = hwp("가", 0);
+    let b = hwp("가나", 1);
+    assert_eq!(pair("hwp", &a, &b).unwrap()["changes"]["characters"], 1);
+    for flags in [2, 4, 8, 16] {
+        assert!(pair("hwp", &a, &hwp("PRIVATE", flags)).is_err());
+    }
+    assert!(pair("hwp", &a, b"HWP Document File").is_err());
+}

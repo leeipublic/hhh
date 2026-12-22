@@ -206,3 +206,9 @@ Use the [format proposal template](https://github.com/leeipublic/hhh/issues/new?
 The hhh source code in this repository is licensed under the [Apache License 2.0](LICENSE). When distributing a modified version, include a copy of the license, mark changed files, preserve applicable notices, and clearly identify the distributor. The license does not grant rights to the hhh trademarks or access to the online service.
 
 [Third-party components and distribution notes](THIRD_PARTY.md)
+
+### Experimental local file comparisons
+
+Use `hhh inspect /absolute/folder draft.hwp --before earlier.hwp` for an explicit comparison of two files inside the selected folder. The experimental readers are separate from automatic tracking and exported records. They cover a subset of plain HWP 5 body text, CMC page references, Aseprite frames and cels, OpenRaster images and local Sketch pages. Compare the results with the authoring application before relying on them.
+
+본 제품은 한컴의 HWP 문서 파일(.hwp) 공개 문서를 참고하여 개발하였습니다.

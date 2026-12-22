@@ -11,6 +11,7 @@ const USAGE: &str = "\
 hhh watch folder [--exclude relative_path ...]
 hhh history folder
 hhh inspect absolute_folder relative_current [--before relative_previous]
+본 제품은 한컴의 HWP 문서 파일(.hwp) 공개 문서를 참고하여 개발하였습니다.
 hhh inspect absolute_godot_project relative_scene --references
 hhh inspect absolute_folder work-v3.docx --candidates work-v1.docx work-v2.docx ...
 hhh export --after draft.docx [--before prior.docx] [--include-fingerprint]
