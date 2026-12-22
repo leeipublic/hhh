@@ -24,7 +24,7 @@ impl Candidate {
 }
 
 pub(crate) struct Version {
-    pub(crate) local_changes: Option<Value>,
+    pub(crate) extra: crate::store::detail::Extras,
     reader: Option<ReaderJob>,
     prepared: Option<Result<reader::Basis, &'static str>>,
     pub format: &'static str,
@@ -46,7 +46,7 @@ impl Version {
             Probe::Matched => (false, "unsupported"),
         };
         Ok(Self {
-            local_changes: None,
+            extra: Default::default(),
             format,
             reader: None,
             prepared: None,
@@ -139,8 +139,10 @@ impl Version {
             }
         };
         basis.prepare_cache(key, source != "historical_import");
-        let (changes, local_changes) = previous.map(|old| basis.compare(old)).unwrap_or_default();
-        self.local_changes = local_changes;
+        let (changes, local_changes) = previous
+            .map(|old| basis.compare_detail(old, &mut self.extra))
+            .unwrap_or_default();
+        self.extra.legacy = local_changes;
         let mut limits = obs["limits"].take().as_array().cloned().unwrap_or_default();
         limits.retain(|v| v != "unsupported");
         if let Some(delta) = changes {

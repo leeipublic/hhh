@@ -79,6 +79,7 @@ impl Store {
         if action != Correction::Separate {
             lineage::check_chain(&rows, id)?;
         }
+        detail::invalidate(&tx, &self.cipher)?;
         tx.commit().map_err(storage)
     }
 }

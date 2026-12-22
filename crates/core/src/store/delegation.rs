@@ -68,6 +68,7 @@ impl Store {
             [seal(&self.cipher, b"root", &bytes)?],
         )
         .map_err(storage)?;
+        detail::invalidate(&tx, &self.cipher)?;
         tx.commit().map_err(storage)
     }
     pub fn delegations(&self) -> Result<Vec<Delegation>> {

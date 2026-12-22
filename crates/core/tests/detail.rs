@@ -116,3 +116,46 @@ fn position_is_not_quantity() {
         0
     );
 }
+
+#[test]
+fn late_after_revoke() {
+    use hhh_core::{store::Store, watch::Tracker};
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().canonicalize().unwrap().join("selected");
+    fs::create_dir(&root).unwrap();
+    let db = tmp.path().join("history");
+    let open = || Store::open(&db, &root, [3; 32]).unwrap();
+    let mut store = open();
+    assert!(!store.retain_regions().unwrap());
+    store.set_region_retention(true, false).unwrap();
+    let mut tracker = Tracker::with_key(&root, &db, &[], [3; 32]).unwrap();
+    let mut write = |last| {
+        fs::write(root.join("draft.psd"), psd(128, 128, false, last)).unwrap();
+        tracker.reconcile().unwrap();
+    };
+    write(0);
+    write(1);
+    let rows = store.rows().unwrap();
+    let summary = &rows[1]["detail_v2"];
+    let rev = summary["revision"].as_i64().unwrap();
+    assert_eq!(summary["facts"]["tiles_changed"], 1);
+    assert!(summary.get("changed").is_none());
+    assert!(rows[1]["record"].get("detail_v2").is_none());
+    assert_eq!(
+        store.comparison_regions(2, 1, rev).unwrap(),
+        serde_json::json!({"columns":2,"rows":2,"changed":[3]})
+    );
+    assert!(store.comparison_regions(2, 2, rev).is_err());
+    store.set_region_retention(false, true).unwrap();
+    store.set_region_retention(true, false).unwrap();
+    write(2);
+    assert!(store.comparison_regions(2, 1, rev).is_err());
+    assert!(store.rows().unwrap()[2]["detail_v2"]["regions"].is_null());
+    let sql = rusqlite::Connection::open(&db).unwrap();
+    sql.execute_batch("UPDATE recording_detail SET rule=88")
+        .unwrap();
+    let prior = open().rows().unwrap();
+    assert!(prior.iter().all(|r| r.get("detail_v2").is_none()));
+    sql.execute_batch("DROP TABLE recording_detail").unwrap();
+    assert_eq!(open().rows().unwrap(), prior);
+}

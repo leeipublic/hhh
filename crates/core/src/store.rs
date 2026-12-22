@@ -14,6 +14,7 @@ pub mod activity_store;
 pub mod catalog;
 mod corrections;
 pub mod delegation;
+pub(crate) mod detail;
 mod folders;
 pub mod scenes;
 pub use corrections::Correction;
@@ -386,6 +387,7 @@ impl Store {
              CREATE INDEX IF NOT EXISTS location_head ON locations(path_key,seq DESC);",
         )
         .map_err(storage)?;
+        tx.execute_batch(detail::DDL).map_err(storage)?;
         tx.execute_batch(scenes::DDL).map_err(storage)?;
         tx.execute_batch(revisions::DDL).map_err(storage)?;
         tx.execute_batch("CREATE TABLE IF NOT EXISTS bindings(version INTEGER PRIMARY KEY REFERENCES versions(id), identity BLOB NOT NULL) STRICT;").map_err(storage)?;
@@ -421,6 +423,7 @@ impl Store {
                 manual.push(path.clone());
             }
             if !grant.exclusions.contains(path) {
+                detail::invalidate(&tx, &self.cipher)?;
                 grant.exclusions.push(path.clone());
             }
         }
@@ -484,7 +487,7 @@ impl Store {
         moved_from: Option<&str>,
         intent: Option<i64>,
         expected: Option<Revision>,
-        local_changes: Option<&Value>,
+        local_changes: Option<&detail::Extras>,
     ) -> Result<Option<i64>> {
         self.commit_with_repair(input, moved_from, intent, expected, local_changes, None)
     }
@@ -494,7 +497,7 @@ impl Store {
         moved_from: Option<&str>,
         intent: Option<i64>,
         expected: Option<Revision>,
-        local_changes: Option<&Value>,
+        local_changes: Option<&detail::Extras>,
         repair: Option<&catalog::Repair>,
     ) -> Result<Option<i64>> {
         let detailed =
@@ -512,7 +515,7 @@ impl Store {
     }
     pub(crate) fn commit_baselines<'a>(
         &self,
-        entries: impl Iterator<Item = (Commit<'a>, Option<Revision>, Option<&'a Value>)>,
+        entries: impl Iterator<Item = (Commit<'a>, Option<Revision>, Option<&'a detail::Extras>)>,
     ) -> Result<()> {
         let tx = rusqlite::Transaction::new_unchecked(&self.db, TransactionBehavior::Immediate)
             .map_err(storage)?;
@@ -528,7 +531,7 @@ impl Store {
         moved_from: Option<&str>,
         intent: Option<i64>,
         expected: Option<Revision>,
-        local_changes: Option<&Value>,
+        local_changes: Option<&detail::Extras>,
     ) -> Result<Option<i64>> {
         let tag = self.path_key(input.relative);
         let source = moved_from.map(|name| self.path_key(name));
@@ -611,8 +614,11 @@ impl Store {
             &input,
             None,
             Some(next),
-            local_changes,
+            local_changes.and_then(|x| x.legacy.as_ref()),
         )?;
+        if let Some(extra) = local_changes {
+            let _ = self.put_detail(tx, id, &input, extra);
+        }
         next.append(tx, &self.cipher, id, &tag, input.identity)?;
         if let Some((old, prior)) = current {
             tx.execute("DELETE FROM bindings WHERE version=?", [old])
@@ -697,6 +703,7 @@ fn read_rows(db: &Connection, cipher: &Aes256Gcm) -> Result<Vec<Value>> {
             }
         }
     }
+    let _ = detail::project(db, cipher, &mut rows);
     Ok(rows)
 }
 

@@ -1,0 +1,206 @@
+//! Device-only measurements. No original pixels, paths or document text.
+use super::*;
+use crate::reader::details::tiles;
+use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
+
+pub(super) const DDL:&str="
+CREATE TABLE IF NOT EXISTS recording_policy(id INTEGER PRIMARY KEY CHECK(id=1),payload BLOB NOT NULL) STRICT;
+CREATE TABLE IF NOT EXISTS recording_detail(version INTEGER PRIMARY KEY REFERENCES versions(id) ON DELETE CASCADE,
+ rule INTEGER NOT NULL,payload BLOB NOT NULL,regions BLOB) STRICT;";
+
+#[derive(Default, Serialize, Deserialize, PartialEq, Eq, Clone, Copy)]
+pub(crate) struct Policy {
+    revision: i64,
+    since: i64,
+    keep: bool,
+}
+fn policy(db: &Connection, c: &Aes256Gcm) -> Result<Policy> {
+    let value: Option<Vec<u8>> = db
+        .query_row("SELECT payload FROM recording_policy WHERE id=1", [], |r| {
+            r.get(0)
+        })
+        .optional()
+        .map_err(storage)?;
+    match value {
+        None => Ok(Policy::default()),
+        Some(bytes) => {
+            serde_json::from_slice(&unseal(c, b"regions:policy", &bytes)?).map_err(|_| "invalid")
+        }
+    }
+}
+fn change(db: &Connection, c: &Aes256Gcm, keep: bool) -> Result<()> {
+    let revision = policy(db, c)?.revision.checked_add(1).ok_or("limited")?;
+    let since: i64 = db
+        .query_row("SELECT coalesce(max(id),0) FROM versions", [], |r| r.get(0))
+        .map_err(storage)?;
+    let data = serde_json::to_vec(&Policy {
+        revision,
+        keep,
+        since,
+    })
+    .map_err(|_| "invalid")?;
+    db.execute(
+        "INSERT OR REPLACE INTO recording_policy VALUES(1,?)",
+        [seal(c, b"regions:policy", &data)?],
+    )
+    .map_err(storage)?;
+    Ok(())
+}
+pub(super) fn invalidate(db: &Connection, c: &Aes256Gcm) -> Result<()> {
+    change(db, c, policy(db, c)?.keep)?;
+    db.execute("DELETE FROM recording_detail", [])
+        .map_err(storage)?;
+    Ok(())
+}
+
+#[derive(Default)]
+pub(crate) struct Extras {
+    pub legacy: Option<Value>,
+    pub policy: Option<Policy>,
+    regions: Option<Grid>,
+    pub facts: BTreeMap<String, i64>,
+}
+#[derive(Serialize, Deserialize)]
+struct Grid {
+    columns: u32,
+    rows: u32,
+    changed: Vec<u32>,
+}
+impl Grid {
+    fn valid(&self) -> bool {
+        (1..=256).contains(&self.columns)
+            && (1..=256).contains(&self.rows)
+            && self.changed.windows(2).all(|p| p[0] < p[1])
+            && self.changed.iter().all(|&i| i < self.rows * self.columns)
+    }
+}
+impl Extras {
+    pub fn tiles(&mut self, a: &tiles::TileSet, b: &tiles::TileSet) {
+        let Some(changed) = tiles::changed(a, b) else {
+            return;
+        };
+        self.facts
+            .insert("tiles_changed".into(), changed.len() as i64);
+        self.facts.insert("tiles_total".into(), a.count() as i64);
+        if self.policy.is_some_and(|p| p.keep) && !changed.is_empty() {
+            let (w, h) = a.dimensions();
+            self.regions = Some(Grid {
+                columns: w.div_ceil(64),
+                rows: h.div_ceil(64),
+                changed,
+            });
+        }
+    }
+}
+
+fn aad(id: i64, previous: Option<i64>) -> String {
+    format!("recording:2:{id}:{previous:?}")
+}
+fn read<T: serde::de::DeserializeOwned>(c: &Aes256Gcm, aad: &str, data: &[u8]) -> Result<T> {
+    serde_json::from_slice(&unseal(c, aad.as_bytes(), data)?).map_err(|_| "invalid")
+}
+fn encode(c: &Aes256Gcm, aad: &str, v: &impl Serialize) -> Result<Vec<u8>> {
+    seal(
+        c,
+        aad.as_bytes(),
+        &serde_json::to_vec(v).map_err(|_| "invalid")?,
+    )
+}
+impl Store {
+    pub(crate) fn detail_policy(&self) -> Option<Policy> {
+        policy(&self.db, &self.cipher).ok()
+    }
+    pub fn retain_regions(&self) -> Result<bool> {
+        Ok(policy(&self.db, &self.cipher)?.keep)
+    }
+    pub fn set_region_retention(&mut self, keep: bool, erase: bool) -> Result<()> {
+        let tx = self
+            .db
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(storage)?;
+        change(&tx, &self.cipher, keep)?;
+        if erase {
+            tx.execute("UPDATE recording_detail SET regions=NULL", [])
+                .map_err(storage)?;
+        }
+        tx.commit().map_err(storage)
+    }
+    pub fn comparison_regions(&self, id: i64, basis: i64, revision: i64) -> Result<Value> {
+        let tx = self.db.unchecked_transaction().map_err(storage)?;
+        let p = policy(&tx, &self.cipher)?;
+        if !p.keep || p.revision != revision {
+            return Err("stale");
+        }
+        let bytes:Vec<u8>=tx.query_row("SELECT d.regions FROM recording_detail d JOIN versions v ON v.id=d.version WHERE d.version=? AND v.previous=? AND d.rule=2 AND length(d.regions)<=524288",params![id,basis],|r|r.get(0)).map_err(|_|"unavailable")?;
+        let grid: Grid = read(
+            &self.cipher,
+            &format!("grid:{}", aad(id, Some(basis))),
+            &bytes,
+        )?;
+        if !grid.valid() {
+            return Err("invalid");
+        }
+        Ok(json!(grid))
+    }
+    pub(super) fn put_detail(
+        &self,
+        tx: &Connection,
+        id: i64,
+        input: &Commit<'_>,
+        x: &Extras,
+    ) -> Result<()> {
+        if x.facts.is_empty() {
+            return Ok(());
+        }
+        let p = policy(tx, &self.cipher)?;
+        if x.policy != Some(p) {
+            return Ok(());
+        }
+        let key = aad(id, input.previous);
+        let regions = x
+            .regions
+            .as_ref()
+            .filter(|g| g.valid() && p.keep && input.previous.is_some_and(|i| i > p.since))
+            .map(|g| encode(&self.cipher, &format!("grid:{key}"), g))
+            .transpose()?;
+        let payload = encode(&self.cipher, &key, &x.facts)?;
+        tx.execute(
+            "INSERT INTO recording_detail VALUES(?,2,?,?)",
+            params![id, payload, regions],
+        )
+        .map_err(storage)?;
+        Ok(())
+    }
+}
+pub(super) fn project(db: &Connection, c: &Aes256Gcm, rows: &mut [Value]) -> Result<()> {
+    let p = policy(db, c)?;
+    let mut stmt=db.prepare("SELECT version,payload,regions IS NOT NULL FROM recording_detail WHERE rule=2 AND length(payload)<=8192 ORDER BY version").map_err(storage)?;
+    let mut cursor = stmt.query([]).map_err(storage)?;
+    let mut visible = rows.iter_mut().peekable();
+    while let Some(r) = cursor.next().map_err(storage)? {
+        let id: i64 = r.get(0).map_err(storage)?;
+        while visible.peek().is_some_and(|v| v["id"].as_i64() < Some(id)) {
+            visible.next();
+        }
+        let Some(row) = visible.next_if(|v| v["id"] == id) else {
+            continue;
+        };
+        let basis = row["previous"].as_i64();
+        let data: Vec<u8> = r.get(1).map_err(storage)?;
+        let Ok(facts) = read::<BTreeMap<String, i64>>(c, &aad(id, basis), &data) else {
+            continue;
+        };
+        let source = if row["record"]["observation"]["source"] == "rescan" {
+            "rescan"
+        } else {
+            "live"
+        };
+        let mut summary = json!({"source":source,"state":if basis.is_some(){"compared"}else{"baseline"},"basis":basis,"revision":p.revision,"facts":facts});
+        if p.keep && r.get::<_, bool>(2).map_err(storage)? {
+            summary["regions"] = json!(true);
+        }
+        row["detail_v2"] = summary;
+    }
+    Ok(())
+}

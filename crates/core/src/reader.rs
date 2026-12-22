@@ -130,7 +130,15 @@ impl Basis {
         }
     }
 
-    pub(crate) fn compare(&self, previous: &[[u8; 32]]) -> (Option<Value>, Option<Value>) {
+    #[cfg(test)]
+    fn compare(&self, previous: &[[u8; 32]]) -> (Option<Value>, Option<Value>) {
+        self.compare_detail(previous, &mut Default::default())
+    }
+    pub(crate) fn compare_detail(
+        &self,
+        previous: &[[u8; 32]],
+        extra: &mut crate::store::detail::Extras,
+    ) -> (Option<Value>, Option<Value>) {
         let Some(old) = Self::decode(previous) else {
             return (None, None);
         };
@@ -145,6 +153,7 @@ impl Basis {
                     if let (Some(p), Some(q)) = (&a.tiles, &b.tiles)
                         && let Some(Value::Object(tiles)) = crate::raster::tile_changes(p, q)
                     {
+                        extra.tiles(p, q);
                         local.as_object_mut().expect("object").extend(tiles);
                     }
                     Some(local)
@@ -153,7 +162,10 @@ impl Basis {
             },
             // Regions only. The composite flag itself stays in the public changes.
             (Self::Kra(a), Self::Kra(b)) => match (&a.tiles, &b.tiles) {
-                (Some(p), Some(q)) => crate::raster::tile_changes(p, q),
+                (Some(p), Some(q)) => {
+                    extra.tiles(p, q);
+                    crate::raster::tile_changes(p, q)
+                }
                 _ => None,
             },
             _ => None,

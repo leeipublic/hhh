@@ -74,7 +74,7 @@ pub struct Saved {
 }
 
 struct Write {
-    local_changes: Option<Value>,
+    local_changes: Option<crate::store::detail::Extras>,
     scene: Option<(Vec<u8>, Option<crate::store::scenes::Picture>, bool)>,
     #[cfg(debug_assertions)]
     analyzed: Instant,
@@ -1911,6 +1911,7 @@ impl Tracker {
         } else {
             job.source
         };
+        version.extra.policy = self.store.detail_policy();
         let capture = match crate::registry::format(path).filter(|_| self.staged.is_none()) {
             Some(ext @ ("kra" | "psd")) => self.store.capture()?.map(|token| (ext, token)),
             _ => None,
@@ -1919,7 +1920,7 @@ impl Tracker {
             version.read_reserved(&opened.file, stop, slot);
             let (record, tokens) = measure(opened, &mut version, basis.as_ref(), source, &key)?;
             Ok(Write {
-                local_changes: version.local_changes,
+                local_changes: Some(version.extra),
                 scene: capture.map(|(ext, token)| {
                     (
                         token,
