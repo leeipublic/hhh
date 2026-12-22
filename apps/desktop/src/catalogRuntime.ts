@@ -21,13 +21,14 @@ export function matchDevice<T extends string>(
   if (exact) return exact;
   // Do not choose a random regional variant, or equate different languages
   // merely because both use the same script.
+  if (!target.language) return "en";
   const full = target.maximize();
-  const script = full.language + "-" + full.script;
+  const script = target.language + "-" + full.script;
   return (
     installed.find((tag) => tag === script) ??
     installed.find(
       (tag) =>
-        tag === full.language &&
+        tag === target.language &&
         new Intl.Locale(tag).maximize().script === full.script,
     ) ??
     "en"

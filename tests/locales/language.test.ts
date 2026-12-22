@@ -18,6 +18,8 @@ test("use a saved selection first and never infer a different language from its 
   ] as const;
   for (const [device, expected] of Object.entries({
     "ko-KR": "ko",
+    "und-KR": "en",
+    "und-Hans": "en",
     "ja-JP": "ja",
     "zh-CN": "zh-Hans",
     "zh-SG": "zh-Hans",

@@ -16,3 +16,13 @@ test("report missing pairs and changed substitutions with a source location", ()
     ],
   );
 });
+test("different states in a single language are not counted as translated", () => {
+  const rows = inventory("form.tsx", 'const title = locked ? "잠금" : "열림"');
+  assert.deepEqual(
+    rows.map((r) => [r.ko, r.issue]),
+    [
+      ["잠금", "inspect in context"],
+      ["열림", "inspect in context"],
+    ],
+  );
+});

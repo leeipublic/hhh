@@ -84,6 +84,11 @@ export function inventory(file, source) {
     ) {
       const a = node.whenTrue,
         b = node.whenFalse;
+      if (/[가-힣]/.test(a.text) && /[가-힣]/.test(b.text)) {
+        for (const option of [a, b])
+          add(line, "condition", option.text, null, "inspect in context");
+        return;
+      }
       if (/[가-힣]/.test(a.text + b.text)) {
         pair("condition", ...(/[가-힣]/.test(a.text) ? [a, b] : [b, a]));
         return;
