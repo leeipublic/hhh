@@ -219,12 +219,29 @@ function emit(packs, out) {
   ];
   if (!out) return;
   const ordered = Object.fromEntries(tags.map((t) => [t, packs.get(t)]));
+  // Share one validated schema. Inferring literal types for every translation
+  // exceeds TypeScript's declaration limit in larger editions (TS7056).
+  const fields = Object.entries(ordered.en.messages).map(
+    ([key, phrase]) =>
+      "  readonly " +
+      JSON.stringify(key) +
+      ": " +
+      (typeof phrase === "string" ? "string" : "Plural") +
+      ";",
+  );
   const code = [
     "// Generated from validated locale files. Do not edit.",
     "export const locales = " + JSON.stringify(tags) + " as const;",
-    "export const catalog = " + JSON.stringify(ordered, null, 2) + " as const;",
     "export type Locale = typeof locales[number];",
-    "export type Key = keyof typeof catalog.en.messages;",
+    "type Plural = { readonly other: string } & Readonly<Partial<Record<Intl.LDMLPluralRule, string>>>;",
+    "type Messages = {",
+    ...fields,
+    "};",
+    "export type Key = keyof Messages;",
+    "type Pack<T extends Locale> = { readonly version: 1; readonly tag: T; readonly name: string; readonly dir: 'ltr' | 'rtl'; readonly formatLocale: string; readonly messages: Messages };",
+    "export const catalog: { readonly [T in Locale]: Pack<T> } = " +
+      JSON.stringify(ordered, null, 2) +
+      ";",
     "export function isLocale(value: unknown): value is Locale { return typeof value === 'string' && Object.hasOwn(catalog,value); }",
     "",
   ].join("\n");

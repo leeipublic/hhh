@@ -127,3 +127,45 @@ test("only a matching pair can activate a language when an edition has extra cop
     rmSync(root, { recursive: true, force: true });
   }
 });
+
+test("TypeScript declarations stay independent of translated text and catalog size per language", async () => {
+  const { default: ts } = await import("typescript");
+  const root = mkdtempSync(join(tmpdir(), "locale-types-"));
+  try {
+    const out = join(root, "catalog.ts");
+    for (const tag of [
+      "ko",
+      "en",
+      "ja",
+      "fr",
+      "es",
+      "it",
+      "zh-Hans",
+      "yue-Hant",
+    ]) {
+      const pack = {
+        version: 1,
+        tag,
+        name: tag,
+        formatLocale: tag,
+        dir: "ltr",
+        messages: { "example.copy": "TRANSLATED_COPY".repeat(100) },
+      };
+      writeFileSync(join(root, tag + ".json"), JSON.stringify(pack));
+    }
+    buildCatalog(root, out);
+    const program = ts.createProgram([out], {
+      declaration: true,
+      emitDeclarationOnly: true,
+      types: [],
+      noLib: true,
+    });
+    const result = program.emit();
+    expect(result.diagnostics.map((d) => d.code)).toEqual([]);
+    const declaration = readFileSync(join(root, "catalog.d.ts"), "utf8");
+    expect(declaration).toContain("example.copy");
+    expect(declaration).not.toContain("TRANSLATED_COPY");
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
