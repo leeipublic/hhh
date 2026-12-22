@@ -1,6 +1,8 @@
 /* Window recording, the work timeline and timelapses. */
 .studio .windowCapture {
   display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  overflow-wrap: anywhere;
   gap: 8px;
   padding: 14px 16px;
   border: 1px solid var(--line);
@@ -45,8 +47,16 @@
 }
 .studio .windowList li > span {
   display: inline-flex;
+  min-width: 0;
   align-items: center;
   gap: 4px;
+}
+.studio .windowList li > span > svg {
+  flex: none;
+}
+.studio .windowCapture button {
+  max-width: 100%;
+  white-space: normal;
 }
 .studio .windowList li[data-state="failed"],
 .studio .windowList li[data-state="gap"] {

@@ -244,6 +244,8 @@ pub struct Render {
     pub state: &'static str,
     pub seconds: u32,
     pub layout: Layout,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub hidden: Vec<Range>,
     /// The stored result an export of this render must name.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub version: Option<String>,
@@ -364,12 +366,12 @@ pub(crate) async fn media_pick(
             app.state::<Host>()
                 .call(move |p| p.media_check(&project, &session, Some(scope_revision)))
         };
-        let (_, db) = check(project.clone(), session.clone())?;
+        let (epoch, db) = check(project.clone(), session.clone())?;
         // Waits for the person, off the main thread and every queue.
         let picked = capture.pick(&EXCLUDED).map_err(service::pick_error)?;
         // The session may have stopped while the picker was open.
         check(project.clone(), session.clone())?;
-        service(&app).call(move |m| m.register(picked, project, session, scope_revision, db))
+        service(&app).call(move |m| m.register(picked, project, session, scope_revision, db, epoch))
     })
     .await
 }
@@ -611,6 +613,7 @@ pub(crate) async fn timelapse_build(
     layout: Layout,
     tracks: Option<Vec<String>>,
     excluded: Vec<Range>,
+    hidden: Option<Vec<Range>>,
     pins: Vec<i64>,
     aspect: Aspect,
 ) -> Result<Job> {
@@ -633,7 +636,12 @@ pub(crate) async fn timelapse_build(
             ),
             None => None,
         };
+        let hidden = hidden.unwrap_or_default();
+        if hidden.len() > 128 || hidden.iter().any(|r| r.start >= r.end) {
+            return Err("invalid");
+        }
         let settings = jobs::BuildSettings {
+            hidden: hidden.into_iter().map(|r| (r.start, r.end)).collect(),
             seconds,
             layout,
             aspect: match aspect {
@@ -703,7 +711,7 @@ pub(crate) async fn media_export(
 }
 
 /// Writes a stored result to a new MP4; an existing file is never replaced.
-#[cfg(all(target_os = "macos", feature = "screen-recording"))]
+#[cfg(all(any(windows, target_os = "macos"), feature = "screen-recording"))]
 pub(super) fn export(
     reader: super::store::Store,
     output: i64,
@@ -712,12 +720,12 @@ pub(super) fn export(
 ) -> Result<()> {
     let source = jobs::ResultSource::stored(reader, output).map_err(|_| "damaged")?;
     let cancel = std::sync::atomic::AtomicBool::new(false);
-    super::macos_render::export_mp4(&source, jobs::RESULT, dir, stem, &cancel)
+    super::native_render::export_mp4(&source, jobs::RESULT, dir, stem, &cancel)
         .map(|_| ())
         .map_err(|_| "export")
 }
 
-#[cfg(not(all(target_os = "macos", feature = "screen-recording")))]
+#[cfg(not(all(any(windows, target_os = "macos"), feature = "screen-recording")))]
 fn export(_: super::store::Store, _: i64, _: &std::path::Path, _: &str) -> Result<()> {
     Err("unsupported")
 }

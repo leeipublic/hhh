@@ -103,6 +103,7 @@ export type Render = {
   state: RenderState;
   seconds: number;
   layout: Layout;
+  hidden?: Range[];
   /** The stored result an export must name; set once ready. */
   version?: string;
   frames?: Frame[];
@@ -201,6 +202,7 @@ type Commands = {
       layout: Layout;
       tracks?: string[];
       excluded: Range[];
+      hidden?: Range[];
       pins: number[];
       aspect: Aspect;
     },

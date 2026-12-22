@@ -1,6 +1,5 @@
-//! VideoToolbox, Core Image and AVFoundation behind the render, export and
-//! player traits. Decoded pictures stay in IOSurface-backed buffers on the
-//! GPU side; Rust only moves encoded samples.
+//! Native video processing for both platforms. Only encoded samples cross
+//! this interface in production. The player has its own native surface.
 
 use super::clock::{Span, Us};
 use super::player::Surface;
@@ -47,20 +46,26 @@ struct CLayer {
 type SampleFn = unsafe extern "C" fn(*mut c_void, *const u8, usize, i64, i64, c_int) -> c_int;
 
 // The frameworks render.m uses, linked only by this build.
+#[cfg(target_os = "macos")]
 #[link(name = "CoreMedia", kind = "framework")]
 unsafe extern "C" {}
+#[cfg(target_os = "macos")]
 #[link(name = "CoreVideo", kind = "framework")]
 unsafe extern "C" {}
+#[cfg(target_os = "macos")]
 #[link(name = "CoreImage", kind = "framework")]
 unsafe extern "C" {}
+#[cfg(target_os = "macos")]
 #[link(name = "AVFoundation", kind = "framework")]
 unsafe extern "C" {}
+#[cfg(target_os = "macos")]
 #[link(name = "QuartzCore", kind = "framework")]
 unsafe extern "C" {}
+#[cfg(target_os = "macos")]
 #[link(name = "AppKit", kind = "framework")]
 unsafe extern "C" {}
 
-#[link(name = "VideoToolbox", kind = "framework")]
+#[cfg_attr(target_os = "macos", link(name = "VideoToolbox", kind = "framework"))]
 unsafe extern "C" {
     fn hhh_dec_new(avcc: *const u8, len: usize) -> *mut Dec;
     fn hhh_dec_decode(
@@ -437,12 +442,36 @@ impl Probe for NativeProbe {
     }
 }
 
+#[cfg(windows)]
+#[unsafe(no_mangle)]
+unsafe extern "C" fn hhh_avcc_size(data: *const u8, len: usize, w: *mut u32, h: *mut u32) -> c_int {
+    if data.is_null() || w.is_null() || h.is_null() || len > 1 << 20 {
+        return 0;
+    }
+    // SAFETY: the native MP4 writer passes a live configuration and two output slots.
+    let Some((width, height)) = render::avcc_size(unsafe { std::slice::from_raw_parts(data, len) })
+    else {
+        return 0;
+    };
+    unsafe {
+        *w = width;
+        *h = height;
+    }
+    1
+}
+
+#[cfg(windows)]
+fn c_path(path: &Path) -> Result<CString, String> {
+    CString::new(path.to_str().ok_or("bad path")?).map_err(|_| "bad path".into())
+}
+
+#[cfg(target_os = "macos")]
 fn c_path(path: &Path) -> Result<CString, String> {
     use std::os::unix::ffi::OsStrExt;
     CString::new(path.as_os_str().as_bytes()).map_err(|_| "bad path".into())
 }
 
-/// What an MP4 holds, read back through AVFoundation.
+/// What an MP4 holds, read back by the native backend.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Mp4Info {
     pub frames: u64,
@@ -505,11 +534,15 @@ pub fn export_mp4(
         .ok_or_else(|| fail("the video is not available".into()))?;
     let stem = render::export_stem(name);
     let temp = render::export_temp(dir, &stem);
-    let result = write_mp4(source, &info, &temp, cancel).and_then(|frames| {
+    let mut created = false;
+    let result = write_mp4(source, &info, &temp, cancel, &mut created).and_then(|frames| {
         check_mp4(&temp, &info, frames)?;
+        if cancel.load(Ordering::Acquire) {
+            return Err(ExportError::Cancelled);
+        }
         render::publish(&temp, dir, &stem).map_err(|e| fail(e.to_string()))
     });
-    if result.is_err() {
+    if created && result.is_err() {
         let _ = std::fs::remove_file(&temp);
     }
     result
@@ -520,6 +553,7 @@ fn write_mp4(
     info: &TrackInfo,
     temp: &Path,
     cancel: &AtomicBool,
+    created: &mut bool,
 ) -> Result<u64, ExportError> {
     const CHUNK: Us = 10_000_000;
     let fail = |e: String| ExportError::Failed(e);
@@ -529,6 +563,7 @@ fn write_mp4(
     let Some(mp4) = NonNull::new(mp4) else {
         return Err(fail("the MP4 could not be created".into()));
     };
+    *created = true;
     struct Writer(NonNull<Mp4>);
     impl Drop for Writer {
         fn drop(&mut self) {
@@ -693,5 +728,9 @@ impl Surface for NativeSurface {
 }
 
 #[cfg(test)]
-#[path = "macos_render_tests.rs"]
+#[path = "native_render_tests.rs"]
 mod tests;
+
+#[cfg(all(test, windows))]
+#[path = "windows/codec_tests.rs"]
+mod codec_tests;

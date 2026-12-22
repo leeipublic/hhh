@@ -14,9 +14,9 @@ use super::clock::{Span, Us};
 use super::commands::{AutoTimelapse, Mode, Page};
 use super::hub::{Hub, Saved};
 use super::jobs::{self, Resolved, ResultSource, Shown, TrackSource};
-use super::macos::Mac;
-use super::macos::tests::{App, Win, token};
-use super::macos_render::{Decoder, NativeSurface, inspect_mp4};
+use super::native_capture::Mac;
+use super::native_capture::tests::{App, Win, token};
+use super::native_render::{Decoder, NativeSurface, inspect_mp4};
 use super::player::Player;
 use super::render::SampleSource;
 use super::run::GapReason;
@@ -205,8 +205,9 @@ impl Demo {
             alias,
         };
         let db = self.db.clone();
+        let epoch = self.svc.link().unwrap().epoch(PROJECT);
         self.svc
-            .call(move |m| m.register(picked, PROJECT.into(), SESSION.into(), 3, db))
+            .call(move |m| m.register(picked, PROJECT.into(), SESSION.into(), 3, db, epoch))
             .unwrap()
             .token
     }

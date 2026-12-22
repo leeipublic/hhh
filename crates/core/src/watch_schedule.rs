@@ -121,9 +121,9 @@ mod tests {
             move_from: None,
             #[cfg(debug_assertions)]
             progress: Default::default(),
-            #[cfg(target_os = "macos")]
+            #[cfg(any(windows, target_os = "macos"))]
             queued: Instant::now(),
-            #[cfg(target_os = "macos")]
+            #[cfg(any(windows, target_os = "macos"))]
             early: false,
             first: None,
             worker: None,

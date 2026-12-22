@@ -86,6 +86,8 @@ export function WindowCapture({
   const [stopping, stop] = useState<string[]>([]);
   const heading = useId();
   const alive = useRef(true);
+  // An emergency stop also invalidates any picker or start still in flight.
+  const emergency = useRef(0);
   useEffect(() => {
     alive.current = true;
     media("media_support", {}).then(
@@ -118,6 +120,7 @@ export function WindowCapture({
     );
   async function choose() {
     if (!session) return;
+    const before = emergency.current;
     block(true);
     fail(undefined);
     try {
@@ -127,7 +130,7 @@ export function WindowCapture({
         scopeRevision: p.scopeRevision ?? 0,
         request: requestId(),
       });
-      if (alive.current) pick(v);
+      if (alive.current && before === emergency.current) pick(v);
     } catch (code) {
       if (alive.current) fail(String(code));
     } finally {
@@ -148,7 +151,22 @@ export function WindowCapture({
   }
   const count = (state: MediaTrack["state"]) =>
     tracks.filter((t) => t.state === state).length;
-  const recording = count("recording") + count("connecting");
+  const recording = count("recording");
+  const connecting = count("connecting");
+  const emergencyButton = (
+    <button
+      className="solid"
+      disabled={stopping.includes("all")}
+      onClick={() => {
+        emergency.current++;
+        pick(undefined);
+        void halt("all", () => media("media_stop_all", {}));
+      }}
+    >
+      <Icon name="stop" />
+      {tr("모든 창 녹화 즉시 정지", "Stop all window recording now")}
+    </button>
+  );
   const masks = live.reduce((n, t) => n + (t.masks ?? 0), 0);
   return (
     <section className="windowCapture" aria-labelledby={heading}>
@@ -160,7 +178,11 @@ export function WindowCapture({
                 `창 ${recording}개 녹화 중`,
                 `Recording ${recording} ${recording === 1 ? "window" : "windows"}`,
               )
-            : tr("꺼짐", "Off")}
+            : connecting
+              ? tr("연결 중", "Connecting")
+              : live.length
+                ? tr("현재 녹화 중인 창 없음", "No windows recording right now")
+                : tr("꺼짐", "Off")}
         </small>
       </div>
       <small>
@@ -172,15 +194,25 @@ export function WindowCapture({
       {support && !available && (
         <p className="mediaNote" role="status">
           <Icon name="lock" />
-          {mediaMessage(support?.reason ?? "unsupported")}
+          {support.reason === "unsupported"
+            ? tr(
+                "이 기기에서는 창 녹화를 사용할 수 없어요. 파일 기록은 별도로 사용할 수 있어요.",
+                "Window recording is unavailable on this device. You can still record files.",
+              )
+            : mediaMessage(support.reason ?? "unsupported")}
         </p>
       )}
       {!!tracks.length && (
-        <p className="mediaCounts" role="status">
+        <p className="mediaCounts">
           <span>
             <Icon name="play" />
             {tr(`녹화 ${recording}`, `Recording ${recording}`)}
           </span>
+          {!!connecting && (
+            <span>
+              {tr(`연결 중 ${connecting}`, `Connecting ${connecting}`)}
+            </span>
+          )}
           {!!count("paused") && (
             <span>
               <Icon name="pause" />
@@ -219,8 +251,8 @@ export function WindowCapture({
                 "Over 80% of recording storage is used. At the limit only video stops; file recording continues.",
               )
             : tr(
-                "기기 부하가 높아 일부 장면을 건너뛰고 있어요. 파일 기록은 계속돼요.",
-                "The device is busy, so some scenes are skipped. File recording continues.",
+                "기기 부하가 높아 일부 장면을 건너뛰고 있어요. 녹화할 창 수를 줄이거나 창 크기를 줄여 보세요. 파일 기록은 계속돼요.",
+                "Some scenes are skipped because the device is busy. Try recording fewer or smaller windows. File recording continues.",
               )}
         </p>
       )}
@@ -228,18 +260,20 @@ export function WindowCapture({
         <ul className="windowList">
           {tracks.map((t) => (
             <li key={t.id} data-state={t.state}>
-              <span>
+              <span role="status" aria-atomic="true">
                 <Icon
                   name={
-                    t.state === "recording" || t.state === "connecting"
+                    t.state === "recording"
                       ? "play"
-                      : t.state === "paused"
+                      : t.state === "paused" || t.state === "connecting"
                         ? "pause"
                         : "stop"
                   }
                 />
-                <b>{t.alias}</b> · {trackText(t)}
-                {t.reason && " · " + gapText(t.reason)}
+                <span>
+                  <b>{t.alias}</b> · {trackText(t)}
+                  {t.reason && " · " + gapText(t.reason)}
+                </span>
               </span>
               <small>
                 {clock(t.startedAt)}
@@ -290,6 +324,22 @@ export function WindowCapture({
               )}
         </small>
       )}
+      {available && session && full && (
+        <small role="status">
+          {tr(
+            "최대 창 수에 도달했어요. 다른 창을 추가하려면 먼저 한 창을 중지하세요.",
+            "Window limit reached. Stop one window before adding another.",
+          )}
+        </small>
+      )}
+      {available && session && !full && live.length < tracks.length && (
+        <small>
+          {tr(
+            "중지된 창은 자동으로 녹화되지 않아요. 다시 녹화하려면 창을 다시 선택하고 확인하세요.",
+            "Stopped windows do not restart automatically. Choose and confirm the window again to record it.",
+          )}
+        </small>
+      )}
       <div className="actions">
         <button
           className="border"
@@ -299,7 +349,7 @@ export function WindowCapture({
           <Icon name="plus" />
           {tr("창 추가", "Add window")}
         </button>
-        {run && !!live.length && (
+        {run && (
           <button
             disabled={stopping.includes("run")}
             onClick={() =>
@@ -312,19 +362,12 @@ export function WindowCapture({
               )
             }
           >
-            {tr("파일 기록만 계속", "Keep recording files only")}
+            {live.length
+              ? tr("파일 기록만 계속", "Keep recording files only")
+              : tr("이번 창 녹화 마치기", "Finish this recording")}
           </button>
         )}
-        {!!live.length && (
-          <button
-            className="solid"
-            disabled={stopping.includes("all")}
-            onClick={() => halt("all", () => media("media_stop_all", {}))}
-          >
-            <Icon name="stop" />
-            {tr("모든 창 녹화 즉시 정지", "Stop all window recording now")}
-          </button>
-        )}
+        {!!live.length && !picked && emergencyButton}
       </div>
       {problem &&
         (problem === "cancelled" ? (
@@ -333,7 +376,7 @@ export function WindowCapture({
           <div role="alert">
             {mediaMessage(problem)}{" "}
             {available && session && (
-              <button onClick={choose} disabled={busy}>
+              <button onClick={choose} disabled={busy || full}>
                 {tr("다시 선택", "Choose again")}
               </button>
             )}
@@ -342,7 +385,8 @@ export function WindowCapture({
       {picked && session && (
         <ConfirmWindow
           picked={picked}
-          adding={!!run && !!live.length}
+          adding={!!run}
+          emergencyButton={emergencyButton}
           running={now?.mode}
           support={support}
           remaining={now?.remainingBytes}
@@ -355,28 +399,40 @@ export function WindowCapture({
               fail("expired");
               return;
             }
+            const before = emergency.current;
             block(true);
             fail(undefined);
             try {
-              if (run && live.length)
-                await media("media_add", {
+              const started = run
+                ? await media("media_add", {
+                    project: p.id,
+                    run,
+                    token: picked.token,
+                    masks: choice.masks,
+                    request: requestId(),
+                  })
+                : await media("media_start", {
+                    project: p.id,
+                    session: session.id,
+                    token: picked.token,
+                    consent: CONSENT,
+                    ...choice,
+                    request: requestId(),
+                  });
+              // If the host admitted a late start, stop only that new track.
+              if (before !== emergency.current)
+                await media("media_stop", {
                   project: p.id,
-                  run,
-                  token: picked.token,
-                  masks: choice.masks,
-                  request: requestId(),
-                });
-              else
-                await media("media_start", {
-                  project: p.id,
-                  session: session.id,
-                  token: picked.token,
-                  consent: CONSENT,
-                  ...choice,
+                  run: started.run,
+                  track: started.track,
                   request: requestId(),
                 });
             } catch (code) {
-              if (alive.current) fail(String(code));
+              if (
+                alive.current &&
+                !(before !== emergency.current && code === "stale")
+              )
+                fail(String(code));
             } finally {
               if (alive.current) {
                 pick(undefined);
@@ -402,6 +458,7 @@ type Choice = {
 function ConfirmWindow({
   picked,
   adding,
+  emergencyButton,
   running,
   support,
   remaining,
@@ -413,6 +470,7 @@ function ConfirmWindow({
   picked: Picked;
   /** A run is going: its mode and timelapse setting stay as they are. */
   adding: boolean;
+  emergencyButton: React.ReactNode;
   /** The mode of the run a window joins. */
   running?: Mode;
   support?: Support;
@@ -610,6 +668,14 @@ function ConfirmWindow({
           </label>
         </fieldset>
       )}
+      {busy && (
+        <p role="status">
+          {tr(
+            "창에 연결하고 있어요. 첫 장면을 확인하면 녹화 상태가 표시돼요.",
+            "Connecting to the window. Recording status appears after the first frame.",
+          )}
+        </p>
+      )}
       <div className="actions">
         <button disabled={busy} onClick={close}>
           {tr("취소", "Cancel")}
@@ -628,6 +694,7 @@ function ConfirmWindow({
         >
           {tr("선택한 창 녹화 시작", "Start recording chosen window")}
         </button>
+        {(busy || adding) && emergencyButton}
       </div>
     </dialog>
   );

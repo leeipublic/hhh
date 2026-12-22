@@ -81,6 +81,7 @@ export function Timelapse({
   );
   const [skipped, skip] = useState<string[]>([]);
   const [excluded, exclude] = useState<Range[]>([]);
+  const [hidden, hide] = useState<Range[]>([]);
   const [pins, pin] = useState<number[]>([]);
   const [aspect, setAspect] = useState<Aspect>("16:9");
   // Every job of the last build: one per window for the per-window layout.
@@ -137,6 +138,7 @@ export function Timelapse({
         layout,
         tracks: skipped.length ? chosen.map((t) => t.id) : undefined,
         excluded,
+        ...(hidden.length ? { hidden } : {}),
         pins,
         aspect,
       });
@@ -266,6 +268,19 @@ export function Timelapse({
             {tr("확대한 구간 제외", "Leave out zoomed range")}
           </button>
           <button
+            disabled={
+              !zoom ||
+              hidden.length >= 128 ||
+              hidden.some((r) => r.start === zoom.start && r.end === zoom.end)
+            }
+            onClick={() => zoom && hide((v) => [...v, zoom])}
+          >
+            {tr(
+              "확대한 구간의 모든 창 가리기",
+              "Hide all windows in zoomed range",
+            )}
+          </button>
+          <button
             disabled={at == null || pins.includes(at)}
             onClick={() =>
               at != null && pin((v) => [...v, at].sort((a, b) => a - b))
@@ -274,8 +289,26 @@ export function Timelapse({
             {tr("선택한 시각 고정", "Pin selected moment")}
           </button>
         </div>
-        {!!(excluded.length + pins.length) && (
+        {!!hidden.length && (
+          <small>
+            {tr(
+              "이 타임랩스에만 적용돼요. 원본과 별도 공유 클립에는 화면이 남아요.",
+              "Only this timelapse is masked. Originals and separate shared clips keep their images.",
+            )}
+          </small>
+        )}
+        {!!(excluded.length + hidden.length + pins.length) && (
           <ul className="plain">
+            {hidden.map((r, i) => (
+              <li key={"h" + i}>
+                {tr("가림", "Hidden")} {clock(r.start)} – {clock(r.end)}{" "}
+                <button
+                  onClick={() => hide((v) => v.filter((_, k) => k !== i))}
+                >
+                  {tr("가림 해제", "Unmask")}
+                </button>
+              </li>
+            ))}
             {excluded.map((r, i) => (
               <li key={"x" + i}>
                 {tr("제외", "Left out")} {clock(r.start)} – {clock(r.end)}{" "}
@@ -390,6 +423,20 @@ export function Timelapse({
                   {layoutText(r.layout)} · {span(r.seconds * 1000)} ·{" "}
                   {stateText(r.state)}
                 </span>
+                {r.state === "ready" && (
+                  <small>
+                    {r.hidden?.length
+                      ? tr("구간 가림", "Masked ranges") +
+                        " · " +
+                        r.hidden
+                          .map(
+                            ({ start, end }) =>
+                              clock(start) + " – " + clock(end),
+                          )
+                          .join(", ")
+                      : tr("구간 가림 없음", "No range masks")}
+                  </small>
+                )}
                 {r.state === "ready" && r.frames?.length ? (
                   <FrameBrowser render={r} tracks={tracks} seek={seek} />
                 ) : null}

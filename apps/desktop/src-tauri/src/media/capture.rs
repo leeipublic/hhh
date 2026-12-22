@@ -577,6 +577,16 @@ impl Stream {
         }
     }
 
+    // Report a live interruption before its closing timestamp is known.
+    // Only the complete interval goes into the persistent timeline.
+    pub(super) fn interruption(&self) -> Option<GapReason> {
+        self.pending_gap().map(|(_, reason)| reason)
+    }
+
+    pub(super) fn pending_gap(&self) -> Option<(Us, GapReason)> {
+        self.state().broken
+    }
+
     pub fn stats(&self) -> Stats {
         let load = |v: &AtomicU64| v.load(Ordering::Relaxed);
         Stats {
@@ -1255,7 +1265,9 @@ mod tests {
         window.lock().unwrap().frame(0, 1, 0);
         window.lock().unwrap().frame(33_333, 1, 1);
         stream.event(kind::SIGNAL_LOST, fake::ANCHOR + 50_000, 0);
+        assert_eq!(stream.interruption(), Some(GapReason::Signal));
         window.lock().unwrap().frame(900_000, 1, 2);
+        assert_eq!(stream.interruption(), None);
         stream.event(kind::STOPPED, 0, -3815);
         window.lock().unwrap().frame(950_000, 1, 3);
         let events = drain(&rx);

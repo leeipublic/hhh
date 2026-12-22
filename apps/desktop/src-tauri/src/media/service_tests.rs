@@ -54,9 +54,10 @@ impl Rig {
 
     fn pick_in(&self, project: &str, session: &str) -> String {
         let picked = self.fake.pick(&[]).unwrap();
+        let epoch = self.svc.link().unwrap().epoch(project);
         let (db, project, session) = (self.db(), project.to_owned(), session.to_owned());
         self.svc
-            .call(move |m| m.register(picked, project, session, 3, db))
+            .call(move |m| m.register(picked, project, session, 3, db, epoch))
             .unwrap()
             .token
     }
@@ -157,7 +158,11 @@ impl Rig {
     }
 
     fn wait(&self, what: impl Fn(&MediaStatus) -> bool) -> MediaStatus {
-        let until = Instant::now() + Duration::from_secs(5);
+        self.wait_for(Duration::from_secs(5), what)
+    }
+
+    fn wait_for(&self, timeout: Duration, what: impl Fn(&MediaStatus) -> bool) -> MediaStatus {
+        let until = Instant::now() + timeout;
         loop {
             let status = self.status();
             if what(&status) || Instant::now() > until {
@@ -304,6 +309,7 @@ fn two_windows_a_save_stopping_one_then_all_and_an_auto_timelapse() {
                     excluded: Vec::new(),
                     pins: Vec::new(),
                     base_ms: 0,
+                    hidden: Vec::new(),
                     short_edge: None,
                 },
             )?;
@@ -440,16 +446,18 @@ fn the_emergency_stop_closes_every_gate_without_the_queue() {
     assert!(gate.is_open());
     // Holding the media thread busy does not delay the gate.
     let (hold, release) = mpsc::channel::<()>();
+    let (entered, busy) = mpsc::channel();
     let svc = &rig.svc;
     std::thread::scope(|scope| {
         scope.spawn(|| {
             svc.call(move |_| {
+                entered.send(()).unwrap();
                 let _ = release.recv_timeout(Duration::from_secs(5));
                 Ok(())
             })
             .unwrap()
         });
-        std::thread::sleep(Duration::from_millis(50));
+        busy.recv_timeout(Duration::from_secs(5)).unwrap();
         svc.stop_all();
         assert!(!gate.is_open(), "closed while the writer is busy");
         hold.send(()).unwrap();
@@ -741,16 +749,18 @@ fn shutdown_is_not_lost_when_the_channel_is_full() {
     rig.frames(generation(&first), 10, 0, 20);
     std::thread::sleep(Duration::from_millis(300));
     let (hold, release) = mpsc::channel::<()>();
+    let (entered, busy) = mpsc::channel();
     let svc = &rig.svc;
     let link = svc.link().unwrap();
     std::thread::scope(|scope| {
         scope.spawn(|| {
             svc.call(move |_| {
+                entered.send(()).unwrap();
                 let _ = release.recv_timeout(Duration::from_secs(5));
                 Ok(())
             })
         });
-        std::thread::sleep(Duration::from_millis(50));
+        busy.recv_timeout(Duration::from_secs(5)).unwrap();
         let mut queued = 0;
         while link.tx.try_send(Msg::Call(Box::new(|_| {}))).is_ok() {
             queued += 1;
@@ -777,15 +787,17 @@ fn a_delete_queued_before_quitting_still_runs() {
     std::thread::sleep(Duration::from_millis(300));
     let (affected, _) = rig.delete(PROJECT, &first.track, None).unwrap();
     let (hold, release) = mpsc::channel::<()>();
+    let (entered, busy) = mpsc::channel();
     let svc = &rig.svc;
     std::thread::scope(|scope| {
         scope.spawn(|| {
             svc.call(move |_| {
+                entered.send(()).unwrap();
                 let _ = release.recv_timeout(Duration::from_secs(5));
                 Ok(())
             })
         });
-        std::thread::sleep(Duration::from_millis(50));
+        busy.recv_timeout(Duration::from_secs(5)).unwrap();
         let deleting = scope.spawn(|| rig.delete(PROJECT, &first.track, Some(affected.version)));
         std::thread::sleep(Duration::from_millis(50));
         let stopping = scope.spawn(|| svc.shutdown());
@@ -825,15 +837,17 @@ fn shutdown_does_not_wait_for_a_writer_that_is_gone() {
 fn a_busy_media_thread_does_not_hold_up_optional_reads() {
     let rig = rig();
     let (hold, release) = mpsc::channel::<()>();
+    let (entered, busy) = mpsc::channel();
     let svc = &rig.svc;
     std::thread::scope(|scope| {
         scope.spawn(|| {
             svc.call(move |_| {
+                entered.send(()).unwrap();
                 let _ = release.recv_timeout(Duration::from_secs(5));
                 Ok(())
             })
         });
-        std::thread::sleep(Duration::from_millis(50));
+        busy.recv_timeout(Duration::from_secs(5)).unwrap();
         let at = Instant::now();
         assert_eq!(
             svc.call_timeout(Duration::from_millis(100), |_| Ok(1))
@@ -965,7 +979,7 @@ fn media_ids_carry_their_project_and_kind() {
     assert!(parse_id("/etc:t1", 't').is_err());
 }
 
-#[cfg(not(all(target_os = "macos", feature = "screen-recording")))]
+#[cfg(not(all(any(windows, target_os = "macos"), feature = "screen-recording")))]
 #[test]
 fn a_build_without_window_recording_starts_no_thread() {
     let dir = tempfile::tempdir().unwrap();
@@ -992,9 +1006,9 @@ fn a_screen_recording_build_offers_recording_from_macos_15_2() {
     let version = String::from_utf8_lossy(&version.stdout);
     let mut parts = version.trim().split('.').map(|p| p.parse::<u32>().unwrap());
     let recent = (parts.next().unwrap(), parts.next().unwrap_or(0)) >= (15, 2);
-    assert_eq!(macos_supported(), recent, "{version}");
+    assert_eq!(platform_supported(), recent, "{version}");
     assert_eq!(support.available, recent);
-    assert_eq!(svc.running(), macos_supported());
+    assert_eq!(svc.running(), platform_supported());
     if !support.available {
         assert_eq!(support.reason, Some("unsupported"));
     }
@@ -1060,9 +1074,14 @@ fn a_rendered_timelapse_is_written_by_the_worker_and_committed() {
     }));
     let first = rig.start(rig.pick(SESSION), "r1").unwrap();
     rig.frames(generation(&first), 40, 0, 30);
+    // The fake delivers 290 ms of future frames in one burst. Closing admission
+    // before that interval elapses intentionally cuts off its tail.
     std::thread::sleep(Duration::from_millis(300));
+    // Also wait for the asynchronous writer under load.
+    let ready = |s: &MediaStatus| s.tracks.iter().any(|t| t.frames >= 4);
+    assert!(ready(&rig.wait_for(Duration::from_secs(20), ready)));
     rig.svc.link().unwrap().block(PROJECT, GapReason::Paused);
-    let status = rig.wait(|s| {
+    let status = rig.wait_for(Duration::from_secs(30), |s| {
         s.render
             .as_ref()
             .is_some_and(|r| matches!(r.state, "ready" | "failed"))
@@ -1112,4 +1131,100 @@ fn a_rendered_timelapse_is_written_by_the_worker_and_committed() {
     };
     assert_eq!(count("blob"), blobs);
     assert_eq!(count("part"), 0);
+}
+
+#[cfg(all(windows, feature = "screen-recording"))]
+#[test]
+fn windows_support_matches_the_native_probe_without_opening_a_project() {
+    let dir = tempfile::tempdir().unwrap();
+    let records = dir.path().join("records");
+    let svc = launch(&records).unwrap();
+    assert_eq!(svc.support().available, platform_supported());
+    assert_eq!(svc.running(), svc.support().available);
+    assert!(!records.exists());
+    svc.shutdown();
+}
+
+#[test]
+fn emergency_stop_invalidates_a_pick_even_if_the_session_check_runs_later() {
+    let rig = rig();
+    let token = rig.pick(SESSION);
+    let epoch = rig.svc.link().unwrap().epoch(PROJECT);
+    let picked = rig.fake.pick(&[]).unwrap();
+    let db = rig.db();
+    rig.svc.stop_all();
+    assert_eq!(
+        rig.svc
+            .call(move |m| m.register(picked, PROJECT.into(), SESSION.into(), 3, db, epoch))
+            .err(),
+        Some("stale")
+    );
+    let copy = token.clone();
+    assert_eq!(
+        rig.svc.call(move |m| m.peek(&copy, PROJECT)).err(),
+        Some("stale")
+    );
+    assert_eq!(rig.start(token, "late").err(), Some("stale"));
+    assert!(rig.status().tracks.is_empty());
+}
+
+#[test]
+#[ignore = "isolated 100k marker page measurement"]
+fn first_page_of_a_hundred_thousand_markers() {
+    let rig = rig();
+    rig.start(rig.pick(SESSION), "r").unwrap();
+    rig.svc.call(|m|{
+        let store=m.existing(PROJECT)?;
+        store.upsert_marker(MarkerWrite {
+            work: SESSION, row: 1, run: None, observed_us: None,
+            committed_at_ms: 1, source: MarkerSource::LocalSnapshot, basis: "manual",
+        })?;
+        store.db.execute_batch("WITH RECURSIVE rows(n) AS (VALUES(2) UNION ALL SELECT n+1 FROM rows WHERE n<100000)
+            INSERT INTO work_marker(work,row,committed_at,source,basis)
+            SELECT work,n,n,source,basis FROM work_marker CROSS JOIN rows WHERE row=1;").unwrap();
+        Ok(())
+    }).unwrap();
+    let mut times = Vec::new();
+    for _ in 0..20 {
+        let rows = (1..=100_000)
+            .rev()
+            .map(|row| RowInfo {
+                row,
+                source: MarkerSource::LocalSnapshot,
+                at: Some(row),
+            })
+            .collect();
+        let start = Instant::now();
+        let page = rig.page(rows);
+        times.push(start.elapsed().as_millis());
+        assert_eq!(page.markers.len(), PAGE_LIMIT);
+        assert_eq!(page.markers[0].row, 1);
+        assert_eq!(page.next, Some(PAGE_LIMIT.to_string()));
+    }
+    times.sort_unstable();
+    eprintln!("marker page p95={}ms, samples={times:?}", times[18]);
+}
+
+#[test]
+fn stopping_during_signal_loss_seals_the_trailing_gap() {
+    let rig = rig();
+    let first = rig.start(rig.pick(SESSION), "r1").unwrap();
+    rig.frames(generation(&first), 40, 0, 5);
+    rig.wait(|s| s.tracks.first().is_some_and(|t| t.frames > 0));
+    rig.svc
+        .call(|m| {
+            let handle = m.runs[PROJECT].tracks[0].handle.as_ref().unwrap();
+            handle.stream().event(capture::kind::SIGNAL_LOST, 0, 0);
+            Ok(())
+        })
+        .unwrap();
+    assert_eq!(rig.status().tracks[0].state, "gap");
+    std::thread::sleep(Duration::from_millis(40));
+    rig.svc
+        .call(move |m| m.stop(PROJECT, &first.run, None))
+        .unwrap();
+    let page = rig.page(vec![]);
+    let gap = page.tracks[0].gaps.last().unwrap();
+    assert_eq!(gap.reason, GapReason::Signal);
+    assert!(gap.start < gap.end);
 }
