@@ -4,6 +4,7 @@ use std::collections::BTreeMap;
 
 mod adapter;
 mod projection;
+pub mod save;
 pub use adapter::{Adapter, Batch, Span, Target};
 pub use projection::{Journal, Project, WorkSession};
 #[derive(Clone, Copy)]
