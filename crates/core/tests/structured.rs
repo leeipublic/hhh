@@ -639,3 +639,33 @@ fn tracked_same_slides_distinguish_paragraph_edits_reordering_and_run_splits() {
         serde_json::json!({"slides_with_changed_text_runs":0,"slide_moves":0,"slides_with_changed_object_counts":1})
     );
 }
+
+#[test]
+fn inserting_a_row_does_not_rewrite_unique_values() {
+    let revision = |values: &[u8]| {
+        let mut p = excel(1);
+        let body = values
+            .iter()
+            .enumerate()
+            .map(|(i, n)| {
+                let i = i + 1;
+                format!(r#"<row r="{i}"><c r="A{i}"><v>{n}</v></c></row>"#)
+            })
+            .collect::<String>();
+        edit(
+            &mut p,
+            "xl/worksheets/first.xml",
+            r#"<row r="1"><c r="A1"><v>1</v></c></row>"#,
+            &body,
+        );
+        p
+    };
+    let rows = track_office(
+        "work.xlsx",
+        vec![revision(&[1, 2, 3]), revision(&[4, 1, 2, 3])],
+    );
+    let detail = &rows[1]["local_changes"];
+    assert_eq!(detail["cell_values_changed"], 0);
+    assert_eq!(detail["cells_added"], 1);
+    assert_eq!(detail["cells_removed"], 0);
+}

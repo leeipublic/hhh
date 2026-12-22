@@ -227,8 +227,10 @@ struct Layer {
     ambiguous: bool,
 }
 fn layer(input: &mut impl Read, budget: &mut usize, tags: &mut usize) -> Result<Layer> {
-    let mut layer = Layer::default();
-    layer.origin = read(input)?;
+    let mut layer = Layer {
+        origin: read(input)?,
+        ..Default::default()
+    };
     read::<8>(input)?;
     let count = word(input)?;
     if count > 59 {

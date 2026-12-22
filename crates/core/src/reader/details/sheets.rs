@@ -22,7 +22,9 @@ use std::{
 // and the existing comparison-cache budget even with JSON array encoding.
 const MAX_TRACKED_PARTS: u32 = 256;
 const MAX_TRACKED_CELLS: usize = 4096;
-type Cells = Vec<(Tag, (bool, Tag))>;
+#[derive(Serialize, Deserialize)]
+pub(crate) struct Cell(Tag, (bool, Tag), #[serde(default)] Option<(Tag, Tag)>);
+type Cells = Vec<Cell>;
 #[derive(Serialize, Deserialize)]
 pub(crate) enum Contents {
     Book(Vec<(Tag, Cells)>),
@@ -52,7 +54,11 @@ impl Contents {
             Self::Book(v) => {
                 for (id, cells) in v {
                     protect(id);
-                    for (address, (_, value)) in cells {
+                    for Cell(address, (_, value), location) in cells {
+                        if let Some((row, col)) = location {
+                            protect(row);
+                            protect(col);
+                        }
                         protect(address);
                         protect(value);
                     }
@@ -103,7 +109,7 @@ pub(super) fn read(file: &File, ext: &str, key: &Tag, out: &mut Snapshot) -> Res
                 out.count("populated_cells", cells.clone().count() as u32);
                 out.count(
                     "formula_cells",
-                    cells.filter(|(_, (formula, _))| *formula).count() as u32,
+                    cells.filter(|Cell(_, (formula, _), _)| *formula).count() as u32,
                 );
             }
             out.office = Some(data);
@@ -377,7 +383,9 @@ fn sheet(
                             if !seen.insert(addr) {
                                 return Err(BAD);
                             }
-                            current = Some(addr);
+                            let (col, r) =
+                                raw.split_at(raw.find(|c: char| c.is_ascii_digit()).ok_or(BAD)?);
+                            current = Some((addr, (tag(id, 6, r), tag(id, 7, col))));
                             kind = if e.try_get_attribute("t").map_err(|_| BAD)?.is_some() {
                                 get(&e, "t")?
                             } else {
@@ -439,7 +447,7 @@ fn sheet(
                     } else {
                         continue;
                     };
-                    cells.push((addr, entry));
+                    cells.push(Cell(addr.0, entry, Some(addr.1)));
                 }
                 if depth == 1 {
                     in_data = false;
@@ -456,6 +464,25 @@ fn sheet(
     Ok(())
 }
 
+// Match complete unique rows first. The column forms part of the
+// signature. Repeated rows and pre-upgrade caches stay address-based.
+type RowIndex = HashMap<Vec<(Tag, bool, Tag)>, Tag>;
+fn unique_rows(cells: &Cells) -> Option<RowIndex> {
+    let mut rows: BTreeMap<Tag, Vec<(Tag, bool, Tag)>> = BTreeMap::new();
+    for Cell(_, (formula, value), location) in cells {
+        let (row, col) = (*location)?;
+        rows.entry(row).or_default().push((col, *formula, *value));
+    }
+    let mut result = HashMap::new();
+    for (row, mut values) in rows {
+        values.sort_unstable();
+        if result.insert(values, row).is_some() {
+            return None;
+        }
+    }
+    Some(result)
+}
+
 pub(crate) fn compare(a: &Contents, b: &Contents, out: &mut BTreeMap<&'static str, i64>) -> bool {
     match (a, b) {
         (Contents::Book(a), Contents::Book(b)) if a.len() == b.len() => {
@@ -469,8 +496,29 @@ pub(crate) fn compare(a: &Contents, b: &Contents, out: &mut BTreeMap<&'static st
                     return false;
                 }
                 let before = (formulas, values, added, removed);
-                let mut x: HashMap<_, _> = x.iter().copied().collect();
-                for (addr, v) in y {
+                let mut skipped_old = std::collections::HashSet::new();
+                let mut skipped_new = std::collections::HashSet::new();
+                if let (Some(old), Some(current)) = (unique_rows(x), unique_rows(y)) {
+                    for (values, first) in old {
+                        if let Some(last) = current.get(&values)
+                            && first != *last
+                        {
+                            skipped_old.insert(first);
+                            skipped_new.insert(*last);
+                        }
+                    }
+                }
+                let mut x: HashMap<_, _> = x
+                    .iter()
+                    .filter_map(|Cell(addr, value, loc)| {
+                        (!loc.is_some_and(|(r, _)| skipped_old.contains(&r)))
+                            .then_some((*addr, *value))
+                    })
+                    .collect();
+                for Cell(addr, v, loc) in y {
+                    if loc.is_some_and(|(r, _)| skipped_new.contains(&r)) {
+                        continue;
+                    }
                     let Some(old) = x.remove(addr) else {
                         added += 1;
                         continue;
@@ -484,7 +532,9 @@ pub(crate) fn compare(a: &Contents, b: &Contents, out: &mut BTreeMap<&'static st
                     }
                 }
                 removed += x.len() as i64;
-                sheets += i64::from(before != (formulas, values, added, removed));
+                sheets += i64::from(
+                    !skipped_old.is_empty() || before != (formulas, values, added, removed),
+                );
             }
             out.insert("worksheets_changed", sheets);
             out.insert("cell_values_changed", values);
