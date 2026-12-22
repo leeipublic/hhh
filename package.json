@@ -8,6 +8,9 @@
     "node": "24.x"
   },
   "scripts": {
+    "locales:build": "node scripts/locales/build.mjs",
+    "locales:check": "node scripts/locales/build.mjs --check",
+    "postinstall": "node scripts/locales/build.mjs",
     "test": "vitest run tests",
     "typecheck": "tsc --noEmit",
     "build": "pnpm -r build"

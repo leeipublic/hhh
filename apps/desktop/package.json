@@ -4,8 +4,8 @@
   "license": "Apache-2.0",
   "type": "module",
   "scripts": {
-    "dev": "vite --host 127.0.0.1 --port 1420 --strictPort",
-    "build": "vite build",
+    "dev": "node ../../scripts/locales/build.mjs && vite --host 127.0.0.1 --port 1420 --strictPort",
+    "build": "node ../../scripts/locales/build.mjs && vite build",
     "typecheck": "tsc --noEmit",
     "test": "vitest run --root ../.. tests/desktop.test.ts",
     "tauri": "tauri"

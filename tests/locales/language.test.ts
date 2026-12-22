@@ -1,0 +1,53 @@
+import { expect, test } from "vitest";
+import {
+  matchDevice,
+  resolveLocale,
+  formatMessage,
+  translate,
+} from "../../apps/desktop/src/catalogRuntime.js";
+test("use a saved selection first and never infer a different language from its script", () => {
+  const installed = [
+    "ko",
+    "en",
+    "ja",
+    "zh-Hans",
+    "yue-Hant",
+    "fr",
+    "it",
+    "es",
+  ] as const;
+  for (const [device, expected] of Object.entries({
+    "ko-KR": "ko",
+    "ja-JP": "ja",
+    "zh-CN": "zh-Hans",
+    "zh-SG": "zh-Hans",
+    "yue-HK": "yue-Hant",
+    "zh-TW": "en",
+    "zh-HK": "en",
+    "yue-Hans": "en",
+    "fr-CA": "fr",
+    "es-MX": "es",
+    "it-CH": "it",
+    "../fr": "en",
+    "": "en",
+  })) {
+    expect(matchDevice(device, installed), device).toBe(expected);
+  }
+  expect(matchDevice("zh-TW", [...installed, "zh-Hant"])).toBe("zh-Hant");
+  expect(matchDevice("es-MX", ["en", "es-ES", "es-AR"])).toBe("en");
+  expect(resolveLocale("en", "ko-KR")).toBe("en");
+  expect(resolveLocale("auto", "ko-KR")).toBe("ko");
+  expect(resolveLocale("__proto__", "en-GB")).toBe("en");
+  expect(translate("ko", "language.label")).toBe("언어");
+  expect(translate("en", "language.label")).toBe("Language");
+});
+test("select plurals before formatting and interpolate each original placeholder once", () => {
+  const msg = { one: "{name} {count} file", other: "{name} {count} files" };
+  expect(formatMessage("en-US", msg, { name: "{count}", count: 1 })).toBe(
+    "{count} 1 file",
+  );
+  expect(formatMessage("en-US", msg, { name: "<p>", count: 1000 })).toBe(
+    "<p> 1,000 files",
+  );
+  expect(formatMessage("fr-FR", msg, { name: "A", count: 0 })).toBe("A 0 file");
+});
