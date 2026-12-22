@@ -64,5 +64,20 @@ export function selectLanguage(value: Language) {
 // belong to the observation and must not shift into another day.
 export function displayDate(value: string | undefined) {
   if (!value || current === "ko") return value;
+  if (current !== "en") return formatRecordedDate(value, locale());
   return value.replace(/^(\d{4})-(\d{2})-(\d{2})/, "$2/$3/$1");
+}
+
+export function formatRecordedDate(value: string, format: string) {
+  return value.replace(/^\d{4}-\d{2}-\d{2}(?!\d)/, (day) => {
+    const date = new Date(day + "T00:00:00Z");
+    if (!Number.isFinite(date.getTime()) || !date.toISOString().startsWith(day))
+      return day;
+    return new Intl.DateTimeFormat(format, {
+      timeZone: "UTC",
+      year: "numeric",
+      month: "2-digit",
+      day: "2-digit",
+    }).format(date);
+  });
 }

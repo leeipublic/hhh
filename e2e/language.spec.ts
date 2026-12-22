@@ -1,6 +1,6 @@
 import { expect, openSettings, test } from "./fixtures/test.js";
 
-test.use({ locale: "ja-JP", viewport: { width: 1100, height: 740 } });
+test.use({ locale: "en-US", viewport: { width: 1100, height: 740 } });
 
 test("switch language live without losing a search or translating user data", async ({
   page,

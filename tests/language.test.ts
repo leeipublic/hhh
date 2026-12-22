@@ -1,3 +1,4 @@
+import { locales, matchDevice } from "../apps/desktop/src/catalogRuntime.js";
 import { expect, test } from "vitest";
 import { readFileSync, readdirSync } from "node:fs";
 import ts from "typescript";
@@ -11,8 +12,12 @@ test("explicit preference overrides system language and invalid preferences fall
   expect(preferredLanguage(null, "ko-KR")).toBe("ko");
   expect(preferredLanguage("en", "ko")).toBe("en");
   expect(preferredLanguage("ko", "en-US")).toBe("ko");
-  expect(preferredLanguage("invalid", "ja-JP")).toBe("en");
-  expect(preferredLanguage(null, "fr-FR")).toBe("en");
+  for (const tag of locales) {
+    expect(preferredLanguage("invalid", tag)).toBe(tag);
+    expect(preferredLanguage(tag, "ko-KR")).toBe(tag);
+  }
+  expect(preferredLanguage(null, "und")).toBe("en");
+  expect(matchDevice("fr-FR", ["ko", "en"])).toBe("en");
 });
 
 test("format counts in the chosen language", () => {

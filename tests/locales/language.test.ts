@@ -53,3 +53,12 @@ test("select plurals before formatting and interpolate each original placeholder
   );
   expect(formatMessage("fr-FR", msg, { name: "A", count: 0 })).toBe("A 0 file");
 });
+
+test("display dates use the file's locale and keep the original day and time suffix", async () => {
+  const { formatRecordedDate } = await import("../../apps/desktop/src/i18n.js");
+  expect(formatRecordedDate("2026-12-31T23:55:00-08:00", "fr-FR")).toBe(
+    "31/12/2026T23:55:00-08:00",
+  );
+  expect(formatRecordedDate("2026-02-29", "fr-FR")).toBe("2026-02-29");
+  expect(formatRecordedDate("2026-12", "ja-JP")).toBe("2026-12");
+});
