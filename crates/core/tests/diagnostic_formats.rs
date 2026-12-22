@@ -240,3 +240,41 @@ width = 3
     assert_eq!(d["changes"]["properties_changed"], 1);
     assert_eq!(d["metrics"]["resources"], 1);
 }
+
+#[test]
+fn multiline_gd_declarations_and_bodies_are_compared_separately() {
+    let a = r#"extends Node
+static func PRIVATE(
+        v: Vector2 = Vector2(1, 2), # not a close )
+        label = "x#)",
+) -> int:
+    return max(
+        2,
+        3
+)
+"#;
+    let changes =
+        |next: &str| pair("gd", a.as_bytes(), next.as_bytes()).unwrap()["changes"].clone();
+    let signature = changes(&a.replace("1, 2", "1, 3"));
+    assert_eq!(signature["function_signatures_changed"], 1);
+    assert_eq!(signature["function_bodies_changed"], 0);
+    let body = changes(&a.replace("        3", "        4"));
+    assert_eq!(body["function_signatures_changed"], 0);
+    assert_eq!(body["function_bodies_changed"], 1);
+    assert_eq!(
+        changes(&a.replace("not a close", "comment"))["function_signatures_changed"],
+        0
+    );
+    assert_eq!(
+        changes(&a.replace("x#)", "x#]"))["function_signatures_changed"],
+        1
+    );
+    for broken in [
+        a.replace("1, 2)", "1, 2]"),
+        a.replace("x#)\"", "x#)"),
+        a.trim_end_matches(['\n', ')']).to_string(),
+        a.replace("1, 2", &"(".repeat(130)),
+    ] {
+        assert!(pair("gd", a.as_bytes(), broken.as_bytes()).is_err());
+    }
+}
