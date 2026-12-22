@@ -244,6 +244,26 @@ mod tests {
         seq
     }
 
+    #[cfg(windows)]
+    #[test]
+    fn a_backlog_cannot_date_a_rewrite_from_the_first_notification() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (mut t, file) = tracked(&tmp);
+        // Both notifications predate the first metadata lookup. Both opens
+        // therefore see B, even though the earlier notice was for A.
+        let first = Instant::now() - Duration::from_millis(200);
+        let rewrite = first + Duration::from_millis(100);
+        fs::write(
+            &file,
+            b"[gd_scene format=3]\n[node name=\"B\" type=\"Node\"]\n",
+        )
+        .unwrap();
+        notice(&mut t, &file, first);
+        let seq = notice(&mut t, &file, rewrite);
+        let job = &t.pending.jobs[&file];
+        assert_eq!((job.received, job.intent), (Some(rewrite), Some(seq)));
+    }
+
     #[test]
     fn one_burst_keeps_its_first_notice_and_a_rewrite_after_sampling_does_not() {
         let tmp = tempfile::tempdir().unwrap();

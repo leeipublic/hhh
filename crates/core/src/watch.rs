@@ -884,12 +884,16 @@ impl Tracker {
             // sampled they are one generation dated by the earliest. A notice
             // after sampling is a rewrite: an unseen version's instant never
             // passes to the one that replaces it.
+            // A queued Windows notice may have been delivered before we
+            // sampled the previous one. Matching stamps then describe only
+            // the newest write, not what the older notice referred to.
             #[cfg(windows)]
-            let same_generation = old
-                .admission
-                .as_ref()
-                .zip(admission.as_ref())
-                .is_some_and(|(before, now)| before.matches(now));
+            let same_generation = received.is_some_and(|at| old.queued <= at)
+                && old
+                    .admission
+                    .as_ref()
+                    .zip(admission.as_ref())
+                    .is_some_and(|(before, now)| before.matches(now));
             #[cfg(not(windows))]
             let same_generation = true;
             if same_generation
