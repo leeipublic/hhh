@@ -10,13 +10,13 @@
 
 ## What we believe
 
-Each **h** stands for *human*. Creators deserve recognition and fair compensation for their work. Imagine an illustrator who spends years making a graphic novel, sometimes using AI to explore how a scene might look under different lighting. We welcome AI as a tool that supports that creative process.
+Each **h** stands for *human*. Creators deserve recognition and fair compensation for their work. Imagine an illustrator who spends years making a graphic novel. **We want the process behind that work to be respected as much as the finished pages.**
 
 Now imagine someone else training an AI model solely on the finished pages of that novel, then using it to produce a close imitation or an exact copy in a fraction of the time. **That’s the practice hhh aims to discourage.**
 
 Speed and resemblance alone cannot tell us what a model was trained on or whether anyone copied a work.
 
-Creators choose what to share. They can describe how AI helped them or say, “I made this without AI.” Either way, the statement comes from the creator. **hhh cannot verify or guarantee that a work was made without AI.** If a creator says nothing about AI, hhh draws no conclusion.
+Creators choose what to share. They can describe how AI helped them or say, “I made this without AI.” Either way, the statement comes from the creator. **hhh cannot tell for certain whether a work was made with AI.** If a creator says nothing about AI, hhh draws no conclusion. By showing the human creative process, hhh helps audiences judge the value of the work for themselves.
 
 ## What can a sketch tell you?
 
