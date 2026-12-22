@@ -1,4 +1,4 @@
-import { tr, displayDate, t, locale, language } from "./i18n.js";
+import { displayDate, t, locale, language } from "./i18n.js";
 import { useLayoutEffect } from "react";
 import type { Panel } from "./ProjectPanel";
 import { useEffect, useState, useMemo, useRef, type ReactNode } from "react";
@@ -241,15 +241,15 @@ export function SessionControl({
                 <>
                   <Icon name="doc" /> {t("journal.supportedFiles")}{" "}
                   {counts.candidates.toLocaleString(locale())}
-                  {tr("개", "")}
+                  {t("affix.items")}
                 </>
               )}
             </small>
           ) : (
             <small>
-              {stamp(began(s))} {tr("시작 ·", "·")}{" "}
+              {stamp(began(s))} {t("affix.startDivider")}{" "}
               {s.apps ? t("journal.filesAndApps") : t("journal.filesOnly")}
-              {tr(" 기록", "")}
+              {t("affix.recorded")}
             </small>
           )}
         </div>
@@ -260,10 +260,10 @@ export function SessionControl({
         )}
         {skipped > 0 && (
           <small className="indexNotice" role="status">
-            {tr(
-              `파일 ${skipped.toLocaleString(locale())}개를 분석하지 못했어요. 다시 저장하면 자동으로 확인해요.`,
-              `Skipped ${skipped.toLocaleString(locale())} ${skipped === 1 ? "file" : "files"} during analysis. Saving again triggers a new check.`,
-            )}
+            {t("journal.skippedAnalysis", {
+              count: skipped,
+              shown: String(skipped.toLocaleString(locale())),
+            })}
           </small>
         )}
         {unreadable > 0 && (
@@ -291,7 +291,7 @@ export function SessionControl({
                 <small>
                   {t("journal.break")} {seconds(duration(s, false))}{" "}
                   {t("journal.saves")} {s.rows.length}
-                  {tr("건", "")}
+                  {t("affix.records")}
                 </small>
               </>
             ) : (
@@ -461,7 +461,7 @@ function Chips({ r, inList = false }: { r: Row; inList?: boolean }) {
           <span data-tone={net[0] > 0 ? "green" : "red"}>
             {net[0] > 0 ? "+" : "−"}
             {Math.abs(net[0]).toLocaleString(locale())}
-            {tr("개", "")}
+            {t("affix.items")}
           </span>
           {c?.mask_changed != null && (
             <span>
@@ -539,7 +539,7 @@ function FileLine({
         <small>
           {when}
           {historical(r) && t("journal.imported2")}
-          {count != null && t("journal.saves2") + count + tr("건", "")}
+          {count != null && t("journal.saves2") + count + t("affix.records")}
         </small>
       </span>
       <Chips r={r} inList />
@@ -818,7 +818,7 @@ export function Detail({
             <small title={currentPath(row)}>
               {currentPath(row) !== filename(row) && currentPath(row) + " · "}
               {t("journal.saves3")} {versions.length}
-              {tr("건", "")}
+              {t("affix.records")}
             </small>
           )}
         </div>
@@ -922,7 +922,7 @@ export function Detail({
             <span>
               {pending
                 ? t("journal.analyzing")
-                : t("journal.fileSaves") + s.rows.length + tr("건", "")}
+                : t("journal.fileSaves") + s.rows.length + t("affix.records")}
             </span>
           </div>
           {added.summary}
@@ -1128,7 +1128,7 @@ export function SessionLine({ s, note }: { s: Session; note?: ReactNode }) {
       {s.title && stamp(began(s)) + " · "}
       {s.state !== "ended" && <>{labels()[s.state]} · </>}
       {t("journal.saves3")} {s.rows.length}
-      {tr("건", "")}
+      {t("affix.records")}
       {note}
       {duration(s, false) > 0 &&
         t("journal.break2") + seconds(duration(s, false))}
@@ -1302,7 +1302,7 @@ function Stats({
     <>
       <div className="figures">
         {[
-          [list.length + tr("회", ""), t("journal.sessions2")],
+          [list.length + t("affix.times"), t("journal.sessions2")],
           [
             seconds(list.reduce((v, s) => v + duration(s), 0)),
             t("journal.workTime"),
@@ -1312,7 +1312,7 @@ function Stats({
             t("journal.break"),
           ],
           [
-            rows.length.toLocaleString(locale()) + tr("건", ""),
+            rows.length.toLocaleString(locale()) + t("affix.records"),
             t("journal.totalSaves"),
           ],
         ].map(([v, label]) => (
@@ -1335,7 +1335,7 @@ function Stats({
             <b>
               {t("journal.activeDays")}
               {count}
-              {tr("일", "")}
+              {t("affix.days")}
             </b>
             <small>
               {recent[0]} – {through}
@@ -1919,7 +1919,7 @@ export function JournalView({
                 "journal.savesOutsideSessionsIncludingEarlierAndImported",
               )}{" "}
               {extra}
-              {tr("건", "")}
+              {t("affix.records")}
               <Icon name="arrow" />
             </button>
           )}

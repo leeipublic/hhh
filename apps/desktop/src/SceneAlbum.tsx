@@ -1,4 +1,4 @@
-import { t as localize, tr } from "./i18n.js";
+import { t as localize } from "./i18n.js";
 import { useCallback } from "react";
 import type { Panel } from "./ProjectPanel";
 import type { LocalAlbum } from "./activityRange";
@@ -493,7 +493,7 @@ export function SceneAlbum({
             <>
               <h2>
                 {localize("sceneAlbum.story")} {draft.length}
-                {tr("장", "")}
+                {localize("affix.images")}
               </h2>
               <div className={styles.head}>
                 {draft.map((d, i) => (

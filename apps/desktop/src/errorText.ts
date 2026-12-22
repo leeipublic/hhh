@@ -1,7 +1,7 @@
 // Error text for both editions. The official edition copies this file byte
 // for byte, so it imports only the shared i18n module and holds no network
 // code. Resolve messages only when they are displayed.
-import { t as localize, tr, locale } from "./i18n.js";
+import { t as localize, locale } from "./i18n.js";
 
 const own = <T>(table: Record<string, T>, key: unknown) => {
   const name = String(key);
@@ -46,14 +46,8 @@ export function indexFailureHint(code: unknown): string {
 export function unreadableNotice(count: number, failed = false): string {
   const n = count.toLocaleString(locale());
   return failed
-    ? tr(
-        `지원 파일 ${n}개를 열지 못했어요.`,
-        `Couldn’t open ${n} supported ${count === 1 ? "file" : "files"}.`,
-      )
-    : tr(
-        `지원 파일 ${n}개를 열지 못했어요. 나머지 파일은 계속 기록돼요.`,
-        `Couldn’t open ${n} supported ${count === 1 ? "file" : "files"}. Other files are still recorded.`,
-      );
+    ? localize("errorText.noFiles", { count: count, shown: String(n) })
+    : localize("errorText.someFiles", { count: count, shown: String(n) });
 }
 
 /** The paths beyond those listed, if any. */

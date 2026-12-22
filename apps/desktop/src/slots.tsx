@@ -7,14 +7,14 @@
 // An edition with parts runs its dev server, build and browser tests in that
 // mode; in any other mode they show this edition's interface.
 import { createContext, useContext, type FC, type ReactNode } from "react";
-import { t, tr } from "./i18n.js";
+import { t } from "./i18n.js";
 import type { Icon } from "./Icons";
 import { sceneError } from "./sceneError";
 import type { Panel, View } from "./ProjectPanel";
 import type { Journal, Project, Row, Session, Snapshot } from "./log";
 
-/** Korean and English text, in that order. */
-export type Text = readonly [ko: string, en: string];
+/** Resolve the extension's text using the current language at render time. */
+export type Text = () => string;
 
 /** Sentences whose wording another edition may replace. */
 export type CopyKey =
@@ -206,7 +206,7 @@ export function useText() {
   return (key: CopyKey) => {
     const text = words?.[key];
     if (typeof text === "string") return text;
-    return text ? tr(text[0], text[1]) : t(`slot.${key}`);
+    return text ? text() : t(`slot.${key}`);
   };
 }
 /**

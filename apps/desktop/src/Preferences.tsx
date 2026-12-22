@@ -1,4 +1,4 @@
-import { t as localize, tr } from "./i18n.js";
+import { t as localize } from "./i18n.js";
 import { aboutLabel } from "./editionText";
 import { Language } from "./Language";
 import { useState, useEffect, useRef } from "react";
@@ -66,7 +66,7 @@ export function Preferences({
     localize("preferences.appActivity"),
     localize("preferences.privacy"),
     localize("preferences.storage"),
-    ...added.map(({ label: [ko, en] }) => tr(ko, en)),
+    ...added.map(({ label }) => label()),
     localize("preferences.about"),
   ];
   return (

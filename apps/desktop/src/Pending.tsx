@@ -1,4 +1,4 @@
-import { t as localize, tr } from "./i18n.js";
+import { t as localize } from "./i18n.js";
 import { invoke } from "@tauri-apps/api/core";
 import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import { clean, inLocation, type Project } from "./log";
@@ -151,7 +151,9 @@ export function Pending({
         >
           {error
             ? localize("pending.recheckQueue")
-            : localize("pending.analyzing") + visibleTotal + tr("건", "")}
+            : localize("pending.analyzing") +
+              visibleTotal +
+              localize("affix.records")}
         </button>
       )}
       <dialog
@@ -188,7 +190,7 @@ export function Pending({
             <>
               <p>
                 {localize("pending.analyzing2")} {page.total}
-                {tr("건", "")}
+                {localize("affix.records")}
               </p>
               <ul tabIndex={0} aria-label={localize("pending.filesToAnalyze")}>
                 {page.files.map((file) => (

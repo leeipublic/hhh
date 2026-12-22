@@ -1,4 +1,4 @@
-import { t as localize, tr, locale } from "./i18n.js";
+import { t as localize, locale } from "./i18n.js";
 import { useLayoutEffect, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { Icon } from "./Icons";
@@ -15,31 +15,43 @@ type Report = {
 };
 const fields: () => Record<string, [string, string]> = () => ({
   characters: [localize("inspection.text"), localize("inspection.chars")],
-  paragraphs: [localize("inspection.paragraphs"), tr("개", "")],
-  slides: [localize("inspection.slides"), tr("개", "")],
-  worksheets: [localize("inspection.worksheets"), tr("개", "")],
-  populated_cells: [localize("inspection.nonemptyCells"), tr("개", "")],
-  formula_cells: [localize("inspection.formulaCells"), tr("개", "")],
-  layers: [localize("inspection.layers"), tr("개", "")],
+  paragraphs: [localize("inspection.paragraphs"), localize("affix.items")],
+  slides: [localize("inspection.slides"), localize("affix.items")],
+  worksheets: [localize("inspection.worksheets"), localize("affix.items")],
+  populated_cells: [
+    localize("inspection.nonemptyCells"),
+    localize("affix.items"),
+  ],
+  formula_cells: [localize("inspection.formulaCells"), localize("affix.items")],
+  layers: [localize("inspection.layers"), localize("affix.items")],
   width: [localize("inspection.width"), "px"],
   height: [localize("inspection.height"), "px"],
   editor_seconds: [
     localize("inspection.editorTotal"),
     localize("inspection.s"),
   ],
-  nodes: [localize("inspection.nodes"), tr("개", "")],
-  instances: [localize("inspection.instances"), tr("개", "")],
+  nodes: [localize("inspection.nodes"), localize("affix.items")],
+  instances: [localize("inspection.instances"), localize("affix.items")],
   external_declarations: [
     localize("inspection.externalResources"),
-    tr("개", ""),
+    localize("affix.items"),
   ],
-  labels: [localize("inspection.labels"), tr("개", "")],
-  nodes_2d: [localize("inspection.item2dNodes"), tr("개", "")],
-  declared_tracks: [localize("inspection.declaredTracks"), tr("개", "")],
-  object_blocks: [localize("inspection.objectBlocks"), tr("개", "")],
-  mesh_blocks: [localize("inspection.meshBlocks"), tr("개", "")],
-  nonempty_sections: [localize("inspection.nonemptyRegions"), tr("개", "")],
-  declared_items: [localize("inspection.declaredItems"), tr("개", "")],
+  labels: [localize("inspection.labels"), localize("affix.items")],
+  nodes_2d: [localize("inspection.item2dNodes"), localize("affix.items")],
+  declared_tracks: [
+    localize("inspection.declaredTracks"),
+    localize("affix.items"),
+  ],
+  object_blocks: [localize("inspection.objectBlocks"), localize("affix.items")],
+  mesh_blocks: [localize("inspection.meshBlocks"), localize("affix.items")],
+  nonempty_sections: [
+    localize("inspection.nonemptyRegions"),
+    localize("affix.items"),
+  ],
+  declared_items: [
+    localize("inspection.declaredItems"),
+    localize("affix.items"),
+  ],
 });
 const notices = () =>
   new Map(
@@ -204,7 +216,7 @@ export function Inspection({
                     {report.references.resolved.toLocaleString(locale())}
                     {localize("inspection.unresolved")}{" "}
                     {report.references.unresolved.toLocaleString(locale())}
-                    {tr("개", "")}
+                    {localize("affix.items")}
                   </p>
                 </>
               ) : (

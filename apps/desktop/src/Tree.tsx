@@ -1,4 +1,4 @@
-import { t as localize, tr } from "./i18n.js";
+import { t as localize } from "./i18n.js";
 import { useEffect, useState, useMemo, useLayoutEffect, useRef } from "react";
 import { currentPath, pastPaths, validLocation, type Project } from "./log";
 import { invoke } from "@tauri-apps/api/core";
@@ -152,7 +152,7 @@ function Locations({
       {match && (
         <span role="status" className={s.resultCount}>
           {localize("tree.searchResults")} {visible.length}
-          {tr("개", "")}
+          {localize("affix.items")}
         </span>
       )}
       {pages > 1 && (

@@ -1,4 +1,4 @@
-import { t as localize, tr, displayDate, locale } from "./i18n.js";
+import { t as localize, displayDate, locale } from "./i18n.js";
 import { invoke } from "@tauri-apps/api/core";
 import {
   useCallback,
@@ -91,21 +91,29 @@ export function ActivityOverview({
               : stats.files,
             stats.unknown
               ? stats.files
-                ? tr("개 이상", "+")
+                ? localize("affix.atLeastItems")
                 : ""
-              : tr("개", ""),
+              : localize("affix.items"),
           ],
-          [localize("activityOverview.localSaves"), stats.saves, tr("건", "")],
-          [localize("activityOverview.firstSeen"), stats.initial, tr("건", "")],
+          [
+            localize("activityOverview.localSaves"),
+            stats.saves,
+            localize("affix.records"),
+          ],
+          [
+            localize("activityOverview.firstSeen"),
+            stats.initial,
+            localize("affix.records"),
+          ],
           [
             localize("activityOverview.contentChanges"),
             stats.modified,
-            tr("건", ""),
+            localize("affix.records"),
           ],
           [
             localize("activityOverview.verifiedChanges"),
             stats.changes,
-            tr("회", ""),
+            localize("affix.times"),
           ],
         ].map(([label, count, unit]) => (
           <div key={label}>
@@ -127,7 +135,7 @@ export function ActivityOverview({
         <details className={a.formats}>
           <summary>
             {localize("activityOverview.savesByFormat")} {stats.formats.length}
-            {tr("종", "")}
+            {localize("affix.kinds")}
             {stats.limitedFiles > 0 &&
               localize("activityOverview.limitedAnalysis") +
                 stats.limitedFiles +
@@ -135,7 +143,7 @@ export function ActivityOverview({
             {stats.unknown > 0 &&
               localize("activityOverview.unclassified") +
                 stats.unknown +
-                tr("건", "")}
+                localize("affix.records")}
           </summary>
           <div className={a.breakdown}>
             {stats.formats.map(
@@ -149,7 +157,7 @@ export function ActivityOverview({
                     {localize("activityOverview.saves")} {saves}
                     {localize("activityOverview.fileChanges")} {modified}
                     {localize("activityOverview.verified")} {changes}
-                    {tr("회", "")}
+                    {localize("affix.times")}
                     {limits.length > 0 && " · " + limits.join(" · ")}
                   </span>
                 </div>
@@ -182,7 +190,7 @@ export function ActivityOverview({
                 ? localize("activityOverview.dailySaves")
                 : localize("activityOverview.savesOverTheLast7Days")}{" "}
               {localize("activityOverview.peak")} {peak}
-              {tr("건", "")}
+              {localize("affix.records")}
             </span>
             <span>
               {cursor.date} ·{" "}
@@ -191,7 +199,7 @@ export function ActivityOverview({
                   cursor.saves +
                   localize("activityOverview.verified2") +
                   cursor.changes +
-                  tr("회", "")
+                  localize("affix.times")
                 : localize("activityOverview.noRecords")}
             </span>
           </div>
@@ -213,7 +221,7 @@ export function ActivityOverview({
                 saves +
                 localize("activityOverview.verified2") +
                 changes +
-                tr("회", "") +
+                localize("affix.times") +
                 (!days.length ? localize("activityOverview.noRecords2") : "");
               return (
                 <button

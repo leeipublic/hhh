@@ -1,6 +1,6 @@
 // Timelapse settings, progress and results for one work session. Results
 // stay on this device unless the person takes an explicit action.
-import { t as localize, tr } from "./i18n.js";
+import { t as localize } from "./i18n.js";
 import { useEffect, useMemo, useRef, useState } from "react";
 import type { Panel } from "./ProjectPanel";
 import { useSlots } from "./slots";
@@ -335,10 +335,10 @@ export function Timelapse({
       )}
       {!!partial.length && !!seconds && (
         <small>
-          {tr(
-            `${partial.map(windowLabel).join(", ")}에는 녹화 공백이 있어요. 그 구간은 빼고 만들어요.`,
-            `${partial.map(windowLabel).join(", ")} ${partial.length === 1 ? "has" : "have"} recording gaps. Those ranges are left out.`,
-          )}
+          {localize("timelapse.gaps", {
+            count: partial.length,
+            names: String(partial.map(windowLabel).join(", ")),
+          })}
         </small>
       )}
       <div className="actions">
@@ -560,10 +560,17 @@ export function DeleteMedia({
       ) : (
         <div className="deleteImpact" role="group" aria-label={label}>
           <small>
-            {tr(
-              `창 녹화 ${impact.tracks}개와 타임랩스 ${impact.renders}개, ${bytes(impact.bytes)}가 이 기기에서 지워져요. 되돌릴 수 없어요. 내보낸 MP4 파일은 앱 밖에 남아요.`,
-              `${impact.tracks} window ${impact.tracks === 1 ? "recording" : "recordings"} and ${impact.renders} ${impact.renders === 1 ? "timelapse" : "timelapses"} (${bytes(impact.bytes)}) will be deleted from this device. This can’t be undone. Exported MP4 files stay outside the app.`,
-            )}
+            {localize("timelapse.eraseLocal", {
+              tracks: localize("timelapse.recordingCount", {
+                count: impact.tracks,
+                shown: String(impact.tracks),
+              }),
+              renders: localize("timelapse.renderCount", {
+                count: impact.renders,
+                shown: String(impact.renders),
+              }),
+              size: bytes(impact.bytes),
+            })}
           </small>
           <button onClick={() => preview(undefined)}>
             {localize("timelapse.cancel2")}

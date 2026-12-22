@@ -1,4 +1,4 @@
-import { tr, t, displayDate, locale } from "./i18n.js";
+import { t, displayDate, locale } from "./i18n.js";
 import {
   useLayoutEffect,
   useMemo,
@@ -152,7 +152,7 @@ function BatchProgress({
         <p className={s.notice}>
           {t("import.pending")} {remaining}
           {t("import.toRecheck")} {rechecking}
-          {tr("건", "")}
+          {t("affix.records")}
         </p>
       )}
       {running && (
@@ -176,14 +176,14 @@ function BatchProgress({
         {t("import.added")} {r.new_versions}
         {t("import.duplicates")} {r.duplicates}
         {t("import.failed")} {r.failed}
-        {tr("건", "")}
+        {t("affix.records")}
       </p>
       {(r.undated > 0 || r.conflicts > 0) && (
         <small>
           {t("import.dateUnknownAtImport")} {r.undated}
-          {tr("건", "")}
+          {t("affix.records")}
           {r.conflicts > 0 &&
-            t("import.dateMismatch") + r.conflicts + tr("건", "")}
+            t("import.dateMismatch") + r.conflicts + t("affix.records")}
         </small>
       )}
       {Object.keys(r.reasons).length > 0 && (
@@ -192,7 +192,7 @@ function BatchProgress({
           {Object.entries(r.reasons).map(([key, n]) => (
             <p key={key}>
               {reasons()[key] ?? t("import.other")} {n}
-              {tr("건", "")}
+              {t("affix.records")}
             </p>
           ))}
         </details>
@@ -244,11 +244,11 @@ export function importResult(status: Status) {
   return (
     t("import.newRecordsAdded") +
     r.new_versions +
-    tr("건을 추가했어요.", "") +
+    t("affix.added") +
     (r.duplicates
       ? t("import.alreadyImportedAndSkipped") +
         r.duplicates +
-        tr("개는 건너뛰었어요.", "")
+        t("affix.skipped")
       : "")
   );
 }
@@ -293,7 +293,7 @@ export function Survey({ counts: c }: { counts: Counts }) {
       {t("import.unsupported")} {c.unsupported}
       {t("import.excludedFiles")} {c.excluded}
       {t("import.excludedFolders")} {c.excludedFolders}
-      {tr("개", "")}
+      {t("affix.items")}
     </p>
   );
 }
@@ -926,7 +926,7 @@ export function EditImport({
           <p className={s.notice}>
             {t("import.trackedChangesInDocumentInsertions")} {marks.insertions}
             {t("import.deletions")} {marks.deletions}
-            {tr("건", "")}
+            {t("affix.records")}
           </p>
         )}
         {row.record.analyzed_at && (

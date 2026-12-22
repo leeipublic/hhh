@@ -5,7 +5,7 @@ import ts from "typescript";
 import {
   preferredLanguage,
   selectLanguage,
-  quantity,
+  t,
 } from "../apps/desktop/src/i18n.js";
 
 test("explicit preference overrides system language and invalid preferences fall back", () => {
@@ -23,32 +23,15 @@ test("explicit preference overrides system language and invalid preferences fall
 test("format counts in the chosen language", () => {
   try {
     selectLanguage("en");
-    expect(quantity(1, "개", "file")).toBe("1 file");
-    expect(quantity(1000, "개", "file")).toBe("1,000 files");
+    expect(t("counts.files", { count: 1 })).toBe("1 file");
+    expect(t("counts.files", { count: 1000 })).toBe("1,000 files");
   } finally {
     selectLanguage("ko");
   }
-  expect(quantity(1, "개", "file")).toBe("1개");
+  expect(t("counts.files", { count: 1 })).toBe("1개");
 });
 
-// `{ ko: "…", en: "…" }` pairs a label the same way `tr` does.
-function pairedProperty(node: ts.Node) {
-  const property = node.parent;
-  if (
-    !ts.isPropertyAssignment(property) ||
-    property.initializer !== node ||
-    property.name.getText() !== "ko"
-  )
-    return false;
-  return property.parent.properties.some(
-    (other) =>
-      ts.isPropertyAssignment(other) &&
-      other.name.getText() === "en" &&
-      ts.isStringLiteralLike(other.initializer),
-  );
-}
-
-test("desktop copy has paired translations and no untranslated Korean literals", () => {
+test("desktop copy uses catalog keys and has no inline bilingual calls", () => {
   const folder = new URL("../apps/desktop/src/", import.meta.url);
   const issues: string[] = [];
   for (const name of readdirSync(folder).filter((n) => /\.tsx?$/.test(n))) {
@@ -61,9 +44,10 @@ test("desktop copy has paired translations and no untranslated Korean literals",
     function check(node: ts.Node) {
       if (ts.isCallExpression(node)) {
         const call = node.expression.getText();
-        const count = { tr: 2, wording: 1 }[call];
-        if (count && node.arguments.length !== count)
-          issues.push(name + " missing language");
+        if (call === "tr" || call === "quantity")
+          issues.push(name + " legacy translation");
+        if (call === "wording" && node.arguments.length !== 1)
+          issues.push(name + " missing slot key");
       }
       if (
         ts.isStringLiteralLike(node) ||
@@ -71,24 +55,14 @@ test("desktop copy has paired translations and no untranslated Korean literals",
         ts.isJsxText(node)
       ) {
         const text = node.text.trim();
+        // Edition identifiers are also checked by the edition parity contract.
         if (
-          /[가-힣]/.test(text) &&
-          text !== "한국어" &&
-          !pairedProperty(node)
-        ) {
-          // Korean comes before its English: first in `tr`, after the unit
-          // in `quantity`. Wording accepts only a typed slot key.
-          const korean = { tr: 0, quantity: 1 } as const;
-          const pair = ts.findAncestor(
-            node,
-            (ancestor): ancestor is ts.CallExpression =>
-              ts.isCallExpression(ancestor) &&
-              Object.hasOwn(korean, ancestor.expression.getText()),
-          );
-          const call = pair?.expression.getText() as keyof typeof korean;
-          if (!pair || node.end > pair.arguments[korean[call]].end)
-            issues.push(name + " " + text);
-        }
+          name === "edition.ts" &&
+          ts.isPropertyAssignment(node.parent) &&
+          node.parent.name.getText() === "ko"
+        )
+          return;
+        if (/[가-힣]/.test(text)) issues.push(name + " " + text);
       }
       ts.forEachChild(node, check);
     }

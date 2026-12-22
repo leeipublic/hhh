@@ -1,4 +1,4 @@
-import { t as localize, tr, locale } from "./i18n.js";
+import { t as localize, locale } from "./i18n.js";
 import { AppTile, Help } from "./RunningApps";
 import { Icon } from "./Icons";
 import type { Live, Snapshot } from "./log";
@@ -354,7 +354,7 @@ export function Breakdown({
                 : seconds(gaps[0].toMs - gaps[0].fromMs))
             : localize("sessionApps.unknownPeriods") +
               gaps.length +
-              tr("개", "")}
+              localize("affix.items")}
         </small>
       )}
       {sorted.map((app, i) => {
@@ -570,7 +570,7 @@ export function SessionApps({
                 : live
                   ? localize("sessionApps.thisSession") +
                     live.count +
-                    tr("개", "")
+                    localize("affix.items")
                   : tracking
                     ? localize("sessionApps.offThisSession")
                     : localize("sessionApps.pastRecords")}{" "}
@@ -605,8 +605,8 @@ export function SessionApps({
             {items
               ? " · " +
                 items.length +
-                tr("건", "") +
-                (more ? tr(" 이상", "+") : "")
+                localize("affix.records") +
+                (more ? localize("affix.atLeast") : "")
               : ""}
           </h3>
           {busy && !selected && (
@@ -660,7 +660,7 @@ export function SessionApps({
                         {x.count != null
                           ? localize("sessionApps.apps") +
                             x.count +
-                            tr("개", "")
+                            localize("affix.items")
                           : localize("sessionApps.viewApps")}
                         {x.legacy &&
                           !!x.top?.length &&

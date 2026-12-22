@@ -20,3 +20,15 @@ test("all installed languages have a native menu, including the app name", () =>
       expect(data[key]).toEqual(expect.any(String));
   }
 });
+
+test("recording list, analysis and summary text use catalog keys", () => {
+  for (const area of ["log", "recordingIndex", "workSummary"]) {
+    for (const tag of locales)
+      expect(
+        Object.keys(catalog[tag].messages).filter((key) =>
+          key.startsWith(area + "."),
+        ).length,
+        area,
+      ).toBeGreaterThan(20);
+  }
+});

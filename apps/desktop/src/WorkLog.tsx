@@ -1,4 +1,4 @@
-import { t as localize, tr, locale, language } from "./i18n.js";
+import { t as localize, locale, language } from "./i18n.js";
 import { matchingSave } from "./story";
 import { useEffect, useRef, useMemo, useLayoutEffect, useState } from "react";
 import {
@@ -217,13 +217,13 @@ function Daily({ day }: { day: Day }) {
         {localize("workLog.saves")} {stats.saves}
         {localize("workLog.firstSeen")} {stats.initial}
         {localize("workLog.contentChanges")} {stats.modified}
-        {tr("건", "")}
+        {localize("affix.records")}
       </strong>
       {day.changes > 0 && (
         <strong>
           {localize("workLog.verifiedChanges")} {day.changedFiles}
           {localize("workLog.changes")} {day.changes}
-          {tr("회", "")}
+          {localize("affix.times")}
         </strong>
       )}
       {day.formats.map(({ format, change }) => (
@@ -303,18 +303,20 @@ function WorkSummary({
               {totals.unknown && !totals.files
                 ? localize("workLog.unknown")
                 : totals.files +
-                  (totals.unknown ? tr("개 이상", "+") : tr("개", ""))}{" "}
+                  (totals.unknown
+                    ? localize("affix.atLeastItems")
+                    : localize("affix.items"))}{" "}
               {localize("workLog.saves2")} {totals.saves}
-              {tr("건", "")}
+              {localize("affix.records")}
               <br />
               {localize("workLog.firstSeen2")} {totals.initial}
               {localize("workLog.contentChanges")} {totals.modified}
               {localize("workLog.verifiedChanges2")} {totals.changes}
-              {tr("회", "")}
+              {localize("affix.times")}
               {totals.unknown > 0 &&
                 localize("workLog.unclassified") +
                   totals.unknown +
-                  tr("건", "")}
+                  localize("affix.records")}
             </strong>
           ) : (
             <p>{localize("workLog.noVerifiedChanges")}</p>
@@ -336,7 +338,7 @@ function WorkSummary({
                 {localize("workLog.saves")}{" "}
                 {day.groups.reduce((n, group) => n + group.ids.length, 0)}
                 {localize("workLog.verified")} {day.changes}
-                {tr("회", "")}
+                {localize("affix.times")}
               </span>
               <span className={s.signal}>
                 {localize("workLog.viewRecords")}
@@ -1243,7 +1245,7 @@ function Entries({
                       <strong>
                         {localize("workLog.saves")} {group.ids.length}
                         {localize("workLog.contentChanges")} {group.ids.length}
-                        {tr("건", "")}
+                        {localize("affix.records")}
                       </strong>
                       <span>
                         {time(id)}–{time(group.ids.at(-1)!)}
@@ -1253,7 +1255,7 @@ function Entries({
                         {group.changes > 0 &&
                           localize("workLog.verifiedChanges3") +
                             group.changes +
-                            tr("회", "")}
+                            localize("affix.times")}
                       </span>
                       <span className={s.tally}>
                         {group.changes === group.ids.length
@@ -1339,7 +1341,9 @@ function Entries({
         )}
         <span className={s.signal} aria-live="polite" aria-atomic="true">
           {unseen > 0
-            ? localize("workLog.unreadRecords") + unseen + tr("건", "")
+            ? localize("workLog.unreadRecords") +
+              unseen +
+              localize("affix.records")
             : ""}
         </span>
         {unseen > 0 && (
@@ -1351,7 +1355,7 @@ function Entries({
             }}
           >
             {localize("workLog.newRecords")} {unseen}
-            {tr("건", "")} <Icon name="back" />
+            {localize("affix.records")} <Icon name="back" />
           </button>
         )}
       </div>

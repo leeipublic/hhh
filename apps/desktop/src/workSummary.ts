@@ -1,4 +1,5 @@
-import { tr, locale } from "./i18n.js";
+import { t as localize } from "./i18n.js";
+import { locale } from "./i18n.js";
 import {
   analysisLimit,
   analysisWarning,
@@ -444,21 +445,17 @@ export function summarize(
 // Details belong only to the local, validated pair. They are neither public
 // payload fields nor absolute counts that can be carried across versions.
 const detailLabels = () => ({
-  worksheets_changed: tr("변경된 시트", "Changed sheets"),
-  cell_values_changed: tr("셀 값 변경", "Cell values changed"),
-  formulas_changed: tr("수식 변경", "Formulas changed"),
-  cells_added: tr("셀 추가", "Cells added"),
-  cells_removed: tr("셀 삭제", "Cells deleted"),
-  slides_with_changed_text_runs: tr(
-    "문구가 달라진 슬라이드",
-    "Slides with text changes",
-  ),
-  slide_moves: tr("슬라이드 이동", "Slides moved"),
-  objects_moved: tr("개체 이동", "Objects moved"),
-  picture_parts_changed: tr("그림 파일 변경", "Embedded images changed"),
-  slides_with_changed_object_counts: tr(
-    "도형·개체 수가 달라진 슬라이드",
-    "Slides with shape or object count changes",
+  worksheets_changed: localize("workSummary.changedSheets"),
+  cell_values_changed: localize("workSummary.cellValuesChanged"),
+  formulas_changed: localize("workSummary.formulasChanged"),
+  cells_added: localize("workSummary.cellsAdded"),
+  cells_removed: localize("workSummary.cellsDeleted"),
+  slides_with_changed_text_runs: localize("workSummary.slidesWithTextChanges"),
+  slide_moves: localize("workSummary.slidesMoved"),
+  objects_moved: localize("workSummary.objectsMoved"),
+  picture_parts_changed: localize("workSummary.embeddedImagesChanged"),
+  slides_with_changed_object_counts: localize(
+    "workSummary.slidesWithShapeOrObjectCountChanges",
   ),
 });
 const count = (n: unknown): n is number =>
@@ -511,10 +508,11 @@ function localDetail(row: Row) {
 function regionText(changed: number, total: number) {
   const n = changed.toLocaleString(locale()),
     all = total.toLocaleString(locale());
-  return tr(
-    `${all}개 구역 중 ${n}개 변경`,
-    `${n} of ${all} ${total === 1 ? "region" : "regions"} changed`,
-  );
+  return localize("workSummary.regionsChanged", {
+    count: total,
+    n: String(n),
+    all: String(all),
+  });
 }
 export function localDetailText(row: Row) {
   const v = row.detail_v2;
@@ -534,19 +532,19 @@ export function localDetailText(row: Row) {
     } = v.facts;
     const moved = count(m) && m > 0 && m <= 10000;
     return [
-      moved ? tr(`문단 ${m}개 이동`, `Paragraphs moved · ${m}`) : "",
+      moved ? localize("workSummary.paragraphsMovedM", { m: String(m) }) : "",
       count(e) && e > 0 && e <= 10000
-        ? tr(`문단 ${e}개 수정`, `Paragraphs edited · ${e}`)
+        ? localize("workSummary.paragraphsEditedE", { e: String(e) })
         : "",
       moved &&
       count(added) &&
       added <= 1000000 &&
       count(removed) &&
       removed <= 1000000
-        ? tr(
-            `이동 제외 +${added}자 −${removed}자`,
-            `Excluding moves +${added} −${removed} characters`,
-          )
+        ? localize("workSummary.excludingMovesAddedRemovedCharacters", {
+            added: String(added),
+            removed: String(removed),
+          })
         : "",
     ]
       .filter(Boolean)
@@ -561,16 +559,16 @@ export function localDetailText(row: Row) {
     (format === "kra" || format === "psd")
   ) {
     for (const [field, label] of Object.entries({
-      layers_added: tr("레이어 추가", "Layers added"),
-      layers_removed: tr("레이어 삭제", "Layers removed"),
-      layer_moves: tr("레이어 순서 변경", "Layer order changes"),
-      visibility_changes: tr("레이어 표시 변경", "Layer visibility changes"),
-      opacity_changes: tr("불투명도 변경", "Opacity changes"),
-      layer_position_changes: tr("레이어 위치 변경", "Layer position changes"),
+      layers_added: localize("workSummary.layersAdded"),
+      layers_removed: localize("workSummary.layersRemoved"),
+      layer_moves: localize("workSummary.layerOrderChanges"),
+      visibility_changes: localize("workSummary.layerVisibilityChanges"),
+      opacity_changes: localize("workSummary.opacityChanges"),
+      layer_position_changes: localize("workSummary.layerPositionChanges"),
     })) {
       const n = v.facts[field];
       if (count(n) && n > 0 && n <= 10000)
-        layers.push(label + " " + n + tr("개", ""));
+        layers.push(label + " " + n + localize("affix.items"));
     }
   }
   const detail = localDetail(row);
@@ -584,8 +582,8 @@ export function localDetailText(row: Row) {
       detail.composite_changed === undefined
         ? ""
         : detail.composite_changed
-          ? tr("합성 이미지 변경", "Composite changed")
-          : tr("합성 이미지 동일", "Composite unchanged"),
+          ? localize("workSummary.compositeChanged")
+          : localize("workSummary.compositeUnchanged"),
       regions,
       ...layers,
     ]
@@ -600,7 +598,7 @@ export function localDetailText(row: Row) {
         detailLabels()[key] +
         " " +
         detail[key]!.toLocaleString(locale()) +
-        tr("개", ""),
+        localize("affix.items"),
     );
   // The comparison method is a qualifier, never an activity count.
   const n = row.local_changes?.address_compared_sheets;
@@ -615,11 +613,8 @@ export function localDetailText(row: Row) {
   )
     labels.push(
       n === sheets
-        ? tr("셀 주소 기준", "By cell address")
-        : tr(
-            `${n}개 시트는 셀 주소 기준`,
-            `${n} ${n === 1 ? "sheet" : "sheets"} by cell address`,
-          ),
+        ? localize("workSummary.byCellAddress")
+        : localize("workSummary.sheetAddresses", { count: n, n: String(n) }),
     );
   return labels.join(" · ");
 }
@@ -628,65 +623,61 @@ export function localDetailText(row: Row) {
 // shown on its own so moved paragraphs are never read as rewritten text.
 const fileCounts = () =>
   [
-    ["paragraph_moves", tr("문단 이동", "Paragraphs moved")],
-    ["paragraph_edits", tr("문단 수정", "Paragraphs edited")],
-    ["paragraphs_added", tr("문단 추가", "Paragraphs added")],
-    ["paragraphs_removed", tr("문단 삭제", "Paragraphs deleted")],
-    ["paragraphs_undecided", tr("대응 보류 문단", "Paragraphs not matched")],
-    ["sections_moved", tr("구역 이동", "Sections moved")],
-    ["sections_edited", tr("구역 본문 수정", "Section text edited")],
-    ["sections_renamed", tr("제목 변경", "Headings renamed")],
-    ["sections_added", tr("구역 추가", "Sections added")],
-    ["sections_removed", tr("구역 삭제", "Sections deleted")],
-    ["sections_undecided", tr("대응 보류 구역", "Sections not matched")],
-    ["link_targets_changed", tr("링크 대상 변경", "Link targets changed")],
-    ["elements_moved", tr("요소 순서 이동", "Elements reordered")],
-    ["elements_changed", tr("요소 수정", "Elements edited")],
-    ["elements_added", tr("요소 추가", "Elements added")],
-    ["elements_removed", tr("요소 삭제", "Elements deleted")],
-    ["elements_undecided", tr("대응 보류 요소", "Elements not matched")],
+    ["paragraph_moves", localize("workSummary.paragraphsMoved")],
+    ["paragraph_edits", localize("workSummary.paragraphsEdited")],
+    ["paragraphs_added", localize("workSummary.paragraphsAdded")],
+    ["paragraphs_removed", localize("workSummary.paragraphsDeleted")],
+    ["paragraphs_undecided", localize("workSummary.paragraphsNotMatched")],
+    ["sections_moved", localize("workSummary.sectionsMoved")],
+    ["sections_edited", localize("workSummary.sectionTextEdited")],
+    ["sections_renamed", localize("workSummary.headingsRenamed")],
+    ["sections_added", localize("workSummary.sectionsAdded")],
+    ["sections_removed", localize("workSummary.sectionsDeleted")],
+    ["sections_undecided", localize("workSummary.sectionsNotMatched")],
+    ["link_targets_changed", localize("workSummary.linkTargetsChanged")],
+    ["elements_moved", localize("workSummary.elementsReordered")],
+    ["elements_changed", localize("workSummary.elementsEdited")],
+    ["elements_added", localize("workSummary.elementsAdded")],
+    ["elements_removed", localize("workSummary.elementsDeleted")],
+    ["elements_undecided", localize("workSummary.elementsNotMatched")],
   ] as const;
 const fileFlags = () =>
   [
-    ["line_endings_changed", tr("줄바꿈 방식 변경", "Line endings changed")],
-    ["byte_order_mark_changed", tr("BOM 변경", "Byte order mark changed")],
-    ["formatting_only", tr("서식만 변경", "Formatting only")],
-    ["size_changed", tr("캔버스 크기 변경", "Canvas size changed")],
-    ["color_changed", tr("색 정보 변경", "Colour data changed")],
+    ["line_endings_changed", localize("workSummary.lineEndingsChanged")],
+    ["byte_order_mark_changed", localize("workSummary.byteOrderMarkChanged")],
+    ["formatting_only", localize("workSummary.formattingOnly")],
+    ["size_changed", localize("workSummary.canvasSizeChanged")],
+    ["color_changed", localize("workSummary.colourDataChanged")],
   ] as const;
 const unavailableText = (reason: string | undefined) =>
   ({
-    binary: tr("텍스트 파일이 아니에요", "Not a text file"),
-    unsupported_encoding: tr(
-      "UTF-8이 아닌 인코딩이에요",
-      "Encoding is not UTF-8",
-    ),
-    animated_png: tr("움직이는 PNG예요", "Animated PNG"),
-    damaged: tr("파일을 읽을 수 없어요", "File couldn’t be read"),
-    limited: tr("크기나 시간 한도를 넘었어요", "Over the size or time limit"),
-  })[reason ?? ""] ??
-  tr("허용하지 않는 구성이 있어요", "Contains unsupported content");
+    binary: localize("workSummary.notATextFile"),
+    unsupported_encoding: localize("workSummary.encodingIsNotUTF8"),
+    animated_png: localize("workSummary.animatedPNG"),
+    damaged: localize("workSummary.fileCouldnTBeRead"),
+    limited: localize("workSummary.overTheSizeOrTimeLimit"),
+  })[reason ?? ""] ?? localize("workSummary.containsUnsupportedContent");
 export function localFileText(detail: LocalFileDetail | undefined) {
   if (!detail || typeof detail !== "object") return "";
-  const prefix = tr("상세 비교", "Detail") + " · ";
+  const prefix = localize("workSummary.detail") + " · ";
   if (detail.state === "unavailable")
     return prefix + unavailableText(detail.reason);
   if (detail.state === "baseline")
-    return prefix + tr("기준 저장", "Baseline saved");
+    return prefix + localize("workSummary.baselineSaved");
   const c = detail.changes;
   if (detail.state !== "compared" || !c) return "";
-  if (c.identical === true) return prefix + tr("내용 동일", "Same content");
+  if (c.identical === true) return prefix + localize("workSummary.sameContent");
   const parts: string[] = [];
   if (c.pixels_identical === true)
-    parts.push(tr("픽셀 동일", "Pixels identical"));
+    parts.push(localize("workSummary.pixelsIdentical"));
   const lineOnly = c.text_identical === true && c.line_endings_changed === true;
-  if (lineOnly) parts.push(tr("줄바꿈만 변경", "Line endings only"));
+  if (lineOnly) parts.push(localize("workSummary.lineEndingsOnly"));
   for (const [key, label] of fileFlags())
     if (c[key] === true && !(lineOnly && key === "line_endings_changed"))
       parts.push(label);
   if (count(c.characters_added) && count(c.characters_removed) && !lineOnly)
     parts.push(
-      tr("글자", "Characters") +
+      localize("workSummary.characters") +
         ` +${c.characters_added.toLocaleString(locale())} −${c.characters_removed.toLocaleString(locale())}`,
     );
   for (const [key, label] of fileCounts()) {
@@ -905,34 +896,34 @@ export function formatChange(change: Change | null) {
   if (!change) return "";
   if ("added" in change)
     return (
-      tr("본문 ", "Text ") +
+      localize("workSummary.text") +
       change.added.toLocaleString(locale()) +
-      tr("자 추가 · ", " chars added · ") +
+      localize("workSummary.charsAdded") +
       change.removed.toLocaleString(locale()) +
-      tr("자 삭제 · 순증감 ", " chars deleted · Net ") +
+      localize("workSummary.charsDeletedNet") +
       (change.net > 0 ? "+" : "") +
       change.net.toLocaleString(locale()) +
-      tr("자", " chars")
+      localize("workSummary.chars")
     );
   if (change.unit === "composite")
     return change.changed
-      ? tr("합성 이미지 변경", "Composite changed")
-      : tr("합성 이미지 동일", "Composite unchanged");
+      ? localize("workSummary.compositeChanged")
+      : localize("workSummary.compositeUnchanged");
   const label = {
-    layers: tr("레이어", "Layers"),
-    slides: tr("슬라이드", "Slides"),
-    worksheets: tr("워크시트", "Worksheets"),
-    nodes: tr("노드", "Nodes"),
+    layers: localize("workSummary.layers"),
+    slides: localize("workSummary.slides"),
+    worksheets: localize("workSummary.worksheets"),
+    nodes: localize("workSummary.nodes"),
   }[change.unit];
   return (
     label +
     (change.net === 0 && !change.varied
-      ? tr(" 수 동일", " unchanged")
-      : (change.net === 0 ? tr(" 순증감 ", " net ") : " ") +
+      ? localize("workSummary.unchanged")
+      : (change.net === 0 ? localize("workSummary.net") : " ") +
         (change.net > 0 ? "+" : "") +
         change.net.toLocaleString(locale()) +
-        tr("개", "")) +
-    (change.changed ? tr(" · 마스크 변경", " · Mask changed") : "")
+        localize("affix.items")) +
+    (change.changed ? localize("workSummary.maskChanged") : "")
   );
 }
 
@@ -956,12 +947,14 @@ export function regionLabel(grid: RegionGrid, total: number, count: number) {
     return "";
   if (columns === 2 && rows === 2 && count === 1) {
     const pos = [
-      tr("왼쪽 위", "top left"),
-      tr("오른쪽 위", "top right"),
-      tr("왼쪽 아래", "bottom left"),
-      tr("오른쪽 아래", "bottom right"),
+      localize("workSummary.topLeft"),
+      localize("workSummary.topRight"),
+      localize("workSummary.bottomLeft"),
+      localize("workSummary.bottomRight"),
     ][changed[0]];
-    return tr(`4구역 중 ${pos} 1곳 변경`, `1 of 4 regions changed, ${pos}`);
+    return localize("workSummary.item1Of4RegionsChangedPos", {
+      pos: String(pos),
+    });
   }
   return regionText(count, total);
 }

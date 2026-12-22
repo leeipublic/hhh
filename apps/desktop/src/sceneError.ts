@@ -1,4 +1,4 @@
-import { t as localize, tr } from "./i18n.js";
+import { t as localize } from "./i18n.js";
 const problem: () => Record<string, string> = () => ({
   root_changed: localize(
     "sceneError.folderMovedOrReplacedReconnectTheOriginal",
@@ -19,10 +19,10 @@ const problem: () => Record<string, string> = () => ({
   ),
   storage: localize("sceneError.couldNotOpenSceneStorageCheckFree"),
 });
-// `more` adds codes and their Korean and English text; codes above win.
+// `more` adds codes and their text for the current language; codes above win.
 export function sceneError(
   error: unknown,
-  more: Readonly<Record<string, readonly [string, string]>> = {},
+  more: Readonly<Record<string, () => string>> = {},
 ) {
   const code = String(error);
   if (
@@ -31,6 +31,5 @@ export function sceneError(
     return localize("sceneError.thisAppLacksPermissionToUseScenes");
   if (Object.hasOwn(problem(), code)) return problem()[code];
   if (!Object.hasOwn(more, code)) return undefined;
-  const [ko, en] = more[code];
-  return tr(ko, en);
+  return more[code]();
 }

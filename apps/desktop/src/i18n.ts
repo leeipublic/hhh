@@ -28,20 +28,6 @@ export const locale = () => catalog[current].formatLocale;
 export const t = (key: Key, values?: Record<string, string | number>) =>
   translate(current, key, values);
 
-// Compatibility for screens that still pass inline Korean and English strings.
-export const tr = (ko: string, en: string) => (current === "ko" ? ko : en);
-export function quantity(
-  value: number,
-  unit: string,
-  singular: string,
-  plural = singular + "s",
-) {
-  return (
-    value.toLocaleString(locale()) +
-    tr(unit, " " + (value === 1 ? singular : plural))
-  );
-}
-
 const listeners = new Set<() => void>();
 export function subscribe(listener: () => void) {
   listeners.add(listener);

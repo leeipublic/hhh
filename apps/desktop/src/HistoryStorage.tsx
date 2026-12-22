@@ -1,4 +1,4 @@
-import { t as localize, tr } from "./i18n.js";
+import { t as localize } from "./i18n.js";
 import { useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import s from "./work.module.css";
@@ -38,10 +38,14 @@ function describe(status: Status) {
   const progress = status.complete
     ? localize("historyStorage.migrationComplete")
     : localize("historyStorage.migrating");
-  return tr(
-    `${progress} · ${status.mapped}/${status.total}건${status.forward_only ? localize("historyStorage.theCopyIsInUseTheOld") : ""}`,
-    `${progress} · ${status.mapped}/${status.total}${status.forward_only ? localize("historyStorage.theCopyIsInUseTheOld") : ""}`,
-  );
+  return localize("historyStorage.migrationProgress", {
+    progress,
+    mapped: String(status.mapped),
+    total: String(status.total),
+    note: status.forward_only
+      ? localize("historyStorage.theCopyIsInUseTheOld")
+      : "",
+  });
 }
 
 // Copy progress alone says nothing about whether the rehearsal reader

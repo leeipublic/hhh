@@ -1,4 +1,4 @@
-import { t as localize, tr, locale } from "./i18n.js";
+import { t as localize, locale } from "./i18n.js";
 import type { Row } from "./log.js";
 import { activity, type Day, type Group } from "./workSummary.js";
 
@@ -160,7 +160,9 @@ export function comparedValues(group: Group, current: Row, previous?: Row) {
       : delta[`${unit}_net_change`];
   if (after - before !== net) return;
   const suffix =
-    unit === "characters" ? localize("activityRange.chars") : tr("개", "");
+    unit === "characters"
+      ? localize("activityRange.chars")
+      : localize("affix.items");
   return {
     label: units()[unit],
     before: before.toLocaleString(locale()) + suffix,

@@ -94,7 +94,7 @@ test("copy keys keep this edition's text unless a part rewords them", () => {
   const Line = () => slots.useText()("header.storage");
   expect(same(() => h(Line))).toBe("이 기기에만 저장");
   expect(
-    html(h(Line), { useCopy: () => ({ "header.storage": ["바뀜", "Other"] }) }),
+    html(h(Line), { useCopy: () => ({ "header.storage": () => "바뀜" }) }),
   ).toBe("바뀜");
   expect(html(h(Line), { useCopy: () => ({}) })).toBe("이 기기에만 저장");
 });
@@ -250,7 +250,7 @@ test("settings: pages, the privacy start page and added pages before About", () 
   expect(privacy).toContain("작업 기록은 이 기기에만 저장돼요.");
   expect(
     html(prefs({ privacy: true }), {
-      useCopy: () => ({ "preferences.privacy": ["다른 문장", "Other"] }),
+      useCopy: () => ({ "preferences.privacy": () => "다른 문장" }),
     }),
   ).toBe(privacy.replace("작업 기록은 이 기기에만 저장돼요.", "다른 문장"));
   const Page = () => h("p", { id: "added" }, "추가 내용");
@@ -259,7 +259,7 @@ test("settings: pages, the privacy start page and added pages before About", () 
   const withPage = html(prefs({ privacy: true }), {
     preferencePages: (snapshot: unknown) => {
       seen.push(snapshot);
-      return [{ label: ["추가", "Added"], icon: "person", Page }];
+      return [{ label: () => "추가", icon: "person", Page }];
     },
   });
   expect(seen.length).toBeGreaterThan(0);
@@ -696,7 +696,7 @@ test("dialogs keep their local notices unless a part rewords them", () => {
   expect(pin(plain)).toMatchSnapshot();
   expect(plain).toContain("입력한 내용은 수집하지 않아요.");
   expect(
-    html(ask(), { useCopy: () => ({ "recording.apps": ["다른 안내", "x"] }) }),
+    html(ask(), { useCopy: () => ({ "recording.apps": () => "다른 안내" }) }),
   ).toContain("다른 안내");
   const inspect = () =>
     h(Inspection, {
@@ -712,8 +712,8 @@ test("dialogs keep their local notices unless a part rewords them", () => {
 
 test("scene errors: local codes win and added codes are translated", () => {
   const more = {
-    added_code: ["추가 오류", "Added error"],
-    key_missing: ["x", "y"],
+    added_code: () => "추가 오류",
+    key_missing: () => "x",
   };
   expect(sceneError("added_code")).toBeUndefined();
   expect(sceneError("added_code", more)).toBe("추가 오류");
@@ -746,11 +746,11 @@ test("scene album errors: a part gives codes for the snapshot and the failed ste
   const sceneErrors = (snapshot: unknown, step: string) => {
     seen.push([snapshot, step]);
     return step === "load"
-      ? { added_code: ["불러오기 오류", "Load error"] }
+      ? { added_code: () => "불러오기 오류" }
       : {
-          added_code: ["작업 오류", "Action error"],
-          action_code: ["다른 작업 오류", "Other action error"],
-          key_missing: ["x", "y"],
+          added_code: () => "작업 오류",
+          action_code: () => "다른 작업 오류",
+          key_missing: () => "x",
         };
   };
   const failure = lookup({ sceneErrors }, data);
@@ -789,8 +789,8 @@ test("scene album: a failed load asks for load codes and a failed action for act
   const sceneErrors = (_: unknown, step: string) => {
     steps.push(step);
     return step === "load"
-      ? { added_code: ["불러오기 오류", "Load error"] }
-      : { added_code: ["작업 오류", "Action error"] };
+      ? { added_code: () => "불러오기 오류" }
+      : { added_code: () => "작업 오류" };
   };
   html(h(slots.SnapshotContext, { value: data }, h(Probe)), { sceneErrors });
   const fail = (code: string) => () => Promise.reject(code);

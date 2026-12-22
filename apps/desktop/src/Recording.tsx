@@ -1,4 +1,4 @@
-import { t as localize, tr, locale, language } from "./i18n.js";
+import { t as localize, locale, language } from "./i18n.js";
 import { useState, useEffect, useMemo, useRef, type ReactNode } from "react";
 import { invoke, isTauri, Channel } from "@tauri-apps/api/core";
 import { Formats, importResult } from "./Import";
@@ -93,7 +93,7 @@ function startTime(date: Date) {
   return (
     (h < 12 ? localize("recording.am") : localize("recording.pm")) +
     (h % 12 || 12) +
-    tr("시 ", ":") +
+    localize("affix.hour") +
     String(date.getMinutes()).padStart(2, "0") +
     localize("recording.min")
   );
@@ -188,7 +188,7 @@ export function Control({
               ? localize("recording.checkingWhetherRecordingCanStart")
               : running
                 ? (p.startedAt
-                    ? startTime(new Date(p.startedAt)) + tr(" 시작 · ", " · ")
+                    ? startTime(new Date(p.startedAt)) + localize("affix.start")
                     : "") +
                   localize(
                     "recording.watchingSupportedFilesThroughoutThisFolder",
@@ -219,7 +219,7 @@ export function Control({
                 : counts.candidates
                   ? localize("recording.supportedFiles") +
                     counts.candidates.toLocaleString(locale()) +
-                    tr("개 · ", " · ") +
+                    localize("affix.itemDivider") +
                     counts.formats.join(", ")
                   : localize(
                       "recording.noSupportedFilesYetKeepRecordingTo",
@@ -333,7 +333,7 @@ function FileDetail({ rows, row }: { rows: Row[]; row: Row }) {
       <details>
         <summary>
           {localize("recording.historyOfThisFile")} {versions.length}
-          {tr("건", "")}
+          {localize("affix.records")}
         </summary>
         <ol>
           {versions.slice(0, limit).map((r) => (
@@ -408,7 +408,7 @@ export function FileLog({
               ? localize("recording.allFileRecords")
               : localize("recording.workStats")}{" "}
           · {page === "recent" ? recent.length : rows.length}
-          {tr("건", "")}
+          {localize("affix.records")}
         </h2>
         <div
           className="switches"

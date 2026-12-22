@@ -1,7 +1,7 @@
+import { t as localize } from "./i18n.js";
 import { invoke } from "@tauri-apps/api/core";
 import { useState, useEffect, useRef } from "react";
 import type { Project, Session, Snapshot } from "./log";
-import { tr } from "./i18n.js";
 import "./recordingIndex.css";
 
 import { AskApps, type Choice } from "./RecordingSettings";
@@ -151,32 +151,28 @@ export function useBatch(
   }
   const count = all.filter((s) => s.state === "running").length;
   const names = {
-    start: tr("기록 시작", "Start recording"),
-    pause: tr("일시정지", "Pause"),
-    resume: tr("재개", "Resume"),
-    stop: tr("종료", "End"),
+    start: localize("recordingIndex.startRecording"),
+    pause: localize("recordingIndex.pause"),
+    resume: localize("recordingIndex.resume"),
+    stop: localize("recordingIndex.end"),
   };
   const busy = !!running || disabled;
   const toggle = () => (selection ? close() : choose([]));
   const label = selection
-    ? tr("선택 닫기", "Done")
-    : tr("여러 폴더 선택", "Select projects");
+    ? localize("recordingIndex.done")
+    : localize("recordingIndex.selectProjects");
   const tools = data.journal && data.projects.length > 0 && (
     <div className="selectTools">
       {selection ? (
         <small role="status">
-          {selected.length} {tr("선택", "selected")}
+          {selected.length} {localize("recordingIndex.selected")}
         </small>
       ) : (
         all.length > 0 && (
-          <small
-            title={tr(
-              "현재 세션의 기록 구간을 합친 시간",
-              "Combined time of open sessions",
-            )}
-          >
-            {count} {tr("기록 중", "live")} · {Math.floor(unionMs(all) / 60000)}
-            {tr("분", " min")}
+          <small title={localize("recordingIndex.combinedTimeOfOpenSessions")}>
+            {count} {localize("recordingIndex.live")} ·{" "}
+            {Math.floor(unionMs(all) / 60000)}
+            {localize("recordingIndex.min")}
           </small>
         )
       )}
@@ -210,7 +206,7 @@ export function useBatch(
     <div className="projectActions">
       {selected.some((p) => p.index?.ticket) && (
         <small role="status">
-          {tr("색인 후 자동 시작", "Starting after indexing")} ·{" "}
+          {localize("recordingIndex.startingAfterIndexing")} ·{" "}
           {selected.filter((p) => p.index?.ticket).length}
         </small>
       )}
@@ -243,18 +239,17 @@ export function useBatch(
             disabled={busy}
             onClick={() => run("stop", confirm.targets, confirm.sessions)}
           >
-            {tr("위 세션 종료", "End these sessions")}
+            {localize("recordingIndex.endTheseSessions")}
           </button>
-          <button onClick={() => ask(undefined)}>{tr("취소", "Cancel")}</button>
+          <button onClick={() => ask(undefined)}>
+            {localize("recordingIndex.cancel")}
+          </button>
         </div>
       ) : (
         <div className="batchActions">
           {(overlaps("start") || overlaps("resume")) && (
             <small role="status">
-              {tr(
-                "겹치는 상위·하위 폴더는 하나씩 기록하세요.",
-                "Record overlapping folders one at a time.",
-              )}
+              {localize("recordingIndex.recordOverlappingFoldersOneAtATime")}
             </small>
           )}
           {apps &&
@@ -262,7 +257,7 @@ export function useBatch(
             apps.mode !== "never" &&
             targets("start").length > 0 && (
               <small role="status">
-                {tr("파일만 기록해요. ", "Only files will be recorded. ")}
+                {localize("recordingIndex.onlyFilesWillBeRecorded")}
                 {unavailableReason(apps)}
               </small>
             )}
@@ -280,10 +275,10 @@ export function useBatch(
                   (k === "start" && startMode === "wait")
                 }
                 onClick={() => begin(k, list)}
-                aria-label={tr(
-                  "선택한 " + list.length + "개 " + names[k],
-                  names[k] + " " + list.length + " projects",
-                )}
+                aria-label={localize("recordingIndex.nameskLengthProjects", {
+                  length: String(list.length),
+                  namesk: String(names[k]),
+                })}
               >
                 {names[k]} ({list.length})
               </button>
@@ -299,7 +294,7 @@ export function useBatch(
       <input
         type="checkbox"
         className="projectTick"
-        aria-label={tr("기록 대상으로 선택 ", "Select for recording ") + p.name}
+        aria-label={localize("recordingIndex.selectForRecording") + p.name}
         checked={selection.includes(p.id)}
         disabled={!!confirm || busy}
         onChange={() =>
@@ -315,20 +310,20 @@ export function useBatch(
   function signal(p: Project) {
     const state = p.index?.state;
     const [kind, description] = p.tracking
-      ? ["recordingSignal", tr("기록 중", "Recording")]
+      ? ["recordingSignal", localize("recordingIndex.recording")]
       : state === "failed"
-        ? ["indexFailed", tr("색인 실패", "Indexing failed")]
+        ? ["indexFailed", localize("recordingIndex.indexingFailed")]
         : p.index?.ticket
-          ? ["spin", tr("색인 후 자동 시작", "Starting after indexing")]
+          ? ["spin", localize("recordingIndex.startingAfterIndexing")]
           : state === "queued" || state === "indexing"
             ? [
                 "spin",
                 state === "queued"
-                  ? tr("색인 대기 중", "Waiting to index")
-                  : tr("색인 중", "Indexing"),
+                  ? localize("recordingIndex.waitingToIndex")
+                  : localize("recordingIndex.indexing"),
               ]
             : sessions[p.id]
-              ? ["paused", tr("일시정지", "Paused")]
+              ? ["paused", localize("recordingIndex.paused")]
               : [];
     return kind ? (
       <span
@@ -348,7 +343,7 @@ export function useBatch(
       fail && (
         <small className="batchState">
           <button disabled={busy || !!confirm} onClick={() => begin(fail, [p])}>
-            {tr("확인 필요 · 다시 시도", "Needs attention · Retry")}
+            {localize("recordingIndex.needsAttentionRetry")}
           </button>
         </small>
       )
@@ -396,11 +391,11 @@ export function OtherFiles({
     [revision, reload] = useState(0);
   const [history, list] = useState<Session[]>([]);
   const labels: Record<string, string> = {
-    added: tr("추가", "Added"),
-    changed: tr("변경", "Changed"),
-    deleted: tr("삭제", "Deleted"),
-    moved: tr("이동", "Moved"),
-    unknown: tr("확인 필요", "Unverified"),
+    added: localize("recordingIndex.added"),
+    changed: localize("recordingIndex.changed"),
+    deleted: localize("recordingIndex.deleted"),
+    moved: localize("recordingIndex.moved"),
+    unknown: localize("recordingIndex.unverified"),
   };
   const args = { id: p.id, revision: p.scopeRevision ?? 0 };
   // A failed check keeps its last inventory, but nothing is scanning.
@@ -557,13 +552,13 @@ export function OtherFiles({
   const unavailable = p.inventory?.untrackedOther ?? 0;
   const skipped = p.inventory?.skipped ?? 0,
     tracked = p.inventory?.byteTrackedSkipped;
-  const title = tr("다른 파일의 변경도 기록", "Track changes to other files");
+  const title = localize("recordingIndex.trackChangesToOtherFiles");
   return (
     <div className="otherFiles">
       <ComparisonSettings key={p.id} projectId={p.id} refresh={refresh} />
       {!p.tracking && progress != null && summary && (
         <small>
-          {tr("이전 색인", "Previous index")} ·{" "}
+          {localize("recordingIndex.previousIndex")} ·{" "}
           {summary.counts.checked.toLocaleString()} ·{" "}
           {new Date(summary.at).toLocaleString()}
         </small>
@@ -571,11 +566,8 @@ export function OtherFiles({
       {progress != null && (
         <small role="status">
           {p.tracking
-            ? tr(
-                "기록 중 · 기존 파일 확인 중",
-                "Recording · Checking existing files",
-              )
-            : tr("파일 확인 중", "Checking files")}{" "}
+            ? localize("recordingIndex.recordingCheckingExistingFiles")
+            : localize("recordingIndex.checkingFiles")}{" "}
           · {progress.toLocaleString()}
         </small>
       )}
@@ -595,63 +587,54 @@ export function OtherFiles({
             <span />
           </button>
         ) : (
-          !error && <span>{tr("확인 중", "Loading")}</span>
+          !error && <span>{localize("recordingIndex.loading")}</span>
         )}
       </div>
       <small>
-        {tr(
-          "녹음 파일(.wav)이나 상세 분석을 건너뛴 파일도 추가·삭제·수정과 크기 변화를 기록해요. 원본은 저장하지 않아요.",
-          "Track additions, deletions, edits and size changes for files such as .wav recordings and files skipped during analysis. Originals aren’t stored.",
-        )}
+        {localize("recordingIndex.trackAdditionsDeletionsEditsAndSizeChanges")}
       </small>
       {report && !policy.enabled && (
         <small>
-          {tr(
-            "현재는 상세 분석이 가능한 파일만 기록해요.",
-            "Only supported files are being analyzed.",
-          )}
+          {localize("recordingIndex.onlySupportedFilesAreBeingAnalyzed")}
         </small>
       )}
       {policy.enabled && unavailable > 0 && (
         <small role="status">
-          {tr(
-            `바이트 변경을 추적하지 못한 파일 ${unavailable.toLocaleString()}개가 있어요. 잠긴 파일이나 하드 링크일 수 있어요. 나머지 파일은 계속 확인해요.`,
-            `Couldn’t track byte changes in ${unavailable.toLocaleString()} ${unavailable === 1 ? "file" : "files"}. Check for locks or hard links. Checking continues for the remaining files.`,
-          )}
+          {localize("recordingIndex.untracked", {
+            count: unavailable,
+            shown: String(unavailable.toLocaleString()),
+          })}
         </small>
       )}
       {policy.enabled && skipped > 0 && tracked !== undefined && (
         <small>
           {p.tracking
-            ? tr(
-                `상세 분석을 건너뛴 ${skipped}개 중 ${tracked}개 추적 중`,
-                `Tracking ${tracked} of ${skipped} files skipped during analysis`,
+            ? localize(
+                "recordingIndex.trackingTrackedOfSkippedFilesSkippedDuring",
+                { skipped: String(skipped), tracked: String(tracked) },
               )
-            : tr(
-                `상세 분석을 건너뛴 ${skipped}개 중 ${tracked}개 추적 예정`,
-                `Will track ${tracked} of ${skipped} skipped files`,
-              )}
+            : localize("recordingIndex.willTrackTrackedOfSkippedSkippedFiles", {
+                skipped: String(skipped),
+                tracked: String(tracked),
+              })}
         </small>
       )}
       {locked && (
         <small>
-          {tr(
-            "기록을 멈추거나 시작 예약을 취소하면 변경할 수 있어요.",
-            "Pause recording or cancel the pending start to change this setting.",
-          )}
+          {localize("recordingIndex.pauseRecordingOrCancelThePendingStart")}
         </small>
       )}
       {error && (
         <div role="alert">
-          {tr("설정을 확인하지 못했어요.", "Couldn’t verify settings.")}{" "}
+          {localize("recordingIndex.couldnTVerifySettings")}{" "}
           <button onClick={() => reload((n) => n + 1)}>
-            {tr("다시 시도", "Retry")}
+            {localize("recordingIndex.retry")}
           </button>
         </div>
       )}
       <details onToggle={(e) => expand(e.currentTarget.open)}>
         <summary>
-          {tr("변경 내역과 제외 폴더", "Changes and excluded folders")}
+          {localize("recordingIndex.changesAndExcludedFolders")}
         </summary>
         {policy.enabled && (
           <label>
@@ -663,8 +646,8 @@ export function OtherFiles({
                 update({ policy: { ...policy, skip: !policy.skip } })
               }
             />
-            {tr("기타 파일에서 제외", "Skip in other files")} · .git,
-            node_modules, .cache, __pycache__{" "}
+            {localize("recordingIndex.skipInOtherFiles")} · .git, node_modules,
+            .cache, __pycache__{" "}
             {summary && "(" + summary.suggested + " · " + summary.bytes + " B)"}
           </label>
         )}
@@ -672,21 +655,14 @@ export function OtherFiles({
           <div
             className="localFormats"
             role="group"
-            aria-label={tr(
-              "이 기기에서만 자세히 비교",
-              "Closer comparison on this device",
-            )}
+            aria-label={localize("recordingIndex.closerComparisonOnThisDevice")}
           >
             <strong>
-              {tr(
-                "이 기기에서만 자세히 비교",
-                "Closer comparison on this device",
-              )}
+              {localize("recordingIndex.closerComparisonOnThisDevice")}
             </strong>
             <small>
-              {tr(
-                "선택한 형식은 문단·구역·요소 단위 변화까지 비교해요. 결과는 이 기기의 색인에만 남고 기록 파일·내보내기·게시물에는 들어가지 않아요.",
-                "Selected formats are compared by paragraph, region or element. Results stay in this device’s index and never enter record files, exports or posts.",
+              {localize(
+                "recordingIndex.selectedFormatsAreComparedByParagraphRegion",
               )}
             </small>
             {(showAll ? choices : suggested).map(({ format: f, found }) => {
@@ -718,20 +694,22 @@ export function OtherFiles({
                 onClick={() => setShowAll((v) => !v)}
               >
                 {showAll
-                  ? tr("접기", "Show less")
-                  : tr("전체 보기", "Show all")}
+                  ? localize("recordingIndex.showLess")
+                  : localize("recordingIndex.showAll")}
               </button>
             )}
             {!!candidates?.length && (
               <div>
                 {candidates.map((c) => (
                   <small key={c.folder}>
-                    {c.folder || tr("프로젝트 폴더", "Project folder")} ·{" "}
+                    {c.folder || localize("recordingIndex.projectFolder")} ·{" "}
                     {Object.entries(c.counts)
                       .map(([f, n]) => "." + f + " " + n.toLocaleString())
                       .join(" · ")}
                     {c.examples.length > 0 &&
-                      " · " + tr("예: ", "e.g. ") + c.examples.join(", ")}
+                      " · " +
+                        localize("recordingIndex.eG") +
+                        c.examples.join(", ")}
                   </small>
                 ))}
               </div>
@@ -740,10 +718,10 @@ export function OtherFiles({
         )}
         {summary && (
           <small>
-            {tr("최근 검사", "Last scan")} ·{" "}
+            {localize("recordingIndex.lastScan")} ·{" "}
             {new Date(summary.at).toLocaleString()} ·{" "}
             {summary.counts.checked.toLocaleString()}{" "}
-            {summary.complete ? "" : tr("미완료", "Incomplete")}
+            {summary.complete ? "" : localize("recordingIndex.incomplete")}
           </small>
         )}
         {!p.tracking && (
@@ -753,7 +731,7 @@ export function OtherFiles({
               disabled={!report || busy || !!p.index?.ticket}
               onClick={() => update({ reset: true })}
             >
-              {tr("색인만 삭제", "Clear index only")}
+              {localize("recordingIndex.clearIndexOnly")}
             </button>
             <button
               disabled={busy || !!p.index?.ticket}
@@ -773,7 +751,7 @@ export function OtherFiles({
                 }
               }}
             >
-              {tr("색인 다시 만들기", "Rebuild index")}
+              {localize("recordingIndex.rebuildIndex")}
             </button>
           </div>
         )}
@@ -781,15 +759,12 @@ export function OtherFiles({
           <div>
             {!retire ? (
               <button onClick={() => confirmRetire(true)}>
-                {tr("독립 프로젝트 등록 해제", "Unregister separate project")}
+                {localize("recordingIndex.unregisterSeparateProject")}
               </button>
             ) : (
               <>
                 <p>
-                  {tr(
-                    "이전 기록과 실제 파일은 유지합니다. 두 프로젝트의 세션을 먼저 종료해 주세요.",
-                    "Files and previous records are kept. End both sessions first.",
-                  )}
+                  {localize("recordingIndex.filesAndPreviousRecordsAreKeptEnd")}
                 </p>
                 <label>
                   <input
@@ -797,10 +772,9 @@ export function OtherFiles({
                     checked={reinclude}
                     onChange={(e) => include(e.target.checked)}
                   />
-                  {tr(
-                    `앞으로 ‘${p.splitParent}’에서 다시 기록`,
-                    `Track future changes in ${p.splitParent}`,
-                  )}
+                  {localize("recordingIndex.trackFutureChangesInSplitParent", {
+                    splitParent: String(p.splitParent),
+                  })}
                 </label>
                 <button
                   disabled={busy}
@@ -809,7 +783,7 @@ export function OtherFiles({
                     include(false);
                   }}
                 >
-                  {tr("취소", "Cancel")}
+                  {localize("recordingIndex.cancel")}
                 </button>
                 <button
                   disabled={busy}
@@ -825,7 +799,7 @@ export function OtherFiles({
                     }
                   }}
                 >
-                  {tr("등록 해제 확인", "Confirm removal")}
+                  {localize("recordingIndex.confirmRemoval")}
                 </button>
               </>
             )}
@@ -836,7 +810,7 @@ export function OtherFiles({
             <div className="indexFilters">
               <input
                 type="date"
-                aria-label={tr("날짜", "Date")}
+                aria-label={localize("recordingIndex.date")}
                 value={day}
                 onChange={(e) => {
                   date(e.target.value);
@@ -844,14 +818,16 @@ export function OtherFiles({
                 }}
               />
               <select
-                aria-label={tr("세션", "Session")}
+                aria-label={localize("recordingIndex.session")}
                 value={sid}
                 onChange={(e) => {
                   session(e.target.value);
                   page([]);
                 }}
               >
-                <option value="">{tr("전체 세션", "All sessions")}</option>
+                <option value="">
+                  {localize("recordingIndex.allSessions")}
+                </option>
                 {[...(active ? [active] : []), ...history].map((s) => (
                   <option key={s.id} value={s.id}>
                     {s.title || new Date(s.parts[0]?.at).toLocaleString()}
@@ -859,14 +835,16 @@ export function OtherFiles({
                 ))}
               </select>
               <select
-                aria-label={tr("변경 종류", "Change type")}
+                aria-label={localize("recordingIndex.changeType")}
                 value={kind}
                 onChange={(e) => {
                   filter(e.target.value);
                   page([]);
                 }}
               >
-                <option value="">{tr("모든 변경", "All changes")}</option>
+                <option value="">
+                  {localize("recordingIndex.allChanges")}
+                </option>
                 {Object.entries(labels).map(([k, v]) => (
                   <option key={k} value={k}>
                     {v}
@@ -875,7 +853,8 @@ export function OtherFiles({
               </select>
             </div>
             <strong>
-              {tr("순증감", "Net")} {BigInt(report.net) > 0n ? "+" : ""}
+              {localize("recordingIndex.net")}{" "}
+              {BigInt(report.net) > 0n ? "+" : ""}
               {report.net} B ·{" "}
               <span data-tone={BigInt(report.plus) ? "green" : undefined}>
                 +{report.plus} B
@@ -891,9 +870,8 @@ export function OtherFiles({
                 .join(" · ")}
             </p>
             <small>
-              {tr(
-                "저장 전후 크기 차이입니다. 미확정 변화는 합산하지 않습니다.",
-                "Size difference between saves. Unverified changes are excluded.",
+              {localize(
+                "recordingIndex.sizeDifferenceBetweenSavesUnverifiedChangesAre",
               )}
             </small>
             {report.rows.slice(0, 50).map((r) => (
@@ -913,7 +891,7 @@ export function OtherFiles({
                 <span>
                   {r.before ?? "—"} → {r.after ?? "—"} B ·{" "}
                   {r.delta == null ? (
-                    tr("미확인", "Unknown")
+                    localize("recordingIndex.unknown")
                   ) : (
                     <b
                       data-tone={
@@ -932,12 +910,12 @@ export function OtherFiles({
             ))}
             {!!pages.length && (
               <button onClick={() => page(pages.slice(0, -1))}>
-                {tr("이전", "Previous")}
+                {localize("recordingIndex.previous")}
               </button>
             )}
             {report.rows.length > 50 && (
               <button onClick={() => page([...pages, report.rows[49].seq])}>
-                {tr("다음", "Next")}
+                {localize("recordingIndex.next")}
               </button>
             )}
           </>
@@ -986,7 +964,7 @@ function ComparisonSettings({
         if (e.currentTarget.open) void act("read");
       }}
     >
-      <summary>{tr("자세히 비교", "Detailed comparisons")}</summary>
+      <summary>{localize("recordingIndex.detailedComparisons")}</summary>
       <label>
         <input
           type="checkbox"
@@ -994,37 +972,30 @@ function ComparisonSettings({
           disabled={busy || keep === undefined}
           onChange={(e) => void act(e.target.checked ? "enable" : "disable")}
         />
-        {tr("그림 변경 위치 보관", "Keep image change maps")}
+        {localize("recordingIndex.keepImageChangeMaps")}
       </label>
-      <small>
-        {tr("이 기기에만 · PSD, KRA", "Only on this device · PSD, KRA")}
-      </small>
+      <small>{localize("recordingIndex.onlyOnThisDevicePSDKRA")}</small>
       {confirm ? (
         <div>
-          <p>
-            {tr(
-              "이 프로젝트의 지도만 모두 지울까요?",
-              "Delete all maps for this project?",
-            )}
-          </p>
+          <p>{localize("recordingIndex.deleteAllMapsForThisProject")}</p>
           <button disabled={busy} onClick={() => ask(false)}>
-            {tr("취소", "Cancel")}
+            {localize("recordingIndex.cancel")}
           </button>
           <button disabled={busy} onClick={() => void act("erase")}>
-            {tr("모두 삭제", "Delete all")}
+            {localize("recordingIndex.deleteAll")}
           </button>
         </div>
       ) : (
         <button disabled={busy || keep === undefined} onClick={() => ask(true)}>
-          {tr("지도 삭제", "Delete maps")}
+          {localize("recordingIndex.deleteMaps")}
         </button>
       )}
       {erased && (
-        <small role="status">{tr("지도를 삭제했어요", "Maps deleted")}</small>
+        <small role="status">{localize("recordingIndex.mapsDeleted")}</small>
       )}
       {failed && (
         <button onClick={() => void act("read")}>
-          {tr("다시 확인", "Retry")}
+          {localize("recordingIndex.retry2")}
         </button>
       )}
     </details>

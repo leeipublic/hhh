@@ -1,4 +1,5 @@
-import { tr, t } from "./i18n.js";
+import { t as localize } from "./i18n.js";
+import { t } from "./i18n.js";
 import type { MediaStatus } from "./media.js";
 export type Mode = "ask" | "always" | "never";
 export type Choice = { enabled: boolean; remember: boolean };
@@ -319,11 +320,9 @@ export function visible(rows: Row[], path: string, past = false) {
 }
 export function analysisWarning(limits: readonly string[] = []) {
   return [
-    limits.includes("format_unconfirmed") &&
-      tr("형식 미확인", "Format unknown"),
-    limits.includes("damaged") && tr("파일 손상", "Damaged file"),
-    limits.includes("limited") &&
-      tr("분석 한도 초과", "Analysis limit exceeded"),
+    limits.includes("format_unconfirmed") && localize("log.formatUnknown"),
+    limits.includes("damaged") && localize("log.damagedFile"),
+    limits.includes("limited") && localize("log.analysisLimitExceeded"),
   ]
     .filter(Boolean)
     .join(" · ");
@@ -332,13 +331,13 @@ export function analysisLimit(limits: readonly string[] = []) {
   return (
     analysisWarning(limits) ||
     (limits.includes("encrypted")
-      ? tr("암호화된 파일", "Encrypted file")
+      ? localize("log.encryptedFile")
       : limits.includes("unsupported")
-        ? tr("내부 분석 미지원", "Internal analysis unavailable")
+        ? localize("log.internalAnalysisUnavailable")
         : limits.includes("missing_basis")
-          ? tr("이전 분석 자료 없음", "Previous analysis unavailable")
+          ? localize("log.previousAnalysisUnavailable")
           : limits.includes("gap")
-            ? tr("추적 공백", "Tracking gap")
+            ? localize("log.trackingGap")
             : "")
   );
 }
@@ -347,51 +346,53 @@ export function summary({ correction, record: { observation: o } }: Row) {
   if (correction)
     return [
       correction === "linked"
-        ? tr("연결 정정", "Link corrected")
-        : tr("연결 해제", "Unlink"),
-      tr("비교 미상", "Unknown comparison"),
+        ? localize("log.linkCorrected")
+        : localize("log.unlink"),
+      localize("log.unknownComparison"),
       warning,
     ]
       .filter(Boolean)
       .join(" · ");
   if (warning)
-    return (
-      (o.state === "changed" ? tr("파일 변경 · ", "File changed · ") : "") +
-      warning
-    );
+    return (o.state === "changed" ? localize("log.fileChanged") : "") + warning;
   if (o.format === "xlsx") {
     const delta = o.changes?.worksheets_net_change;
     const count = o.metrics?.worksheets;
     if (delta != null)
       return delta === 0
-        ? tr("워크시트 수 동일", "Worksheet count unchanged")
-        : tr("워크시트 ", "Worksheets ") +
+        ? localize("log.worksheetCountUnchanged")
+        : localize("log.worksheets") +
             (delta > 0 ? "+" : "") +
             delta +
-            tr("개", "");
+            localize("affix.items");
     if (count != null)
-      return tr("워크시트 ", "Worksheets ") + count + tr("개", "");
+      return localize("log.worksheets") + count + localize("affix.items");
   }
   if (o.format === "pptx") {
     const delta = o.changes?.slides_net_change;
     const count = o.metrics?.slides;
     if (delta != null)
       return delta === 0
-        ? tr("슬라이드 수 동일", "Slide count unchanged")
-        : tr("슬라이드 ", "Slides ") +
+        ? localize("log.slideCountUnchanged")
+        : localize("log.slides") +
             (delta > 0 ? "+" : "") +
             delta +
-            tr("개", "");
-    if (count != null) return tr("슬라이드 ", "Slides ") + count + tr("개", "");
+            localize("affix.items");
+    if (count != null)
+      return localize("log.slides") + count + localize("affix.items");
   }
   if (o.format === "tscn") {
     const delta = o.changes?.nodes_net_change;
     const count = o.metrics?.nodes;
     if (delta != null)
       return delta === 0
-        ? tr("노드 수 동일", "Node count unchanged")
-        : tr("노드 ", "Nodes ") + (delta > 0 ? "+" : "") + delta + tr("개", "");
-    if (count != null) return tr("노드 ", "Nodes ") + count + tr("개", "");
+        ? localize("log.nodeCountUnchanged")
+        : localize("log.nodes") +
+            (delta > 0 ? "+" : "") +
+            delta +
+            localize("affix.items");
+    if (count != null)
+      return localize("log.nodes") + count + localize("affix.items");
   }
   if (o.format === "kra") {
     const changed = o.changes?.composite_changed;
@@ -400,8 +401,8 @@ export function summary({ correction, record: { observation: o } }: Row) {
     if (changed != null)
       parts.push(
         changed
-          ? tr("합성 이미지 변경", "Composite changed")
-          : tr("합성 이미지 동일", "Composite unchanged"),
+          ? localize("log.compositeChanged")
+          : localize("log.compositeUnchanged"),
       );
     if (seconds != null) {
       const time = [
@@ -410,12 +411,15 @@ export function summary({ correction, record: { observation: o } }: Row) {
         seconds % 60,
       ]
         .map((n, i) =>
-          n ? n + [tr("시간", " hr"), tr("분", " min"), tr("초", "s")][i] : "",
+          n
+            ? n +
+              [localize("log.hr"), localize("log.min"), localize("log.s")][i]
+            : "",
         )
         .filter(Boolean)
         .join(" ");
       parts.push(
-        tr("편집기 누계 ", "Editor total ") + (time || tr("0초", "0 s")),
+        localize("log.editorTotal") + (time || localize("log.item0S")),
       );
     }
     if (parts.length) return parts.join(" · ");
@@ -426,42 +430,47 @@ export function summary({ correction, record: { observation: o } }: Row) {
     if (n != null)
       return (
         (n === 0
-          ? tr("레이어 수 동일", "Layer count unchanged")
-          : tr("레이어 ", "Layers ") + (n > 0 ? "+" : "") + n + tr("개", "")) +
+          ? localize("log.layerCountUnchanged")
+          : localize("log.layers") +
+            (n > 0 ? "+" : "") +
+            n +
+            localize("affix.items")) +
         (mask == null
           ? ""
           : mask
-            ? tr(" · 마스크 변경", " · Mask changed")
-            : tr(" · 마스크 동일", " · Mask unchanged"))
+            ? localize("log.maskChanged")
+            : localize("log.maskUnchanged"))
       );
     if (o.metrics?.layers != null)
-      return tr("레이어 ", "Layers ") + o.metrics.layers + tr("개", "");
+      return (
+        localize("log.layers") + o.metrics.layers + localize("affix.items")
+      );
   }
   if (o.format && o.format !== "docx" && o.format !== "hwpx") {
     return o.state === "baseline"
-      ? tr("첫 저장본", "First save")
+      ? localize("log.firstSave")
       : o.state === "changed"
-        ? tr("파일 변경", "File changed")
-        : tr("저장본", "Saved version");
+        ? localize("log.fileChanged2")
+        : localize("log.savedVersion");
   }
   const plus = o.changes?.characters_added,
     minus = o.changes?.characters_removed;
-  if (plus === 0 && minus === 0) return tr("본문 변화 없음", "Text unchanged");
+  if (plus === 0 && minus === 0) return localize("log.textUnchanged");
   const parts = [
     plus && plus > 0 ? t("changes.added", { count: plus }) : "",
     minus && minus > 0 ? t("changes.removed", { count: minus }) : "",
   ].filter(Boolean);
-  if (parts.length) return tr("본문 ", "") + parts.join(" · ");
+  if (parts.length) return localize("affix.body") + parts.join(" · ");
   if (o.state === "standalone" || o.state === "baseline")
     return (
       (o.state === "standalone"
-        ? tr("저장본", "Saved version")
-        : tr("첫 저장본", "First save")) +
+        ? localize("log.savedVersion")
+        : localize("log.firstSave")) +
       (o.metrics?.characters != null
-        ? tr(" · 본문 ", " · Text ") + o.metrics.characters + tr("자", " chars")
+        ? localize("log.text") + o.metrics.characters + localize("log.chars")
         : "")
     );
-  return tr("저장본 변경", "Version changed");
+  return localize("log.versionChanged");
 }
 // The native state is a complete JSON snapshot. Reuse the previous array when
 // only the queue changed, but never keep a stale measurement for the same ID.

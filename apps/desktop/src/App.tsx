@@ -1,4 +1,4 @@
-import { t as localize, tr } from "./i18n.js";
+import { t as localize } from "./i18n.js";
 import { FolderConflict, type Conflict } from "./FolderConflict";
 import { useBatch, OtherFiles, occupiedPeer } from "./RecordingIndex";
 import { fileIssues, indexGuidance, message, messages } from "./errorText";
@@ -56,7 +56,7 @@ export function App({ snapshot }: { snapshot?: Snapshot }) {
   const slots = useSlots();
   const area = useWorkArea();
   const wording = useText();
-  useAppLanguage(area.title && tr(area.title[0], area.title[1]));
+  useAppLanguage(area.title?.());
   const [ready, markReady] = useState(!!snapshot);
   const [data, set] = useState<Snapshot>(
     () => snapshot ?? { projects: [], apps: [], autostart: false },

@@ -35,7 +35,10 @@ function parse(file, source) {
 
 function signature(value, where) {
   check(
-    typeof value === "string" && value.trim(),
+    // A counter or particle can be absent in another language.
+    typeof value === "string" &&
+      (value.trim() ||
+        (value === "" && /(?:^| )affix\.[a-zA-Z]+$/.test(where))),
     where,
     "empty or invalid message",
   );

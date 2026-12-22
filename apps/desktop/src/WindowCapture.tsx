@@ -2,7 +2,7 @@
 // The native side decides every state shown here; this screen never guesses
 // whether a window is recording. Stops call the host directly so a running
 // command can never hold them back.
-import { t as localize, tr } from "./i18n.js";
+import { t as localize } from "./i18n.js";
 import { useEffect, useId, useRef, useState } from "react";
 import { Icon } from "./Icons";
 import { mediaMessage, gapText } from "./errorText";
@@ -168,10 +168,10 @@ export function WindowCapture({
         </strong>
         <small>
           {recording
-            ? tr(
-                `창 ${recording}개 녹화 중`,
-                `Recording ${recording} ${recording === 1 ? "window" : "windows"}`,
-              )
+            ? localize("windowCapture.recordingWindows", {
+                count: recording,
+                shown: String(recording),
+              })
             : connecting
               ? localize("windowCapture.connecting")
               : live.length
@@ -592,7 +592,7 @@ function ConfirmWindow({
         {localize("windowCapture.estimatedStorage")}
         {localize("windowCapture.about")}
         {bytes(hourlyBytes(adding ? (running ?? mode) : mode, interval))}
-        {tr("", " per hour")}
+        {localize("affix.perHour")}
         {remaining != null && (
           <>
             {" · "}
