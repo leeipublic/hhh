@@ -38,7 +38,7 @@ const QUIET: Duration = Duration::from_millis(750);
 // Only a live, small package with a verified index can use the early sample.
 // Even then, always reopen after VERIFY and keep both digest checks.
 #[cfg(any(windows, target_os = "macos"))]
-const PACKAGE_QUIET: Duration = Duration::from_millis(50);
+const PACKAGE_QUIET: Duration = Duration::from_millis(10);
 const VERIFY: Duration = Duration::from_millis(250);
 /// A save whose notices keep coming for longer than this starts a new
 /// generation, so a file written without pause cannot keep an old instant.
@@ -924,12 +924,15 @@ impl Tracker {
         }
         let queued = Instant::now();
         #[cfg(any(windows, target_os = "macos"))]
-        let due = match early {
+        let due = {
             // Count quiet time already spent in the callback queue. The
             // timeline's first notice and rename pairing clock stay separate.
-            Some(Early::Package) => hint.map_or(queued, |h| h.0.min(queued)) + PACKAGE_QUIET,
-            Some(Early::Version) => queued + (QUIET - VERIFY),
-            None => queued + QUIET,
+            let latest = hint.map_or(queued, |h| h.0.min(queued));
+            match early {
+                Some(Early::Package) => latest + PACKAGE_QUIET,
+                Some(Early::Version) => latest + (QUIET - VERIFY),
+                None => queued + QUIET,
+            }
         };
         #[cfg(not(any(windows, target_os = "macos")))]
         let due = queued + QUIET;
@@ -2203,14 +2206,10 @@ mod callback_tests {
         let data = EventKind::Modify(ModifyKind::Data(notify::event::DataChange::Content));
         for ext in ["ai", "blend", "clip", "prproj", "dwg", "rpp"] {
             let file = root.join(format!("draft.{ext}"));
-            t.schedule(
-                file.clone(),
-                Source::Live,
-                None,
-                Some((Instant::now(), data)),
-            );
+            let at = Instant::now() - Duration::from_millis(200);
+            t.schedule(file.clone(), Source::Live, None, Some((at, data)));
             let job = &t.pending.jobs[&file];
-            assert_eq!(job.due + VERIFY, job.queued + QUIET);
+            assert_eq!(job.due + VERIFY, at + QUIET);
             t.schedule(
                 file.clone(),
                 Source::Live,
@@ -2268,6 +2267,10 @@ mod callback_tests {
         let job = &t.pending.jobs[&file];
         assert_eq!(job.received, Some(at));
         assert_eq!(job.due, later + PACKAGE_QUIET);
+        // With a callback 200 ms into the 500 ms interval, leave time
+        // for both reads and a commit after the full verification gap.
+        let next_write = later + Duration::from_millis(300);
+        assert!(job.due + VERIFY < next_write);
     }
 
     #[cfg(any(windows, target_os = "macos"))]
