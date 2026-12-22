@@ -1,9 +1,14 @@
+import { readFileSync } from "node:fs";
 import { afterEach, expect, test, vi } from "vitest";
 import {
   APP_NAME,
   EDITION_LABEL,
   LANGUAGE_KEY,
 } from "../apps/desktop/src/edition.js";
+
+const version = /^version = "([^"]+)"/m.exec(
+  readFileSync(new URL("../Cargo.toml", import.meta.url), "utf8"),
+)?.[1];
 
 // Each edition pins its own values in its boundary test. These tests pin how
 // shared code uses them, so the visible text is the edition value as is.
@@ -64,9 +69,9 @@ test("About shows the edition label and version in the chosen language", async (
   const { aboutLabel } = await import("../apps/desktop/src/editionText.js");
   try {
     selectLanguage("en");
-    expect(aboutLabel()).toBe(EDITION_LABEL.en + " · v0.1.0");
+    expect(aboutLabel()).toBe(EDITION_LABEL.en + " · v" + version);
     selectLanguage("ko");
-    expect(aboutLabel()).toBe(EDITION_LABEL.ko + " · v0.1.0");
+    expect(aboutLabel()).toBe(EDITION_LABEL.ko + " · v" + version);
   } finally {
     selectLanguage("ko");
   }
