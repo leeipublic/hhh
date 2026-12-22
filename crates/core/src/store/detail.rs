@@ -7,7 +7,9 @@ use crate::reader::details::{
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
+mod links;
 pub(super) const DDL:&str="
+CREATE TABLE IF NOT EXISTS recording_links(id INTEGER PRIMARY KEY CHECK(id=1), payload BLOB NOT NULL) STRICT;
 CREATE TABLE IF NOT EXISTS recording_basis(version INTEGER PRIMARY KEY REFERENCES versions(id) ON DELETE CASCADE,payload BLOB NOT NULL) STRICT;
 CREATE TABLE IF NOT EXISTS recording_policy(id INTEGER PRIMARY KEY CHECK(id=1),payload BLOB NOT NULL) STRICT;
 CREATE TABLE IF NOT EXISTS recording_detail(version INTEGER PRIMARY KEY REFERENCES versions(id) ON DELETE CASCADE,
@@ -53,6 +55,8 @@ fn change(db: &Connection, c: &Aes256Gcm, keep: bool) -> Result<()> {
 }
 pub(super) fn invalidate(db: &Connection, c: &Aes256Gcm) -> Result<()> {
     change(db, c, policy(db, c)?.keep)?;
+    db.execute("DELETE FROM recording_links", [])
+        .map_err(storage)?;
     db.execute("DELETE FROM recording_basis", [])
         .map_err(storage)?;
     db.execute("DELETE FROM recording_detail", [])

@@ -299,3 +299,37 @@ fn node_identity_and_direct_property_changes() {
             .is_none()
     );
 }
+
+#[test]
+fn explicit_links_do_not_edit_history() {
+    use hhh_core::{store::Store, watch::Tracker};
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().canonicalize().unwrap().join("work");
+    fs::create_dir(&root).unwrap();
+    let db = tmp.path().join("db");
+    let mut tracker = Tracker::with_key(&root, &db, &[], [5; 32]).unwrap();
+    for i in 0..=20 {
+        fs::write(root.join(format!("drawing{i}.psd")), psd(8, 8, false, i)).unwrap();
+    }
+    tracker.reconcile().unwrap();
+    let mut s = Store::open(&db, &root, [5; 32]).unwrap();
+    let before = s.rows().unwrap();
+    assert_eq!(before.len(), 21);
+    for id in 2..=21 {
+        s.recording_links(id, "export_of", Some(1)).unwrap();
+    }
+    assert!(s.recording_links(2, "export_of", Some(1)).is_err());
+    assert!(s.recording_links(1, "uses", Some(2)).is_err());
+    assert!(s.recording_links(1, "variant_of", Some(1)).is_err());
+    assert!(s.recording_links(2, "uses", Some(22)).is_err());
+    assert_eq!(
+        s.recording_links(2, "list", None).unwrap(),
+        serde_json::json!([{"target":1,"kind":"export_of"}])
+    );
+    assert_eq!(
+        s.recording_links(2, "unlink", Some(1)).unwrap(),
+        serde_json::json!([])
+    );
+    assert_eq!(s.rows().unwrap(), before);
+    assert_eq!(fs::read_dir(root).unwrap().count(), 21);
+}
