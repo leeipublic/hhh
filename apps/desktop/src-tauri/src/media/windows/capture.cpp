@@ -232,6 +232,9 @@ struct Target {
             GetWindow(window, GW_OWNER)) *closed = true;
         return !*closed;
     }
+    // A minimized window may resume on the same item. Leaving the desktop
+    // instead consumes this selection, including during a delayed encode.
+    bool ready() const;
     bool visible() const {
         DWORD cloaked = 0;
         return IsWindowVisible(window) && !IsIconic(window) &&
@@ -264,25 +267,33 @@ struct Uncovered {
     static BOOL CALLBACK visit(HMONITOR, HDC, LPRECT display, LPARAM param) {
         return reinterpret_cast<Uncovered *>(param)->subtract(*display);
     }
-    bool remains() const {
+    bool empty() const {
         RECT box{};
-        int result = GetRgnBox(region, &box);
-        return result == SIMPLEREGION || result == COMPLEXREGION;
+        return region && GetRgnBox(region, &box) == NULLREGION;
     }
 };
 
-bool extendsOffscreen(HWND target) {
+// WGC may return black for parts of a normal window outside the physical
+// desktop. Do not infer availability from pixel colours or sample the desktop.
+bool fullyDisplayed(HWND target) {
     auto previous = SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
     if (!previous) return false;
     RECT bounds{};
     bool known = SUCCEEDED(DwmGetWindowAttribute(target, DWMWA_EXTENDED_FRAME_BOUNDS,
                                                 &bounds, sizeof bounds)) || GetWindowRect(target, &bounds);
     Uncovered outside(bounds);
-    bool warning = known && outside.region &&
-                   EnumDisplayMonitors(nullptr, nullptr, Uncovered::visit, LPARAM(&outside)) &&
-                   outside.remains();
+    bool complete = known && !IsRectEmpty(&bounds) && outside.region &&
+                    EnumDisplayMonitors(nullptr, nullptr, Uncovered::visit, LPARAM(&outside)) &&
+                    outside.empty();
     SetThreadDpiAwarenessContext(previous);
-    return warning;
+    return complete;
+}
+
+bool Target::ready() const {
+    if (!valid() || !visible()) return false;
+    if (fullyDisplayed(window)) return true;
+    if (visible()) *closed = true;
+    return false;
 }
 
 struct Picker {
@@ -360,8 +371,8 @@ struct Picker {
                     return TRUE;
                 }
             control(11, L"STATIC", ko
-                ? L"창의 일부가 화면 밖에 있어 검게 녹화될 수 있습니다. 창을 옮기거나 크기를 줄이세요."
-                : L"Off-screen areas may record as black. Move or resize the window to fit your displays.",
+                ? L"창 전체가 화면 안에 있어야 녹화됩니다. 창을 옮기거나 크기를 줄인 뒤 선택하세요."
+                : L"Keep the entire window on your displays to record. Move or resize it, then select it.",
                 SS_LEFT | SS_NOPREFIX, {8,150,332,174});
             ShowWindow(GetDlgItem(h, 11), SW_HIDE);
             SetTimer(h, 1, 500, nullptr);
@@ -385,11 +396,13 @@ struct Picker {
         auto p = reinterpret_cast<Picker *>(GetWindowLongPtrW(h, DWLP_USER));
         auto index = size_t(SendDlgItemMessageW(h, 10, LB_GETCURSEL, 0, 0));
         bool valid = p && index < p->choices.size() && p->choices[index].second->valid();
-        EnableWindow(GetDlgItem(h, IDOK), valid);
-        bool warn = valid && extendsOffscreen(p->choices[index].second->window);
+        // Do not consume the candidate while the user repositions it.
+        bool warn = valid && (!p->choices[index].second->visible() ||
+                              !fullyDisplayed(p->choices[index].second->window));
+        EnableWindow(GetDlgItem(h, IDOK), valid && !warn);
         auto label = GetDlgItem(h, 11);
         if (warn != bool(IsWindowVisible(label))) ShowWindow(label, warn ? SW_SHOWNA : SW_HIDE);
-        if (msg == WM_COMMAND && valid && LOWORD(w) == IDOK) {
+        if (msg == WM_COMMAND && valid && !warn && LOWORD(w) == IDOK) {
             p->chosen = p->choices[index].second;
             EndDialog(h, Ok);
         }
@@ -677,7 +690,7 @@ struct Pipeline {
     Thumbnail thumb{};
     Pipeline(Track &t, SessionGuard &guard) : track(t), session(guard), sink(t.sink) {}
     bool admitted() const {
-        return !track.stop && track.target->valid() && track.target->visible() && session.valid();
+        return !track.stop && track.target->ready() && session.valid();
     }
     static int emit(void *ctx, const uint8_t *data, size_t len, int64_t pts, int64_t, int key) {
         auto &self = *static_cast<Pipeline *>(ctx);
@@ -820,7 +833,7 @@ void Track::run() {
         if (!guard.valid()) throw Paused;
         if (target->pending && !target->pending->finish()) throw Paused;
         target->pending.reset();
-        if (!target->valid() || !target->visible()) throw TargetGone;
+        if (!target->ready()) throw TargetGone;
         auto deadline = hhh_media_tick() + 5000000;
         for (int attempt = 0; !stop; ++attempt) {
             try {
@@ -831,7 +844,7 @@ void Track::run() {
                 pipe.setup(graphics, size);
                 if (stop) break;
                 if (!guard.valid()) throw Paused;
-                if (!target->valid()) throw TargetGone;
+                if (!target->ready()) throw TargetGone;
                 Source source(graphics, size, *this);
                 bool lost = false;
                 int64_t after = 0, lastFrame = hhh_media_tick();
@@ -844,8 +857,9 @@ void Track::run() {
                     if (!target->valid()) throw TargetGone;
                     if (!live && hhh_media_tick() > deadline) throw HRESULT_FROM_WIN32(ERROR_TIMEOUT);
                     auto frame = source.latest(*this);
-                    if (!target->visible()) {
+                    if (!target->ready()) {
                         if (frame) frame.Close();
+                        if (*target->closed) throw TargetGone;
                         if (!lost) pipe.end(true);
                         lost = true;
                         after = hhh_media_tick();
@@ -935,7 +949,7 @@ extern "C" int hhh_media_pick(const char *const *excluded, size_t count,
         auto pending = std::make_unique<PendingSession>();
         auto result = picker.show();
         if (result != Ok) return result;
-        if (!picker.chosen || !picker.chosen->valid() || !unlocked()) return Refused;
+        if (!picker.chosen || !picker.chosen->ready() || !unlocked()) return Refused;
         picker.chosen->pending = std::move(pending);
         *token = remember(picker.chosen);
         *alias = uint32_t(*token);

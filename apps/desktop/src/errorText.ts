@@ -344,7 +344,10 @@ export const gapText = (reason: unknown) =>
       paused: tr("일시정지", "Paused"),
       signal: tr("창이 최소화됐거나 신호가 끊김", "Minimized or no signal"),
       permission: tr("권한 철회", "Permission withdrawn"),
-      target: tr("창이 닫혔거나 확인할 수 없음", "Window closed or unknown"),
+      target: tr(
+        "창이 닫혔거나 창 전체를 녹화할 수 없음",
+        "Window closed or not fully available",
+      ),
       space: tr("저장 공간 부족", "Out of storage"),
       encoder: tr("인코더 오류", "Encoder error"),
       damaged: tr("손상되어 복구하지 못함", "Damaged, not recovered"),
