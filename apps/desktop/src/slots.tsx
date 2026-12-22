@@ -7,7 +7,7 @@
 // An edition with parts runs its dev server, build and browser tests in that
 // mode; in any other mode they show this edition's interface.
 import { createContext, useContext, type FC, type ReactNode } from "react";
-import { tr } from "./i18n.js";
+import { t, tr } from "./i18n.js";
 import type { Icon } from "./Icons";
 import { sceneError } from "./sceneError";
 import type { Panel, View } from "./ProjectPanel";
@@ -150,7 +150,7 @@ export type Slots = {
   preferencePages?: (data: Snapshot) => readonly PreferencePage[] | undefined;
   useJournal?: (place: JournalPlace) => JournalParts;
   useWorkLog?: (place: WorkLogPlace) => WorkLogParts;
-  useCopy?: () => Partial<Record<CopyKey, Text>>;
+  useCopy?: () => Partial<Record<CopyKey, string | Text>>;
   /**
    * More scene error codes and their text, for the latest snapshot and the
    * step that failed. Codes this edition knows keep their own text.
@@ -203,9 +203,10 @@ const none = () => undefined;
 /** Text for a sentence another edition may reword; this edition's by default. */
 export function useText() {
   const words = (useSlots().useCopy ?? none)();
-  return (key: CopyKey, ko: string, en: string) => {
+  return (key: CopyKey) => {
     const text = words?.[key];
-    return text ? tr(text[0], text[1]) : tr(ko, en);
+    if (typeof text === "string") return text;
+    return text ? tr(text[0], text[1]) : t(`slot.${key}`);
   };
 }
 /**

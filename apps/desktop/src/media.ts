@@ -1,8 +1,8 @@
 // Window recording commands and their answers. The webview only sees media
 // IDs, aliases, times and counts: never pixels, video, keys or paths. Times
 // are UTC milliseconds.
+import { t as localize, locale } from "./i18n.js";
 import { invoke } from "@tauri-apps/api/core";
-import { locale, tr } from "./i18n.js";
 
 export type Mode = "smart" | "interval" | "normal";
 export type Layout = "single" | "split" | "active";
@@ -58,7 +58,7 @@ export function windowLabel(window?: WindowName) {
   const number =
     window?.ordinal ??
     /^(?:창|Window) ([1-9]\d*)$/.exec(window?.alias ?? "")?.[1];
-  const noun = tr("창", "Window");
+  const noun = localize("media.window");
   return number ? `${noun} ${number}` : noun;
 }
 

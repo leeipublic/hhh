@@ -1,4 +1,4 @@
-import { tr } from "./i18n.js";
+import { t as localize, tr } from "./i18n.js";
 import { useCallback } from "react";
 import type { Panel } from "./ProjectPanel";
 import type { LocalAlbum } from "./activityRange";
@@ -12,9 +12,9 @@ import { useSceneError, useText, type SceneStep } from "./slots";
 type Album = { items: Frame[]; enabled: boolean; warning: string | null };
 const picture = (data: string) => "data:image/png;base64," + data;
 const sources: () => Record<string, string> = () => ({
-  observed: tr("저장 관측", "Save detected"),
-  rescan: tr("다시 확인", "Recheck"),
-  attached: tr("직접 첨부", "Attached manually"),
+  observed: localize("sceneAlbum.saveDetected"),
+  rescan: localize("sceneAlbum.recheck"),
+  attached: localize("sceneAlbum.attachedManually"),
 });
 const api = <T,>(id: string, op: string, extra: object = {}) =>
   invoke<T>("scene_action", { id, input: { op, ...extra } });
@@ -52,15 +52,15 @@ export function ImageView({
         set("error");
         report?.(scene, true);
       }}
-      alt={tr("장면 ", "Scene ") + scene}
+      alt={localize("sceneAlbum.scene") + scene}
     />
   ) : (
     <span>
       {src
-        ? tr("장면 ", "Scene ") +
+        ? localize("sceneAlbum.scene") +
           scene +
-          tr(" 읽기 실패", " could not be loaded")
-        : tr("불러오는 중", "Loading")}
+          localize("sceneAlbum.couldNotBeLoaded")
+        : localize("sceneAlbum.loading")}
     </span>
   );
 }
@@ -99,10 +99,7 @@ export async function loadAlbum<T>(
     return {
       error:
         failure(e, "load") ??
-        tr(
-          "장면 저장소 초기화에 실패했습니다. 잠시 후 다시 시도하세요.",
-          "Could not initialize scene storage. Try again shortly.",
-        ),
+        localize("sceneAlbum.couldNotInitializeSceneStorageTryAgain"),
     };
   }
 }
@@ -119,14 +116,7 @@ export async function albumAction(
     await task();
     return "";
   } catch (e) {
-    return (
-      failure(e, "action") ??
-      wording(
-        "album.fallback",
-        "처리하지 못했습니다. 파일 형식과 저장 공간을 확인하세요.",
-        "Could not process. Check file type and storage.",
-      )
-    );
+    return failure(e, "action") ?? wording("album.fallback");
   }
 }
 export function SceneAlbum({
@@ -281,24 +271,26 @@ export function SceneAlbum({
       <section className={styles.album} role="status">
         <small>{loadError}</small>{" "}
         <button onClick={() => retry((n) => n + 1)}>
-          {tr("장면 다시 불러오기", "Reload scenes")}
+          {localize("sceneAlbum.reloadScenes")}
         </button>
       </section>
     );
   if (!album)
-    return <p role="status">{tr("장면 불러오는 중…", "Loading scenes…")}</p>;
+    return <p role="status">{localize("sceneAlbum.loadingScenes")}</p>;
   const visible = items.slice(-limit).reverse();
   return (
     <section
       className={styles.album}
-      aria-label={tr("나의 창작 장면", "My creative process")}
+      aria-label={localize("sceneAlbum.myCreativeProcess")}
       data-open={open}
     >
       {!panel && (
         <div className={styles.head}>
           <button aria-expanded={open} onClick={() => expand(!open)}>
-            {open ? tr("접기", "Collapse") : tr("내 장면", "My scenes")} ·{" "}
-            {items.length}
+            {open
+              ? localize("sceneAlbum.collapse")
+              : localize("sceneAlbum.myScenes")}{" "}
+            · {items.length}
           </button>
           {!open &&
             items.slice(-3).map((s) => (
@@ -312,12 +304,12 @@ export function SceneAlbum({
             ))}
           <small>
             {album.enabled
-              ? tr("기기에만 보관 중", "Stored locally")
-              : tr("자동 보관 꺼짐", "Auto-save off")}
+              ? localize("sceneAlbum.storedLocally")
+              : localize("sceneAlbum.autoSaveOff")}
           </small>
           {!open && items.length > 0 && (
             <button onClick={start}>
-              {tr("작품 이야기 만들기", "Create a story")}
+              {localize("sceneAlbum.createAStory")}
             </button>
           )}
         </div>
@@ -331,8 +323,10 @@ export function SceneAlbum({
                 open={panel?.previous?.screen === "record"}
               >
                 <summary>
-                  {tr("중간 이미지 보관 ·", "Keep progress images ·")}{" "}
-                  {album.enabled ? tr("켜짐", "On") : tr("꺼짐", "Off")}
+                  {localize("sceneAlbum.keepProgressImages")}{" "}
+                  {album.enabled
+                    ? localize("sceneAlbum.on")
+                    : localize("sceneAlbum.off")}
                 </summary>
                 <label>
                   <input
@@ -342,15 +336,13 @@ export function SceneAlbum({
                       run(() => local(album.enabled ? "stop" : "start"))
                     }
                   />{" "}
-                  {tr(
-                    "이 작품 폴더의 중간 이미지도 이 기기에 암호화해 보관",
-                    "Encrypt and keep intermediate images from this folder on this device",
+                  {localize(
+                    "sceneAlbum.encryptAndKeepIntermediateImagesFromThis",
                   )}
                 </label>
                 <p>
-                  {tr(
-                    "폴더 기록 중 확인한 저장본부터 적용됩니다. KRA 및 일부 무압축 PSD는 시험 지원합니다. 켜기 전 장면은 복구되지 않으며 꺼도 이전 장면은 남습니다.",
-                    "Applies to saves detected while recording this folder. Support for KRA and some uncompressed PSD files is experimental. Earlier scenes cannot be recovered. Turning this off keeps existing scenes.",
+                  {localize(
+                    "sceneAlbum.appliesToSavesDetectedWhileRecordingThis",
                   )}
                 </p>
               </details>
@@ -361,22 +353,19 @@ export function SceneAlbum({
           )}
           {album.warning && (
             <p role="alert">
-              {tr(
-                "그림을 읽지 못한 버전이 있습니다. 내보낸 이미지를 직접 추가할 수 있습니다.",
-                "Some images could not be read. You can add an exported image manually.",
-              )}
+              {localize("sceneAlbum.someImagesCouldNotBeReadYou")}
             </p>
           )}
           <div className={styles.head}>
             {!editing && (
               <button onClick={() => attachment.current?.click()}>
-                {tr("이미지 추가", "Add image")}
+                {localize("sceneAlbum.addImage")}
               </button>
             )}
             <input
               ref={attachment}
               hidden
-              aria-label={tr("직접 첨부 · PNG 또는 JPEG", "Attach PNG or JPEG")}
+              aria-label={localize("sceneAlbum.attachPNGOrJPEG")}
               type="file"
               accept="image/jpeg,image/png"
               onChange={(e) => {
@@ -400,20 +389,16 @@ export function SceneAlbum({
                 >
                   {editing
                     ? arrange
-                      ? tr("장면 선택으로", "Back to selection")
-                      : tr("장면 목록으로", "Back to scenes")
+                      ? localize("sceneAlbum.backToSelection")
+                      : localize("sceneAlbum.backToScenes")
                     : draft.length
-                      ? tr("초안 이어가기", "Continue draft")
-                      : tr("작품 이야기 만들기", "Create a story")}
+                      ? localize("sceneAlbum.continueDraft")
+                      : localize("sceneAlbum.createAStory")}
                 </button>
                 <small>
                   {editing
-                    ? draft.length +
-                      tr("장 선택 · 최대 12장", " selected · up to 12")
-                    : tr(
-                        "두 장을 선택하면 나란히 볼 수 있어요.",
-                        "Select two scenes to compare them side by side.",
-                      )}
+                    ? draft.length + localize("sceneAlbum.selectedUpTo12")
+                    : localize("sceneAlbum.selectTwoScenesToCompareThemSide")}
                 </small>
               </>
             )}
@@ -425,7 +410,7 @@ export function SceneAlbum({
                 disabled={!draft.length}
                 onClick={() => organize(true)}
               >
-                {tr("선택한 장면 편집", "Edit selected scenes")}
+                {localize("sceneAlbum.editSelectedScenes")}
               </button>
             </div>
           )}
@@ -472,28 +457,20 @@ export function SceneAlbum({
                 </p>
                 {!editing && (
                   <details>
-                    <summary>{tr("관리", "Manage")}</summary>
+                    <summary>{localize("sceneAlbum.manage")}</summary>
                     <button
                       aria-pressed={s.favorite}
                       onClick={() => run(() => local("favorite", s.id))}
                     >
-                      {s.favorite ? "★" : "☆"} {tr("별표", "Favorite")}
+                      {s.favorite ? "★" : "☆"} {localize("sceneAlbum.favorite")}
                     </button>
                     <button
                       onClick={() => {
-                        if (
-                          window.confirm(
-                            wording(
-                              "album.delete",
-                              "기기에서 이 장면을 삭제할까요? 이 작업은 되돌릴 수 없습니다.",
-                              "Permanently delete this scene from this device?",
-                            ),
-                          )
-                        )
+                        if (window.confirm(wording("album.delete")))
                           void run(() => local("delete", s.id));
                       }}
                     >
-                      {tr("삭제", "Delete")}
+                      {localize("sceneAlbum.delete")}
                     </button>
                   </details>
                 )}
@@ -502,7 +479,7 @@ export function SceneAlbum({
           </div>
           {!(editing && arrange) && limit < items.length && (
             <button onClick={() => more(limit + 12)}>
-              {tr("이전 장면 더 보기", "Show earlier scenes")}
+              {localize("sceneAlbum.showEarlierScenes")}
             </button>
           )}
           {!editing && pair.length === 2 && (
@@ -515,7 +492,7 @@ export function SceneAlbum({
           {editing && arrange && (
             <>
               <h2>
-                {tr("작품 이야기 ·", "Story ·")} {draft.length}
+                {localize("sceneAlbum.story")} {draft.length}
                 {tr("장", "")}
               </h2>
               <div className={styles.head}>
@@ -525,7 +502,7 @@ export function SceneAlbum({
                     aria-pressed={d.id === selected}
                     onClick={() => select(d.id)}
                   >
-                    {i + 1} {tr("· 장면", "· Scene")} {d.id}
+                    {i + 1} {localize("sceneAlbum.scene2")} {d.id}
                     {failed.includes(d.id) ? " !" : ""}
                   </button>
                 ))}
@@ -534,18 +511,18 @@ export function SceneAlbum({
                 .filter((d) => failed.includes(d.id))
                 .map((d) => (
                   <div role="alert" key={d.id}>
-                    {tr("장면", "Scene")} {d.id}
-                    {tr("을 불러오지 못했어요.", " could not be loaded.")}
+                    {localize("sceneAlbum.scene3")} {d.id}
+                    {localize("sceneAlbum.couldNotBeLoaded2")}
                     <button
                       onClick={() => {
                         select(d.id);
                         retryImage((n) => n + 1);
                       }}
                     >
-                      {tr("다시 시도", "Retry")}
+                      {localize("sceneAlbum.retry")}
                     </button>
                     <button onClick={() => remove(d.id)}>
-                      {tr("초안에서 빼기", "Remove from draft")}
+                      {localize("sceneAlbum.removeFromDraft")}
                     </button>
                   </div>
                 ))}
@@ -562,14 +539,13 @@ export function SceneAlbum({
                       <div>
                         <input
                           aria-label={
-                            tr("장면 ", "Scene ") +
+                            localize("sceneAlbum.scene") +
                             (i + 1) +
-                            tr(" 설명", " description")
+                            localize("sceneAlbum.description")
                           }
                           maxLength={500}
-                          placeholder={tr(
-                            "어떤 고민을 했나요? (선택)",
-                            "What were you considering? (optional)",
+                          placeholder={localize(
+                            "sceneAlbum.whatWereYouConsideringOptional",
                           )}
                           value={d.note}
                           onChange={(e) =>
@@ -592,7 +568,7 @@ export function SceneAlbum({
                               )
                             }
                           />
-                          {tr("기록일 포함", "Include record date")}
+                          {localize("sceneAlbum.includeRecordDate")}
                         </label>
                         <button
                           aria-pressed={
@@ -600,30 +576,25 @@ export function SceneAlbum({
                           }
                           onClick={() => choose(d.id)}
                         >
-                          {tr("표지", "Cover")}
+                          {localize("sceneAlbum.cover")}
                         </button>
                         <button disabled={!i} onClick={() => move(i, -1)}>
-                          {tr("앞으로", "Move earlier")}
+                          {localize("sceneAlbum.moveEarlier")}
                         </button>
                         <button
                           disabled={i === draft.length - 1}
                           onClick={() => move(i, 1)}
                         >
-                          {tr("뒤로", "Move later")}
+                          {localize("sceneAlbum.moveLater")}
                         </button>
                         <button onClick={() => remove(d.id)}>
-                          {tr("초안에서 빼기", "Remove from draft")}
+                          {localize("sceneAlbum.removeFromDraft")}
                         </button>
                       </div>
                     </div>
                   ),
               )}
-              <p>
-                {tr(
-                  "초안은 앱을 종료하거나 프로젝트를 변경하면 사라져요.",
-                  "This draft is lost if you quit the app or switch projects.",
-                )}
-              </p>
+              <p>{localize("sceneAlbum.thisDraftIsLostIfYouQuit")}</p>
             </>
           )}
         </fieldset>

@@ -1,13 +1,13 @@
-import { tr, locale } from "./i18n.js";
+import { t as localize, tr, locale } from "./i18n.js";
 import type { Row } from "./log.js";
 import { activity, type Day, type Group } from "./workSummary.js";
 
 export const periods = () =>
   [
-    [0, tr("전체 기간", "All time")],
-    [1, tr("오늘", "Today")],
-    [7, tr("최근 7일", "Last 7 days")],
-    [30, tr("최근 30일", "Last 30 days")],
+    [0, localize("activityRange.allTime")],
+    [1, localize("activityRange.today")],
+    [7, localize("activityRange.last7Days")],
+    [30, localize("activityRange.last30Days")],
   ] as const;
 export type Period = ReturnType<typeof periods>[number][0];
 
@@ -61,7 +61,7 @@ export function storageActivity(days: readonly Day[]) {
         part.modified += group.ids.length;
         const reason =
           group.limit ||
-          (!group.total && tr("비교 기준 미확인", "Unknown baseline"));
+          (!group.total && localize("activityRange.unknownBaseline"));
         if (reason) {
           limited.add(group.file);
           if (!part.limits.includes(reason)) part.limits.push(reason);
@@ -119,11 +119,11 @@ export function activityRange(days: Day[], period: Period, today: string) {
 }
 
 const units = () => ({
-  characters: tr("본문 글자 수", "Characters"),
-  layers: tr("레이어 수", "Layers"),
-  slides: tr("슬라이드 수", "Slides"),
-  worksheets: tr("워크시트 수", "Worksheets"),
-  nodes: tr("노드 수", "Nodes"),
+  characters: localize("activityRange.characters"),
+  layers: localize("activityRange.layers"),
+  slides: localize("activityRange.slides"),
+  worksheets: localize("activityRange.worksheets"),
+  nodes: localize("activityRange.nodes"),
 });
 
 // A measured group has passed the summary reader's lineage, correction,
@@ -159,7 +159,8 @@ export function comparedValues(group: Group, current: Row, previous?: Row) {
       ? (delta.characters_added ?? NaN) - (delta.characters_removed ?? NaN)
       : delta[`${unit}_net_change`];
   if (after - before !== net) return;
-  const suffix = unit === "characters" ? tr("자", " chars") : tr("개", "");
+  const suffix =
+    unit === "characters" ? localize("activityRange.chars") : tr("개", "");
   return {
     label: units()[unit],
     before: before.toLocaleString(locale()) + suffix,

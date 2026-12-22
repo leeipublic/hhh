@@ -1,4 +1,4 @@
-import { tr } from "./i18n.js";
+import { t as localize, tr } from "./i18n.js";
 import { invoke } from "@tauri-apps/api/core";
 import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import { clean, inLocation, type Project } from "./log";
@@ -150,14 +150,14 @@ export function Pending({
           onClick={error ? again : () => open(true)}
         >
           {error
-            ? tr("대기 목록 다시 확인", "Recheck queue")
-            : tr("분석 중 · ", "Analyzing · ") + visibleTotal + tr("건", "")}
+            ? localize("pending.recheckQueue")
+            : localize("pending.analyzing") + visibleTotal + tr("건", "")}
         </button>
       )}
       <dialog
         className={s.queue}
         ref={dialog}
-        aria-label={tr("분석 대기 목록", "Analysis queue")}
+        aria-label={localize("pending.analysisQueue")}
         onClose={() => {
           open(false);
           reset();
@@ -166,38 +166,31 @@ export function Pending({
           else returnToLog();
         }}
       >
-        <h2>{tr("분석 대기 목록", "Analysis queue")}</h2>
+        <h2>{localize("pending.analysisQueue")}</h2>
         {opened &&
           (done ? (
-            <p role="status">
-              {tr("대기 중인 파일이 없습니다.", "No files queued.")}
-            </p>
+            <p role="status">{localize("pending.noFilesQueued")}</p>
           ) : error ? (
             <>
-              <p role="alert">
-                {tr("목록을 확인할 수 없습니다.", "Queue unavailable.")}
-              </p>
+              <p role="alert">{localize("pending.queueUnavailable")}</p>
               <button
                 onClick={() => {
                   close.current?.focus();
                   again();
                 }}
               >
-                {tr("대기 목록 다시 확인", "Recheck queue")}
+                {localize("pending.recheckQueue")}
               </button>
             </>
           ) : !page ? (
-            <p role="status">{tr("목록 확인 중…", "Checking queue…")}</p>
+            <p role="status">{localize("pending.checkingQueue")}</p>
           ) : (
             <>
               <p>
-                {tr("분석 중 ·", "Analyzing ·")} {page.total}
+                {localize("pending.analyzing2")} {page.total}
                 {tr("건", "")}
               </p>
-              <ul
-                tabIndex={0}
-                aria-label={tr("분석할 파일", "Files to analyze")}
-              >
+              <ul tabIndex={0} aria-label={localize("pending.filesToAnalyze")}>
                 {page.files.map((file) => (
                   <li key={file}>{clean(file)}</li>
                 ))}
@@ -206,16 +199,16 @@ export function Pending({
           ))}
         <div>
           <button aria-disabled={!after} onClick={first}>
-            {tr("처음", "First")}
+            {localize("pending.first")}
           </button>
           <button
             aria-disabled={!page?.next}
             onClick={() => page?.next && reset(page.next)}
           >
-            {tr("다음", "Next")}
+            {localize("pending.next")}
           </button>
           <button ref={close} onClick={() => dialog.current?.close()}>
-            {tr("닫기", "Close")}
+            {localize("pending.close")}
           </button>
         </div>
       </dialog>

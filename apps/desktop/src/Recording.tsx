@@ -1,4 +1,4 @@
-import { tr, locale, language } from "./i18n.js";
+import { t as localize, tr, locale, language } from "./i18n.js";
 import { useState, useEffect, useMemo, useRef, type ReactNode } from "react";
 import { invoke, isTauri, Channel } from "@tauri-apps/api/core";
 import { Formats, importResult } from "./Import";
@@ -91,11 +91,11 @@ function startTime(date: Date) {
     });
   const h = date.getHours();
   return (
-    (h < 12 ? tr("오전 ", "AM ") : tr("오후 ", "PM ")) +
+    (h < 12 ? localize("recording.am") : localize("recording.pm")) +
     (h % 12 || 12) +
     tr("시 ", ":") +
     String(date.getMinutes()).padStart(2, "0") +
-    tr("분", " min")
+    localize("recording.min")
   );
 }
 function clock(ms: number) {
@@ -143,25 +143,22 @@ export function Control({
   const interrupted =
     apps && (!live || live.reason || live.age == null || live.age > 3000);
   const heading = stale
-    ? tr("기록 상태를 확인할 수 없어요", "Recording status unavailable")
+    ? localize("recording.recordingStatusUnavailable")
     : prep
-      ? tr("폴더 확인 중…", "Checking folder…")
+      ? localize("recording.checkingFolder")
       : stopping
-        ? tr("중단 요청 중…", "Requesting stop…")
+        ? localize("recording.requestingStop")
         : running
           ? interrupted
-            ? tr("파일 기록 중 · 앱 확인 필요", "Recording files · Check apps")
+            ? localize("recording.recordingFilesCheckApps")
             : apps
-              ? tr("파일과 앱 기록 중", "Recording files and apps")
-              : tr("파일만 기록 중", "Recording files only")
+              ? localize("recording.recordingFilesAndApps")
+              : localize("recording.recordingFilesOnly")
           : problem
-            ? tr(
-                "파일 기록을 시작하지 못했어요",
-                "Could not start file recording",
-              )
+            ? localize("recording.couldNotStartFileRecording")
             : paused
-              ? tr("작업 기록 일시 정지됨", "Recording paused")
-              : tr("기록 시작 전", "Ready to record");
+              ? localize("recording.recordingPaused")
+              : localize("recording.readyToRecord");
   const state = p.importState;
   return (
     <>
@@ -177,8 +174,8 @@ export function Control({
             <div className="watch">
               <small>
                 {stale
-                  ? tr("마지막 확인까지", "At last check")
-                  : tr("시작 후 경과", "Elapsed")}
+                  ? localize("recording.atLastCheck")
+                  : localize("recording.elapsed")}
               </small>
               <b className="clock">{clock(p.elapsedMs)}</b>
             </div>
@@ -186,31 +183,22 @@ export function Control({
         </div>
         <p>
           {stale
-            ? tr(
-                "마지막 확인 이후는 알 수 없어요. 연결되면 다시 확인해요.",
-                "No updates since the last check. Will retry when connected.",
-              )
+            ? localize("recording.noUpdatesSinceTheLastCheckWill")
             : prep
-              ? tr(
-                  "기록을 시작할 수 있는지 확인하고 있어요.",
-                  "Checking whether recording can start.",
-                )
+              ? localize("recording.checkingWhetherRecordingCanStart")
               : running
                 ? (p.startedAt
                     ? startTime(new Date(p.startedAt)) + tr(" 시작 · ", " · ")
                     : "") +
-                  tr(
-                    "이 폴더 전체에서 지원하는 파일의 저장을 확인해요.",
-                    "Watching supported files throughout this folder.",
+                  localize(
+                    "recording.watchingSupportedFilesThroughoutThisFolder",
                   )
                 : paused
-                  ? tr(
-                      "이전 기록은 남아 있어요. 다시 시작하면 새 기록이 만들어져요.",
-                      "Previous records are kept. Restarting creates a new record.",
+                  ? localize(
+                      "recording.previousRecordsAreKeptRestartingCreatesA",
                     )
-                  : tr(
-                      "폴더를 선택했어요. 기록을 시작하면 하위 폴더도 함께 확인해요.",
-                      "Folder selected. Recording will include subfolders.",
+                  : localize(
+                      "recording.folderSelectedRecordingWillIncludeSubfolders",
                     )}
         </p>
         {!stale && !prep && !paused && p.scopeRevision !== undefined && (
@@ -220,74 +208,56 @@ export function Control({
             }
           >
             {counts === undefined
-              ? tr("지원 파일 확인 중…", "Checking supported files…") +
+              ? localize("recording.checkingSupportedFiles") +
                 (checked
                   ? " · " +
                     checked.toLocaleString(locale()) +
-                    tr("개 확인", " checked")
+                    localize("recording.checked")
                   : "")
               : counts === null
-                ? tr(
-                    "일부 항목을 확인할 수 없어요. 폴더 권한을 확인하세요.",
-                    "Some items are unavailable. Check folder access.",
-                  )
+                ? localize("recording.someItemsAreUnavailableCheckFolderAccess")
                 : counts.candidates
-                  ? tr("지원하는 파일 ", "Supported files ") +
+                  ? localize("recording.supportedFiles") +
                     counts.candidates.toLocaleString(locale()) +
                     tr("개 · ", " · ") +
                     counts.formats.join(", ")
-                  : tr(
-                      "지금은 지원하는 파일이 없어요. 기록을 켜 두면 새로 저장하는 지원 파일을 기록해요.",
-                      "No supported files yet. Keep recording to capture supported files as you save them.",
+                  : localize(
+                      "recording.noSupportedFilesYetKeepRecordingTo",
                     )}{" "}
             <Formats />
             {!counts?.candidates && counts !== undefined && (
               <button onClick={onRefresh} className="link">
-                {tr("다시 확인", "Recheck")}
+                {localize("recording.recheck")}
               </button>
             )}
           </div>
         )}
         {available === false && (
-          <p>
-            {tr(
-              "이 버전에서는 파일만 기록할 수 있어요.",
-              "This version records files only.",
-            )}
-          </p>
+          <p>{localize("recording.thisVersionRecordsFilesOnly")}</p>
         )}
         {running && live?.stopped && (
           <p className="notice">
-            {tr(
-              "앱 기록을 멈췄어요. 다시 켜려면 작업 기록을 일시 정지한 뒤 새로 시작하세요.",
-              "App recording stopped. Pause and restart recording to enable it again.",
-            )}
+            {localize("recording.appRecordingStoppedPauseAndRestartRecording")}
           </p>
         )}
         <div className="actions">
           {children}
           {running && apps && (
             <button className="border" onClick={onStop} disabled={!!command}>
-              {tr("앱 기록만 중단", "Stop app recording")}
+              {localize("recording.stopAppRecording")}
             </button>
           )}
           {!running && !prep && p.scopeRevision !== undefined && (
             <button className="border" onClick={onImport}>
-              {tr("과거 작업 가져오기", "Import past work")}
+              {localize("recording.importPastWork")}
             </button>
           )}
         </div>
         {running && !stale && (
           <p className="muted">
             {apps
-              ? tr(
-                  "일시 정지하면 파일과 앱 기록이 모두 멈춰요. 앱만 멈추면 파일 기록은 계속돼요.",
-                  "Pausing stops file and app recording. Stopping apps alone keeps file recording on.",
-                )
-              : tr(
-                  "일시 정지해도 저장된 기록은 남아요.",
-                  "Saved records are kept when paused.",
-                )}
+              ? localize("recording.pausingStopsFileAndAppRecordingStopping")
+              : localize("recording.savedRecordsAreKeptWhenPaused")}
           </p>
         )}
       </section>
@@ -303,17 +273,17 @@ export function Control({
           {state.report.finished_at && (
             <small>
               {new Date(state.report.finished_at).toLocaleString(locale())}{" "}
-              {tr("확인", "checked")}
+              {localize("recording.checked2")}
             </small>
           )}
           <button className="link" onClick={onImport}>
             {state.running
-              ? tr("진행 상황 보기", "View progress")
-              : tr("처리 내역 보기", "View processing details")}
+              ? localize("recording.viewProgress")
+              : localize("recording.viewProcessingDetails")}
           </button>
           {!state.running && !!state.report.new_versions && (
             <button className="link" onClick={onView}>
-              {tr("작업 기록 보기", "View work log")}
+              {localize("recording.viewWorkLog")}
             </button>
           )}
         </div>
@@ -324,10 +294,10 @@ export function Control({
 
 function origin(row: Row) {
   const { state, source } = row.record.observation;
-  if (source === "historical_import") return tr("과거 작업", "Past work");
-  if (source === "rescan") return tr("재검사", "Rescan");
-  if (state === "baseline") return tr("처음 확인", "First seen");
-  return tr("저장 확인", "Save detected");
+  if (source === "historical_import") return localize("recording.pastWork");
+  if (source === "rescan") return localize("recording.rescan");
+  if (state === "baseline") return localize("recording.firstSeen");
+  return localize("recording.saveDetected");
 }
 function when(row: Row, short = false) {
   const stamp = rowTime(row.record);
@@ -335,13 +305,13 @@ function when(row: Row, short = false) {
     ? short
       ? stamp.slice(11, 16)
       : stamp.slice(0, 16).replace("T", " ")
-    : (row.record.observation.date ?? tr("날짜 미상", "Unknown date"));
+    : (row.record.observation.date ?? localize("recording.unknownDate"));
 }
 function changeText(row: Row) {
   return summary(row)
-    .replace(/^본문 (\d+)자/, tr("글자 $1자", "$1 characters"))
-    .replace(/^레이어 \+(\d+)개/, tr("레이어 $1개 추가", "$1 layers added"))
-    .replace(/^레이어 -(\d+)개/, tr("레이어 $1개 감소", "$1 layers removed"));
+    .replace(/^본문 (\d+)자/, localize("recording.item1Characters"))
+    .replace(/^레이어 \+(\d+)개/, localize("recording.item1LayersAdded"))
+    .replace(/^레이어 -(\d+)개/, localize("recording.item1LayersRemoved"));
 }
 function FileDetail({ rows, row }: { rows: Row[]; row: Row }) {
   const [limit, setLimit] = useState(10);
@@ -357,12 +327,12 @@ function FileDetail({ rows, row }: { rows: Row[]; row: Row }) {
       </p>
       {currentPath(row) !== row.relative && (
         <p>
-          {tr("저장 당시 위치 ·", "Location at save ·")} {row.relative}
+          {localize("recording.locationAtSave")} {row.relative}
         </p>
       )}
       <details>
         <summary>
-          {tr("이 파일의 기록 ·", "History of this file ·")} {versions.length}
+          {localize("recording.historyOfThisFile")} {versions.length}
           {tr("건", "")}
         </summary>
         <ol>
@@ -375,14 +345,11 @@ function FileDetail({ rows, row }: { rows: Row[]; row: Row }) {
         </ol>
         {versions.length > limit && (
           <button className="border" onClick={() => setLimit((n) => n + 10)}>
-            {tr("저장 기록 더 보기", "Show more saves")}
+            {localize("recording.showMoreSaves")}
           </button>
         )}
         <small>
-          {tr(
-            "선택한 기록과 연결이 확인된 저장본만 보여요.",
-            "Only versions linked to the selected record are shown.",
-          )}
+          {localize("recording.onlyVersionsLinkedToTheSelectedRecord")}
         </small>
       </details>
     </div>
@@ -436,17 +403,17 @@ export function FileLog({
       <div className="fileHead">
         <h2>
           {page === "recent"
-            ? tr("최근 파일 변경", "Recent file changes")
+            ? localize("recording.recentFileChanges")
             : page === "all"
-              ? tr("전체 파일 기록", "All file records")
-              : tr("작업 통계", "Work stats")}{" "}
+              ? localize("recording.allFileRecords")
+              : localize("recording.workStats")}{" "}
           · {page === "recent" ? recent.length : rows.length}
           {tr("건", "")}
         </h2>
         <div
           className="switches"
           role="group"
-          aria-label={tr("파일 기록 보기", "View file records")}
+          aria-label={localize("recording.viewFileRecords")}
         >
           {(["recent", "all", "stats"] as const).map((id, i) => (
             <button
@@ -456,9 +423,9 @@ export function FileLog({
             >
               {
                 [
-                  tr("최근 기록", "Recent"),
-                  tr("전체 기록", "All records"),
-                  tr("통계", "Stats"),
+                  localize("recording.recent"),
+                  localize("recording.allRecords"),
+                  localize("recording.stats"),
                 ][i]
               }
             </button>
@@ -467,24 +434,18 @@ export function FileLog({
       </div>
       {!!project.pending && (
         <p role="status" className="notice">
-          {tr("작업 파일", "Files")} {project.pending}
-          {tr("개 확인·분석 중…", " being checked…")}
+          {localize("recording.files")} {project.pending}
+          {localize("recording.beingChecked")}
         </p>
       )}
       <div hidden={page !== "recent"}>
         {!rows.length && !project.pending && (
           <p className="muted">
             {path
-              ? tr("이 위치에는 아직 기록이 없어요.", "No records here yet.")
+              ? localize("recording.noRecordsHereYet")
               : project.tracking
-                ? tr(
-                    "저장을 기다리고 있어요. 작업 파일을 저장하면 여기에 표시돼요.",
-                    "Waiting for changes. Save a file to see it here.",
-                  )
-                : tr(
-                    "아직 파일 기록이 없어요. 예전 파일은 과거 작업 가져오기로 추가할 수 있어요.",
-                    "No file records yet. Import past work to add earlier files.",
-                  )}
+                ? localize("recording.waitingForChangesSaveAFileTo")
+                : localize("recording.noFileRecordsYetImportPastWork")}
           </p>
         )}
         {recent.map((row) => {
@@ -548,7 +509,7 @@ export function FileLog({
               expand([]);
             }}
           >
-            {tr("새 파일 기록 보기", "Show new file records")}
+            {localize("recording.showNewFileRecords")}
           </button>
         )}
       </div>

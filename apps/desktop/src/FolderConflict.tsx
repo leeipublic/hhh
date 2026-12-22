@@ -1,7 +1,7 @@
+import { t as localize } from "./i18n.js";
 import { invoke } from "@tauri-apps/api/core";
 import { useLayoutEffect, useRef, useState } from "react";
 import { splitFailure } from "./errorText";
-import { tr } from "./i18n.js";
 export type Conflict = {
   kind: "inside" | "contains";
   selectedName: string;
@@ -75,28 +75,26 @@ export function FolderConflict({
     >
       <h2 id="folder-overlap" style={{ overflowWrap: "anywhere" }}>
         {inside
-          ? tr("이미 프로젝트에 포함된 폴더입니다", "Already inside a project")
-          : tr(
-              "이 폴더에 등록된 프로젝트가 있습니다",
-              "This folder contains existing projects",
-            )}
+          ? localize("folderConflict.alreadyInsideAProject")
+          : localize("folderConflict.thisFolderContainsExistingProjects")}
       </h2>
       {stage === "busy" ? (
-        <p role="status">
-          {tr("새 프로젝트를 확인하고 있어요…", "Checking the new project…")}
-        </p>
+        <p role="status">{localize("folderConflict.checkingTheNewProject")}</p>
       ) : stage === "confirm" ? (
         <>
           <p>
-            {tr(
-              `앞으로 ‘${value.selectedName}’의 변경은 새 프로젝트에서만 기록합니다. 이전 기록은 ‘${value.projects[0].name}’에 남습니다.`,
-              `Future changes to ${value.selectedName} will be recorded only in the new project. Previous work remains in ${value.projects[0].name}.`,
+            {localize(
+              "folderConflict.futureChangesToSelectedNameWillBeRecorded",
+              {
+                selectedName: String(value.selectedName),
+                name: String(value.projects[0].name),
+              },
             )}
           </p>
           <div className="spread">
-            <button onClick={close}>{tr("취소", "Cancel")}</button>
+            <button onClick={close}>{localize("folderConflict.cancel")}</button>
             <button className="primary" onClick={confirm}>
-              {tr("분리 확인", "Confirm split")}
+              {localize("folderConflict.confirmSplit")}
             </button>
           </div>
         </>
@@ -109,20 +107,20 @@ export function FolderConflict({
               <div key={p.id} className="spread">
                 <strong style={{ overflowWrap: "anywhere" }}>{p.name}</strong>
                 <button onClick={() => open(p.id)}>
-                  {tr("기존 프로젝트 열기", "Open existing project")}
+                  {localize("folderConflict.openExistingProject")}
                 </button>
               </div>
             ))}
           </div>
           <div className="spread">
-            <button onClick={close}>{tr("취소", "Cancel")}</button>
+            <button onClick={close}>{localize("folderConflict.cancel")}</button>
             {inside && token && stage === "offer" && (
               <button onClick={() => set("confirm")}>
-                {tr("독립 프로젝트로 등록", "Register separately")}
+                {localize("folderConflict.registerSeparately")}
               </button>
             )}
             <button className="primary" onClick={pick}>
-              {tr("다른 폴더 선택", "Choose another folder")}
+              {localize("folderConflict.chooseAnotherFolder")}
             </button>
           </div>
         </>

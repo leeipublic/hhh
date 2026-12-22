@@ -122,7 +122,65 @@ fn online() -> bool {
     })
 }
 
+// Build only the native resources, even in a Cargo-only checkout.
+fn menu_catalog() {
+    use std::{collections::BTreeMap, fs, path::Path};
+    type Messages = BTreeMap<String, String>;
+    let mut packs = BTreeMap::<String, Messages>::new();
+    let shared = Path::new("../locales");
+    let extra = Path::new("../src/online/locales");
+    println!("cargo:rerun-if-changed={}", shared.display());
+    let extension = online();
+    if extension {
+        println!("cargo:rerun-if-changed={}", extra.display());
+    }
+    for entry in fs::read_dir(shared).expect("locale directory") {
+        let path = entry.unwrap().path();
+        if path.extension().is_none_or(|e| e != "json") {
+            continue;
+        }
+        assert!(path.is_file() && !path.is_symlink());
+        let tag = path.file_stem().unwrap().to_str().unwrap();
+        assert!(
+            tag.split('-')
+                .all(|part| !part.is_empty() && part.bytes().all(|b| b.is_ascii_alphanumeric()))
+        );
+        let mut messages = Messages::new();
+        let mut files = vec![path.clone()];
+        if extension {
+            let another = extra.join(path.file_name().unwrap());
+            if !another.exists() {
+                continue;
+            }
+            files.push(another);
+        }
+        for file in files {
+            assert!(!file.is_symlink());
+            println!("cargo:rerun-if-changed={}", file.display());
+            let data: serde_json::Value =
+                serde_json::from_slice(&fs::read(&file).unwrap()).expect("locale JSON");
+            assert_eq!(data["tag"], tag);
+            for (key, value) in data["messages"].as_object().unwrap() {
+                if key.starts_with("native.") {
+                    let value = value.as_str().expect("native label");
+                    assert!(!value.trim().is_empty() && !value.contains('\0'));
+                    assert!(messages.insert(key.clone(), value.to_owned()).is_none());
+                }
+            }
+        }
+        for name in ["native.open", "native.quit", "native.stop", "native.files"] {
+            assert!(messages.contains_key(name), "{tag}: missing {name}");
+        }
+        assert_eq!(messages["native.open"].matches("{app}").count(), 1);
+        packs.insert(tag.to_owned(), messages);
+    }
+    assert!(packs.contains_key("ko") && packs.contains_key("en"));
+    let out = std::path::PathBuf::from(std::env::var_os("OUT_DIR").unwrap());
+    fs::write(out.join("menus.json"), serde_json::to_vec(&packs).unwrap()).unwrap();
+}
+
 fn main() {
+    menu_catalog();
     match std::env::var("CARGO_CFG_TARGET_OS").as_deref() {
         Ok("macos") => {
             println!("cargo:rerun-if-changed=src/icon.m");

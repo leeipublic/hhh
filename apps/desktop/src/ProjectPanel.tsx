@@ -1,4 +1,4 @@
-import { tr } from "./i18n.js";
+import { t as localize } from "./i18n.js";
 import {
   useEffect,
   useLayoutEffect,
@@ -59,10 +59,7 @@ export function usePanel(
     return (
       !hasDraft.current ||
       window.confirm(
-        tr(
-          "다른 프로젝트를 열면 편집 중인 작품 이야기 초안이 사라져요. 계속할까요?",
-          "Switching projects will discard your current story draft. Continue?",
-        ),
+        localize("projectPanel.switchingProjectsWillDiscardYourCurrentStory"),
       )
     );
   }
@@ -127,35 +124,35 @@ export function ProjectNav({
   return (
     <nav
       className="projectNav"
-      aria-label={tr("프로젝트 화면", "Project views")}
+      aria-label={localize("projectPanel.projectViews")}
     >
       <button
         aria-current={record ? "page" : undefined}
         onClick={() => move(home, true)}
       >
         <Icon name="play" />
-        {tr("기록", "Record")}
+        {localize("projectPanel.record")}
       </button>
       <button
         aria-current={!record && !added(view) ? "page" : undefined}
         onClick={() => move({ screen: "sessions" }, true)}
       >
         <Icon name="history" />
-        {tr("탐색", "Explore")}
+        {localize("projectPanel.explore")}
       </button>
       {More && <More panel={panel} />}
       {live && !record && (
         <button
           className="returnLive"
           onClick={() => move(home, true)}
-          aria-label={tr("기록으로 돌아가기", "Back to recording")}
+          aria-label={localize("projectPanel.backToRecording")}
         >
           <i className="dot" />
           {live.state === "running"
-            ? tr("기록 중", "Recording")
+            ? localize("projectPanel.recording")
             : live.state === "auto"
-              ? tr("자동 일시정지", "Auto-pause")
-              : tr("일시정지", "Pause")}{" "}
+              ? localize("projectPanel.autoPause")
+              : localize("projectPanel.pause")}{" "}
           · {time}
           <Icon name="arrow" />
         </button>

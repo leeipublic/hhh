@@ -1,0 +1,22 @@
+import { expect, test } from "vitest";
+import { readFileSync } from "node:fs";
+import { catalog, locales } from "../../apps/desktop/src/catalogRuntime.js";
+test("settings focus and simple desktop copy do not depend on a translated label", () => {
+  const src = readFileSync("apps/desktop/src/App.tsx", "utf8");
+  expect(src.includes('[aria-label="Recording settings"]')).toBe(false);
+  expect(src.includes("[data-recording-settings]")).toBe(true);
+  for (const tag of locales)
+    expect(
+      Object.keys(catalog[tag].messages).some((k) =>
+        k.startsWith("preferences."),
+      ),
+    ).toBe(true);
+});
+test("all installed languages have a native menu, including the app name", () => {
+  for (const tag of locales) {
+    const data: Record<string, unknown> = catalog[tag].messages;
+    expect(data["native.open"]).toContain("{app}");
+    for (const key of ["native.quit", "native.stop", "native.files"])
+      expect(data[key]).toEqual(expect.any(String));
+  }
+});

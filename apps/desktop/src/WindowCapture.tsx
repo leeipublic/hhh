@@ -2,8 +2,8 @@
 // The native side decides every state shown here; this screen never guesses
 // whether a window is recording. Stops call the host directly so a running
 // command can never hold them back.
+import { t as localize, tr } from "./i18n.js";
 import { useEffect, useId, useRef, useState } from "react";
-import { tr } from "./i18n.js";
 import { Icon } from "./Icons";
 import { mediaMessage, gapText } from "./errorText";
 import type { Project, Session } from "./log";
@@ -28,45 +28,36 @@ import "./timeline.css";
 
 const trackText = (t: MediaTrack) =>
   ({
-    connecting: tr("연결 중", "Connecting"),
-    recording: tr("녹화 중", "Recording"),
-    paused: tr("일시정지", "Paused"),
-    gap: tr("공백", "Gap"),
-    stopped: tr("중지됨", "Stopped"),
-    failed: tr("중단됨", "Failed"),
+    connecting: localize("windowCapture.connecting"),
+    recording: localize("windowCapture.recording"),
+    paused: localize("windowCapture.paused"),
+    gap: localize("windowCapture.gap"),
+    stopped: localize("windowCapture.stopped"),
+    failed: localize("windowCapture.failed"),
   })[t.state];
 
 const modeText = (mode: Mode) =>
   ({
     smart: [
-      tr("스마트 (권장)", "Smart (recommended)"),
-      tr(
-        "화면이 바뀔 때만 장면을 보관해요.",
-        "Keeps a scene only when the window changes.",
-      ),
+      localize("windowCapture.smartRecommended"),
+      localize("windowCapture.keepsASceneOnlyWhenTheWindow"),
     ],
     interval: [
-      tr("간격", "Interval"),
-      tr("정한 간격마다 한 장씩 보관해요.", "Keeps one scene per interval."),
+      localize("windowCapture.interval"),
+      localize("windowCapture.keepsOneScenePerInterval"),
     ],
     normal: [
-      tr("일반 영상", "Video"),
-      tr(
-        "연속 영상으로 보관해요. 저장 공간을 가장 많이 써요.",
-        "Keeps continuous video. Uses the most storage.",
-      ),
+      localize("windowCapture.video"),
+      localize("windowCapture.keepsContinuousVideoUsesTheMostStorage"),
     ],
   })[mode];
 
 /** Ready-made areas to leave out, as fractions of the window. */
 const presets = (): [string, Mask][] => [
-  [
-    tr("위쪽 띠 (메뉴·탭)", "Top strip (menus, tabs)"),
-    { x: 0, y: 0, w: 1, h: 0.1 },
-  ],
-  [tr("아래쪽 띠", "Bottom strip"), { x: 0, y: 0.9, w: 1, h: 0.1 }],
-  [tr("왼쪽 패널", "Left panel"), { x: 0, y: 0, w: 0.25, h: 1 }],
-  [tr("오른쪽 패널", "Right panel"), { x: 0.75, y: 0, w: 0.25, h: 1 }],
+  [localize("windowCapture.topStripMenusTabs"), { x: 0, y: 0, w: 1, h: 0.1 }],
+  [localize("windowCapture.bottomStrip"), { x: 0, y: 0.9, w: 1, h: 0.1 }],
+  [localize("windowCapture.leftPanel"), { x: 0, y: 0, w: 0.25, h: 1 }],
+  [localize("windowCapture.rightPanel"), { x: 0.75, y: 0, w: 0.25, h: 1 }],
 ];
 
 export function WindowCapture({
@@ -165,14 +156,16 @@ export function WindowCapture({
       }}
     >
       <Icon name="stop" />
-      {tr("모든 창 녹화 즉시 정지", "Stop all window recording now")}
+      {localize("windowCapture.stopAllWindowRecordingNow")}
     </button>
   );
   const masks = live.reduce((n, t) => n + (t.masks ?? 0), 0);
   return (
     <section className="windowCapture" aria-labelledby={heading}>
       <div className="spread">
-        <strong id={heading}>{tr("선택한 창 녹화", "Window recording")}</strong>
+        <strong id={heading}>
+          {localize("windowCapture.windowRecording")}
+        </strong>
         <small>
           {recording
             ? tr(
@@ -180,26 +173,20 @@ export function WindowCapture({
                 `Recording ${recording} ${recording === 1 ? "window" : "windows"}`,
               )
             : connecting
-              ? tr("연결 중", "Connecting")
+              ? localize("windowCapture.connecting")
               : live.length
-                ? tr("현재 녹화 중인 창 없음", "No windows recording right now")
-                : tr("꺼짐", "Off")}
+                ? localize("windowCapture.noWindowsRecordingRightNow")
+                : localize("windowCapture.off")}
         </small>
       </div>
       <small>
-        {tr(
-          "직접 고른 창만 소리 없이 녹화해요. 앱 활동이나 중간 이미지 보관과 별도로 켜야 해요.",
-          "Record only the windows you choose, without sound. Turn this on separately from app activity and progress images.",
-        )}
+        {localize("windowCapture.recordOnlyTheWindowsYouChooseWithout")}
       </small>
       {support && !available && (
         <p className="mediaNote" role="status">
           <Icon name="lock" />
           {support.reason === "unsupported"
-            ? tr(
-                "이 기기에서는 창 녹화를 사용할 수 없어요. 파일 기록은 별도로 사용할 수 있어요.",
-                "Window recording is unavailable on this device. You can still record files.",
-              )
+            ? localize("windowCapture.windowRecordingIsUnavailableOnThisDevice")
             : mediaMessage(support.reason ?? "unsupported")}
         </p>
       )}
@@ -207,38 +194,45 @@ export function WindowCapture({
         <p className="mediaCounts">
           <span>
             <Icon name="play" />
-            {tr(`녹화 ${recording}`, `Recording ${recording}`)}
+            {localize("windowCapture.recordingRecording", {
+              recording: String(recording),
+            })}
           </span>
           {!!connecting && (
             <span>
-              {tr(`연결 중 ${connecting}`, `Connecting ${connecting}`)}
+              {localize("windowCapture.connectingConnecting", {
+                connecting: String(connecting),
+              })}
             </span>
           )}
           {!!count("paused") && (
             <span>
               <Icon name="pause" />
-              {tr(`일시정지 ${count("paused")}`, `Paused ${count("paused")}`)}
+              {localize("windowCapture.pausedCountpaused", {
+                countpaused: String(count("paused")),
+              })}
             </span>
           )}
           {!!masks && (
             <span>
               <Icon name="lock" />
-              {tr(`제외 영역 ${masks}`, `Excluded areas ${masks}`)}
+              {localize("windowCapture.excludedAreasMasks", {
+                masks: String(masks),
+              })}
             </span>
           )}
           {!!(count("gap") + count("failed")) && (
             <span>
               <Icon name="stop" />
-              {tr(
-                `공백 ${count("gap") + count("failed")}`,
-                `Gaps ${count("gap") + count("failed")}`,
-              )}
+              {localize("windowCapture.gapsCountgapcountfailed", {
+                countgapcountfailed: String(count("gap") + count("failed")),
+              })}
             </span>
           )}
           {now?.remainingBytes != null && (
             <span>
               <Icon name="save" />
-              {tr("남은 공간 ", "Space left ")}
+              {localize("windowCapture.spaceLeft")}
               {bytes(now.remainingBytes)}
             </span>
           )}
@@ -247,14 +241,8 @@ export function WindowCapture({
       {now?.warning && (
         <p role="alert">
           {now.warning === "space_80"
-            ? tr(
-                "녹화 저장 공간의 80% 이상을 사용했어요. 한도에 닿으면 영상만 멈추고 파일 기록은 계속돼요.",
-                "Over 80% of recording storage is used. At the limit only video stops; file recording continues.",
-              )
-            : tr(
-                "기기 부하가 높아 일부 장면을 건너뛰고 있어요. 녹화할 창 수를 줄이거나 창 크기를 줄여 보세요. 파일 기록은 계속돼요.",
-                "Some scenes are skipped because the device is busy. Try recording fewer or smaller windows. File recording continues.",
-              )}
+            ? localize("windowCapture.over80OfRecordingStorageIsUsed")
+            : localize("windowCapture.someScenesAreSkippedBecauseTheDevice")}
         </p>
       )}
       {!!tracks.length && (
@@ -298,7 +286,9 @@ export function WindowCapture({
                   }
                 >
                   <Icon name="stop" />
-                  {tr(`${windowLabel(t)} 중지`, `Stop ${windowLabel(t)}`)}
+                  {localize("windowCapture.stopWindowLabelt", {
+                    windowLabelt: String(windowLabel(t)),
+                  })}
                 </button>
               )}
             </li>
@@ -308,36 +298,26 @@ export function WindowCapture({
       {now?.render &&
         !["ready", "failed", "cancelled"].includes(now.render.state) && (
           <small role="status">
-            {tr("타임랩스 만드는 중", "Making timelapse")} ·{" "}
+            {localize("windowCapture.makingTimelapse")} ·{" "}
             {Math.round(now.render.progress * 100)}%
           </small>
         )}
       {available && !session && (
         <small>
           {active
-            ? tr(
-                "일시정지 중에는 창을 추가할 수 없어요. 재개한 뒤 다시 확인하고 시작해요.",
-                "Windows can’t be added while paused. Resume, then confirm again.",
-              )
-            : tr(
-                "파일 기록을 시작하면 창을 추가할 수 있어요.",
-                "Start file recording to add windows.",
-              )}
+            ? localize("windowCapture.windowsCanTBeAddedWhilePaused")
+            : localize("windowCapture.startFileRecordingToAddWindows")}
         </small>
       )}
       {available && session && full && (
         <small role="status">
-          {tr(
-            "최대 창 수에 도달했어요. 다른 창을 추가하려면 먼저 한 창을 중지하세요.",
-            "Window limit reached. Stop one window before adding another.",
-          )}
+          {localize("windowCapture.windowLimitReachedStopOneWindowBefore")}
         </small>
       )}
       {available && session && !full && live.length < tracks.length && (
         <small>
-          {tr(
-            "중지된 창은 자동으로 녹화되지 않아요. 다시 녹화하려면 창을 다시 선택하고 확인하세요.",
-            "Stopped windows do not restart automatically. Choose and confirm the window again to record it.",
+          {localize(
+            "windowCapture.stoppedWindowsDoNotRestartAutomaticallyChoose",
           )}
         </small>
       )}
@@ -348,7 +328,7 @@ export function WindowCapture({
           onClick={choose}
         >
           <Icon name="plus" />
-          {tr("창 추가", "Add window")}
+          {localize("windowCapture.addWindow")}
         </button>
         {run && (
           <button
@@ -364,8 +344,8 @@ export function WindowCapture({
             }
           >
             {live.length
-              ? tr("파일 기록만 계속", "Keep recording files only")
-              : tr("이번 창 녹화 마치기", "Finish this recording")}
+              ? localize("windowCapture.keepRecordingFilesOnly")
+              : localize("windowCapture.finishThisRecording")}
           </button>
         )}
         {!!live.length && !picked && emergencyButton}
@@ -378,7 +358,7 @@ export function WindowCapture({
             {mediaMessage(problem)}{" "}
             {available && session && (
               <button onClick={choose} disabled={busy || full}>
-                {tr("다시 선택", "Choose again")}
+                {localize("windowCapture.chooseAgain")}
               </button>
             )}
           </div>
@@ -516,9 +496,9 @@ function ConfirmWindow({
       }}
     >
       <div className="spread">
-        <h2 id={title}>{tr("이 창을 녹화할까요?", "Record this window?")}</h2>
+        <h2 id={title}>{localize("windowCapture.recordThisWindow")}</h2>
         <button
-          aria-label={tr("닫기", "Close")}
+          aria-label={localize("windowCapture.close")}
           disabled={busy}
           onClick={close}
         >
@@ -528,29 +508,16 @@ function ConfirmWindow({
       <p>
         <strong>{windowLabel(picked)}</strong>
       </p>
-      <p>
-        {tr(
-          "고른 창의 화면만 소리 없이 이 기기에 녹화해요. 다른 창과 화면 전체는 녹화하지 않아요.",
-          "Only the chosen window is recorded on this device, without sound. Other windows and the full screen are not recorded.",
-        )}
-      </p>
+      <p>{localize("windowCapture.onlyTheChosenWindowIsRecordedOn")}</p>
       <p>
         <strong>
-          {tr(
-            "이 창에서 다른 문서를 열면 그 내용도 함께 녹화돼요. 창을 고른다고 문서별로 보호되지는 않아요.",
-            "If you open other documents in this window, they are recorded too. Choosing a window doesn’t protect individual documents.",
-          )}
+          {localize("windowCapture.ifYouOpenOtherDocumentsInThis")}
         </strong>
       </p>
-      <p>
-        {tr(
-          "기록을 멈추거나 일시정지하면 녹화도 바로 멈춰요. 다시 녹화하려면 창을 다시 고르고 확인해야 해요.",
-          "Pausing or stopping recording stops the video at once. To record again, choose and confirm the window again.",
-        )}
-      </p>
+      <p>{localize("windowCapture.pausingOrStoppingRecordingStopsTheVideo")}</p>
       {!adding && (
         <fieldset>
-          <legend>{tr("녹화 방식", "Recording mode")}</legend>
+          <legend>{localize("windowCapture.recordingMode")}</legend>
           {modes.map((m) => (
             <label key={m}>
               <input
@@ -564,14 +531,14 @@ function ConfirmWindow({
           ))}
           {mode === "interval" && (
             <label>
-              {tr("간격", "Interval")}{" "}
+              {localize("windowCapture.interval")}{" "}
               <select
                 value={interval}
                 onChange={(e) => every(Number(e.target.value))}
               >
                 {intervals.map((s) => (
                   <option key={s} value={s}>
-                    {tr(`${s}초마다 한 장`, `One every ${s} s`)}
+                    {localize("windowCapture.oneEverySS", { s: String(s) })}
                   </option>
                 ))}
               </select>
@@ -580,7 +547,7 @@ function ConfirmWindow({
         </fieldset>
       )}
       <fieldset>
-        <legend>{tr("제외할 부분", "Areas to leave out")}</legend>
+        <legend>{localize("windowCapture.areasToLeaveOut")}</legend>
         <div className="maskPreview" aria-hidden="true">
           {masks.map((m, i) => (
             <i
@@ -618,28 +585,25 @@ function ConfirmWindow({
           );
         })}
         <small>
-          {tr(
-            "가린 부분은 저장 전에 지워져요. 창 크기가 바뀌어도 같은 비율로 가려요.",
-            "Covered areas are removed before saving and keep their proportions when the window is resized.",
-          )}
+          {localize("windowCapture.coveredAreasAreRemovedBeforeSavingAnd")}
         </small>
       </fieldset>
       <p>
-        {tr("예상 저장량 ", "Estimated storage ")}
-        {tr("시간당 약 ", "about ")}
+        {localize("windowCapture.estimatedStorage")}
+        {localize("windowCapture.about")}
         {bytes(hourlyBytes(adding ? (running ?? mode) : mode, interval))}
         {tr("", " per hour")}
         {remaining != null && (
           <>
             {" · "}
-            {tr("남은 공간 ", "space left ")}
+            {localize("windowCapture.spaceLeft2")}
             {bytes(remaining)}
           </>
         )}
       </p>
       {!adding && (
         <fieldset>
-          <legend>{tr("타임랩스", "Timelapse")}</legend>
+          <legend>{localize("windowCapture.timelapse")}</legend>
           <label>
             <input
               type="checkbox"
@@ -648,11 +612,13 @@ function ConfirmWindow({
                 setTimelapse((v) => ({ ...v, enabled: e.target.checked }))
               }
             />{" "}
-            {tr("종료 후 자동 생성", "Make automatically after stopping")} ·{" "}
-            {tr(`${timelapse.seconds}초`, `${timelapse.seconds} s`)}
+            {localize("windowCapture.makeAutomaticallyAfterStopping")} ·{" "}
+            {localize("windowCapture.secondsS", {
+              seconds: String(timelapse.seconds),
+            })}
           </label>
           <label>
-            {tr("길이", "Length")}{" "}
+            {localize("windowCapture.length")}{" "}
             <select
               value={timelapse.seconds}
               disabled={!timelapse.enabled}
@@ -662,7 +628,7 @@ function ConfirmWindow({
             >
               {LENGTHS.map((s) => (
                 <option key={s} value={s}>
-                  {tr(`${s}초`, `${s} s`)}
+                  {localize("windowCapture.sS", { s: String(s) })}
                 </option>
               ))}
             </select>
@@ -671,15 +637,14 @@ function ConfirmWindow({
       )}
       {busy && (
         <p role="status">
-          {tr(
-            "창에 연결하고 있어요. 첫 장면을 확인하면 녹화 상태가 표시돼요.",
-            "Connecting to the window. Recording status appears after the first frame.",
+          {localize(
+            "windowCapture.connectingToTheWindowRecordingStatusAppears",
           )}
         </p>
       )}
       <div className="actions">
         <button disabled={busy} onClick={close}>
-          {tr("취소", "Cancel")}
+          {localize("windowCapture.cancel")}
         </button>
         <button
           className="solid"
@@ -693,7 +658,7 @@ function ConfirmWindow({
             })
           }
         >
-          {tr("선택한 창 녹화 시작", "Start recording chosen window")}
+          {localize("windowCapture.startRecordingChosenWindow")}
         </button>
         {(busy || adding) && emergencyButton}
       </div>

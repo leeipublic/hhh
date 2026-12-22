@@ -1,5 +1,5 @@
+import { t as localize, tr, locale, language } from "./i18n.js";
 import { matchingSave } from "./story";
-import { tr, locale, language } from "./i18n.js";
 import { useEffect, useRef, useMemo, useLayoutEffect, useState } from "react";
 import {
   visible,
@@ -47,15 +47,15 @@ import {
 import a from "./activity.module.css";
 
 const events: () => Record<string, string> = () => ({
-  created: tr("생성", "Created"),
-  saved: tr("저장", "Saves"),
-  edited: tr("편집", "Edited"),
-  converted: tr("변환", "Converted"),
-  copied: tr("복사", "Copied"),
-  cropped: tr("자르기", "Cropped"),
-  filtered: tr("필터", "Filtered"),
-  formatted: tr("서식", "Formatted"),
-  resized: tr("크기 조정", "Resized"),
+  created: localize("workLog.created"),
+  saved: localize("workLog.saves"),
+  edited: localize("workLog.edited"),
+  converted: localize("workLog.converted"),
+  copied: localize("workLog.copied"),
+  cropped: localize("workLog.cropped"),
+  filtered: localize("workLog.filtered"),
+  formatted: localize("workLog.formatted"),
+  resized: localize("workLog.resized"),
 });
 const pageSize = 200;
 type Bookmark = { id: number; action: string; next?: number; prior?: number };
@@ -147,11 +147,11 @@ export function WorkLog(props: LogProps) {
         {linked ? (
           <>
             <span>
-              {tr("기록", "Record")} {scope}
-              {tr("와 연결된 이력", " · Linked history")}
+              {localize("workLog.record")} {scope}
+              {localize("workLog.linkedHistory")}
             </span>
             <button onClick={() => change("location")}>
-              {tr("위치별 기록으로 돌아가기", "Return to records by location")}
+              {localize("workLog.returnToRecordsByLocation")}
             </button>
           </>
         ) : (
@@ -159,8 +159,8 @@ export function WorkLog(props: LogProps) {
             <>
               <span>
                 {scope === "location"
-                  ? tr("이 폴더에서 저장한 기록", "Saves in this folder")
-                  : tr("이동 전 저장 기록 포함", "Including saves before move")}
+                  ? localize("workLog.savesInThisFolder")
+                  : localize("workLog.includingSavesBeforeMove")}
               </span>
               <button
                 onClick={() =>
@@ -168,11 +168,8 @@ export function WorkLog(props: LogProps) {
                 }
               >
                 {scope === "location"
-                  ? tr("이동 전 기록 포함", "Include earlier records")
-                  : tr(
-                      "이 폴더에서 저장한 기록만",
-                      "Only saves in this folder",
-                    )}
+                  ? localize("workLog.includeEarlierRecords")
+                  : localize("workLog.onlySavesInThisFolder")}
               </button>
             </>
           )
@@ -194,14 +191,14 @@ function dateTitle(day: Day) {
   const date =
     day.day && language() === "en"
       ? new Date(day.day).toLocaleDateString(locale(), { timeZone: "UTC" })
-      : (day.day?.replaceAll("-", ". ") ?? tr("날짜 미상", "Unknown date"));
+      : (day.day?.replaceAll("-", ". ") ?? localize("workLog.unknownDate"));
   switch (day.source) {
     case "rescan":
-      return tr("재검사 · ", "Rescan · ") + date;
+      return localize("workLog.rescan") + date;
     case "historical":
-      return tr("과거 기록 · ", "Past work · ") + date;
+      return localize("workLog.pastWork") + date;
     case "location":
-      return tr("이동 경로 · 새 저장 없음", "Moved path · No new save");
+      return localize("workLog.movedPathNoNewSave");
     default:
       return date;
   }
@@ -214,18 +211,18 @@ function Daily({ day }: { day: Day }) {
     <div
       className={s.daily}
       role="group"
-      aria-label={dateTitle(day) + tr(" 일별 변화", " daily changes")}
+      aria-label={dateTitle(day) + localize("workLog.dailyChanges")}
     >
       <strong>
-        {tr("저장", "Saves")} {stats.saves}
-        {tr("건 · 최초 등록", " · First seen")} {stats.initial}
-        {tr("건 · 파일 내용 변경", " · Content changes")} {stats.modified}
+        {localize("workLog.saves")} {stats.saves}
+        {localize("workLog.firstSeen")} {stats.initial}
+        {localize("workLog.contentChanges")} {stats.modified}
         {tr("건", "")}
       </strong>
       {day.changes > 0 && (
         <strong>
-          {tr("분석으로 변경 확인", "Verified changes")} {day.changedFiles}
-          {tr("개 · 변화", " · Changes")} {day.changes}
+          {localize("workLog.verifiedChanges")} {day.changedFiles}
+          {localize("workLog.changes")} {day.changes}
           {tr("회", "")}
         </strong>
       )}
@@ -237,10 +234,7 @@ function Daily({ day }: { day: Day }) {
             : stats.formats
                 .find((item) => item.format === format)
                 ?.limits.join(" · ") ||
-              tr(
-                "비교 미상 또는 기준 변경으로 합계 제외",
-                "Excluded due to an unknown comparison or changed baseline",
-              )}
+              localize("workLog.excludedDueToAnUnknownComparisonOr")}
         </span>
       ))}
     </div>
@@ -281,10 +275,10 @@ function WorkSummary({
       <button
         className={s.summaryToggle}
         aria-haspopup="dialog"
-        aria-label={tr("작업 요약", "Work summary")}
+        aria-label={localize("workLog.workSummary")}
         onClick={() => setLimit(30)}
       >
-        <span>{tr("작업", "Work")}</span> {tr("요약", "summary")}
+        <span>{localize("workLog.work")}</span> {localize("workLog.summary")}
       </button>
       {limit > 0 && (
         <dialog
@@ -294,9 +288,9 @@ function WorkSummary({
           onClose={() => setLimit(0)}
         >
           <header>
-            <h2 id="work-summary">{tr("작업 요약", "Work summary")}</h2>
+            <h2 id="work-summary">{localize("workLog.workSummary")}</h2>
             <button
-              aria-label={tr("닫기", "Close")}
+              aria-label={localize("workLog.close")}
               onClick={() => dialog.current?.close()}
             >
               <Icon name="close" />
@@ -304,34 +298,29 @@ function WorkSummary({
           </header>
           {active.length ? (
             <strong className={s.counts}>
-              {tr("활동", "Active")} {totals.days}
-              {tr("일 · 작업 파일", " d · Files")}{" "}
+              {localize("workLog.active")} {totals.days}
+              {localize("workLog.dFiles")}{" "}
               {totals.unknown && !totals.files
-                ? tr("미상", "Unknown")
+                ? localize("workLog.unknown")
                 : totals.files +
                   (totals.unknown ? tr("개 이상", "+") : tr("개", ""))}{" "}
-              {tr("· 저장", "· Saves")} {totals.saves}
+              {localize("workLog.saves2")} {totals.saves}
               {tr("건", "")}
               <br />
-              {tr("최초 등록", "First seen")} {totals.initial}
-              {tr("건 · 파일 내용 변경", " · Content changes")}{" "}
-              {totals.modified}
-              {tr("건 · 분석으로 확인된 변화", " · Verified changes")}{" "}
-              {totals.changes}
+              {localize("workLog.firstSeen2")} {totals.initial}
+              {localize("workLog.contentChanges")} {totals.modified}
+              {localize("workLog.verifiedChanges2")} {totals.changes}
               {tr("회", "")}
               {totals.unknown > 0 &&
-                tr(" · 분류 미상 ", " · Unclassified ") +
+                localize("workLog.unclassified") +
                   totals.unknown +
                   tr("건", "")}
             </strong>
           ) : (
-            <p>{tr("확인된 변화가 없습니다.", "No verified changes.")}</p>
+            <p>{localize("workLog.noVerifiedChanges")}</p>
           )}
           <p className={s.notice}>
-            {tr(
-              "활동일은 이 기기에서 저장본을 관측한 날입니다. 최초 등록은 처음 관측한 저장본입니다. 파일 내용이 달라져도 분석한 항목은 같을 수 있습니다. 재검사, 과거 기록과 날짜 미상 기록은 제외합니다.",
-              "Active days are days when saves were observed locally. First seen indicates the initial save detected. Content can change without affecting measured items. Excludes rescans, imports and unknown dates.",
-            )}
+            {localize("workLog.activeDaysAreDaysWhenSavesWere")}
           </p>
           {active.slice(0, limit).map((day) => (
             <button
@@ -344,20 +333,20 @@ function WorkSummary({
             >
               <strong>{dateTitle(day)}</strong>
               <span>
-                {tr("저장", "Saves")}{" "}
+                {localize("workLog.saves")}{" "}
                 {day.groups.reduce((n, group) => n + group.ids.length, 0)}
-                {tr("건 · 분석으로 확인", " · Verified")} {day.changes}
+                {localize("workLog.verified")} {day.changes}
                 {tr("회", "")}
               </span>
               <span className={s.signal}>
-                {tr("기록 보기", "View records")}
+                {localize("workLog.viewRecords")}
               </span>
               <Icon name="arrow" />
             </button>
           ))}
           {limit < active.length && (
             <button onClick={() => setLimit(limit + 30)}>
-              {tr("이전 날짜 더 보기", "Show earlier dates")}
+              {localize("workLog.showEarlierDates")}
             </button>
           )}
         </dialog>
@@ -376,35 +365,20 @@ function Recovery({
   tracking: boolean;
 }) {
   const check = limits.includes("limited")
-    ? tr("더 작은 작업본을 준비하세요.", "Prepare a smaller working copy.")
+    ? localize("workLog.prepareASmallerWorkingCopy")
     : limits.includes("damaged")
-      ? tr(
-          "제작 프로그램에서 파일이 정상적으로 열리는지 확인하세요.",
-          "Check that the file opens in its original app.",
-        )
-      : tr(
-          "파일 형식과 확장자가 일치하는지 확인하세요.",
-          "Check that the format matches the extension.",
-        );
+      ? localize("workLog.checkThatTheFileOpensInIts")
+      : localize("workLog.checkThatTheFormatMatchesTheExtension");
   return (
     <details className={s.recheck}>
-      <summary>{tr("다시 확인 방법", "How to recheck")}</summary>
+      <summary>{localize("workLog.howToRecheck")}</summary>
       <p>
         {check}{" "}
         {historical
-          ? tr(
-              "수정한 파일을 과거 작업으로 다시 가져오세요.",
-              "Import the corrected file as past work.",
-            )
+          ? localize("workLog.importTheCorrectedFileAsPastWork")
           : tracking
-            ? tr(
-                "변경한 파일을 다시 저장하면 새 저장본을 자동으로 확인합니다.",
-                "Save your changes to automatically check the new version.",
-              )
-            : tr(
-                "추적을 시작한 뒤 변경한 파일을 다시 저장하세요.",
-                "Start tracking and save the changed file again.",
-              )}
+            ? localize("workLog.saveYourChangesToAutomaticallyCheckThe")
+            : localize("workLog.startTrackingAndSaveTheChangedFile")}
       </p>
     </details>
   );
@@ -479,13 +453,13 @@ function PeriodLog(props: ScopedLog) {
     <>
       {props.page !== "all" && (
         <ActivityOverview
-          web={parts.status ?? tr("기기 저장 전용", "Stored locally only")}
+          web={parts.status ?? localize("workLog.storedLocallyOnly")}
           project={project}
           scope={
             typeof scope === "number"
-              ? tr("연결된 이력", "Linked history")
-              : (past ? tr("이전 위치 · ", "Previous location · ") : "") +
-                (path || tr("모든 파일", "All files"))
+              ? localize("workLog.linkedHistory2")
+              : (past ? localize("workLog.previousLocation") : "") +
+                (path || localize("workLog.allFiles"))
           }
           period={period}
           range={range}
@@ -499,14 +473,14 @@ function PeriodLog(props: ScopedLog) {
       {props.page === "all" && (period || selected) ? (
         <div className={s.range}>
           {selected ?? periods().find(([n]) => n === period)?.[1]}{" "}
-          {tr("기록만 보고 있어요.", "records only.")}
+          {localize("workLog.recordsOnly")}
           <button
             onClick={() => {
               setPeriod(0);
               select(undefined);
             }}
           >
-            {tr("전체 기간 보기", "Show all dates")}
+            {localize("workLog.showAllDates")}
           </button>
         </div>
       ) : null}
@@ -869,7 +843,7 @@ function Entries({
     const back = origin ? displayed.get(origin) : undefined;
     const warning = analysisWarning(r.observation.limits);
     const detail = reference
-      ? tr("위치 이동 · 새 저장 없음", "Moved · No new save")
+      ? localize("workLog.movedNoNewSave")
       : group.status === "initial"
         ? summary(row).replace(/^(?:첫 저장본|First save)( · )?/, "")
         : changed
@@ -878,16 +852,16 @@ function Entries({
     const label = reference
       ? ""
       : historical
-        ? tr("과거 기록", "Past record")
+        ? localize("workLog.pastRecord")
         : group.kind === "rescan"
-          ? tr("재검사", "Rescan")
+          ? localize("workLog.rescan2")
           : row.correction
-            ? tr("정정", "Correction")
+            ? localize("workLog.correction")
             : group.status === "initial"
-              ? tr("최초 등록", "First seen")
+              ? localize("workLog.firstSeen2")
               : changed
-                ? tr("파일 내용 변경", "Content changes")
-                : tr("분류 미상", "Unclassified");
+                ? localize("workLog.contentChanges2")
+                : localize("workLog.unclassified2");
 
     return (
       <div key={row.id} className={s.entry} data-observation={row.id}>
@@ -900,16 +874,11 @@ function Entries({
           <button
             data-action="edit"
             className={s.past}
-            aria-label={
-              tr("과거 기록 편집 · ", "Edit imported record · ") + row.relative
-            }
-            title={tr(
-              "작업일 및 이전 버전 편집",
-              "Edit work date and earlier version",
-            )}
+            aria-label={localize("workLog.editImportedRecord") + row.relative}
+            title={localize("workLog.editWorkDateAndEarlierVersion")}
             onClick={() => edit(row.id)}
           >
-            {tr("과거", "Past")}
+            {localize("workLog.past")}
             <Icon name="arrow" />
           </button>
         ) : (
@@ -917,11 +886,11 @@ function Entries({
             dateTime={stamp}
             aria-label={
               reference
-                ? tr("저장 당시 ", "At save ") +
-                  (stamp ?? tr("시간 미상", "Unknown time"))
+                ? localize("workLog.atSave") +
+                  (stamp ?? localize("workLog.unknownTime"))
                 : stamp
                   ? undefined
-                  : tr("시간 미상", "Unknown time")
+                  : localize("workLog.unknownTime")
             }
           >
             {stamp?.slice(11, 16) ?? "—"}
@@ -931,11 +900,11 @@ function Entries({
           <button
             data-action="edit"
             className={s.lineage}
-            title={tr("이력 정정 · ", "Correct history · ") + position}
+            title={localize("workLog.correctHistory") + position}
             aria-label={
-              tr("이력 정정 · ", "Correct history · ") +
+              localize("workLog.correctHistory") +
               position +
-              tr(" · 기록 ", " · Record ") +
+              localize("workLog.record2") +
               row.id
             }
             onClick={(event) => {
@@ -958,7 +927,7 @@ function Entries({
           {detail && <span>{detail}</span>}
           {local && (
             <span className={a.local}>
-              {tr("기기 전용 ·", "Local only ·")} {local}
+              {localize("workLog.localOnly")} {local}
             </span>
           )}
           {match && previous && (
@@ -971,11 +940,11 @@ function Entries({
               }}
             >
               {match === "same_pixels"
-                ? tr("이전 합성 그림과 일치", "Earlier composite matches")
+                ? localize("workLog.earlierCompositeMatches")
                 : match === "same_body"
-                  ? tr("이전 본문과 일치", "Earlier text matches")
-                  : tr("이전 파일과 일치", "Earlier file matches")}{" "}
-              · {tr("중간 저장 보기", "View intermediate save")}
+                  ? localize("workLog.earlierTextMatches")
+                  : localize("workLog.earlierFileMatches")}{" "}
+              · {localize("workLog.viewIntermediateSave")}
             </button>
           )}
           {back?.previous === row.id && matchingSave(back, displayed) && (
@@ -988,7 +957,7 @@ function Entries({
               }}
             >
               <Icon name="back" />
-              {tr("원래 저장으로", "Back to save")}
+              {localize("workLog.backToSave")}
             </button>
           )}
           {!reference && parts.note?.(row)}
@@ -1001,23 +970,20 @@ function Entries({
           )}
           {reference && (
             <small className={s.location}>
-              {tr("저장 당시 ·", "At save ·")} {row.relative}
+              {localize("workLog.atSave2")} {row.relative}
             </small>
           )}
           {(past || row.currentRelative) && (
             <small className={s.location}>
               {past
-                ? tr("현재 위치 · ", "Current location · ") + currentPath(row)
-                : tr("이전 위치 · ", "Previous location · ") + row.relative}
+                ? localize("workLog.currentLocation") + currentPath(row)
+                : localize("workLog.previousLocation") + row.relative}
             </small>
           )}
           {row.history?.length ? (
             <details>
               <summary>
-                {tr(
-                  "파일 내 편집 이력 · 기기 전용",
-                  "Edit history in file · Local only",
-                )}
+                {localize("workLog.editHistoryInFileLocalOnly")}
               </summary>
               {row.history
                 .map((event) => events()[event])
@@ -1034,14 +1000,15 @@ function Entries({
                   onClick={() => album.open(frame.id)}
                 >
                   <Thumbnail project={project.id} scene={frame.id} />
-                  {tr("장면", "Scene")} {frame.id} {tr("보기", "View")}
+                  {localize("workLog.scene")} {frame.id}{" "}
+                  {localize("workLog.view")}
                 </button>
                 <button
                   data-action="favorite"
                   aria-pressed={frame.favorite}
                   onClick={() => album.favorite(frame.id)}
                 >
-                  {frame.favorite ? "★" : "☆"} {tr("중요", "Important")}
+                  {frame.favorite ? "★" : "☆"} {localize("workLog.important")}
                 </button>
               </span>
             ))}
@@ -1054,7 +1021,7 @@ function Entries({
                 compare(row.id);
               }}
             >
-              {tr("저장본 비교", "Compare versions")}
+              {localize("workLog.compareVersions")}
             </button>
           )}
           {previous && (
@@ -1065,8 +1032,8 @@ function Entries({
           {inspection && !historical && (
             <button
               data-action="inspect"
-              aria-label={tr("현재 파일 분석", "Analyze current file")}
-              title={tr("현재 파일 분석", "Analyze current file")}
+              aria-label={localize("workLog.analyzeCurrentFile")}
+              title={localize("workLog.analyzeCurrentFile")}
               onClick={() =>
                 analyze({
                   row,
@@ -1092,8 +1059,8 @@ function Entries({
           {parts.action?.(row)}
           <button
             data-action="save"
-            aria-label={tr("기록 내보내기", "Export record")}
-            title={tr("기록 내보내기", "Export record")}
+            aria-label={localize("workLog.exportRecord")}
+            title={localize("workLog.exportRecord")}
             onClick={() => save(row.id)}
           >
             <Icon name="save" />
@@ -1107,15 +1074,12 @@ function Entries({
       <div
         className={s.history}
         data-work-history
-        aria-label={tr("작업 이력", "Work history")}
+        aria-label={localize("workLog.workHistory")}
         role="region"
         tabIndex={0}
         ref={scroller}
         aria-keyshortcuts="Enter ArrowDown ArrowUp"
-        aria-description={tr(
-          "위아래 방향키로 기록을 탐색하고 Enter 키로 마지막에 선택한 기록으로 이동합니다.",
-          "Use up and down arrows to browse records. Press Enter to jump to the last selection.",
-        )}
+        aria-description={localize("workLog.useUpAndDownArrowsToBrowse")}
         onFocusCapture={(e) => remember(e.target)}
         onBlurCapture={(e) => {
           if (
@@ -1207,31 +1171,22 @@ function Entries({
         {!rows.length && filter !== "0" && (
           <p className={s.empty}>
             {project.error
-              ? tr("조회 상태를 확인하세요.", "Check filter settings.")
-              : tr("이 기간에 기록이 없습니다.", "No records in this period.")}
+              ? localize("workLog.checkFilterSettings")
+              : localize("workLog.noRecordsInThisPeriod")}
           </p>
         )}
         {!rows.length && filter === "0" && (past || !project.pending) && (
           <p className={s.empty}>
             {path
-              ? tr(
-                  "이 위치에서 저장한 기록이 없습니다.",
-                  "No saves in this location.",
-                )
+              ? localize("workLog.noSavesInThisLocation")
               : project.tracking
-                ? tr(
-                    "아직 저장한 작업 파일이 없습니다.",
-                    "No saved work files yet.",
-                  )
-                : tr(
-                    "작업 기록을 시작하면 이 폴더의 작업 기록이 쌓입니다.",
-                    "Start recording to see work in this folder.",
-                  )}
+                ? localize("workLog.noSavedWorkFilesYet")
+                : localize("workLog.startRecordingToSeeWorkInThis")}
           </p>
         )}
         {first > 0 && (
           <button className={s.secondary} onClick={earlier}>
-            {tr("이전 기록 더 보기", "Load earlier records")}
+            {localize("workLog.loadEarlierRecords")}
           </button>
         )}
         {entries.slice(first, last).map(({ day, group }, index) => {
@@ -1286,9 +1241,8 @@ function Entries({
                         {displayName(position)}
                       </span>
                       <strong>
-                        {tr("저장", "Saves")} {group.ids.length}
-                        {tr("건 · 파일 내용 변경", " · Content changes")}{" "}
-                        {group.ids.length}
+                        {localize("workLog.saves")} {group.ids.length}
+                        {localize("workLog.contentChanges")} {group.ids.length}
                         {tr("건", "")}
                       </strong>
                       <span>
@@ -1297,20 +1251,17 @@ function Entries({
                       <span className={s.tally}>
                         {formatChange(group.total)}
                         {group.changes > 0 &&
-                          tr(
-                            " · 분석으로 확인된 변화 ",
-                            " · Verified changes ",
-                          ) +
+                          localize("workLog.verifiedChanges3") +
                             group.changes +
                             tr("회", "")}
                       </span>
                       <span className={s.tally}>
                         {group.changes === group.ids.length
-                          ? tr("첫 변화", "First change")
-                          : tr("첫 기록", "First record")}{" "}
+                          ? localize("workLog.firstChange")
+                          : localize("workLog.firstRecord")}{" "}
                         · {summary(byId.get(id)!)}
                         {localDetailText(byId.get(id)!) &&
-                          tr(" · 기기 전용 · ", " · Local only · ") +
+                          localize("workLog.localOnly2") +
                             localDetailText(byId.get(id)!)}
                       </span>
                     </button>
@@ -1320,7 +1271,7 @@ function Entries({
                   <div
                     className={s.pager}
                     role="group"
-                    aria-label={tr("저장본 페이지", "Versions page")}
+                    aria-label={localize("workLog.versionsPage")}
                   >
                     <button
                       aria-disabled={!from}
@@ -1331,7 +1282,7 @@ function Entries({
                         }
                       }}
                     >
-                      {tr("이전 저장본", "Earlier versions")}
+                      {localize("workLog.earlierVersions")}
                     </button>
                     <span aria-live="polite" aria-atomic="true">
                       {from + 1}–{to} / {group.ids.length}
@@ -1345,7 +1296,7 @@ function Entries({
                         }
                       }}
                     >
-                      {tr("다음 저장본", "Later versions")}
+                      {localize("workLog.laterVersions")}
                     </button>
                   </div>
                 )}
@@ -1368,7 +1319,7 @@ function Entries({
                 anchor.current = undefined;
               }}
             >
-              {tr("다음 기록 보기", "View next record")}
+              {localize("workLog.viewNextRecord")}
             </button>
             <button
               onClick={() => {
@@ -1376,7 +1327,7 @@ function Entries({
                 focusLog();
               }}
             >
-              {tr("최근 기록으로 이동", "Jump to recent records")}
+              {localize("workLog.jumpToRecentRecords")}
             </button>
           </div>
         )}
@@ -1388,9 +1339,7 @@ function Entries({
         )}
         <span className={s.signal} aria-live="polite" aria-atomic="true">
           {unseen > 0
-            ? tr("읽지 않은 작업 기록 ", "Unread records ") +
-              unseen +
-              tr("건", "")
+            ? localize("workLog.unreadRecords") + unseen + tr("건", "")
             : ""}
         </span>
         {unseen > 0 && (
@@ -1401,7 +1350,7 @@ function Entries({
               focusLog();
             }}
           >
-            {tr("새 기록", "New records")} {unseen}
+            {localize("workLog.newRecords")} {unseen}
             {tr("건", "")} <Icon name="back" />
           </button>
         )}

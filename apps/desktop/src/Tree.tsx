@@ -1,4 +1,4 @@
-import { tr } from "./i18n.js";
+import { t as localize, tr } from "./i18n.js";
 import { useEffect, useState, useMemo, useLayoutEffect, useRef } from "react";
 import { currentPath, pastPaths, validLocation, type Project } from "./log";
 import { invoke } from "@tauri-apps/api/core";
@@ -132,8 +132,8 @@ function Locations({
         <input
           className={s.search}
           type="search"
-          placeholder={tr("파일 또는 폴더 검색", "Search files or folders")}
-          aria-label={title + tr(" 검색", " search")}
+          placeholder={localize("tree.searchFilesOrFolders")}
+          aria-label={title + localize("tree.search")}
           value={query}
           onChange={(e) => {
             type(e.target.value);
@@ -151,28 +151,28 @@ function Locations({
       )}
       {match && (
         <span role="status" className={s.resultCount}>
-          {tr("검색 결과", "Search results")} {visible.length}
+          {localize("tree.searchResults")} {visible.length}
           {tr("개", "")}
         </span>
       )}
       {pages > 1 && (
         <div className={s.pager}>
           <button
-            aria-label={tr("이전 위치 페이지", "Previous locations page")}
+            aria-label={localize("tree.previousLocationsPage")}
             aria-disabled={!active}
             onClick={() => active > 0 && seek(active - 1)}
           >
-            {tr("이전", "Previous")}
+            {localize("tree.previous")}
           </button>
           <span aria-live="polite" aria-atomic="true">
             {active + 1} / {pages}
           </span>
           <button
-            aria-label={tr("다음 위치", "Next location")}
+            aria-label={localize("tree.nextLocation")}
             aria-disabled={active + 1 >= pages}
             onClick={() => active + 1 < pages && seek(active + 1)}
           >
-            {tr("다음", "Next")}
+            {localize("tree.next")}
           </button>
         </div>
       )}
@@ -196,8 +196,8 @@ function Locations({
                       aria-label={
                         label +
                         (open
-                          ? tr(" 접기", " collapse")
-                          : tr(" 펼치기", " expand"))
+                          ? localize("tree.collapse")
+                          : localize("tree.expand"))
                       }
                       onClick={() => {
                         const next = new Set(closed);
@@ -256,7 +256,7 @@ function Branch({
         <button
           aria-label={
             entry.name +
-            (open ? tr(" 접기", " collapse") : tr(" 펼치기", " expand"))
+            (open ? localize("tree.collapse") : localize("tree.expand"))
           }
           aria-expanded={open}
           onClick={() => toggle(!open)}
@@ -343,12 +343,12 @@ function Directory(props: BrowserProps) {
     <div className={folder ? "nested" : "indent"}>
       {error && (
         <button onClick={() => again(retry + 1)}>
-          {tr("폴더를 열 수 없어요. 다시 확인", "Cannot open folder. Retry")}
+          {localize("tree.cannotOpenFolderRetry")}
         </button>
       )}
-      {busy && <small>{tr("폴더 확인 중…", "Checking folder…")}</small>}
+      {busy && <small>{localize("tree.checkingFolder")}</small>}
       {page?.entries.length === 0 && (
-        <small>{tr("표시할 파일이 없어요.", "No files to show.")}</small>
+        <small>{localize("tree.noFilesToShow")}</small>
       )}
       {page?.entries.map((entry) => {
         const path = folder ? folder + "/" + entry.name : entry.name;
@@ -360,7 +360,7 @@ function Directory(props: BrowserProps) {
             className="file"
             aria-label={entry.name}
             aria-description={
-              recorded.has(path) ? tr("기록 있음", "Recorded") : undefined
+              recorded.has(path) ? localize("tree.recorded") : undefined
             }
             aria-current={path === selected || undefined}
             onClick={() => onSelect(path)}
@@ -370,7 +370,7 @@ function Directory(props: BrowserProps) {
             {recorded.has(path) ? (
               <small
                 className="recordedMark"
-                title={tr("기록 있음", "Recorded")}
+                title={localize("tree.recorded")}
                 aria-hidden="true"
               >
                 <Icon name="history" />
@@ -378,8 +378,8 @@ function Directory(props: BrowserProps) {
             ) : (
               <small>
                 {entry.supported
-                  ? tr("지원", "Supported")
-                  : tr("미지원", "Unsupported")}
+                  ? localize("tree.supported")
+                  : localize("tree.unsupported")}
               </small>
             )}
           </button>
@@ -387,7 +387,7 @@ function Directory(props: BrowserProps) {
       })}
       {page?.more && (
         <button disabled={busy} onClick={() => more(limit + 1)}>
-          {tr("항목 더 보기", "Show more")}
+          {localize("tree.showMore")}
         </button>
       )}
     </div>
@@ -442,7 +442,7 @@ export function Tree({
               aria-expanded={open}
               aria-label={
                 project.name +
-                (open ? tr(" 접기", " collapse") : tr(" 펼치기", " expand"))
+                (open ? localize("tree.collapse") : localize("tree.expand"))
               }
               onClick={() => expand(!open)}
             >
@@ -452,7 +452,7 @@ export function Tree({
               className="name"
               aria-label={project.name}
               aria-description={
-                project.tracking ? tr("기록 중", "Recording") : undefined
+                project.tracking ? localize("tree.recording") : undefined
               }
               title={project.name}
               aria-current={active && !selected ? "true" : undefined}
@@ -486,21 +486,21 @@ export function Tree({
           >
             <summary>
               {disk
-                ? tr("기록 있는 항목만 보기", "Show recorded items only")
-                : tr("기록된 위치", "Recorded locations")}
+                ? localize("tree.showRecordedItemsOnly")
+                : localize("tree.recordedLocations")}
             </summary>
-            {!!prior.length && <h2>{tr("현재 위치", "Current location")}</h2>}
+            {!!prior.length && <h2>{localize("tree.currentLocation")}</h2>}
             <Locations
-              title={tr("현재 위치", "Current location")}
+              title={localize("tree.currentLocation")}
               nodes={current}
               selected={active && !past ? selected : ""}
               onSelect={(p) => onSelect(p, false)}
             />
             {!!prior.length && (
               <>
-                <h2>{tr("이전 위치", "Previous location")}</h2>
+                <h2>{localize("tree.previousLocation")}</h2>
                 <Locations
-                  title={tr("이전 위치", "Previous location")}
+                  title={localize("tree.previousLocation")}
                   nodes={prior}
                   selected={active && past ? selected : ""}
                   onSelect={(p) => onSelect(p, true)}

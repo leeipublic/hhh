@@ -1,6 +1,6 @@
+import { t as localize, tr } from "./i18n.js";
 import { FolderConflict, type Conflict } from "./FolderConflict";
 import { useBatch, OtherFiles, occupiedPeer } from "./RecordingIndex";
-import { tr } from "./i18n.js";
 import { fileIssues, indexGuidance, message, messages } from "./errorText";
 import { useAppLanguage, Language } from "./Language";
 import { ProjectNav, usePanel } from "./ProjectPanel";
@@ -91,10 +91,7 @@ export function App({ snapshot }: { snapshot?: Snapshot }) {
   const error = !failure
     ? ""
     : failure.command === "reconnect_folder" && failure.code === "root_changed"
-      ? tr(
-          "원래 폴더가 아닙니다. 이동한 원본 폴더를 선택하세요.",
-          "This is a different folder. Select the original folder you moved.",
-        )
+      ? localize("app.thisIsADifferentFolderSelectThe")
       : message(failure.code);
   const [busy, block] = useState(false);
   const current =
@@ -362,7 +359,7 @@ export function App({ snapshot }: { snapshot?: Snapshot }) {
       }}
     >
       <Icon name="history" />
-      {tr("과거 작업 가져오기", "Import past work")}
+      {localize("app.importPastWork")}
     </button>
   );
   const [conflict, setConflict] = useState<Conflict>();
@@ -412,14 +409,14 @@ export function App({ snapshot }: { snapshot?: Snapshot }) {
     >
       <Icon name={current.tracking ? "pause" : "play"} />
       {current.tracking
-        ? tr("작업 기록 일시 정지", "Pause recording")
+        ? localize("app.pauseRecording")
         : !data.journal && current.startedAt != null
-          ? tr("작업 기록 다시 시작", "Restart recording")
+          ? localize("app.restartRecording")
           : data.journal
             ? current.index?.state === "failed"
-              ? tr("다시 확인하고 기록 시작", "Retry and start recording")
-              : tr("기록 시작", "Start recording")
-            : tr("작업 기록 시작", "Start recording")}
+              ? localize("app.retryAndStartRecording")
+              : localize("app.startRecording")
+            : localize("app.startRecording2")}
     </button>
   );
   const fileIssue =
@@ -428,11 +425,7 @@ export function App({ snapshot }: { snapshot?: Snapshot }) {
       : undefined;
   const problem =
     error ||
-    (offline &&
-      tr(
-        "앱에 연결할 수 없습니다. hhh를 다시 열어 주세요.",
-        "Cannot connect. Reopen hhh.",
-      )) ||
+    (offline && localize("app.cannotConnectReopenHhh")) ||
     (current?.error && message(current.error)) ||
     (data.restoreFailed &&
       !data.keychain &&
@@ -441,7 +434,7 @@ export function App({ snapshot }: { snapshot?: Snapshot }) {
   const setup = (
     <button
       className="gear"
-      aria-label={tr("설정", "Settings")}
+      aria-label={localize("app.settings")}
       aria-expanded={settings}
       onClick={() => show(!settings)}
     >
@@ -512,7 +505,7 @@ export function App({ snapshot }: { snapshot?: Snapshot }) {
     show(true);
     requestAnimationFrame(() => {
       const area = work.current?.querySelector<HTMLElement>(
-        tr('[aria-label="기록 설정"]', '[aria-label="Recording settings"]'),
+        "[data-recording-settings]",
       );
       const target = privacy
         ? area?.querySelector<HTMLElement>(".privacy")
@@ -527,7 +520,7 @@ export function App({ snapshot }: { snapshot?: Snapshot }) {
     return (
       <div className="studio" role="status">
         <span className="logo" role="img" aria-label="hhh." />{" "}
-        {tr("기록 불러오는 중…", "Loading records…")}
+        {localize("app.loadingRecords")}
       </div>
     );
   const frame = (
@@ -539,16 +532,16 @@ export function App({ snapshot }: { snapshot?: Snapshot }) {
           <section
             key={id}
             className={s.appStatus}
-            aria-label={tr("실행 앱 기록 상태", "App recording status")}
+            aria-label={localize("app.appRecordingStatus")}
           >
             {data.projects.find((p) => p.id === id)?.name}{" "}
-            {tr("· 실행 앱 함께 기록 중", "· Recording apps")}
+            {localize("app.recordingApps")}
             <button
               disabled={busy}
               className={s.secondary}
               onClick={() => act("stop_session_apps", { projectId: id })}
             >
-              {tr("앱 기록만 중단", "Stop app recording")}
+              {localize("app.stopAppRecording")}
             </button>
           </section>
         ))}
@@ -569,23 +562,22 @@ export function App({ snapshot }: { snapshot?: Snapshot }) {
                   <button
                     aria-label={
                       current
-                        ? tr("폴더 선택", "Choose folder")
-                        : tr("프로젝트 폴더 추가", "Add project folder")
+                        ? localize("app.chooseFolder")
+                        : localize("app.addProjectFolder")
                     }
-                    title={tr(
-                      "폴더를 선택하면 파일 이름과 크기를 이 기기에 암호화해 색인합니다. 기타 파일은 따로 켤 수 있습니다.",
-                      "Choosing a folder builds an encrypted local index of names and sizes. Other files are opt-in.",
+                    title={localize(
+                      "app.choosingAFolderBuildsAnEncryptedLocal",
                     )}
                     onClick={choose}
                   >
                     <Icon name="plus" />
                     {current
-                      ? tr("폴더 선택", "Choose folder")
-                      : tr("폴더 추가", "Add folder")}
+                      ? localize("app.chooseFolder")
+                      : localize("app.addFolder")}
                   </button>
                   <button
                     ref={drawerClose}
-                    aria-label={tr("파일 목록 닫기", "Close file list")}
+                    aria-label={localize("app.closeFileList")}
                     className="mobile"
                     onClick={closeDrawer}
                   >
@@ -616,9 +608,9 @@ export function App({ snapshot }: { snapshot?: Snapshot }) {
                     }
                   />
                 )}
-                <nav className="tree" aria-label={tr("프로젝트", "Projects")}>
+                <nav className="tree" aria-label={localize("app.projects")}>
                   <div className="projectHeading">
-                    <h2>{tr("프로젝트", "Projects")}</h2>
+                    <h2>{localize("app.projects")}</h2>
                     {batch.tools}
                   </div>
                   {data.projects.map((p) => (
@@ -658,7 +650,7 @@ export function App({ snapshot }: { snapshot?: Snapshot }) {
                   {batch.footer}
                   {!current && (
                     <p className="appname">
-                      {tr("아직 선택한 폴더가 없어요.", "No folder selected.")}
+                      {localize("app.noFolderSelected")}
                     </p>
                   )}
                 </nav>
@@ -680,7 +672,7 @@ export function App({ snapshot }: { snapshot?: Snapshot }) {
                       onClick={() => show(true)}
                     >
                       <Icon name="settings" />
-                      {tr("설정", "Settings")}
+                      {localize("app.settings")}
                     </button>
                   )
                 )}
@@ -689,7 +681,7 @@ export function App({ snapshot }: { snapshot?: Snapshot }) {
             {journal && !area.shown && (
               <button className="mobile backMenu" onClick={() => toggle(true)}>
                 <Icon name="menu" />
-                {tr("메뉴", "Menu")}
+                {localize("app.menu")}
               </button>
             )}
             <main ref={work} hidden={!area.shown} inert={drawer || frozen}>
@@ -697,7 +689,7 @@ export function App({ snapshot }: { snapshot?: Snapshot }) {
                 <div className="row">
                   <button
                     className="mobile"
-                    aria-label={tr("파일 목록", "File list")}
+                    aria-label={localize("app.fileList")}
                     ref={drawerButton}
                     onClick={() => {
                       toggle(true);
@@ -705,7 +697,7 @@ export function App({ snapshot }: { snapshot?: Snapshot }) {
                     }}
                   >
                     <Icon name="folder" />
-                    {tr("파일 목록", "File list")}
+                    {localize("app.fileList")}
                   </button>
                   {current ? (
                     <>
@@ -717,16 +709,13 @@ export function App({ snapshot }: { snapshot?: Snapshot }) {
                         {(!journal || screen === "files") &&
                           path &&
                           " / " +
-                            (past
-                              ? tr("이전 위치 · ", "Previous location · ")
-                              : "") +
+                            (past ? localize("app.previousLocation") : "") +
                             path.split("/").at(-1)}
                       </h1>
                       {slots.projectBadge?.(current.id)}
                       <span id="project-recording-scope" hidden>
-                        {tr(
-                          "선택한 파일과 관계없이 프로젝트 전체의 저장을 기록합니다. 제외한 경로는 기록하지 않습니다.",
-                          "Records saves across the project regardless of selected file. Excluded paths are skipped.",
+                        {localize(
+                          "app.recordsSavesAcrossTheProjectRegardlessOf",
                         )}
                       </span>
                       <span id="project-app-recording" hidden>
@@ -734,16 +723,12 @@ export function App({ snapshot }: { snapshot?: Snapshot }) {
                       </span>
                     </>
                   ) : (
-                    <h1>{tr("작업 기록", "Work log")}</h1>
+                    <h1>{localize("app.workLog")}</h1>
                   )}
                 </div>
                 <small className="row">
                   <Icon name="lock" />
-                  {wording(
-                    "header.storage",
-                    "이 기기에만 저장",
-                    "Stored locally",
-                  )}
+                  {wording("header.storage")}
                 </small>
                 {!journal && setup}
               </header>
@@ -760,7 +745,8 @@ export function App({ snapshot }: { snapshot?: Snapshot }) {
                   <section
                     className={panel.settings + " legacy"}
                     tabIndex={-1}
-                    aria-label={tr("기록 설정", "Recording settings")}
+                    data-recording-settings=""
+                    aria-label={localize("app.recordingSettings")}
                   >
                     <Language />
                     <label className={s.setting}>
@@ -772,10 +758,10 @@ export function App({ snapshot }: { snapshot?: Snapshot }) {
                           act("set_autostart", { enabled: e.target.checked })
                         }
                       />
-                      {tr("로그인할 때 실행", "Launch at sign-in")}
+                      {localize("app.launchAtSignIn")}
                     </label>
                     <h2 tabIndex={-1} className="privacy">
-                      {tr("개인정보 및 기록", "Privacy and recording")}
+                      {localize("app.privacyAndRecording")}
                     </h2>
                     {recording && (
                       <RecordingSettings
@@ -795,7 +781,7 @@ export function App({ snapshot }: { snapshot?: Snapshot }) {
                     {current && !current.tracking && (
                       <div className={s.exclusions}>
                         <label htmlFor="exclude">
-                          {tr("제외 경로 추가", "Add exclusions")}
+                          {localize("app.addExclusions")}
                         </label>
                         <textarea
                           id="exclude"
@@ -808,17 +794,13 @@ export function App({ snapshot }: { snapshot?: Snapshot }) {
                               [current.id]: e.target.value,
                             })
                           }
-                          placeholder={tr(
-                            "예시 폴더/개인 문서.docx",
-                            "Example/Personal document.docx",
+                          placeholder={localize(
+                            "app.examplePersonalDocumentDocx",
                           )}
                           aria-describedby="scope-help"
                         />
                         <small id="scope-help">
-                          {tr(
-                            "프로젝트 안의 경로를 한 줄에 하나씩 입력하세요. 시작을 누르면 제외 목록에 영구 추가됩니다. 시작 대기를 취소해도 유지됩니다.",
-                            "Enter one project path per line. Exclusions become permanent when you press Start, even if you cancel the pending start.",
-                          )}
+                          {localize("app.enterOneProjectPathPerLineExclusions")}
                         </small>
                       </div>
                     )}
@@ -850,10 +832,7 @@ export function App({ snapshot }: { snapshot?: Snapshot }) {
                   )}
                 {journal?.error && (
                   <div className="warn" role="alert">
-                    {tr(
-                      "세션 저장에 문제가 있어요. 저장 공간과 잠금 해제 상태를 확인하세요.",
-                      "Could not save the session. Check free space and make sure storage is unlocked.",
-                    )}
+                    {localize("app.couldNotSaveTheSessionCheckFree")}
                   </div>
                 )}
                 {related && recordingScreen && (
@@ -866,22 +845,12 @@ export function App({ snapshot }: { snapshot?: Snapshot }) {
                     }}
                   >
                     {blockedBy
-                      ? tr(
-                          "‘" +
-                            related.name +
-                            "’에서 진행 중인 기록이나 가져오기를 마친 후 시작하세요.",
-                          "Finish recording or importing in “" +
-                            related.name +
-                            "” before starting here.",
-                        )
-                      : tr(
-                          "‘" +
-                            related.name +
-                            "’와 폴더가 겹쳐요. 기록은 별도로 보관하며 한 번에 한 프로젝트만 기록할 수 있어요.",
-                          "This folder overlaps with “" +
-                            related.name +
-                            "”. Histories are separate. Record one project at a time.",
-                        )}
+                      ? localize("app.finishRecordingOrImportingInNameBefore", {
+                          name: String(related.name),
+                        })
+                      : localize("app.thisFolderOverlapsWithNameHistoriesAre", {
+                          name: String(related.name),
+                        })}
                   </small>
                 )}
                 {journal && current && recordingScreen && (
@@ -904,19 +873,18 @@ export function App({ snapshot }: { snapshot?: Snapshot }) {
                     scope={
                       recording?.available
                         ? recording.mode === "ask"
-                          ? tr("시작할 때 선택", "Ask when starting")
+                          ? localize("app.askWhenStarting")
                           : recording.mode === "always"
-                            ? tr("켜짐", "On")
-                            : tr("꺼짐", "Off")
+                            ? localize("app.on")
+                            : localize("app.off")
                         : startMode === "wait"
-                          ? tr("설정 확인 중", "Checking settings")
+                          ? localize("app.checkingSettings")
                           : recording?.mode === "never"
-                            ? tr("꺼짐", "Off")
-                            : tr("파일만 기록 · ", "Files only · ") +
+                            ? localize("app.off")
+                            : localize("app.filesOnly") +
                               (unavailableReason(recording) ??
-                                tr(
-                                  "이 환경에서는 앱 기록을 지원하지 않아요.",
-                                  "App recording is not supported in this environment.",
+                                localize(
+                                  "app.appRecordingIsNotSupportedInThis",
                                 ))
                     }
                     scenes={
@@ -978,14 +946,8 @@ export function App({ snapshot }: { snapshot?: Snapshot }) {
                 {!journal && current && path && (
                   <small className={panel.scopeHint}>
                     {current.tracking
-                      ? tr(
-                          "프로젝트 전체 기록 중 · 선택한 위치만 표시",
-                          "Recording project · Showing selected location",
-                        )
-                      : tr(
-                          "기록을 시작하면 프로젝트 전체를 감시합니다.",
-                          "Recording monitors the entire project.",
-                        )}
+                      ? localize("app.recordingProjectShowingSelectedLocation")
+                      : localize("app.recordingMonitorsTheEntireProject")}
                   </small>
                 )}
                 {conflict && (
@@ -1030,17 +992,13 @@ export function App({ snapshot }: { snapshot?: Snapshot }) {
                 )}
                 {current && recording?.blocked?.includes(current.id) && (
                   <p role="alert">
-                    {tr(
-                      "이 프로젝트에서 앱 기록을 시작할 수 없어 파일만 기록 중이에요. 다음 기록을 시작할 때 다시 확인해요.",
-                      "App recording couldn’t start for this project. Only files are being recorded. We’ll check again next session.",
-                    )}
+                    {localize("app.appRecordingCouldnTStartForThis")}
                   </p>
                 )}
                 {recording?.error && (
                   <p role="alert">
-                    {tr(
-                      "앱 기록 저장소를 확인할 수 없습니다. 파일 기록은 계속됩니다.",
-                      "App record storage unavailable. File recording continues.",
+                    {localize(
+                      "app.appRecordStorageUnavailableFileRecordingContinues",
                     )}
                   </p>
                 )}
@@ -1064,23 +1022,13 @@ export function App({ snapshot }: { snapshot?: Snapshot }) {
                 {data.keychain && !offline ? (
                   <div className={s.recovery}>
                     <p id="keychain-info">
-                      {tr(
-                        `키체인에서 ${data.keychain.count}개 항목이 잠겨 있어요.`,
-                        `Locked Keychain items: ${data.keychain.count}.`,
-                      )}{" "}
+                      {localize("app.lockedKeychainItemsCount", {
+                        count: String(data.keychain.count),
+                      })}{" "}
                       {data.keychain.project
-                        ? tr(
-                            "다음 항목은 프로젝트 기록용입니다.",
-                            "The next item protects project history.",
-                          )
-                        : tr(
-                            "다음 항목은 앱 데이터용입니다.",
-                            "The next item protects app data.",
-                          )}{" "}
-                      {tr(
-                        "macOS 창에서 요청한 앱이 맞는지 확인하세요. ‘항상 허용’을 선택하면 이 항목은 다음 실행 때 다시 묻지 않아요.",
-                        "Check the requesting app in the macOS dialog. Always Allow remembers access to this item for future launches.",
-                      )}
+                        ? localize("app.theNextItemProtectsProjectHistory")
+                        : localize("app.theNextItemProtectsAppData")}{" "}
+                      {localize("app.checkTheRequestingAppInTheMacOS")}
                     </p>
                     <button
                       type="button"
@@ -1092,28 +1040,19 @@ export function App({ snapshot }: { snapshot?: Snapshot }) {
                         })
                       }
                     >
-                      {tr(
-                        "키체인 항목 1개 허용하기",
-                        "Allow one Keychain item",
-                      )}
+                      {localize("app.allowOneKeychainItem")}
                     </button>
                   </div>
                 ) : keychainChanged && !offline ? (
                   <p role="status" className={s.problem}>
-                    {tr(
-                      "키체인 접근을 확인했어요. 작업을 저장하고 앱을 완전히 종료한 뒤 다시 열어 기존 기록을 불러오세요.",
-                      "Keychain access verified. Save your work, quit the app and reopen it to restore your history.",
-                    )}
+                    {localize("app.keychainAccessVerifiedSaveYourWorkQuit")}
                   </p>
                 ) : (
                   data.restoreFailed &&
                   !offline && (
                     <div className={s.recovery}>
                       <p id="reconnect-info">
-                        {tr(
-                          "이동한 원본 폴더만 연결할 수 있습니다. 이력은 이 기기의 데이터베이스 폴더에 별도 복구 파일로 자동 백업되며 일시정지 상태로 연결됩니다. 작업 기록 시작을 눌러 주세요.",
-                          "Only the original moved folder can reconnect. A recovery copy of the history is saved automatically in the local database folder. Recording stays paused until you start it.",
-                        )}
+                        {localize("app.onlyTheOriginalMovedFolderCanReconnect")}
                       </p>
                       <button
                         className={s.secondary}
@@ -1121,16 +1060,15 @@ export function App({ snapshot }: { snapshot?: Snapshot }) {
                         disabled={busy}
                         onClick={() => act("reconnect_folder")}
                       >
-                        {tr("이동한 폴더 다시 연결", "Reconnect moved folder")}
+                        {localize("app.reconnectMovedFolder")}
                       </button>
                     </div>
                   )
                 )}
                 {current && restored === current.id && !current.tracking && (
                   <p className={s.problem} role="status">
-                    {tr(
-                      "이력을 백업하고 폴더를 다시 연결했습니다. 일시정지 상태입니다. 작업 기록 시작을 눌러 주세요.",
-                      "History backed up and folder reconnected. Recording is paused. Start recording when ready.",
+                    {localize(
+                      "app.historyBackedUpAndFolderReconnectedRecording",
                     )}
                   </p>
                 )}
@@ -1164,17 +1102,9 @@ export function App({ snapshot }: { snapshot?: Snapshot }) {
                 ) : (
                   <section className="center firstProject">
                     <FolderArt />
-                    <h1>
-                      {tr(
-                        "어떤 폴더의 작업을 기록할까요?",
-                        "Which folder would you like to track?",
-                      )}
-                    </h1>
+                    <h1>{localize("app.whichFolderWouldYouLikeToTrack")}</h1>
                     <p>
-                      {tr(
-                        "작업 폴더를 선택한 뒤 기록을 시작하세요. 파일을 저장할 때마다 달라진 내용을 탐색에서 볼 수 있어요.",
-                        "Choose a project folder, then start recording. Review changes in Explore each time you save.",
-                      )}
+                      {localize("app.chooseAProjectFolderThenStartRecording")}
                     </p>
                     <div className="actions">
                       <button
@@ -1183,7 +1113,7 @@ export function App({ snapshot }: { snapshot?: Snapshot }) {
                         onClick={choose}
                       >
                         <Icon name="folder" />
-                        {tr("폴더 선택", "Choose folder")}
+                        {localize("app.chooseFolder")}
                       </button>
                       {importButton}
                     </div>
@@ -1195,13 +1125,7 @@ export function App({ snapshot }: { snapshot?: Snapshot }) {
                   !live &&
                   screen === "sessions" && (
                     <details className="archive">
-                      <summary>
-                        {wording(
-                          "archive.summary",
-                          "앱 기록 보관함",
-                          "App record archive",
-                        )}
-                      </summary>
+                      <summary>{wording("archive.summary")}</summary>
                       <SessionApps
                         running={data.apps}
                         project={current.id}

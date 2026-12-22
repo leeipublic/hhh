@@ -1,7 +1,7 @@
+import { t as localize } from "./i18n.js";
 import { invoke, isTauri } from "@tauri-apps/api/core";
 import { createRoot } from "react-dom/client";
 import { useEffect, useState } from "react";
-import { tr } from "./i18n";
 import { useLanguage } from "./Language";
 import "./shell.css";
 
@@ -41,13 +41,13 @@ function WindowBar() {
     return () => window.removeEventListener("resize", resize);
   }, []);
   const tools = [
-    ["minimize", tr("최소화", "Minimize"), "M2 8h12"],
+    ["minimize", localize("shell.minimize"), "M2 8h12"],
     [
       "toggle",
-      max ? tr("이전 크기로 복원", "Restore") : tr("최대화", "Maximize"),
+      max ? localize("shell.restore") : localize("shell.maximize"),
       max ? "M5 5V2h9v9h-3 M2 5h9v9H2z" : "M2.5 2.5h11v11h-11z",
     ],
-    ["close", tr("닫기", "Close"), "M3 3l10 10M13 3L3 13"],
+    ["close", localize("shell.close"), "M3 3l10 10M13 3L3 13"],
   ];
   return (
     <>

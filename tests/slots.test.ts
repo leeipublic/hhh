@@ -91,15 +91,20 @@ test("this build loads no parts and the work area is always in view", async () =
 });
 
 test("copy keys keep this edition's text unless a part rewords them", () => {
-  const Line = () => slots.useText()("header.storage", "기기", "Device");
-  expect(same(() => h(Line))).toBe("기기");
+  const Line = () => slots.useText()("header.storage");
+  expect(same(() => h(Line))).toBe("이 기기에만 저장");
   expect(
     html(h(Line), { useCopy: () => ({ "header.storage": ["바뀜", "Other"] }) }),
   ).toBe("바뀜");
-  expect(html(h(Line), { useCopy: () => ({}) })).toBe("기기");
+  expect(html(h(Line), { useCopy: () => ({}) })).toBe("이 기기에만 저장");
 });
 
 test("each sentence a part may reword keeps this edition's text and appears once", () => {
+  const packs = ["ko", "en"].map(
+    (tag) =>
+      JSON.parse(readFileSync(desktop + "locales/" + tag + ".json", "utf8"))
+        .messages,
+  );
   const found: Record<string, string[]> = {};
   const src = desktop + "src/";
   for (const name of readdirSync(src).filter((n) => /\.tsx?$/.test(n))) {
@@ -115,11 +120,12 @@ test("each sentence a part may reword keeps this edition's text and appears once
         ts.isCallExpression(node) &&
         node.expression.getText() === "wording"
       ) {
-        const [key, ...text] = node.arguments.map((a) =>
+        const [key] = node.arguments.map((a) =>
           ts.isStringLiteral(a) ? a.text : a.getText(),
         );
         expect(found[key], key).toBeUndefined();
-        found[key] = [name, ...text];
+        expect(node.arguments.length).toBe(1);
+        found[key] = [name, ...packs.map((p) => p["slot." + key])];
       }
       ts.forEachChild(node, visit);
     };

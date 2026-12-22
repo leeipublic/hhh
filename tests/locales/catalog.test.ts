@@ -11,6 +11,10 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { spawnSync } from "node:child_process";
 
+// Import the actual generator once. Each case still reads a fresh directory snapshot.
+const { buildCatalog } = await import(
+  new URL("../../scripts/locales/build.mjs", import.meta.url).href
+);
 test("catalog generation discovers files, rejects invalid or ambiguous translations and preserves the last successful build", () => {
   const root = mkdtempSync(join(tmpdir(), "catalog-"));
   const out = join(root, "catalog.ts");
@@ -29,21 +33,9 @@ test("catalog generation discovers files, rejects invalid or ambiguous translati
   const write = (tag: string) =>
     writeFileSync(file(tag), JSON.stringify(pack(tag)));
   function run(error?: RegExp) {
-    const result = spawnSync(
-      process.execPath,
-      [
-        "--input-type=module",
-        "-e",
-        'import {buildCatalog} from "./scripts/locales/build.mjs"; buildCatalog(process.argv[1],process.argv[2])',
-        root,
-        out,
-      ],
-      { encoding: "utf8" },
-    );
-    if (error) {
-      expect(result.status).not.toBe(0);
-      expect(result.stderr).toMatch(error);
-    } else expect(result.status, result.stderr).toBe(0);
+    const build = () => buildCatalog(root, out);
+    if (error) expect(build).toThrow(error);
+    else build();
   }
   try {
     write("ko");
@@ -77,3 +69,43 @@ test("catalog generation discovers files, rejects invalid or ambiguous translati
     rmSync(root, { recursive: true, force: true });
   }
 }, 15000);
+
+test("only a matching pair can activate a language when an edition has extra copy", () => {
+  const root = mkdtempSync(join(tmpdir(), "edition-locale-"));
+  try {
+    const result = spawnSync(
+      process.execPath,
+      [
+        "--input-type=module",
+        "-e",
+        `
+ import {buildCatalog} from "./scripts/locales/build.mjs";
+ import {mkdirSync,writeFileSync,readFileSync} from "node:fs";
+ import {join} from "node:path";
+ import assert from "node:assert/strict";
+ const root=process.argv[1], common=join(root,'common'), extra=join(root,'extra'),out=join(root,"locales.ts"), ext=join(root,"own.ts");
+ for(const dir of [common,extra])mkdirSync(dir);
+ function put(dir,tag,name=tag){
+   const data={version:1,dir:'ltr',name,tag,formatLocale:tag,messages:{"edition.name":dir===common?"Shared":"Extension",[dir===common?"home.title":"other.title"]:tag}};
+   writeFileSync(join(dir,tag+".json"),JSON.stringify(data));
+ }
+ for(const dir of [common,extra])for(const tag of ["ko","en"])put(dir,tag);
+ put(common,"ja");put(extra,"fr");
+ buildCatalog(common,out,extra,ext);
+ for(const file of [out,ext])assert.doesNotMatch(readFileSync(file,'utf8'),/"ja"|"fr"/);
+ put(extra,"ja","wrong");
+ assert.throws(()=>buildCatalog(common,out,extra,ext),/inconsistent name/);
+ put(extra,"ja");buildCatalog(common,out,extra,ext);
+ for(const file of [out,ext])assert.match(readFileSync(file,'utf8'),/"ja"/);
+ assert.match(readFileSync(out,'utf8'),/Extension/);
+ assert.doesNotMatch(readFileSync(out,'utf8'),/other.title/);
+ `,
+        root,
+      ],
+      { encoding: "utf8" },
+    );
+    expect(result.status, result.stderr).toBe(0);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});

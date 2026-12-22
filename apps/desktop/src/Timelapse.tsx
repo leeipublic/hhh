@@ -1,9 +1,9 @@
 // Timelapse settings, progress and results for one work session. Results
 // stay on this device unless the person takes an explicit action.
+import { t as localize, tr } from "./i18n.js";
 import { useEffect, useMemo, useRef, useState } from "react";
 import type { Panel } from "./ProjectPanel";
 import { useSlots } from "./slots";
-import { tr } from "./i18n.js";
 import { Icon } from "./Icons";
 import { mediaMessage } from "./errorText";
 import {
@@ -35,20 +35,20 @@ import {
 
 export const layoutText = (layout: Layout) =>
   ({
-    single: tr("창별", "Per window"),
-    split: tr("분할", "Split"),
-    active: tr("활성 창", "Active window"),
+    single: localize("timelapse.perWindow"),
+    split: localize("timelapse.split"),
+    active: localize("timelapse.activeWindow"),
   })[layout];
 
 const stateText = (state: Render["state"]) =>
   ({
-    queued: tr("대기 중", "Queued"),
-    planning: tr("장면 고르는 중", "Choosing scenes"),
-    rendering: tr("만드는 중", "Rendering"),
-    verifying: tr("확인 중", "Checking"),
-    ready: tr("준비됨", "Ready"),
-    failed: tr("실패", "Failed"),
-    cancelled: tr("취소됨", "Cancelled"),
+    queued: localize("timelapse.queued"),
+    planning: localize("timelapse.choosingScenes"),
+    rendering: localize("timelapse.rendering"),
+    verifying: localize("timelapse.checking"),
+    ready: localize("timelapse.ready"),
+    failed: localize("timelapse.failed"),
+    cancelled: localize("timelapse.cancelled"),
   })[state];
 
 export function Timelapse({
@@ -162,10 +162,10 @@ export function Timelapse({
   }
   const options: Layout[] = ["single", "split", "active"];
   return (
-    <section className="timelapse" aria-label={tr("타임랩스", "Timelapse")}>
-      <h3>{tr("타임랩스", "Timelapse")}</h3>
+    <section className="timelapse" aria-label={localize("timelapse.timelapse")}>
+      <h3>{localize("timelapse.timelapse")}</h3>
       <fieldset>
-        <legend>{tr("길이", "Length")}</legend>
+        <legend>{localize("timelapse.length")}</legend>
         <div className="choices">
           {LENGTHS.map((s) => (
             <button
@@ -176,7 +176,7 @@ export function Timelapse({
                 setPreset(s);
               }}
             >
-              {tr(`${s}초`, `${s} s`)}
+              {localize("timelapse.sS", { s: String(s) })}
             </button>
           ))}
           <button
@@ -186,12 +186,12 @@ export function Timelapse({
               setCustom(true);
             }}
           >
-            {tr("직접 입력", "Custom")}
+            {localize("timelapse.custom")}
           </button>
         </div>
         {custom && (
           <label>
-            {tr("길이(초)", "Length (seconds)")}{" "}
+            {localize("timelapse.lengthSeconds")}{" "}
             <input
               type="number"
               min={5}
@@ -204,7 +204,7 @@ export function Timelapse({
         )}
       </fieldset>
       <fieldset>
-        <legend>{tr("배치", "Layout")}</legend>
+        <legend>{localize("timelapse.layout")}</legend>
         <div className="choices">
           {options.map((v) => (
             <button
@@ -218,10 +218,7 @@ export function Timelapse({
         </div>
         {layout === "active" && (
           <small>
-            {tr(
-              "맨 앞 창 신호를 믿을 수 있을 때만 활성 창으로 바꿔요. 구분할 수 없으면 분할로 만들어요.",
-              "Switches to the active window only when its signal is reliable; otherwise uses the split layout.",
-            )}
+            {localize("timelapse.switchesToTheActiveWindowOnlyWhen")}
           </small>
         )}
         {tracks.length > 1 &&
@@ -243,7 +240,7 @@ export function Timelapse({
           ))}
       </fieldset>
       <fieldset>
-        <legend>{tr("화면 비율", "Aspect ratio")}</legend>
+        <legend>{localize("timelapse.aspectRatio")}</legend>
         <div className="choices">
           {(["16:9", "9:16", "1:1"] as Aspect[]).map((v) => (
             <button
@@ -256,22 +253,17 @@ export function Timelapse({
           ))}
         </div>
         <small>
-          {tr(
-            "비율을 유지하고 남는 부분은 여백으로 채워요.",
-            "Keeps proportions and fills the rest with margins.",
-          )}
+          {localize("timelapse.keepsProportionsAndFillsTheRestWith")}
         </small>
       </fieldset>
       <fieldset>
-        <legend>
-          {tr("제외 구간과 고정 장면", "Left-out ranges and pinned scenes")}
-        </legend>
+        <legend>{localize("timelapse.leftOutRangesAndPinnedScenes")}</legend>
         <div className="choices">
           <button
             disabled={!zoom}
             onClick={() => zoom && exclude((v) => [...v, zoom])}
           >
-            {tr("확대한 구간 제외", "Leave out zoomed range")}
+            {localize("timelapse.leaveOutZoomedRange")}
           </button>
           <button
             disabled={
@@ -281,10 +273,7 @@ export function Timelapse({
             }
             onClick={() => zoom && hide((v) => [...v, zoom])}
           >
-            {tr(
-              "확대한 구간의 모든 창 가리기",
-              "Hide all windows in zoomed range",
-            )}
+            {localize("timelapse.hideAllWindowsInZoomedRange")}
           </button>
           <button
             disabled={at == null || pins.includes(at)}
@@ -292,44 +281,42 @@ export function Timelapse({
               at != null && pin((v) => [...v, at].sort((a, b) => a - b))
             }
           >
-            {tr("선택한 시각 고정", "Pin selected moment")}
+            {localize("timelapse.pinSelectedMoment")}
           </button>
         </div>
         {!!hidden.length && (
           <small>
-            {tr(
-              "이 타임랩스에만 적용돼요. 원본과 별도 공유 클립에는 화면이 남아요.",
-              "Only this timelapse is masked. Originals and separate shared clips keep their images.",
-            )}
+            {localize("timelapse.onlyThisTimelapseIsMaskedOriginalsAnd")}
           </small>
         )}
         {!!(excluded.length + hidden.length + pins.length) && (
           <ul className="plain">
             {hidden.map((r, i) => (
               <li key={"h" + i}>
-                {tr("가림", "Hidden")} {clock(r.start)} – {clock(r.end)}{" "}
+                {localize("timelapse.hidden")} {clock(r.start)} – {clock(r.end)}{" "}
                 <button
                   onClick={() => hide((v) => v.filter((_, k) => k !== i))}
                 >
-                  {tr("가림 해제", "Unmask")}
+                  {localize("timelapse.unmask")}
                 </button>
               </li>
             ))}
             {excluded.map((r, i) => (
               <li key={"x" + i}>
-                {tr("제외", "Left out")} {clock(r.start)} – {clock(r.end)}{" "}
+                {localize("timelapse.leftOut")} {clock(r.start)} –{" "}
+                {clock(r.end)}{" "}
                 <button
                   onClick={() => exclude((v) => v.filter((_, k) => k !== i))}
                 >
-                  {tr("되돌리기", "Restore")}
+                  {localize("timelapse.restore")}
                 </button>
               </li>
             ))}
             {pins.map((t) => (
               <li key={"p" + t}>
-                ★ {tr("고정", "Pinned")} {clock(t)}{" "}
+                ★ {localize("timelapse.pinned")} {clock(t)}{" "}
                 <button onClick={() => pin((v) => v.filter((k) => k !== t))}>
-                  {tr("고정 해제", "Unpin")}
+                  {localize("timelapse.unpin")}
                 </button>
               </li>
             ))}
@@ -338,13 +325,10 @@ export function Timelapse({
       </fieldset>
       {seconds ? (
         <p role="status">
-          {tr("예상 길이 약 ", "Expected length about ")}
+          {localize("timelapse.expectedLengthAbout")}
           {span(seconds * 1000)}
           {seconds < length &&
-            tr(
-              " · 녹화된 장면이 짧아 목표보다 짧게 만들어요. 같은 장면을 반복하지 않아요.",
-              " · The footage is short, so the result is shorter than chosen. Scenes are not repeated.",
-            )}
+            localize("timelapse.theFootageIsShortSoTheResult")}
         </p>
       ) : (
         <p role="status">{mediaMessage("no_scenes")}</p>
@@ -363,7 +347,7 @@ export function Timelapse({
           disabled={!seconds || !!running.length}
           onClick={build}
         >
-          {tr("타임랩스 만들기", "Make timelapse")}
+          {localize("timelapse.makeTimelapse")}
         </button>
       </div>
       {!!running.length && jobs && (
@@ -394,33 +378,27 @@ export function Timelapse({
               );
             }}
           >
-            {tr("만들기 취소", "Cancel")}
+            {localize("timelapse.cancel")}
           </button>
         </div>
       )}
       {failed && (
         <div role="alert">
           {mediaMessage(failed.reason)}{" "}
-          <button onClick={build}>{tr("다시 만들기", "Make again")}</button>
+          <button onClick={build}>{localize("timelapse.makeAgain")}</button>
         </div>
       )}
       {jobs?.some((j) => j.state === "cancelled") && (
         <small role="status">
-          {tr(
-            "만들기를 취소했어요. 원본 녹화는 그대로예요.",
-            "Cancelled. The original recording is unchanged.",
-          )}
+          {localize("timelapse.cancelledTheOriginalRecordingIsUnchanged")}
         </small>
       )}
       {problem && <div role="alert">{mediaMessage(problem)}</div>}
       {!!renders.length && (
         <>
-          <h4>{tr("이 기기의 타임랩스", "Timelapses on this device")}</h4>
+          <h4>{localize("timelapse.timelapsesOnThisDevice")}</h4>
           <small>
-            {tr(
-              "기기에 저장된 결과예요. MP4 파일이 필요하면 내보내기를 누르세요.",
-              "These results are saved on this device. Use Export for an MP4 file.",
-            )}
+            {localize("timelapse.theseResultsAreSavedOnThisDevice")}
           </small>
           <ul className="renders">
             {renders.map((r) => (
@@ -432,7 +410,7 @@ export function Timelapse({
                 {r.state === "ready" && (
                   <small>
                     {r.hidden?.length
-                      ? tr("구간 가림", "Masked ranges") +
+                      ? localize("timelapse.maskedRanges") +
                         " · " +
                         r.hidden
                           .map(
@@ -440,7 +418,7 @@ export function Timelapse({
                               clock(start) + " – " + clock(end),
                           )
                           .join(", ")
-                      : tr("구간 가림 없음", "No range masks")}
+                      : localize("timelapse.noRangeMasks")}
                   </small>
                 )}
                 {r.state === "ready" && r.frames?.length ? (
@@ -460,21 +438,17 @@ export function Timelapse({
                             alive.current &&
                             tell(
                               v.state === "saved"
-                                ? tr(
-                                    "MP4로 내보냈어요. 내보낸 파일은 앱 밖에 있어 여기서 지워도 남아요.",
-                                    "Exported as MP4. The exported file is outside the app and stays if you delete it here.",
+                                ? localize(
+                                    "timelapse.exportedAsMP4TheExportedFileIs",
                                   )
-                                : tr(
-                                    "내보내기를 취소했어요.",
-                                    "Export cancelled.",
-                                  ),
+                                : localize("timelapse.exportCancelled"),
                             ),
                           (code) => alive.current && fail(String(code)),
                         )
                       }
                     >
                       <Icon name="save" />
-                      {tr("MP4로 내보내기…", "Export as MP4…")}
+                      {localize("timelapse.exportAsMP4")}
                     </button>
                   )}
                   {TimelapseAction && r.state === "ready" && r.version && (
@@ -489,7 +463,7 @@ export function Timelapse({
                   <DeleteMedia
                     project={project}
                     target={{ render: r.job }}
-                    label={tr("타임랩스 삭제", "Delete timelapse")}
+                    label={localize("timelapse.deleteTimelapse")}
                     changed={changed}
                   />
                 </div>
@@ -520,7 +494,7 @@ export function FrameBrowser({
   return (
     <div className="frameBrowser">
       <label>
-        {tr("결과 위치", "Result position")}{" "}
+        {localize("timelapse.resultPosition")}{" "}
         <input
           type="range"
           min={0}
@@ -531,12 +505,12 @@ export function FrameBrowser({
       </label>
       {frame && (
         <small>
-          {tr("원래 시각 ", "Original time ")}
+          {localize("timelapse.originalTime")}
           {clock(frame.at)} ·{" "}
           {covering(tracks, frame.at).map(windowLabel).join(", ") ||
-            tr("창 없음", "No window")}{" "}
+            localize("timelapse.noWindow")}{" "}
           <button onClick={() => seek(frame.at)}>
-            {tr("타임라인에서 보기", "Show on timeline")}
+            {localize("timelapse.showOnTimeline")}
           </button>
         </small>
       )}
@@ -592,10 +566,10 @@ export function DeleteMedia({
             )}
           </small>
           <button onClick={() => preview(undefined)}>
-            {tr("취소", "Cancel")}
+            {localize("timelapse.cancel2")}
           </button>
           <button className="solid" onClick={() => ask(impact.version)}>
-            {tr("삭제", "Delete")}
+            {localize("timelapse.delete")}
           </button>
         </div>
       )}

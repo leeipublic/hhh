@@ -1,4 +1,4 @@
-import { tr } from "./i18n.js";
+import { t as localize } from "./i18n.js";
 import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import s from "./work.module.css";
@@ -82,7 +82,7 @@ export function Help({
         type="button"
         className="question"
         ref={trigger}
-        aria-label={label + tr(" 도움말", " help")}
+        aria-label={label + localize("runningApps.help")}
         aria-expanded={open}
         aria-describedby={open ? id : undefined}
         onMouseEnter={() => {
@@ -204,7 +204,7 @@ export function RunningApps({
   const [expanded, setExpanded] = useState(true);
   const list = useId();
   const open = !collapsible || expanded;
-  const label = tr("실행 중인 앱", "Running apps");
+  const label = localize("runningApps.runningApps");
   return (
     <section className="group" data-collapsed={!open}>
       <div className="helpLine">
@@ -226,43 +226,26 @@ export function RunningApps({
         </h2>
         <Help label={label}>
           {" "}
-          <b>{tr("지금 열려 있는 앱이에요.", "Apps currently open.")}</b>
+          <b>{localize("runningApps.appsCurrentlyOpen")}</b>
           <p>
-            {tr(
-              "목록에 보여도 사용 시간이 자동으로 기록되지는 않아요.",
-              "Appearing here does not automatically record usage time.",
+            {localize(
+              "runningApps.appearingHereDoesNotAutomaticallyRecordUsage",
             )}
           </p>
           <p>
             {offline
-              ? tr(
-                  "앱 기록 상태를 확인할 수 없어요.",
-                  "App recording status unavailable.",
-                )
+              ? localize("runningApps.appRecordingStatusUnavailable")
               : recording
-                ? tr(
-                    "이번 작업에서 앱 이름과 열려 있던 시간을 함께 기록해요.",
-                    "App names and runtime are recorded for this session.",
-                  )
+                ? localize("runningApps.appNamesAndRuntimeAreRecordedFor")
                 : (unsupported ??
-                  tr(
-                    "지금 이 프로젝트의 앱 기록은 꺼져 있어요.",
-                    "App recording is off for this project.",
-                  ))}
+                  localize("runningApps.appRecordingIsOffForThisProject"))}
           </p>
-          <p>
-            {tr(
-              "앱 기록을 허용하면 최근 입력을 기준으로 조작 시간을 추정해요.",
-              "With permission, recent input is used to estimate interaction time.",
-            )}
-          </p>
+          <p>{localize("runningApps.withPermissionRecentInputIsUsedTo")}</p>
         </Help>
       </div>
       <div className="openApps" id={list} hidden={!open}>
         {offline ? (
-          <small>
-            {tr("앱 목록을 확인할 수 없어요.", "App list unavailable.")}
-          </small>
+          <small>{localize("runningApps.appListUnavailable")}</small>
         ) : apps.length ? (
           apps.map((entry) => {
             const { name, iconKey } =
@@ -277,7 +260,7 @@ export function RunningApps({
             );
           })
         ) : (
-          <small>{tr("현재 확인한 앱이 없어요.", "No apps detected.")}</small>
+          <small>{localize("runningApps.noAppsDetected")}</small>
         )}
       </div>
     </section>
@@ -299,27 +282,15 @@ type Action =
   | { kind: "activity_revoke"; token: string };
 type View = { apps: App[]; message: string; canManage?: boolean };
 const retry = () =>
-  tr(
-    "활동 시간 상태를 확인하지 못했습니다. 지원 여부를 다시 확인하세요.",
-    "Could not check activity status. Check support again.",
-  );
+  localize("runningApps.couldNotCheckActivityStatusCheckSupport");
 const expired = () =>
-  tr(
-    "활동 시간 정보를 다시 보려면 지원 여부를 확인하세요.",
-    "Check support to see activity time again.",
-  );
+  localize("runningApps.checkSupportToSeeActivityTimeAgain");
 const empty = (message: string): View => ({ apps: [], message });
 const unavailable = (reason: unknown) =>
   empty(
     reason === "session_unverified"
-      ? tr(
-          "잠금·절전 전환을 확인할 수 없어 활동 시간을 측정하지 않습니다.",
-          "No activity measurement because lock or sleep cannot be detected.",
-        )
-      : tr(
-          "현재 세션을 확인할 수 없어 활동 시간을 측정하지 않습니다.",
-          "No activity measurement because this session could not be verified.",
-        ),
+      ? localize("runningApps.noActivityMeasurementBecauseLockOrSleep")
+      : localize("runningApps.noActivityMeasurementBecauseThisSessionCould"),
   );
 
 // Only a fresh available response can expose app controls or today's estimate.
@@ -338,14 +309,8 @@ function snapshot(raw: unknown, action?: Action): View {
   if (reset && apps.some((app) => app?.mode !== "off")) throw Error();
   const done = reset
     ? action.erase
-      ? tr(
-          "모든 앱의 활동 기록을 삭제했습니다.",
-          "Activity records for all apps deleted.",
-        )
-      : tr(
-          "모든 앱의 허용을 철회했습니다. 기존 기록은 유지됩니다.",
-          "Permission revoked for all apps. Existing records kept.",
-        )
+      ? localize("runningApps.activityRecordsForAllAppsDeleted")
+      : localize("runningApps.permissionRevokedForAllAppsExistingRecords")
     : "";
   if (status === "disabled" || status === "interrupted") {
     if (action && !reset) throw Error();
@@ -358,10 +323,7 @@ function snapshot(raw: unknown, action?: Action): View {
     const message =
       status === "disabled"
         ? unavailable(reason).message
-        : tr(
-            "활동 시간 측정이 중단되었습니다. 지원 여부를 다시 확인하세요.",
-            "Activity measurement stopped. Check support again.",
-          );
+        : localize("runningApps.activityMeasurementStoppedCheckSupportAgain");
     return {
       apps: [],
       canManage: manage,
@@ -400,38 +362,25 @@ function snapshot(raw: unknown, action?: Action): View {
   }
   const message =
     action?.kind === "activity_delete"
-      ? tr(
-          "이 앱의 허용을 철회하고 모든 날짜의 기록을 삭제했습니다.",
-          "Permission revoked and all activity records deleted for this app.",
-        )
+      ? localize("runningApps.permissionRevokedAndAllActivityRecordsDeleted")
       : action?.kind === "activity_revoke"
-        ? tr(
-            "허용을 철회했습니다. 기존 기록은 기기에 남습니다.",
-            "Permission revoked. Existing records remain on this device.",
-          )
+        ? localize("runningApps.permissionRevokedExistingRecordsRemainOnThis")
         : action?.kind === "activity_grant"
-          ? tr(
-              "선택한 앱의 활동 시간 측정을 허용했습니다.",
-              "Activity measurement allowed for the selected app.",
-            )
+          ? localize("runningApps.activityMeasurementAllowedForTheSelectedApp")
           : candidates.length
-            ? tr("앱별 허용 상태를 확인했습니다.", "App permissions checked.")
-            : tr(
-                "현재 측정을 허용할 수 있는 앱이 없습니다.",
-                "No apps available for measurement.",
-              );
+            ? localize("runningApps.appPermissionsChecked")
+            : localize("runningApps.noAppsAvailableForMeasurement");
   return { apps: candidates, canManage: manage, message: done || message };
 }
 function estimate(seconds: number) {
-  if (seconds < 60)
-    return tr("오늘 앱 활동 1분 미만", "App activity today under 1 min");
+  if (seconds < 60) return localize("runningApps.appActivityTodayUnder1Min");
   const minutes = Math.floor(seconds / 60);
   const hours = Math.floor(minutes / 60);
   return (
-    tr("오늘 앱 활동 약 ", "App activity today about ") +
+    localize("runningApps.appActivityTodayAbout") +
     [
-      hours && hours + tr("시간", " hr"),
-      minutes % 60 && (minutes % 60) + tr("분", " min"),
+      hours && hours + localize("runningApps.hr"),
+      minutes % 60 && (minutes % 60) + localize("runningApps.min"),
     ]
       .filter(Boolean)
       .join(" ")
@@ -496,11 +445,8 @@ export function ActivitySupport({
       return invalidate(expired());
     invalidate(
       action
-        ? tr("허용 상태를 변경하고 있습니다.", "Updating permissions.")
-        : tr(
-            "활동 시간 지원 여부를 확인하고 있습니다.",
-            "Checking activity support.",
-          ),
+        ? localize("runningApps.updatingPermissions")
+        : localize("runningApps.checkingActivitySupport"),
     );
     const id = request.current;
     const started = Date.now();
@@ -553,7 +499,7 @@ export function ActivitySupport({
   return (
     <section
       className={s.exclusions}
-      aria-label={tr("앱 활동 시간", "App activity time")}
+      aria-label={localize("runningApps.appActivityTime")}
       ref={panel}
     >
       <button
@@ -563,24 +509,16 @@ export function ActivitySupport({
         onClick={() => void check()}
       >
         {compact
-          ? tr(
-              "앱별 시간 측정 가능 여부 확인",
-              "Check time tracking support by app",
-            )
-          : tr("활동 시간 지원 확인", "Check activity support")}
+          ? localize("runningApps.checkTimeTrackingSupportByApp")
+          : localize("runningApps.checkActivitySupport")}
       </button>
       {offline && (
-        <p role="status">
-          {tr("연결을 복구한 뒤 다시 확인하세요.", "Reconnect and try again.")}
-        </p>
+        <p role="status">{localize("runningApps.reconnectAndTryAgain")}</p>
       )}
       {view.message && <p role="status">{view.message}</p>}
       {view.apps.length > 0 && (
         <small>
-          {tr(
-            "선택한 앱을 사용한 시간을 오늘 기준으로 추정합니다. 폴더 기록과 별개이며 이 기기에만 저장됩니다. 계속 허용하면 다음 실행에도 적용됩니다. 지원 확인을 누르면 갱신됩니다.",
-            "Estimates today’s usage of selected apps. Stored locally and separately from folder records. Ongoing permission applies on the next launch. Check support to refresh.",
-          )}
+          {localize("runningApps.estimatesTodaySUsageOfSelectedApps")}
         </small>
       )}
       {view.apps.map(({ token, name, mode, seconds }) => (
@@ -589,39 +527,35 @@ export function ActivitySupport({
             <strong>{name}</strong>
             <span>
               {mode === "off"
-                ? tr("꺼짐", "Off")
+                ? localize("runningApps.off")
                 : mode === "once"
-                  ? tr("이번 실행만 허용 중", "Allowed this launch")
-                  : tr("계속 허용 중", "Always allowed")}
+                  ? localize("runningApps.allowedThisLaunch")
+                  : localize("runningApps.alwaysAllowed")}
             </span>
           </div>
           {mode !== "off" && (
             <p>
               {seconds === null
-                ? tr(
-                    "아직 확인된 활동 시간이 없습니다.",
-                    "No activity time yet.",
-                  )
+                ? localize("runningApps.noActivityTimeYet")
                 : estimate(seconds)}
             </p>
           )}
           {confirm?.kind === "activity_delete" && confirm.token === token ? (
             <>
               <p>
-                {tr(
-                  "허용을 철회하고 이 앱의 모든 날짜 기록을 삭제합니다. 되돌릴 수 없습니다.",
-                  "Revoke permission and permanently delete all records for this app.",
+                {localize(
+                  "runningApps.revokePermissionAndPermanentlyDeleteAllRecords",
                 )}
               </p>
               {/* Replace the action buttons so Enter cannot confirm a deletion by key repeat. */}
               <div key="confirm">
                 <button autoFocus onClick={cancel}>
-                  {tr("취소", "Cancel")}
+                  {localize("runningApps.cancel")}
                 </button>
                 <button
                   onClick={() => void check({ kind: "activity_delete", token })}
                 >
-                  {tr("삭제 확인", "Confirm deletion")}
+                  {localize("runningApps.confirmDeletion")}
                 </button>
               </div>
             </>
@@ -638,7 +572,7 @@ export function ActivitySupport({
                       })
                     }
                   >
-                    {tr("이번 실행만 허용", "Allow this launch")}
+                    {localize("runningApps.allowThisLaunch")}
                   </button>
                   <button
                     onClick={() =>
@@ -649,18 +583,18 @@ export function ActivitySupport({
                       })
                     }
                   >
-                    {tr("계속 허용", "Always allow")}
+                    {localize("runningApps.alwaysAllow")}
                   </button>
                 </>
               ) : (
                 <button
                   onClick={() => void check({ kind: "activity_revoke", token })}
                 >
-                  {tr("허용 철회", "Revoke permission")}
+                  {localize("runningApps.revokePermission")}
                 </button>
               )}
               <button onClick={() => ask({ kind: "activity_delete", token })}>
-                {tr("기록 삭제", "Delete records")}
+                {localize("runningApps.deleteRecords")}
               </button>
             </div>
           )}
@@ -669,49 +603,47 @@ export function ActivitySupport({
       {view.canManage && (
         <div
           role="group"
-          aria-label={tr("전체 앱 관리", "Manage all apps")}
+          aria-label={localize("runningApps.manageAllApps")}
           className={s.consent}
         >
           {confirm?.kind === "activity_reset" ? (
             <>
               <p>
                 {confirm.erase
-                  ? tr(
-                      "이 기기에서 모든 앱의 허용을 철회하고 모든 날짜의 활동 기록을 삭제합니다. 되돌릴 수 없습니다.",
-                      "Revoke all permissions and permanently delete all app activity records on this device.",
+                  ? localize(
+                      "runningApps.revokeAllPermissionsAndPermanentlyDeleteAll",
                     )
-                  : tr(
-                      "종료된 앱을 포함해 모든 앱의 허용을 철회합니다. 기존 기록은 유지됩니다.",
-                      "Revoke permissions for all apps, including closed apps. Existing records are kept.",
+                  : localize(
+                      "runningApps.revokePermissionsForAllAppsIncludingClosed",
                     )}
               </p>
               {/* Replace the action buttons so Enter cannot confirm a deletion by key repeat. */}
               <div key="confirm">
                 <button autoFocus onClick={cancel}>
-                  {tr("취소", "Cancel")}
+                  {localize("runningApps.cancel")}
                 </button>
                 <button onClick={() => void check(confirm)}>
                   {confirm.erase
-                    ? tr("전체 삭제 확인", "Confirm delete all")
-                    : tr("전체 철회 확인", "Confirm revoke all")}
+                    ? localize("runningApps.confirmDeleteAll")
+                    : localize("runningApps.confirmRevokeAll")}
                 </button>
               </div>
             </>
           ) : (
             <>
               <strong>
-                {tr("이 기기의 전체 앱 관리", "Manage all apps on this device")}
+                {localize("runningApps.manageAllAppsOnThisDevice")}
               </strong>
               <div>
                 <button
                   onClick={() => ask({ kind: "activity_reset", erase: false })}
                 >
-                  {tr("모든 앱 허용 철회", "Revoke all permissions")}
+                  {localize("runningApps.revokeAllPermissions")}
                 </button>
                 <button
                   onClick={() => ask({ kind: "activity_reset", erase: true })}
                 >
-                  {tr("모든 앱 기록 삭제", "Delete all app records")}
+                  {localize("runningApps.deleteAllAppRecords")}
                 </button>
               </div>
             </>

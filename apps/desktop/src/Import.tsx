@@ -51,89 +51,37 @@ function send(project: string, action: Action) {
   return invoke<Status>("import_history", { input: { project, ...action } });
 }
 const errors: () => Record<string, string> = () => ({
-  invalid_link: tr(
-    "같은 작업의 서로 다른 버전을 고르세요.",
-    "Select two different versions of the same work.",
-  ),
-  cycle: tr(
-    "이미 연결된 버전입니다. 이전 연결을 확인하세요.",
-    "Versions already linked. Check the earlier link.",
-  ),
-  missing_basis: tr(
-    "비교 자료가 없습니다. 원본을 다시 가져오세요.",
-    "No comparison data. Import the original again.",
-  ),
-  incomplete: tr(
-    "일부 폴더나 파일을 읽지 못했습니다. 접근 권한을 확인하고 다시 시도하세요.",
-    "Some folders or files could not be read. Check access and try again.",
-  ),
-  invalid_date: tr(
-    "분석한 날까지의 유효한 작업일을 입력하세요.",
-    "Enter a valid work date on or before the analysis date.",
-  ),
-  not_imported: tr(
-    "가져온 기록만 편집할 수 있습니다.",
-    "Only imported records can be edited.",
-  ),
-  unknown_record: tr(
-    "기록을 찾지 못했습니다. 목록을 다시 확인하세요.",
-    "Record not found. Check the list again.",
-  ),
-  limited: tr(
-    "파일이 비교 한도를 초과했습니다.",
-    "File exceeds the comparison limit.",
-  ),
-  root_changed: tr(
-    "폴더가 바뀌었습니다. 원래 폴더를 복원하세요.",
-    "The folder changed. Restore the original folder.",
-  ),
-  scope: tr(
-    "제외 경로와 폴더 권한을 확인하세요.",
-    "Check exclusions and folder permissions.",
-  ),
-  outside_scope: tr(
-    "프로젝트 폴더 안의 경로만 입력하세요.",
-    "Enter paths inside the project folder only.",
-  ),
-  busy: tr(
-    "과거 작업을 가져오는 중입니다. 완료 후 다시 시도하세요.",
-    "Importing past work. Try again when finished.",
-  ),
-  pause_required: tr(
-    "제외 경로를 추가하려면 실시간 기록을 먼저 멈추세요.",
-    "Stop live recording before adding exclusions.",
-  ),
-  full: tr(
-    "저장 공간을 확보한 뒤 다시 시작하세요.",
-    "Free up storage and restart.",
-  ),
-  stale: tr(
-    "기록 상태가 바뀌었습니다. 이어서 가져오세요.",
-    "Recording status changed. Resume the import.",
-  ),
-  storage: tr(
-    "저장 위치의 권한과 여유 공간을 확인하세요.",
-    "Check write permissions and free space.",
-  ),
+  invalid_link: t("import.selectTwoDifferentVersionsOfTheSame"),
+  cycle: t("import.versionsAlreadyLinkedCheckTheEarlierLink"),
+  missing_basis: t("import.noComparisonDataImportTheOriginalAgain"),
+  incomplete: t("import.someFoldersOrFilesCouldNotBe"),
+  invalid_date: t("import.enterAValidWorkDateOnOr"),
+  not_imported: t("import.onlyImportedRecordsCanBeEdited"),
+  unknown_record: t("import.recordNotFoundCheckTheListAgain"),
+  limited: t("import.fileExceedsTheComparisonLimit"),
+  root_changed: t("import.theFolderChangedRestoreTheOriginalFolder"),
+  scope: t("import.checkExclusionsAndFolderPermissions"),
+  outside_scope: t("import.enterPathsInsideTheProjectFolderOnly"),
+  busy: t("import.importingPastWorkTryAgainWhenFinished"),
+  pause_required: t("import.stopLiveRecordingBeforeAddingExclusions"),
+  full: t("import.freeUpStorageAndRestart"),
+  stale: t("import.recordingStatusChangedResumeTheImport"),
+  storage: t("import.checkWritePermissionsAndFreeSpace"),
 });
 const message = (e: unknown) =>
-  errors()[String(e)] ??
-  tr(
-    "작업을 완료하지 못했습니다. 다시 시도하세요.",
-    "Could not complete the operation. Try again.",
-  );
+  errors()[String(e)] ?? t("import.couldNotCompleteTheOperationTryAgain");
 const reasons: () => Record<string, string> = () => ({
-  mismatch: tr("확장자와 다른 형식", "Extension mismatch"),
-  damaged: tr("손상된 문서", "Damaged document"),
-  unsupported: tr("지원하지 않는 형식", "Unsupported format"),
-  encrypted: tr("암호화된 문서", "Encrypted document"),
-  limited: tr("분석 한도 초과", "Analysis limit exceeded"),
-  unstable: tr("저장 중", "Saving"),
-  locked: tr("잠긴 파일", "Locked file"),
-  outside_scope: tr("폴더 범위 밖", "Outside folder"),
-  unavailable: tr("접근할 수 없음", "Inaccessible"),
-  read: tr("읽기 실패", "Read failed"),
-  tracking: tr("실시간 기록 중", "Recording live"),
+  mismatch: t("import.extensionMismatch"),
+  damaged: t("import.damagedDocument"),
+  unsupported: t("import.unsupportedFormat"),
+  encrypted: t("import.encryptedDocument"),
+  limited: t("import.analysisLimitExceeded"),
+  unstable: t("import.saving"),
+  locked: t("import.lockedFile"),
+  outside_scope: t("import.outsideFolder"),
+  unavailable: t("import.inaccessible"),
+  read: t("import.readFailed"),
+  tracking: t("import.recordingLive"),
 });
 type ModalProps = {
   heading?: string;
@@ -152,9 +100,7 @@ function Modal({ heading, title, close, children }: ModalProps) {
     <dialog
       ref={dialog}
       className={
-        title === tr("과거 작업 가져오기", "Import past work")
-          ? "deskDialog"
-          : s.preview
+        title === t("import.importPastWork") ? "deskDialog" : s.preview
       }
       aria-labelledby="import-title"
       onCancel={(event) => {
@@ -163,7 +109,7 @@ function Modal({ heading, title, close, children }: ModalProps) {
     >
       <header className="spread">
         <h2 id="import-title">{heading ?? title}</h2>
-        <button aria-label={tr("닫기", "Close")} onClick={close}>
+        <button aria-label={t("import.close")} onClick={close}>
           <Icon name="close" />
         </button>
       </header>
@@ -189,64 +135,63 @@ function BatchProgress({
   const remaining = Math.max(0, r.total - r.processed);
   const title = running
     ? rechecking && remaining === 0
-      ? tr("기존 파일 재확인 중", "Rechecking existing files")
-      : tr("가져오는 중", "Importing")
+      ? t("import.recheckingExistingFiles")
+      : t("import.importing")
     : stopped
-      ? tr("중지됨", "Stopped")
+      ? t("import.stopped")
       : failed
-        ? tr("가져오기 중단", "Import interrupted")
-        : tr("가져오기 완료", "Import complete");
+        ? t("import.importInterrupted")
+        : t("import.importComplete");
   return (
     <div className={s.sample}>
       <strong aria-live="polite">
-        {single
-          ? tr("파일 하나 · ", "Single file · ")
-          : stopped
-            ? tr("폴더 · ", "Folder · ")
-            : ""}
+        {single ? t("import.singleFile") : stopped ? t("import.folder") : ""}
         {title} · {r.processed} / {r.total}
       </strong>
       {(running || stopped) && !single && (
         <p className={s.notice}>
-          {tr("미처리", "Pending")} {remaining}
-          {tr("건 · 재확인 남음", " · To recheck")} {rechecking}
+          {t("import.pending")} {remaining}
+          {t("import.toRecheck")} {rechecking}
           {tr("건", "")}
         </p>
       )}
       {running && (
         <progress
           className={ui.progress}
-          aria-label={tr("이번 실행에서 확인한 파일", "Files checked this run")}
-          aria-valuetext={tr(
-            `${Math.max(0, r.processed - rechecking)}개 확인, ${rechecking}개 재확인 예정`,
-            `${Math.max(0, r.processed - rechecking)} checked, ${rechecking} to recheck`,
+          aria-label={t("import.filesCheckedThisRun")}
+          aria-valuetext={t(
+            "import.processedrecheckingCheckedRecheckingToRecheck",
+            {
+              processedrechecking: String(
+                Math.max(0, r.processed - rechecking),
+              ),
+              rechecking: String(rechecking),
+            },
           )}
           value={Math.max(0, r.processed - rechecking)}
           max={r.total || 1}
         />
       )}
       <p>
-        {tr("등록", "Added")} {r.new_versions}
-        {tr("건 · 중복", " · Duplicates")} {r.duplicates}
-        {tr("건 · 실패", " · Failed")} {r.failed}
+        {t("import.added")} {r.new_versions}
+        {t("import.duplicates")} {r.duplicates}
+        {t("import.failed")} {r.failed}
         {tr("건", "")}
       </p>
       {(r.undated > 0 || r.conflicts > 0) && (
         <small>
-          {tr("등록 당시 날짜 미상", "Date unknown at import")} {r.undated}
+          {t("import.dateUnknownAtImport")} {r.undated}
           {tr("건", "")}
           {r.conflicts > 0 &&
-            tr(" · 날짜 불일치 ", " · Date mismatch ") +
-              r.conflicts +
-              tr("건", "")}
+            t("import.dateMismatch") + r.conflicts + tr("건", "")}
         </small>
       )}
       {Object.keys(r.reasons).length > 0 && (
         <details>
-          <summary>{tr("처리 내역", "Processing details")}</summary>
+          <summary>{t("import.processingDetails")}</summary>
           {Object.entries(r.reasons).map(([key, n]) => (
             <p key={key}>
-              {reasons()[key] ?? tr("기타", "Other")} {n}
+              {reasons()[key] ?? t("import.other")} {n}
               {tr("건", "")}
             </p>
           ))}
@@ -257,77 +202,51 @@ function BatchProgress({
 }
 
 export function emptyReason(c?: Counts | null) {
-  if (!c)
-    return tr(
-      "가져올 수 있는 파일이 없어요. 파일 형식과 제외 범위를 확인하세요.",
-      "No files to import. Check formats and exclusions.",
-    );
+  if (!c) return t("import.noFilesToImportCheckFormatsAnd");
   if (c.excludedFolders || c.excluded)
     return c.unsupported
-      ? tr(
-          "제외한 항목 외에는 지원하지 않는 파일만 있어요.",
-          "All remaining files have unsupported formats.",
-        )
-      : tr(
-          "확인한 항목이 모두 제외됐어요. 제외한 폴더 안은 열지 않았어요.",
-          "Everything was excluded. Excluded folders were not opened.",
-        );
+      ? t("import.allRemainingFilesHaveUnsupportedFormats")
+      : t("import.everythingWasExcludedExcludedFoldersWereNot");
   return c.unsupported
-    ? tr(
-        "가져올 수 있는 파일이 없어요. 확인한 ",
-        "No files to import. Unsupported formats found in ",
-      ) +
+    ? t("import.noFilesToImportUnsupportedFormatsFound") +
         c.checked.toLocaleString(locale()) +
-        tr("개 모두 지원하지 않는 형식이에요.", " files.")
-    : tr(
-        "이 폴더와 하위 폴더에 확인할 수 있는 일반 파일이 없어요.",
-        "No regular files to check in this folder or its subfolders.",
-      );
+        t("import.files2")
+    : t("import.noRegularFilesToCheckInThis");
 }
 export function importResult(status: Status) {
   const r = status.report;
   if (status.error) return message(status.error);
   if (status.enumerating)
     return (
-      tr("파일 확인 중 · 지금까지 ", "Checking files · ") +
+      t("import.checkingFiles") +
       (r.counts?.checked ?? 0).toLocaleString(locale()) +
-      tr("개 확인", " checked")
+      t("import.checked")
     );
   if (status.running)
     return (
-      tr("가져오는 중 · ", "Importing · ") +
+      t("import.importing2") +
       r.processed +
       " / " +
       r.total +
-      tr("개 처리", " processed")
+      t("import.processed")
     );
   if (status.stopped || (!status.single_file && status.resumable))
-    return tr(
-      "가져오기를 멈췄어요. 이미 추가한 기록은 남아 있어요.",
-      "Import stopped. Records already added are kept.",
-    );
+    return t("import.importStoppedRecordsAlreadyAddedAreKept");
   if (!r.total) return emptyReason(r.counts);
   if (r.failed)
     return (
       r.new_versions +
-      tr("건 추가 · ", " added · ") +
+      t("import.added2") +
       r.failed +
-      tr(
-        "개를 가져오지 못했어요. 처리 내역을 확인하세요.",
-        " failed. Review processing details.",
-      )
+      t("import.failedReviewProcessingDetails")
     );
-  if (!r.new_versions)
-    return tr(
-      "모두 이미 등록된 파일이에요. 새로 추가한 기록은 없어요.",
-      "All files were already imported. No new records.",
-    );
+  if (!r.new_versions) return t("import.allFilesWereAlreadyImportedNoNew");
   return (
-    tr("새 기록 ", "New records added · ") +
+    t("import.newRecordsAdded") +
     r.new_versions +
     tr("건을 추가했어요.", "") +
     (r.duplicates
-      ? tr(" 이미 등록된 파일 ", " Already imported and skipped · ") +
+      ? t("import.alreadyImportedAndSkipped") +
         r.duplicates +
         tr("개는 건너뛰었어요.", "")
       : "")
@@ -338,44 +257,29 @@ export function Formats() {
   return (
     <>
       <button className="link" onClick={() => ref.current?.showModal()}>
-        {tr("지원 형식 보기", "View supported formats")}
+        {t("import.viewSupportedFormats")}
       </button>
       <dialog
         className="deskDialog"
         ref={ref}
-        aria-label={tr("지원하는 파일 형식", "Supported file formats")}
+        aria-label={t("import.supportedFileFormats")}
       >
         <div className="spread">
-          <h2>{tr("지원하는 파일 형식", "Supported file formats")}</h2>
+          <h2>{t("import.supportedFileFormats")}</h2>
           <button
-            aria-label={tr("닫기", "Close")}
+            aria-label={t("import.close")}
             onClick={() => ref.current?.close()}
           >
             <Icon name="close" />
           </button>
         </div>
-        <p>{tr("그림 · PSD, KRA, AI, CLIP", "Art · PSD, KRA, AI, CLIP")}</p>
-        <p>
-          {tr(
-            "문서 · HWPX, DOCX, XLSX, PPTX",
-            "Documents · HWPX, DOCX, XLSX, PPTX",
-          )}
-        </p>
-        <p>{tr("설계와 3D · DWG, BLEND", "Design and 3D · DWG, BLEND")}</p>
-        <p>
-          {tr(
-            "영상, 음악, 게임 · PRPROJ, RPP, TSCN",
-            "Video, audio and games · PRPROJ, RPP, TSCN",
-          )}
-        </p>
-        <p>
-          {tr(
-            "파일을 실제로 열 수 있어야 기록돼요.",
-            "Files must open successfully to be recorded.",
-          )}
-        </p>
+        <p>{t("import.artPSDKRAAICLIP")}</p>
+        <p>{t("import.documentsHWPXDOCXXLSXPPTX")}</p>
+        <p>{t("import.designAnd3DDWGBLEND")}</p>
+        <p>{t("import.videoAudioAndGamesPRPROJRPPTSCN")}</p>
+        <p>{t("import.filesMustOpenSuccessfullyToBeRecorded")}</p>
         <button className="solid" onClick={() => ref.current?.close()}>
-          {tr("확인", "OK")}
+          {t("import.ok")}
         </button>
       </dialog>
     </>
@@ -384,11 +288,11 @@ export function Formats() {
 export function Survey({ counts: c }: { counts: Counts }) {
   return (
     <p>
-      {tr("일반 파일", "Regular files")} {c.checked.toLocaleString(locale())}
-      {tr("개 확인 · 가져오기 대상", " checked · Eligible")} {c.candidates}
-      {tr("개 · 미지원", " · Unsupported")} {c.unsupported}
-      {tr("개 · 제외 파일", " · Excluded files")} {c.excluded}
-      {tr("개 · 제외 폴더", " · Excluded folders")} {c.excludedFolders}
+      {t("import.regularFiles")} {c.checked.toLocaleString(locale())}
+      {t("import.checkedEligible")} {c.candidates}
+      {t("import.unsupported")} {c.unsupported}
+      {t("import.excludedFiles")} {c.excluded}
+      {t("import.excludedFolders")} {c.excludedFolders}
       {tr("개", "")}
     </p>
   );
@@ -489,79 +393,60 @@ export function Import({
       !!status.stopped);
   return (
     <Modal
-      title={tr("과거 작업 가져오기", "Import past work")}
+      title={t("import.importPastWork")}
       heading={
         project.scopeRevision === undefined || project.tracking
           ? undefined
           : running
             ? status?.enumerating
-              ? tr("가져올 파일 확인 중", "Checking files to import")
-              : tr("가져오는 중", "Importing")
+              ? t("import.checkingFilesToImport")
+              : t("import.importing")
             : checking
-              ? tr("파일을 확인하고 있어요", "Checking files")
+              ? t("import.checkingFiles2")
               : counts === null
-                ? tr("폴더 확인 필요", "Check folder")
+                ? t("import.checkFolder")
                 : !counts?.candidates
-                  ? tr("가져올 수 있는 파일이 없어요", "No files to import")
+                  ? t("import.noFilesToImport")
                   : show
-                    ? tr("과거 작업 가져오기", "Import past work")
-                    : tr("파일 확인 완료", "File check complete")
+                    ? t("import.importPastWork")
+                    : t("import.fileCheckComplete")
       }
       close={close}
     >
       <p className={ui.location}>
         <Icon name="folder" />
-        {project.name} {tr("· 하위 폴더 포함", "· Including subfolders")}
+        {project.name} {t("import.includingSubfolders")}
       </p>
       {project.scopeRevision !== undefined && !running && !project.tracking && (
         <div>
           {checking ? (
             <p role="status">
               {checked
-                ? tr("지금까지 ", "So far · ") +
+                ? t("import.soFar") +
                   checked.toLocaleString(locale()) +
-                  tr(
-                    "개 확인 · 창을 닫아도 계속돼요.",
-                    " checked · Continues when you close this window.",
-                  )
-                : tr("파일을 확인하고 있어요.", "Checking files.")}
+                  t("import.checkedContinuesWhenYouCloseThisWindow")
+                : t("import.checkingFiles3")}
             </p>
           ) : counts ? (
             <>
               {!!counts.candidates && (
                 <p>
-                  {tr("총", "Total")} {counts.checked.toLocaleString(locale())}
-                  {tr("개 중", " · Eligible")}{" "}
+                  {t("import.total")} {counts.checked.toLocaleString(locale())}
+                  {t("import.eligible")}{" "}
                   {counts.candidates.toLocaleString(locale())}
-                  {tr(
-                    "개를 가져올 수 있어요. 이미 등록한 파일은 건너뛰어요.",
-                    ". Files already imported will be skipped.",
-                  )}
+                  {t("import.filesAlreadyImportedWillBeSkipped")}
                 </p>
               )}
               <details>
-                <summary>
-                  {tr(
-                    "확인한 파일과 제외 내역",
-                    "Checked files and exclusions",
-                  )}
-                </summary>
+                <summary>{t("import.checkedFilesAndExclusions")}</summary>
                 <Survey counts={counts} />
-                <small>
-                  {tr(
-                    "이 기기에서만 분석해요. 파일이 잠겨 있거나 손상되면 가져오지 못할 수 있어요.",
-                    "Analysis stays on this device. Locked or damaged files may fail to import.",
-                  )}
-                </small>
+                <small>{t("import.analysisStaysOnThisDeviceLockedOr")}</small>
               </details>
               {!counts?.candidates && (
                 <>
                   <p className="warn">
                     {emptyReason(counts).replace(
-                      tr(
-                        "가져올 수 있는 파일이 없어요. ",
-                        "No files to import. ",
-                      ),
+                      t("import.noFilesToImport2"),
                       "",
                     )}
                   </p>
@@ -574,7 +459,7 @@ export function Import({
                         choose();
                       }}
                     >
-                      {tr("다른 폴더 선택", "Choose another folder")}
+                      {t("import.chooseAnotherFolder")}
                     </button>
                   )}
                 </>
@@ -583,11 +468,8 @@ export function Import({
           ) : (
             <p>
               {counts === null
-                ? tr(
-                    "전체 폴더를 확인하지 못했어요. 권한을 확인하세요.",
-                    "Could not check the entire folder. Check permissions.",
-                  )
-                : tr("파일을 확인하고 있어요.", "Checking files.")}
+                ? t("import.couldNotCheckTheEntireFolderCheck")
+                : t("import.checkingFiles3")}
             </p>
           )}
           <button
@@ -595,28 +477,23 @@ export function Import({
             className="link"
             onClick={onRefresh}
           >
-            {tr("파일 다시 확인", "Recheck files")}
+            {t("import.recheckFiles")}
           </button>
         </div>
       )}
       {project.tracking && (
         <>
-          <p>
-            {tr(
-              "새 버전을 가져오려면 실시간 기록을 잠시 멈추세요. 파일과 앱 기록이 함께 멈춰요.",
-              "Pause live recording to import a new version. Both file and app recording will pause.",
-            )}
-          </p>
+          <p>{t("import.pauseLiveRecordingToImportANew")}</p>
           <button className="border" onClick={pause}>
-            {tr("작업 기록 일시 정지", "Pause recording")}
+            {t("import.pauseRecording")}
           </button>
         </>
       )}
       {!running && !project.tracking && (
         <details className={ui.exclude} open={!!excluded}>
-          <summary>{tr("제외 경로 추가", "Add exclusions")}</summary>
+          <summary>{t("import.addExclusions")}</summary>
           <textarea
-            aria-label={tr("제외할 경로", "Paths to exclude")}
+            aria-label={t("import.pathsToExclude")}
             rows={2}
             value={excluded}
             onChange={(e) => {
@@ -625,41 +502,33 @@ export function Import({
               change(e.target.value);
             }}
             disabled={busy}
-            placeholder={tr(
-              "예시 폴더/개인 문서.docx",
-              "Example/Personal document.docx",
-            )}
+            placeholder={t("import.examplePersonalDocumentDocx")}
           />
           <p className={s.notice}>
-            {tr(
-              "한 줄에 한 경로씩 입력하세요. 가져오기를 시작하면 기존 제외 목록에 추가되며 해제할 수 없습니다.",
-              "Enter one path per line. Exclusions become permanent when you start the import.",
-            )}
+            {t("import.enterOnePathPerLineExclusionsBecome")}
           </p>
         </details>
       )}
       {running && (
         <p className={s.notice}>
-          {tr(
-            "이 창을 닫아도 가져오기는 계속됩니다.",
-            "Import continues if you close this window.",
-          )}
+          {t("import.importContinuesIfYouCloseThisWindow")}
         </p>
       )}
       {status?.enumerating && (
         <p role="status">
-          {tr("가져올 파일을 확인하고 있습니다.", "Checking files to import.")}{" "}
+          {t("import.checkingFilesToImport2")}{" "}
           {r?.counts &&
-            tr(
-              `지금까지 ${r.counts.checked.toLocaleString(locale())}개 확인`,
-              `${r.counts.checked.toLocaleString(locale())} checked so far`,
-            )}
+            t("import.tolocalestringlocaleCheckedSoFar", {
+              toLocaleStringlocale: String(
+                r.counts.checked.toLocaleString(locale()),
+              ),
+            })}
           {r &&
             r.total > 0 &&
-            tr(
-              ` 이전 진행 ${r.processed} / ${r.total}`,
-              ` Previous progress ${r.processed} / ${r.total}`,
-            )}
+            t("import.previousProgressProcessedTotal", {
+              processed: String(r.processed),
+              total: String(r.total),
+            })}
         </p>
       )}
       {show && !status.enumerating && !running && !error && (
@@ -668,7 +537,7 @@ export function Import({
           {r.finished_at && (
             <small>
               {new Date(r.finished_at).toLocaleString(locale())}{" "}
-              {tr("확인", "checked")}
+              {t("import.checked2")}
             </small>
           )}
           {r.counts && <Survey counts={r.counts} />}
@@ -694,21 +563,14 @@ export function Import({
       )}
       {stopped && (
         <p className={s.notice}>
-          {tr(
-            "이어서 가져오면 기존 파일을 다시 확인합니다. 제외 경로를 추가하면 목록을 새로 만듭니다.",
-            "Resuming rechecks existing files. Adding exclusions rebuilds the list.",
-          )}
+          {t("import.resumingRechecksExistingFilesAddingExclusionsRebuilds")}
         </p>
       )}
       {error && <p role="alert">{error}</p>}
       {confirm && (
         <p className="warn" role="alert">
-          {tr("제외 경로", "Exclusions")}{" "}
-          {excluded.split("\n").filter(Boolean).length}
-          {tr(
-            "개를 추가하면 해제할 수 없어요. 계속하려면 다시 눌러 주세요.",
-            " are permanent. Press again to continue.",
-          )}
+          {t("import.exclusions")} {excluded.split("\n").filter(Boolean).length}
+          {t("import.arePermanentPressAgainToContinue")}
         </p>
       )}
       <div className="actions">
@@ -719,8 +581,8 @@ export function Import({
             onClick={() => run({ kind: "stop" })}
           >
             {project.scopeRevision === undefined
-              ? tr("중지", "Stop")
-              : tr("가져오기 중지", "Stop import")}
+              ? t("import.stop")
+              : t("import.stopImport")}
           </button>
         ) : (
           status &&
@@ -740,14 +602,14 @@ export function Import({
               onClick={() => submit("start")}
             >
               {confirm === "start"
-                ? tr("제외하고 가져오기", "Exclude and import")
+                ? t("import.excludeAndImport")
                 : stopped
-                  ? tr("폴더 이어서 가져오기", "Resume folder import")
+                  ? t("import.resumeFolderImport")
                   : project.scopeRevision !== undefined
                     ? t("import.files", { count: counts?.candidates ?? 0 })
                     : !show || single
-                      ? tr("폴더 전체 가져오기", "Import entire folder")
-                      : tr("폴더 다시 가져오기", "Import folder again")}
+                      ? t("import.importEntireFolder")
+                      : t("import.importFolderAgain")}
             </button>
           )
         )}
@@ -758,18 +620,18 @@ export function Import({
             onClick={() => submit("pick")}
           >
             {confirm === "pick"
-              ? tr("제외하고 파일 선택", "Exclude and choose file")
-              : tr("파일 하나 선택", "Choose one file")}
+              ? t("import.excludeAndChooseFile")
+              : t("import.chooseOneFile")}
           </button>
         )}
         {error && (
           <button disabled={busy} onClick={() => run({ kind: "status" })}>
-            {tr("상태 다시 확인", "Recheck status")}
+            {t("import.recheckStatus")}
           </button>
         )}
         {show && !running && r.total > 0 && (
           <button disabled={busy} className="border" onClick={view}>
-            {tr("작업 기록 보기", "View work log")}
+            {t("import.viewWorkLog")}
           </button>
         )}
       </div>
@@ -780,10 +642,10 @@ export function Import({
 function label(row: Row) {
   const { observation: o, observed_at } = row.record;
   const when = o.date
-    ? tr("작업일 ", "Work date ") + o.date
+    ? t("import.workDate") + o.date
     : observed_at
-      ? tr("관측 ", "Observed ") + observed_at.replace("T", " ").slice(0, 16)
-      : tr("날짜 미상", "Unknown date");
+      ? t("import.observed") + observed_at.replace("T", " ").slice(0, 16)
+      : t("import.unknownDate");
   return row.relative + " · " + when;
 }
 
@@ -831,7 +693,7 @@ function evidenceTime(stamp?: string | null) {
   if (offset === "-00:00")
     return (
       <small>
-        {parts[1]} {tr("· 원본 시간대 미상", "· Original time zone unknown")}
+        {parts[1]} {t("import.originalTimeZoneUnknown")}
       </small>
     );
   return (
@@ -844,9 +706,9 @@ function evidenceTime(stamp?: string | null) {
 
 const provenance = () =>
   ({
-    embedded: tr("문서 수정일", "Document modified"),
-    file: tr("파일 수정일", "File modified"),
-    manual: tr("직접 입력", "Entered manually"),
+    embedded: t("import.documentModified"),
+    file: t("import.fileModified"),
+    manual: t("import.enteredManually"),
   }) as const;
 type Source = keyof ReturnType<typeof provenance>;
 
@@ -914,36 +776,24 @@ function Proposal({
   if (!result || result.rows !== project.rows)
     return (
       <button className={s.secondary} onClick={request}>
-        {tr("이전 버전 제안 확인", "Review earlier version suggestion")}
+        {t("import.reviewEarlierVersionSuggestion")}
       </button>
     );
   if (result.pending)
-    return (
-      <p role="status">
-        {tr("이전 버전 후보 확인 중…", "Checking for earlier versions…")}
-      </p>
-    );
+    return <p role="status">{t("import.checkingForEarlierVersions")}</p>;
   const choice = result.candidate;
   return (
     <section
       className={s.sample}
-      aria-label={tr(
-        "실험용 이전 버전 제안",
-        "Experimental version suggestion",
-      )}
+      aria-label={t("import.experimentalVersionSuggestion")}
     >
       {choice ? (
         <>
           <p>
-            {tr("이전 버전 후보 ·", "Possible earlier version ·")}{" "}
-            {label(choice)} {tr("· 기록", "· Record")} {choice.id}
+            {t("import.possibleEarlierVersion")} {label(choice)}{" "}
+            {t("import.record")} {choice.id}
           </p>
-          <p>
-            {tr(
-              "연속된 버전 번호와 서로 다른 문단 수정",
-              "Consecutive version numbers and edits to different paragraphs",
-            )}
-          </p>
+          <p>{t("import.consecutiveVersionNumbersAndEditsToDifferent")}</p>
           <button
             className={s.secondary}
             onClick={() => {
@@ -951,14 +801,14 @@ function Proposal({
               review();
             }}
           >
-            {tr("무시", "Ignore")}
+            {t("import.ignore")}
           </button>
           <button className={s.secondary} onClick={() => review(choice)}>
-            {tr("후보 검토", "Review candidate")}
+            {t("import.reviewCandidate")}
           </button>
         </>
       ) : (
-        <p role="status">{tr("제안 보류", "Defer suggestion")}</p>
+        <p role="status">{t("import.deferSuggestion")}</p>
       )}
     </section>
   );
@@ -996,12 +846,7 @@ export function EditImport({
     acceptsWorkDay(candidate, row.record.analyzed_at);
   const laterThanAnalysis = (candidate: string) =>
     !usable(candidate) && (
-      <small>
-        {tr(
-          "기기 분석일보다 늦어 작업일로 쓸 수 없음",
-          "After the local analysis date · Cannot be the work date",
-        )}
-      </small>
+      <small>{t("import.afterTheLocalAnalysisDateCannotBe")}</small>
     );
   const picker = useRef<HTMLSelectElement>(null);
   const [choice, select] = useState<string | { rows: Row[]; id: number }>("");
@@ -1063,10 +908,7 @@ export function EditImport({
     } catch (e) {
       fail(
         e === "stale"
-          ? tr(
-              "다른 수정이 저장되었습니다. 창을 닫고 다시 확인하세요.",
-              "Another edit was saved. Close and check again.",
-            )
+          ? t("import.anotherEditWasSavedCloseAndCheck")
           : message(e),
       );
     } finally {
@@ -1074,7 +916,7 @@ export function EditImport({
     }
   }
   return (
-    <Modal title={tr("과거 기록 편집", "Edit imported record")} close={close}>
+    <Modal title={t("import.editImportedRecord")} close={close}>
       <div>
         <p className={ui.location}>
           <Icon name="doc" />
@@ -1082,20 +924,16 @@ export function EditImport({
         </p>
         {marks && (marks.insertions > 0 || marks.deletions > 0) && (
           <p className={s.notice}>
-            {tr(
-              "문서에 남은 변경 표시 · 삽입",
-              "Tracked changes in document · Insertions",
-            )}{" "}
-            {marks.insertions}
-            {tr("건 · 삭제", " · Deletions")} {marks.deletions}
+            {t("import.trackedChangesInDocumentInsertions")} {marks.insertions}
+            {t("import.deletions")} {marks.deletions}
             {tr("건", "")}
           </p>
         )}
         {row.record.analyzed_at && (
           <p className={s.notice}>
-            {tr("기기 분석일", "Local analysis date")}{" "}
+            {t("import.localAnalysisDate")}{" "}
             {displayDate(row.record.analyzed_at.slice(0, 10))}{" "}
-            {tr("· 작업일과 별도", "· Separate from work date")}
+            {t("import.separateFromWorkDate")}
           </p>
         )}
       </div>
@@ -1103,11 +941,8 @@ export function EditImport({
         <div className={s.sample}>
           <small>
             {evidence.conflict
-              ? tr(
-                  "두 날짜가 다릅니다. 작업일을 모르면 비워 두세요.",
-                  "The dates differ. Leave blank if the work date is unknown.",
-                )
-              : tr("작업일 후보", "Possible work date")}
+              ? t("import.theDatesDifferLeaveBlankIfThe")
+              : t("import.possibleWorkDate")}
           </small>
           {evidence.embedded_day && (
             <button
@@ -1119,7 +954,7 @@ export function EditImport({
               onClick={() => choose(evidence.embedded_day!, "embedded")}
             >
               <span>
-                {tr("문서 수정일", "Document modified")} {evidence.embedded_day}
+                {t("import.documentModified")} {evidence.embedded_day}
               </span>
               {evidenceTime(evidence.embedded_stamp)}
               {laterThanAnalysis(evidence.embedded_day)}
@@ -1133,7 +968,7 @@ export function EditImport({
               onClick={() => choose(evidence.file_day!, "file")}
             >
               <span>
-                {tr("파일 수정일", "File modified")} {evidence.file_day}
+                {t("import.fileModified")} {evidence.file_day}
               </span>
               {evidenceTime(evidence.file_stamp)}
               {laterThanAnalysis(evidence.file_day)}
@@ -1142,7 +977,7 @@ export function EditImport({
         </div>
       )}
       <label>
-        {tr("작업일", "Work date")}
+        {t("import.workDate2")}
         <input
           className={ui.day}
           type="date"
@@ -1153,19 +988,14 @@ export function EditImport({
         />
       </label>
       {stale && (
-        <p role="alert">
-          {tr(
-            "다른 수정이 저장되었습니다. 창을 닫고 다시 확인하세요.",
-            "Another edit was saved. Close and check again.",
-          )}
-        </p>
+        <p role="alert">{t("import.anotherEditWasSavedCloseAndCheck")}</p>
       )}
       <p className={s.notice}>
         {day
           ? source
-            ? tr("작업일 근거 · ", "Work date source · ") + provenance()[source]
-            : tr("기존 지정일 · 근거 미상", "Previous date · Source unknown")
-          : tr("날짜 미상", "Unknown date")}
+            ? t("import.workDateSource") + provenance()[source]
+            : t("import.previousDateSourceUnknown")
+          : t("import.unknownDate")}
       </p>
       <button
         className={s.primary}
@@ -1183,53 +1013,48 @@ export function EditImport({
         }
       >
         {!day && observation.date
-          ? tr("작업일 지우기", "Clear work date")
-          : tr("작업일 저장", "Save work date")}
+          ? t("import.clearWorkDate")
+          : t("import.saveWorkDate")}
       </button>
       {row.earlier != null ? (
         <>
           <p className={s.notice}>
-            {tr("이전 버전 ·", "Earlier version ·")}{" "}
+            {t("import.earlierVersion")}{" "}
             {earlier
-              ? label(earlier) + tr(" · 기록 ", " · Record ") + earlier.id
-              : tr("확인할 수 없음", "Unavailable")}
+              ? label(earlier) + t("import.record2") + earlier.id
+              : t("import.unavailable")}
           </p>
           <button
             className={s.secondary}
             disabled={busy || changed || stale}
             onClick={() => apply({ kind: "separate", later: row.id, revision })}
           >
-            {tr("연결 해제", "Unlink")}
+            {t("import.unlink")}
           </button>
           {earlier && intermediates.length > 0 && (
             <details>
-              <summary>
-                {tr("중간 버전 넣기", "Insert intermediate version")}
-              </summary>
+              <summary>{t("import.insertIntermediateVersion")}</summary>
               <label>
-                {tr("중간 버전", "Intermediate version")}
+                {t("import.intermediateVersion")}
                 <select
                   value={candidate ? insertChoice : ""}
                   disabled={busy || changed || stale}
                   onChange={(e) => setInsertChoice(e.target.value)}
                 >
                   <option value="">
-                    {tr(
-                      "연결할 과거 기록 선택",
-                      "Choose imported record to link",
-                    )}
+                    {t("import.chooseImportedRecordToLink")}
                   </option>
                   {intermediates.map((item) => (
                     <option key={item.id} value={choiceKey(item)}>
-                      {label(item)} {tr("· 기록", "· Record")} {item.id}
+                      {label(item)} {t("import.record")} {item.id}
                     </option>
                   ))}
                 </select>
               </label>
               {candidate && (
                 <p className={s.notice}>
-                  {tr("기록", "Record")} {earlier.id} {tr("→ 기록", "→ Record")}{" "}
-                  {candidate.id} {tr("→ 기록", "→ Record")} {row.id}
+                  {t("import.record3")} {earlier.id} {t("import.record4")}{" "}
+                  {candidate.id} {t("import.record4")} {row.id}
                 </p>
               )}
               <button
@@ -1245,7 +1070,7 @@ export function EditImport({
                   })
                 }
               >
-                {tr("두 연결 저장", "Save both links")}
+                {t("import.saveBothLinks")}
               </button>
             </details>
           )}
@@ -1265,7 +1090,7 @@ export function EditImport({
               />
             )}
             <label>
-              {tr("이전 버전", "Earlier version")}
+              {t("import.earlierVersion2")}
               <select
                 ref={picker}
                 value={previous}
@@ -1273,21 +1098,18 @@ export function EditImport({
                 onChange={(e) => select(e.target.value)}
               >
                 <option value="">
-                  {tr(
-                    "같은 작업의 이전 버전 선택",
-                    "Choose an earlier version of this work",
-                  )}
+                  {t("import.chooseAnEarlierVersionOfThisWork")}
                 </option>
                 {options.map((item) => (
                   <option key={item.id} value={item.id}>
-                    {label(item)} {tr("· 기록", "· Record")} {item.id}
+                    {label(item)} {t("import.record")} {item.id}
                   </option>
                 ))}
               </select>
             </label>
             {selected && (
               <p className={s.notice}>
-                {label(selected)} {tr("· 기록", "· Record")} {selected.id} ·{" "}
+                {label(selected)} {t("import.record")} {selected.id} ·{" "}
                 {summary(selected)}
               </p>
             )}
@@ -1304,17 +1126,14 @@ export function EditImport({
                 })
               }
             >
-              {tr("이전 버전 연결", "Link earlier version")}
+              {t("import.linkEarlierVersion")}
             </button>
           </>
         )
       )}
       {row.earlier == null && !options.length && (
         <p className={s.notice}>
-          {tr(
-            "연결할 수 있는 이전 버전이 없습니다.",
-            "No earlier versions available to link.",
-          )}
+          {t("import.noEarlierVersionsAvailableToLink")}
         </p>
       )}
       {row.can_undo && (
@@ -1326,17 +1145,11 @@ export function EditImport({
           }
         >
           {row.paired_undo
-            ? tr("두 연결 함께 되돌리기", "Undo both links")
-            : tr("마지막 수정 되돌리기", "Undo last edit")}
+            ? t("import.undoBothLinks")
+            : t("import.undoLastEdit")}
         </button>
       )}
-      <p className={s.notice}>
-        {wording(
-          "import.dates",
-          "작업일과 연결을 수정해도 원본 파일은 그대로 유지됩니다.",
-          "Editing dates or links leaves the original file unchanged.",
-        )}
-      </p>
+      <p className={s.notice}>{wording("import.dates")}</p>
       {error && <p role="alert">{error}</p>}
     </Modal>
   );
@@ -1380,10 +1193,7 @@ export function EditLive({
     } catch (e) {
       fail(
         e === "stale"
-          ? tr(
-              "이력이 바뀌었습니다. 창을 닫고 다시 확인하세요.",
-              "History changed. Close and check again.",
-            )
+          ? t("import.historyChangedCloseAndCheckAgain")
           : message(e),
       );
     } finally {
@@ -1391,7 +1201,7 @@ export function EditLive({
     }
   }
   return (
-    <Modal title={tr("이력 정정", "Correct history")} close={close}>
+    <Modal title={t("import.correctHistory")} close={close}>
       <div className={s.sample}>
         {prior.length ? (
           <>
@@ -1400,7 +1210,7 @@ export function EditLive({
               disabled={busy}
               onClick={() => navigate(currentPath(row), false)}
             >
-              {tr("현재 위치 ·", "Current location ·")} {currentPath(row)}
+              {t("import.currentLocation")} {currentPath(row)}
             </button>
             {prior.map((name) => (
               <button
@@ -1409,37 +1219,31 @@ export function EditLive({
                 disabled={busy}
                 onClick={() => navigate(name, true)}
               >
-                {tr("이전 위치 ·", "Previous location ·")} {name}
+                {t("import.previousLocation")} {name}
               </button>
             ))}
           </>
         ) : (
           <p>
-            {tr("현재 위치 ·", "Current location ·")} {currentPath(row)}
+            {t("import.currentLocation")} {currentPath(row)}
           </p>
         )}
         <p>
-          {tr("저장 당시 ·", "At save ·")} {label(row)} · {summary(row)}
+          {t("import.atSave")} {label(row)} · {summary(row)}
         </p>
         <p>
           {row.previous == null
-            ? tr("이전 버전 연결 없음", "No earlier version linked")
+            ? t("import.noEarlierVersionLinked")
             : previous
-              ? tr("이전 버전 · ", "Earlier version · ") + label(previous)
-              : tr("이전 버전 확인 불가", "Earlier version unavailable")}
+              ? t("import.earlierVersion3") + label(previous)
+              : t("import.earlierVersionUnavailable")}
         </p>
       </div>
       <WorkLinks key={project.id + ":" + row.id} row={row} project={project} />
-      <p className={s.notice}>
-        {wording(
-          "import.original",
-          "저장 당시의 원본 기록은 그대로 유지됩니다. 정정한 기록의 비교값은 미상으로 표시하며, 새 미리보기와 내보내기에서 제외합니다.",
-          "The original record is preserved. Corrected records show unknown comparisons and are excluded from new previews and exports.",
-        )}
-      </p>
+      <p className={s.notice}>{wording("import.original")}</p>
       {view && (
         <button className={s.secondary} disabled={busy} onClick={view}>
-          {tr("연결된 파일 이력 보기", "View linked file history")}
+          {t("import.viewLinkedFileHistory")}
         </button>
       )}
       {row.previous != null && (
@@ -1448,42 +1252,36 @@ export function EditLive({
           className={s.secondary}
           onClick={() => apply({ kind: "live_separate", later: row.id })}
         >
-          {tr("연결 해제", "Unlink")}
+          {t("import.unlink")}
         </button>
       )}
       {options.some((item) => item.id !== row.previous) && (
         <>
           <p className={s.notice}>
-            {tr(
-              "연결 검토 · 같은 형식의 이전 기록입니다. 같은 작업의 버전인지 확인한 뒤 연결하세요.",
-              "Review link · Earlier records of the same format. Make sure they belong to the same work before linking.",
-            )}
+            {t("import.reviewLinkEarlierRecordsOfTheSame")}
           </p>
           <label>
-            {tr("이전 버전 선택", "Choose earlier version")}
+            {t("import.chooseEarlierVersion")}
             <select
               disabled={busy}
               value={choice}
               onChange={(e) => select(e.target.value)}
             >
               <option value="">
-                {tr(
-                  "같은 형식의 이전 저장본 선택",
-                  "Choose earlier save of the same format",
-                )}
+                {t("import.chooseEarlierSaveOfTheSameFormat")}
               </option>
               {options
                 .filter((item) => item.id !== row.previous)
                 .map((item) => (
                   <option key={item.id} value={item.id}>
-                    {label(item)} {tr("· 기록", "· Record")} {item.id}
+                    {label(item)} {t("import.record")} {item.id}
                   </option>
                 ))}
             </select>
           </label>
           {selected && (
             <p className={s.notice}>
-              {label(selected)} {tr("· 기록", "· Record")} {selected.id} ·{" "}
+              {label(selected)} {t("import.record")} {selected.id} ·{" "}
               {summary(selected)}
             </p>
           )}
@@ -1495,10 +1293,10 @@ export function EditLive({
               apply({ kind: "live_link", later: row.id, earlier: selected.id })
             }
           >
-            {tr("이전 버전 연결", "Link earlier version")}
+            {t("import.linkEarlierVersion")}
           </button>
           <button disabled={busy} onClick={close}>
-            {tr("지금은 보류", "Defer for now")}
+            {t("import.deferForNow")}
           </button>
         </>
       )}
@@ -1508,16 +1306,11 @@ export function EditLive({
           className={s.secondary}
           onClick={() => apply({ kind: "live_restore", later: row.id })}
         >
-          {tr("원래대로 되돌리기", "Revert")}
+          {t("import.revert")}
         </button>
       )}
       {!row.correction && row.previous == null && !options.length && (
-        <p className={s.notice}>
-          {tr(
-            "이 프로젝트에 연결할 수 있는 같은 형식의 이전 저장본이 없습니다.",
-            "No earlier save of this format is available to link in this project.",
-          )}
-        </p>
+        <p className={s.notice}>{t("import.noEarlierSaveOfThisFormatIs")}</p>
       )}
       {error && <p role="alert">{error}</p>}
     </Modal>
@@ -1526,9 +1319,9 @@ export function EditLive({
 
 function WorkLinks({ row, project }: { row: Row; project: Project }) {
   const labels = {
-    variant_of: tr("시안의 원본", "Original for this variant"),
-    export_of: tr("출력본의 원본", "Source of this export"),
-    uses: tr("참고한 파일", "Reference file"),
+    variant_of: t("import.originalForThisVariant"),
+    export_of: t("import.sourceOfThisExport"),
+    uses: t("import.referenceFile"),
   };
   type Edge = { kind: keyof typeof labels; target: number };
   const [links, setLinks] = useState<Edge[]>([]);
@@ -1563,11 +1356,8 @@ function WorkLinks({ row, project }: { row: Row; project: Project }) {
     } catch (e) {
       fail(
         e === "cycle"
-          ? tr(
-              "서로를 원본으로 연결할 수 없습니다.",
-              "This would create a loop.",
-            )
-          : tr("파일을 다시 확인하세요.", "Check the files and retry."),
+          ? t("import.thisWouldCreateALoop")
+          : t("import.checkTheFilesAndRetry"),
       );
     } finally {
       block(false);
@@ -1580,7 +1370,7 @@ function WorkLinks({ row, project }: { row: Row; project: Project }) {
         if (e.currentTarget.open) void update("list");
       }}
     >
-      <summary>{tr("작품 연결", "Related files")}</summary>
+      <summary>{t("import.relatedFiles")}</summary>
       {opened && (
         <div className={s.sample}>
           {links.map(
@@ -1593,7 +1383,7 @@ function WorkLinks({ row, project }: { row: Row; project: Project }) {
                     disabled={busy}
                     onClick={() => void update("unlink", l.target)}
                   >
-                    {tr("작품 연결 해제", "Unlink file")}
+                    {t("import.unlinkFile")}
                   </button>
                 </div>
               ),
@@ -1602,14 +1392,12 @@ function WorkLinks({ row, project }: { row: Row; project: Project }) {
             <>
               <select
                 style={{ width: "100%" }}
-                aria-label={tr("관계", "Relationship")}
+                aria-label={t("import.relationship")}
                 value={kind}
                 onChange={(e) => setKind(e.target.value)}
                 disabled={busy}
               >
-                <option value="">
-                  {tr("관계 선택", "Choose relationship")}
-                </option>
+                <option value="">{t("import.chooseRelationship")}</option>
                 {Object.entries(labels).map(([v, label]) => (
                   <option key={v} value={v}>
                     {label}
@@ -1618,12 +1406,12 @@ function WorkLinks({ row, project }: { row: Row; project: Project }) {
               </select>
               <select
                 style={{ width: "100%" }}
-                aria-label={tr("상대 파일", "Other file")}
+                aria-label={t("import.otherFile")}
                 value={target}
                 onChange={(e) => select(e.target.value)}
                 disabled={busy}
               >
-                <option value="">{tr("파일 선택", "Choose file")}</option>
+                <option value="">{t("import.chooseFile")}</option>
                 {choices.map(([path, id]) => (
                   <option key={id} value={id}>
                     {path}
@@ -1639,7 +1427,7 @@ function WorkLinks({ row, project }: { row: Row; project: Project }) {
                 }
                 onClick={() => void update(kind, Number(target))}
               >
-                {tr("연결", "Link")}
+                {t("import.link")}
               </button>
             </>
           )}

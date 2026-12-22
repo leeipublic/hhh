@@ -1,5 +1,6 @@
 // Only direct child files enter a catalog. Browser input never becomes a path.
 import {
+  existsSync,
   mkdirSync,
   readdirSync,
   readFileSync,
@@ -116,7 +117,7 @@ function validate(data, file) {
   }
 }
 
-export function buildCatalog(root, out) {
+function readPacks(root) {
   const packs = new Map();
   for (const entry of readdirSync(root, { withFileTypes: true })) {
     const file = entry.name;
@@ -153,6 +154,42 @@ export function buildCatalog(root, out) {
       );
     }
   }
+  return packs;
+}
+export function buildCatalog(root, out, extensionRoot, extensionOut) {
+  const packs = readPacks(root);
+  if (extensionRoot) {
+    const extra = readPacks(extensionRoot);
+    for (const [tag, pack] of packs) {
+      if (!extra.has(tag)) {
+        packs.delete(tag);
+        continue;
+      }
+      const other = extra.get(tag);
+      // The edition name is the one common message supplied by the extension.
+      if (Object.hasOwn(other.messages, "edition.name")) {
+        check(
+          typeof other.messages["edition.name"] === "string" &&
+            signature(other.messages["edition.name"], tag) === "",
+          tag,
+          "invalid edition name",
+        );
+        pack.messages["edition.name"] = other.messages["edition.name"];
+      }
+      for (const prop of ["formatLocale", "dir", "name"])
+        check(other[prop] === pack[prop], tag, "inconsistent " + prop);
+    }
+    for (const tag of extra.keys()) if (!packs.has(tag)) extra.delete(tag);
+    emit(extra, extensionOut);
+  }
+  emit(packs, out);
+}
+function emit(packs, out) {
+  const tags = [
+    "ko",
+    "en",
+    ...[...packs.keys()].filter((t) => t !== "ko" && t !== "en").sort(),
+  ];
   if (!out) return;
   const ordered = Object.fromEntries(tags.map((t) => [t, packs.get(t)]));
   const code = [
@@ -176,16 +213,13 @@ export function buildCatalog(root, out) {
 }
 
 export function generate(checkOnly = false) {
+  const root = fileURLToPath(new URL("../../apps/desktop/", import.meta.url));
+  const extra = join(root, "src/online/locales");
   buildCatalog(
-    fileURLToPath(new URL("../../apps/desktop/locales/", import.meta.url)),
-    checkOnly
-      ? undefined
-      : fileURLToPath(
-          new URL(
-            "../../apps/desktop/src/generated/locales.ts",
-            import.meta.url,
-          ),
-        ),
+    join(root, "locales"),
+    checkOnly ? undefined : join(root, "src/generated/locales.ts"),
+    existsSync(extra) ? extra : undefined,
+    checkOnly ? undefined : join(root, "src/online/generated/locales.ts"),
   );
 }
 if (import.meta.main) generate(process.argv.includes("--check"));

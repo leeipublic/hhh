@@ -1,5 +1,5 @@
+import { t as localize, tr, displayDate, locale } from "./i18n.js";
 import { invoke } from "@tauri-apps/api/core";
-import { tr, displayDate, locale } from "./i18n.js";
 import {
   useCallback,
   useEffect,
@@ -55,7 +55,7 @@ export function ActivityOverview({
   return (
     <section
       className={a.overview}
-      aria-label={tr("기기 작업 현황", "Device activity")}
+      aria-label={localize("activityOverview.deviceActivity")}
     >
       <div className={a.controls}>
         <div className={a.title}>
@@ -64,7 +64,7 @@ export function ActivityOverview({
         <div
           className={a.switches}
           role="group"
-          aria-label={tr("조회 기간", "Date range")}
+          aria-label={localize("activityOverview.dateRange")}
         >
           {periods().map(([id, label]) => (
             <button
@@ -79,25 +79,31 @@ export function ActivityOverview({
       </div>
       <dl className={a.metrics}>
         {[
-          [tr("활동", "Active"), stats.days, tr("일", " d")],
           [
-            tr("작업 파일", "Files"),
-            stats.unknown && !stats.files ? tr("미상", "Unknown") : stats.files,
+            localize("activityOverview.active"),
+            stats.days,
+            localize("activityOverview.d"),
+          ],
+          [
+            localize("activityOverview.files"),
+            stats.unknown && !stats.files
+              ? localize("activityOverview.unknown")
+              : stats.files,
             stats.unknown
               ? stats.files
                 ? tr("개 이상", "+")
                 : ""
               : tr("개", ""),
           ],
-          [tr("기기 저장 기록", "Local saves"), stats.saves, tr("건", "")],
-          [tr("최초 등록", "First seen"), stats.initial, tr("건", "")],
+          [localize("activityOverview.localSaves"), stats.saves, tr("건", "")],
+          [localize("activityOverview.firstSeen"), stats.initial, tr("건", "")],
           [
-            tr("파일 내용 변경", "Content changes"),
+            localize("activityOverview.contentChanges"),
             stats.modified,
             tr("건", ""),
           ],
           [
-            tr("분석으로 확인된 변화", "Verified changes"),
+            localize("activityOverview.verifiedChanges"),
             stats.changes,
             tr("회", ""),
           ],
@@ -114,20 +120,20 @@ export function ActivityOverview({
       <div className={a.numbers}>
         <span>
           {project.tracking
-            ? tr("추적 중", "Tracking")
-            : tr("추적 중지", "Stopped")}{" "}
+            ? localize("activityOverview.tracking")
+            : localize("activityOverview.stopped")}{" "}
           · {web}
         </span>
         <details className={a.formats}>
           <summary>
-            {tr("형식별 저장", "Saves by format")} {stats.formats.length}
+            {localize("activityOverview.savesByFormat")} {stats.formats.length}
             {tr("종", "")}
             {stats.limitedFiles > 0 &&
-              tr(" · 분석 제한 ", " · Limited analysis ") +
+              localize("activityOverview.limitedAnalysis") +
                 stats.limitedFiles +
-                tr("개 파일", " files")}
+                localize("activityOverview.files2")}
             {stats.unknown > 0 &&
-              tr(" · 분류 미상 ", " · Unclassified ") +
+              localize("activityOverview.unclassified") +
                 stats.unknown +
                 tr("건", "")}
           </summary>
@@ -136,12 +142,13 @@ export function ActivityOverview({
               ({ format, saves, modified, changes, limits }) => (
                 <div key={format}>
                   <strong>
-                    {format.toUpperCase() || tr("미상", "Unknown")}
+                    {format.toUpperCase() ||
+                      localize("activityOverview.unknown")}
                   </strong>
                   <span>
-                    {tr("저장", "Saves")} {saves}
-                    {tr("건 · 파일 변경", " · File changes")} {modified}
-                    {tr("건 · 분석으로 확인", " · Verified")} {changes}
+                    {localize("activityOverview.saves")} {saves}
+                    {localize("activityOverview.fileChanges")} {modified}
+                    {localize("activityOverview.verified")} {changes}
                     {tr("회", "")}
                     {limits.length > 0 && " · " + limits.join(" · ")}
                   </span>
@@ -149,16 +156,10 @@ export function ActivityOverview({
               ),
             )}
             <p>
-              {tr(
-                "저장 기록에는 처음 관측한 파일과 내용이 달라진 저장본이 포함됩니다. 연결이 불확실한 저장본은 분류 미상으로 남깁니다. 추적 공백 중 바뀐 파일과 과거 기록, 날짜 미상은 제외합니다.",
-                "Saves include newly seen files and files whose contents changed. Uncertain links stay unclassified. Excludes changes during gaps in tracking, imported records and unknown dates.",
-              )}
+              {localize("activityOverview.savesIncludeNewlySeenFilesAndFiles")}
             </p>
             <p>
-              {tr(
-                "한 저장본에서 여러 항목이 바뀌어도 분석으로 확인된 변화는 한 번입니다. 저장 횟수로 창작 기여도를 판단할 수 없습니다.",
-                "Each save counts as one verified change even when several items changed. Save counts cannot measure creative contribution.",
-              )}
+              {localize("activityOverview.eachSaveCountsAsOneVerifiedChange")}
             </p>
           </div>
         </details>
@@ -167,8 +168,10 @@ export function ActivityOverview({
           aria-expanded={!collapsed}
           onClick={() => collapse(!collapsed)}
         >
-          {tr("날짜", "Date")}{" "}
-          {collapsed ? tr("펼치기", "Expand") : tr("접기", "Collapse")}
+          {localize("activityOverview.date")}{" "}
+          {collapsed
+            ? localize("activityOverview.expand")
+            : localize("activityOverview.collapse")}
         </button>
       </div>
       {!collapsed && (
@@ -176,44 +179,42 @@ export function ActivityOverview({
           <div className={a.chartLabel}>
             <span>
               {period
-                ? tr("일별 저장", "Daily saves")
-                : tr("최근 7일 저장", "Saves over the last 7 days")}{" "}
-              {tr("· 최대", "· Peak")} {peak}
+                ? localize("activityOverview.dailySaves")
+                : localize("activityOverview.savesOverTheLast7Days")}{" "}
+              {localize("activityOverview.peak")} {peak}
               {tr("건", "")}
             </span>
             <span>
               {cursor.date} ·{" "}
               {cursor.days.length
-                ? tr("저장 ", "Saves ") +
+                ? localize("activityOverview.saves2") +
                   cursor.saves +
-                  tr("건 · 분석으로 확인 ", " · Verified ") +
+                  localize("activityOverview.verified2") +
                   cursor.changes +
                   tr("회", "")
-                : tr("기록 없음", "No records")}
+                : localize("activityOverview.noRecords")}
             </span>
           </div>
           <div
             className={a.chart}
             data-month={bars.length === 30}
             role="group"
-            aria-label={tr(
-              "날짜별 저장 기록과 확인된 변화",
-              "Daily saves and verified changes",
+            aria-label={localize(
+              "activityOverview.dailySavesAndVerifiedChanges",
             )}
-            aria-description={tr(
-              "좌우 방향키로 날짜를 이동하고 Enter 키로 그날의 기록을 엽니다.",
-              "Use the left and right arrows to select a date. Press Enter to open its records.",
+            aria-description={localize(
+              "activityOverview.useTheLeftAndRightArrowsTo",
             )}
           >
             {bars.map(({ date, saves, changes, days }, i) => {
               const label =
                 date +
-                tr(" · 저장 ", " · Saves ") +
+                localize("activityOverview.saves3") +
                 saves +
-                tr("건 · 분석으로 확인 ", " · Verified ") +
+                localize("activityOverview.verified2") +
                 changes +
                 tr("회", "") +
-                (!days.length ? tr(" · 기록 없음", " · No records") : "");
+                (!days.length ? localize("activityOverview.noRecords2") : "");
               return (
                 <button
                   type="button"
@@ -259,7 +260,7 @@ export function ActivityOverview({
       {selected && (
         <div className={a.selection}>
           <strong>
-            {selected} {tr("활동 내역", "Activity")}
+            {selected} {localize("activityOverview.activity")}
           </strong>
           <button
             onClick={(e) => {
@@ -272,7 +273,7 @@ export function ActivityOverview({
                 ?.focus();
             }}
           >
-            {tr("기간 전체", "Entire period")}
+            {localize("activityOverview.entirePeriod")}
           </button>
         </div>
       )}
@@ -341,13 +342,13 @@ export function Values({ current, previous, group }: Comparison) {
   return (
     <table
       className={a.values}
-      aria-label={tr("기기 저장본 전후 비교", "Compare local versions")}
+      aria-label={localize("activityOverview.compareLocalVersions")}
     >
       <thead>
         <tr>
-          <th scope="col">{tr("변경 항목", "Metric")}</th>
-          <th scope="col">{tr("변경 전", "Before")}</th>
-          <th scope="col">{tr("변경 후", "After")}</th>
+          <th scope="col">{localize("activityOverview.metric")}</th>
+          <th scope="col">{localize("activityOverview.before")}</th>
+          <th scope="col">{localize("activityOverview.after")}</th>
         </tr>
       </thead>
       <tbody>
@@ -391,7 +392,10 @@ function SavedPictures({
   if (loaded === -1) return null;
   return (
     <div hidden={loaded !== 3} className={a.pictures}>
-      <div role="group" aria-label={tr("그림 비교", "Compare pictures")}>
+      <div
+        role="group"
+        aria-label={localize("activityOverview.comparePictures")}
+      >
         {[before, after].map((id, index) => (
           <button
             key={id}
@@ -399,7 +403,9 @@ function SavedPictures({
             aria-pressed={shown === id}
             onClick={() => show(id)}
           >
-            {index === 0 ? tr("이전", "Before") : tr("이후", "After")}
+            {index === 0
+              ? localize("activityOverview.before2")
+              : localize("activityOverview.after2")}
           </button>
         ))}
       </div>
@@ -455,10 +461,10 @@ export function CompareDialog({
     >
       <header>
         <h2 id="local-comparison">
-          {tr("기기 저장본 비교", "Compare local saves")}
+          {localize("activityOverview.compareLocalSaves")}
         </h2>
         <button
-          aria-label={tr("닫기", "Close")}
+          aria-label={localize("activityOverview.close")}
           onClick={() => ref.current?.close()}
         >
           <Icon name="close" />
@@ -470,8 +476,8 @@ export function CompareDialog({
           <button
             type="button"
             ref={olderButton}
-            aria-label={tr("이전 변경", "Previous change")}
-            title={tr("이전 변경", "Previous change")}
+            aria-label={localize("activityOverview.previousChange")}
+            title={localize("activityOverview.previousChange")}
             disabled={!older}
             onClick={() => {
               lastStep.current = "older";
@@ -486,8 +492,8 @@ export function CompareDialog({
           <button
             type="button"
             ref={newerButton}
-            aria-label={tr("다음 변경", "Next change")}
-            title={tr("다음 변경", "Next change")}
+            aria-label={localize("activityOverview.nextChange")}
+            title={localize("activityOverview.nextChange")}
             disabled={!newer}
             onClick={() => {
               lastStep.current = "newer";
@@ -502,16 +508,18 @@ export function CompareDialog({
         {[previous, current].map((row, index) => (
           <div className={s.sample} key={row.id}>
             <strong>
-              {index ? tr("선택", "Select") : tr("비교 기준", "Baseline")}{" "}
-              {tr("· 기록", "· Record")} {row.id}
+              {index
+                ? localize("activityOverview.select")
+                : localize("activityOverview.baseline")}{" "}
+              {localize("activityOverview.record")} {row.id}
             </strong>
             <span>
               {row.record.observation.source === "rescan"
-                ? tr("재검사", "Rescan")
-                : tr("관측", "Observed")}{" "}
+                ? localize("activityOverview.rescan")
+                : localize("activityOverview.observed")}{" "}
               ·{" "}
               {displayDate(rowTime(row.record)?.replace("T", " ")) ??
-                tr("시각 미상", "Unknown time")}
+                localize("activityOverview.unknownTime")}
             </span>
             {row.relative !== current.relative && <span>{row.relative}</span>}
           </div>
@@ -546,18 +554,15 @@ export function CompareDialog({
       )}
       {localDetailText(current) && (
         <span>
-          {tr("기기 전용 ·", "Local only ·")} {localDetailText(current)}
+          {localize("activityOverview.localOnly")} {localDetailText(current)}
         </span>
       )}
       <p className={s.notice}>
-        {tr(
-          "이 기기에서 비교한 두 저장본입니다.",
-          "These versions were compared on this device.",
-        )}{" "}
+        {localize("activityOverview.theseVersionsWereComparedOnThisDevice")}{" "}
         {group.rule}
       </p>
       <button className={s.secondary} onClick={() => ref.current?.close()}>
-        {tr("활동 내역으로", "Back to activity")}
+        {localize("activityOverview.backToActivity")}
       </button>
     </dialog>
   );

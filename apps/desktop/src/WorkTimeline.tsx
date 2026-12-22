@@ -2,6 +2,7 @@
 // activity where it was recorded, window tracks with their gaps and
 // timelapse results on one axis. Being on screen when a file was saved
 // never makes a window the author of that save: the person links it.
+import { t as localize } from "./i18n.js";
 import {
   useEffect,
   useLayoutEffect,
@@ -11,7 +12,6 @@ import {
   type ReactNode,
 } from "react";
 import { invoke } from "@tauri-apps/api/core";
-import { tr } from "./i18n.js";
 import { Icon } from "./Icons";
 import { gapText, mediaMessage } from "./errorText";
 import { currentPath, unionMs, type Row, type Session } from "./log";
@@ -65,14 +65,14 @@ const eventId = (item: TimelineEntry) =>
       : [item.kind, item.track.id, item.at].join("-");
 
 const kindText = () => ({
-  running: tr("작업", "Work"),
-  manual: tr("일시정지", "Paused"),
-  auto: tr("자동 일시정지", "Auto-pause"),
-  gap: tr("확인 불가", "Unknown"),
+  running: localize("workTimeline.work"),
+  manual: localize("workTimeline.paused"),
+  auto: localize("workTimeline.autoPause"),
+  gap: localize("workTimeline.unknown"),
 });
 
 const name = (r?: Row) =>
-  r ? currentPath(r).split("/").at(-1)! : tr("저장", "Save");
+  r ? currentPath(r).split("/").at(-1)! : localize("workTimeline.save");
 
 const rowAt = (r: Row) =>
   Date.parse(
@@ -86,8 +86,8 @@ const rowAt = (r: Row) =>
 function distance(ms: number, before: boolean) {
   const text = span(ms);
   return before
-    ? tr(`${text} 전`, `${text} before`)
-    : tr(`${text} 후`, `${text} after`);
+    ? localize("workTimeline.textBefore", { text: String(text) })
+    : localize("workTimeline.textAfter", { text: String(text) });
 }
 
 export function WorkTimeline({
@@ -277,7 +277,7 @@ export function WorkTimeline({
   const playing = player.status?.state === "playing";
   const next = useMemo(() => nextScene(shown, at ?? -Infinity), [shown, at]);
   const label = useResult
-    ? tr("타임랩스", "Timelapse") + " · " + layoutText(result.layout)
+    ? localize("workTimeline.timelapse") + " · " + layoutText(result.layout)
     : source && windowLabel(source);
   const viewer = useRef<HTMLDivElement>(null);
   function seekTo(at: number, row?: number, event?: string, fromList = false) {
@@ -344,7 +344,7 @@ export function WorkTimeline({
         : e.kind === "gap"
           ? windowLabel(e.track) +
             " · " +
-            tr("공백", "gap") +
+            localize("workTimeline.gap") +
             " " +
             span(e.end - e.at) +
             " · " +
@@ -352,36 +352,36 @@ export function WorkTimeline({
           : windowLabel(e.track) +
             " · " +
             (e.kind === "start"
-              ? tr("녹화 시작", "recording starts")
-              : tr("녹화 끝", "recording ends"));
+              ? localize("workTimeline.recordingStarts")
+              : localize("workTimeline.recordingEnds"));
   return (
     <section
       className="workTimeline"
       hidden={!open}
-      aria-label={tr("작업 타임라인", "Work timeline")}
+      aria-label={localize("workTimeline.workTimeline")}
     >
       {open && (
         <div className="timelineBody">
           {!!tracks.length && (
             <div className="timeStats">
               <span>
-                {tr("작업 시간 ", "Work time ")}
+                {localize("workTimeline.workTime")}
                 {span(unionMs([s]))}
               </span>
               <span>
-                {tr("창 녹화 ", "Window footage ")}
+                {localize("workTimeline.windowFootage")}
                 {span(covered)}
               </span>
             </div>
           )}
           {loading && !page && (
-            <small role="status">{tr("불러오는 중…", "Loading…")}</small>
+            <small role="status">{localize("workTimeline.loading")}</small>
           )}
           {problem && (
             <div role="alert">
               {mediaMessage(problem)}{" "}
               <button onClick={() => reload((n) => n + 1)}>
-                {tr("다시 시도", "Retry")}
+                {localize("workTimeline.retry")}
               </button>
             </div>
           )}
@@ -390,47 +390,38 @@ export function WorkTimeline({
               className="inlineRecording"
               ref={viewer}
               role="group"
-              aria-label={tr("녹화 보기", "Recording viewer")}
+              aria-label={localize("workTimeline.recordingViewer")}
             >
               <div className="recordingSurface" ref={player.surface}>
                 {!target && (
                   <>
                     <span>
                       {chosen
-                        ? tr(
-                            "이 시각에는 녹화가 없어요.",
-                            "No recording at this time.",
-                          )
-                        : tr(
-                            "저장 표시를 선택해 그 순간을 확인하세요.",
-                            "Select a save marker to see that moment.",
-                          )}
+                        ? localize("workTimeline.noRecordingAtThisTime")
+                        : localize("workTimeline.selectASaveMarkerToSeeThat")}
                     </span>
                     {next != null && (
                       <button onClick={() => seekTo(next)}>
                         <Icon name="play" />
                         {chosen
-                          ? tr("다음 장면 보기", "View next scene")
-                          : tr("첫 장면 보기", "View first scene")}
+                          ? localize("workTimeline.viewNextScene")
+                          : localize("workTimeline.viewFirstScene")}
                       </button>
                     )}
                   </>
                 )}
                 {player.status?.state === "loading" && (
                   <span role="status">
-                    {tr("장면을 불러오는 중…", "Loading scene…")}
+                    {localize("workTimeline.loadingScene")}
                   </span>
                 )}
                 {player.status?.state === "error" && (
                   <>
                     <span role="alert">
-                      {tr(
-                        "녹화를 열지 못했어요.",
-                        "Could not open the recording.",
-                      )}
+                      {localize("workTimeline.couldNotOpenTheRecording")}
                     </span>
                     <button onClick={player.retry}>
-                      {tr("다시 시도", "Retry")}
+                      {localize("workTimeline.retry")}
                     </button>
                   </>
                 )}
@@ -443,8 +434,8 @@ export function WorkTimeline({
                   onClick={player.toggle}
                   aria-label={
                     playing
-                      ? tr("녹화 일시정지", "Pause recording playback")
-                      : tr("녹화 재생", "Play recording")
+                      ? localize("workTimeline.pauseRecordingPlayback")
+                      : localize("workTimeline.playRecording")
                   }
                 >
                   <Icon name={playing ? "pause" : "play"} />
@@ -452,10 +443,10 @@ export function WorkTimeline({
                 {label && <span>{label}</span>}
                 {tracks.length > 0 && (
                   <label className="position">
-                    {tr("재생 위치", "Playback position")}
+                    {localize("workTimeline.playbackPosition")}
                     <input
                       type="range"
-                      aria-label={tr("재생 위치", "Playback position")}
+                      aria-label={localize("workTimeline.playbackPosition")}
                       aria-valuetext={clock(
                         Math.max(
                           axis.start,
@@ -480,11 +471,11 @@ export function WorkTimeline({
           <div className="timelineTools">
             <div
               role="group"
-              aria-label={tr("확대", "Zoom")}
+              aria-label={localize("workTimeline.zoom")}
               className="choices"
             >
               <button aria-pressed={!zoomed} onClick={() => zoom(undefined)}>
-                {tr("전체", "Full range")}
+                {localize("workTimeline.fullRange")}
               </button>
               <button
                 aria-pressed={!!zoomed}
@@ -500,25 +491,25 @@ export function WorkTimeline({
                   )
                 }
               >
-                {tr("선택 구간 확대", "Zoom to selection")}
+                {localize("workTimeline.zoomToSelection")}
               </button>
             </div>
             <div
               role="group"
-              aria-label={tr("저장 이동", "Move between saves")}
+              aria-label={localize("workTimeline.moveBetweenSaves")}
               className="choices"
             >
               <button disabled={!markers.length} onClick={() => move(-1)}>
-                {tr("이전 저장", "Previous save")}
+                {localize("workTimeline.previousSave")}
               </button>
               <button disabled={!markers.length} onClick={() => move(1)}>
-                {tr("다음 저장", "Next save")}
+                {localize("workTimeline.nextSave")}
               </button>
             </div>
             {!!tracks.length && (
               <div
                 role="group"
-                aria-label={tr("보기", "View")}
+                aria-label={localize("workTimeline.view")}
                 className="choices"
               >
                 {(["single", "split", "active"] as Layout[]).map((v) => (
@@ -536,7 +527,7 @@ export function WorkTimeline({
                 ))}
                 {view === "single" && tracks.length > 1 && (
                   <select
-                    aria-label={tr("볼 창", "Window to show")}
+                    aria-label={localize("workTimeline.windowToShow")}
                     value={single ?? tracks[0].id}
                     onChange={(e) => pickTrack(e.target.value)}
                   >
@@ -555,10 +546,7 @@ export function WorkTimeline({
             ref={lanes}
             role="group"
             tabIndex={0}
-            aria-label={tr(
-              "작업 타임라인. 왼쪽·오른쪽 화살표로 저장 사이를 이동해요.",
-              "Work timeline. Use the left and right arrows to move between saves.",
-            )}
+            aria-label={localize("workTimeline.workTimelineUseTheLeftAndRight")}
             onKeyDown={(e) => {
               if (e.key === " " && e.target === e.currentTarget && target) {
                 e.preventDefault();
@@ -584,7 +572,7 @@ export function WorkTimeline({
                 <span>{clock(axis.start + (axis.end - axis.start) / 2)}</span>
                 <span>{clock(axis.end)}</span>
               </div>
-              <Lane label={tr("작업 상태", "Work state")}>
+              <Lane label={localize("workTimeline.workState")}>
                 {s.parts.map((p, i) => {
                   const at = place({ start: p.at, end: p.to }, axis);
                   return (
@@ -599,7 +587,7 @@ export function WorkTimeline({
                   );
                 })}
               </Lane>
-              <Lane label={tr("저장", "Saves")}>
+              <Lane label={localize("workTimeline.saves")}>
                 {markers.map((m) => {
                   const at = point(m.at, axis);
                   return (
@@ -620,7 +608,7 @@ export function WorkTimeline({
                 })}
               </Lane>
               {!!apps.length && (
-                <Lane label={tr("실행 앱", "Apps")}>
+                <Lane label={localize("workTimeline.apps")}>
                   {apps.map((r, i) => {
                     const at = place(r, axis);
                     return (
@@ -690,7 +678,7 @@ export function WorkTimeline({
                 </Lane>
               ))}
               {latest && (
-                <Lane label={tr("타임랩스", "Timelapse")}>
+                <Lane label={localize("workTimeline.timelapse")}>
                   {kept.map((r, i) => {
                     const at = place(r, axis);
                     return (
@@ -724,29 +712,30 @@ export function WorkTimeline({
               {chosen
                 ? (marker ? name(byRow.get(marker.row)) + " · " : "") +
                   clock(chosen.at)
-                : tr(
-                    "저장 표시나 아래 목록을 선택하세요.",
-                    "Choose a save marker or an event below.",
-                  )}
+                : localize("workTimeline.chooseASaveMarkerOrAnEvent")}
             </p>
           </div>
           <div className="timelineReview">
             <div className="eventColumn">
               <div className="eventHeader">
-                <h3>{tr("시간순 목록", "Events")}</h3>
+                <h3>{localize("workTimeline.events")}</h3>
                 <select
-                  aria-label={tr("기록 종류", "Event type")}
+                  aria-label={localize("workTimeline.eventType")}
                   value={visibleFilter}
                   onChange={(e) => {
                     setFilter(e.currentTarget.value as typeof filter);
                     if (events.current) events.current.scrollTop = 0;
                   }}
                 >
-                  <option value="all">{tr("모두 보기", "All events")}</option>
-                  <option value="save">{tr("저장만", "Saves only")}</option>
+                  <option value="all">
+                    {localize("workTimeline.allEvents")}
+                  </option>
+                  <option value="save">
+                    {localize("workTimeline.savesOnly")}
+                  </option>
                   {!!tracks.length && (
                     <option value="recording">
-                      {tr("창 녹화만", "Window recordings")}
+                      {localize("workTimeline.windowRecordings")}
                     </option>
                   )}
                 </select>
@@ -754,7 +743,7 @@ export function WorkTimeline({
               <ol
                 className="timeList"
                 ref={events}
-                aria-label={tr("시간순 목록", "Time list")}
+                aria-label={localize("workTimeline.timeList")}
               >
                 {list.map((e) => (
                   <li
@@ -782,16 +771,13 @@ export function WorkTimeline({
                 ))}
                 {!list.length && (
                   <li>
-                    {tr(
-                      "이 구간에 해당하는 기록이 없어요.",
-                      "No matching events in this range.",
-                    )}
+                    {localize("workTimeline.noMatchingEventsInThisRange")}
                   </li>
                 )}
               </ol>
               {page?.next && (
                 <button disabled={loading} onClick={more}>
-                  {tr("이전 기록 더 보기", "Load earlier records")}
+                  {localize("workTimeline.loadEarlierRecords")}
                 </button>
               )}
             </div>
@@ -799,12 +785,9 @@ export function WorkTimeline({
               {!chosen && (
                 <div className="momentEmpty">
                   <Icon name="history" />
-                  <strong>{tr("기록을 선택하세요", "Select an event")}</strong>
+                  <strong>{localize("workTimeline.selectAnEvent")}</strong>
                   <small>
-                    {tr(
-                      "저장한 파일과 같은 시각의 활동을 확인할 수 있어요.",
-                      "See the saved file and activity at that time.",
-                    )}
+                    {localize("workTimeline.seeTheSavedFileAndActivityAt")}
                   </small>
                 </div>
               )}
@@ -812,7 +795,7 @@ export function WorkTimeline({
                 <div
                   className="timelineMoment"
                   role="region"
-                  aria-label={tr("선택한 시각", "Selected moment")}
+                  aria-label={localize("workTimeline.selectedMoment")}
                 >
                   <div className="spread">
                     <strong>{clock(chosen.at)}</strong>
@@ -825,12 +808,12 @@ export function WorkTimeline({
                             ?.focus({ preventScroll: true });
                         }}
                       >
-                        {tr("장면 보기", "View scene")}
+                        {localize("workTimeline.viewScene")}
                       </button>
                     )}
                     <button
                       className="clearMoment"
-                      aria-label={tr("시각 선택 해제", "Clear selection")}
+                      aria-label={localize("workTimeline.clearSelection")}
                       onClick={() => {
                         select(undefined);
 
@@ -877,9 +860,8 @@ export function WorkTimeline({
                           {covering(tracks, chosen.at)
                             .map(windowLabel)
                             .join(", ") ||
-                            tr(
-                              "이 시각에 녹화된 창이 없어요.",
-                              "No window was recorded at this time.",
+                            localize(
+                              "workTimeline.noWindowWasRecordedAtThisTime",
                             )}
                         </small>
                       )}
@@ -890,7 +872,7 @@ export function WorkTimeline({
                               seekTo(nextScene(tracks, chosen.at)!)
                             }
                           >
-                            {tr("다음 장면", "Next scene")}
+                            {localize("workTimeline.nextScene")}
                           </button>
                         )}
                       {near && (
@@ -912,7 +894,7 @@ export function WorkTimeline({
                                   )
                                 }
                               >
-                                {tr("이전 저장", "Previous save")} ·{" "}
+                                {localize("workTimeline.previousSave")} ·{" "}
                                 {name(byRow.get(near.before.marker.row))} ·{" "}
                                 {distance(near.before.ms, true)}
                               </button>
@@ -928,7 +910,7 @@ export function WorkTimeline({
                                   )
                                 }
                               >
-                                {tr("다음 저장", "Next save")} ·{" "}
+                                {localize("workTimeline.nextSave")} ·{" "}
                                 {name(byRow.get(near.after.marker.row))} ·{" "}
                                 {distance(near.after.ms, false)}
                               </button>
@@ -936,9 +918,8 @@ export function WorkTimeline({
                           )}
                           {!near.near.length && !near.before && !near.after && (
                             <li>
-                              {tr(
-                                "이 세션에 확인된 저장이 없어요.",
-                                "No confirmed saves in this session.",
+                              {localize(
+                                "workTimeline.noConfirmedSavesInThisSession",
                               )}
                             </li>
                           )}
@@ -948,10 +929,7 @@ export function WorkTimeline({
                   )}
                   {!inRender && (
                     <small>
-                      {tr(
-                        "타임랩스에 포함되지 않음",
-                        "Not included in timelapse",
-                      )}
+                      {localize("workTimeline.notIncludedInTimelapse")}
                     </small>
                   )}
                 </div>
@@ -962,8 +940,8 @@ export function WorkTimeline({
             <details className="mediaTools" ref={timelapseTools}>
               <summary>
                 <Icon name="arrow" />
-                {tr("타임랩스", "Timelapse")}
-                <small>{tr("만들기 및 내보내기", "Create and export")}</small>
+                {localize("workTimeline.timelapse")}
+                <small>{localize("workTimeline.createAndExport")}</small>
               </summary>
               <Timelapse
                 panel={panel}
@@ -982,10 +960,8 @@ export function WorkTimeline({
             <details className="mediaTools">
               <summary>
                 <Icon name="arrow" />
-                {tr("창 녹화 관리", "Manage recordings")}
-                <small>
-                  {tr("녹화 길이 및 삭제", "Duration and deletion")}
-                </small>
+                {localize("workTimeline.manageRecordings")}
+                <small>{localize("workTimeline.durationAndDeletion")}</small>
               </summary>
               <ul className="plain trackDelete">
                 {tracks.map((t) => (
@@ -995,9 +971,9 @@ export function WorkTimeline({
                     <DeleteMedia
                       project={s.project}
                       target={{ track: t.id }}
-                      label={tr(
-                        `${windowLabel(t)} 녹화 삭제`,
-                        `Delete ${windowLabel(t)} recording`,
+                      label={localize(
+                        "workTimeline.deleteWindowLabeltRecording",
+                        { windowLabelt: String(windowLabel(t)) },
                       )}
                       changed={() => reload((n) => n + 1)}
                     />
@@ -1070,7 +1046,7 @@ function SaveLinks({
           open();
         }}
       >
-        {tr("파일 보기", "View file")} <Icon name="arrow" />
+        {localize("workTimeline.viewFile")} <Icon name="arrow" />
       </button>
     </span>
   );
@@ -1086,14 +1062,9 @@ function SaveLinks({
       <div className="saveLinks">
         {header}
         {change}
-        <small>
-          {tr(
-            "이 저장의 창 연결은 아직 불러오지 않았어요.",
-            "This save’s window links haven’t loaded yet.",
-          )}
-        </small>
+        <small>{localize("workTimeline.thisSaveSWindowLinksHavenT")}</small>
         <button disabled={loading} onClick={more}>
-          {tr("이전 기록 더 보기", "Load earlier records")}
+          {localize("workTimeline.loadEarlierRecords")}
         </button>
       </div>
     );
@@ -1106,35 +1077,33 @@ function SaveLinks({
       {change}
       {marker.linked && (
         <p>
-          {tr("직접 연결한 창", "Linked by you")}: <b>{alias(marker.linked)}</b>{" "}
+          {localize("workTimeline.linkedByYou")}: <b>{alias(marker.linked)}</b>{" "}
           <button
-            aria-label={tr(
-              `${alias(marker.linked)} 연결 해제`,
-              `Unlink ${alias(marker.linked)}`,
-            )}
+            aria-label={localize("workTimeline.unlinkLinked", {
+              linked: String(alias(marker.linked)),
+            })}
             onClick={() => link(marker, null)}
           >
-            {tr("연결 해제", "Unlink")}
+            {localize("workTimeline.unlink")}
           </button>
         </p>
       )}
       {!!candidates.length && (
         <>
           <small>
-            {tr(
-              "같은 시각에 녹화 중이던 창이에요. 이 창에서 저장했다는 뜻은 아니에요.",
-              "These windows were recording at the same moment. That doesn’t mean the save was made in them.",
-            )}
+            {localize("workTimeline.theseWindowsWereRecordingAtTheSame")}
           </small>
           <ul className="plain">
             {candidates.map((id) => (
               <li key={id}>
                 {alias(id)}{" "}
                 <button
-                  aria-label={tr(`${alias(id)} 연결`, `Link ${alias(id)}`)}
+                  aria-label={localize("workTimeline.linkAliasid", {
+                    aliasid: String(alias(id)),
+                  })}
                   onClick={() => link(marker, id)}
                 >
-                  {tr("연결", "Link")}
+                  {localize("workTimeline.link")}
                 </button>
               </li>
             ))}
@@ -1142,12 +1111,7 @@ function SaveLinks({
         </>
       )}
       {manual && (
-        <small>
-          {tr(
-            "이 저장은 처음 관측한 시각이 없어 직접 연결만 할 수 있어요.",
-            "This save has no first-observed time, so it can only be linked by hand.",
-          )}
-        </small>
+        <small>{localize("workTimeline.thisSaveHasNoFirstObservedTime")}</small>
       )}
       {manual && !!others.length && (
         <ul className="plain">
@@ -1155,13 +1119,12 @@ function SaveLinks({
             <li key={t.id}>
               {windowLabel(t)}{" "}
               <button
-                aria-label={tr(
-                  `${windowLabel(t)} 연결`,
-                  `Link ${windowLabel(t)}`,
-                )}
+                aria-label={localize("workTimeline.linkWindowLabelt", {
+                  windowLabelt: String(windowLabel(t)),
+                })}
                 onClick={() => link(marker, t.id)}
               >
-                {tr("연결", "Link")}
+                {localize("workTimeline.link")}
               </button>
             </li>
           ))}
@@ -1169,10 +1132,7 @@ function SaveLinks({
       )}
       {!marker.linked && !candidates.length && !manual && (
         <small>
-          {tr(
-            "이 시각에 녹화 중이던 창이 없어요.",
-            "No window was recording at this moment.",
-          )}
+          {localize("workTimeline.noWindowWasRecordingAtThisMoment")}
         </small>
       )}
     </div>
