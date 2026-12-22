@@ -292,6 +292,11 @@ fn node_identity_and_direct_property_changes() {
     for field in ["nodes_changed", "nodes_renamed", "nodes_repositioned"] {
         assert_eq!(report["changes"][field], 1);
     }
+    let wired = format!(r#"{a}[connection signal="ready" from="Title" to="." method="show"]"#);
+    assert_eq!(
+        compare("tscn", a.as_bytes(), wired.as_bytes())["changes"]["connection_declarations_added"],
+        1
+    );
     let duplicate = b.replace("=12", "=11");
     assert!(
         compare("tscn", a.as_bytes(), duplicate.as_bytes())["changes"]

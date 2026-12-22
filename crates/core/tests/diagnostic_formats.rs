@@ -206,3 +206,26 @@ fn binary_hwp_requires_an_ordinary_body() {
     }
     assert!(pair("hwp", &a, b"HWP Document File").is_err());
 }
+
+#[test]
+fn static_godot_sources_do_not_resolve_paths() {
+    let a = b"extends Node\nfunc PRIVATE():\n    return 1\n";
+    let b = b"extends Node\nfunc PRIVATE():\n    return 2\nfunc second():\n    pass\n";
+    let d = pair("gd", a, b).unwrap();
+    assert_eq!(d["changes"]["function_bodies_changed"], 1);
+    assert_eq!(d["changes"]["functions"], 1);
+    assert!(pair("gd", a, b"func x():\n pass\nfunc x():\n pass").is_err());
+    let a = r#"[gd_resource type="Resource" format=3]
+[ext_resource type="Texture2D" path="res://PRIVATE.png" id="1"]
+[resource]
+width = 3
+"#;
+    let d = pair(
+        "tres",
+        a.as_bytes(),
+        a.replace("width = 3", "width = 4").as_bytes(),
+    )
+    .unwrap();
+    assert_eq!(d["changes"]["properties_changed"], 1);
+    assert_eq!(d["metrics"]["resources"], 1);
+}

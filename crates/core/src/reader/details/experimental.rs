@@ -5,19 +5,23 @@ use super::{
 };
 mod aseprite;
 mod drawings;
+mod godot;
 mod hwp;
 mod pages;
 pub(super) fn format(path: &Path) -> Option<&'static str> {
     let ext = path.extension()?.to_str()?;
-    ["cmc", "ase", "aseprite", "sketch", "ora", "hwp"]
-        .into_iter()
-        .find(|candidate| ext.eq_ignore_ascii_case(candidate))
+    [
+        "cmc", "ase", "aseprite", "sketch", "ora", "hwp", "gd", "tres",
+    ]
+    .into_iter()
+    .find(|candidate| ext.eq_ignore_ascii_case(candidate))
 }
 #[derive(Default)]
 struct Sample {
     counts: BTreeMap<&'static str, u64>,
     paragraphs: Option<super::paragraphs::Paragraphs>,
     drawing: Option<drawings::Drawing>,
+    source: Option<godot::Source>,
     pages: Option<Vec<i64>>,
 }
 fn read(file: &File, ext: &str, key: &Tag) -> Result<Sample> {
@@ -26,6 +30,7 @@ fn read(file: &File, ext: &str, key: &Tag) -> Result<Sample> {
         "ase" | "aseprite" => aseprite::read(file, &mut sample)?,
         "ora" | "sketch" => drawings::read(file, ext, key, &mut sample)?,
         "hwp" => hwp::read(file, key, &mut sample)?,
+        "gd" | "tres" => godot::read(file, ext, key, &mut sample)?,
         "cmc" => pages::read(file, key, &mut sample)?,
         _ => return Err("unsupported"),
     }
@@ -41,6 +46,15 @@ pub(super) fn inspect(
     getrandom::fill(&mut key).map_err(|_| "unavailable")?;
     let open = |p: &Path| {
         if p.components().any(|c| !matches!(c, Component::Normal(_))) {
+            return Err("outside_scope");
+        }
+        if matches!(ext, "gd" | "tres")
+            && p.components().any(|c| {
+                [".godot", "addons", ".import"]
+                    .iter()
+                    .any(|v| c.as_os_str().eq_ignore_ascii_case(v))
+            })
+        {
             return Err("outside_scope");
         }
         if format(p) != Some(ext) {
@@ -66,6 +80,9 @@ pub(super) fn inspect(
             if let Some(&m) = then.counts.get(field) {
                 changes.insert(field, n as i64 - m as i64);
             }
+        }
+        if let (Some(a), Some(b)) = (&then.source, &now.source) {
+            a.compare(b, ext, &mut changes);
         }
         if let (Some(a), Some(b)) = (&then.pages, &now.pages) {
             changes.insert("page_moves", super::alignment(a, b).moves as i64);

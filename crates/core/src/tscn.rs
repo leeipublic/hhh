@@ -294,6 +294,7 @@ impl<'a> Parser<'a> {
         }
         let collect = tag == b"ext_resource" && refs.is_some() && counts.external <= 256;
         let (mut path, mut id, mut kind) = (None, None, None);
+        let declaration = self.0;
         let mut node = Node::default();
         let mut uid = None;
         if let Some(info) = &mut counts.detail {
@@ -390,6 +391,17 @@ impl<'a> Parser<'a> {
                 _ => self.value()?,
             }
         }
+        if tag == b"connection"
+            && let Some(d) = &mut counts.detail
+        {
+            // Compare declarations only. Reformatting or renaming an
+            // endpoint can replace the declaration without rewiring it.
+            let raw = &declaration[..declaration.len() - self.0.len()];
+            let hash = Sha256::digest(raw).into();
+            if d.connections.len() >= 32768 || !d.connections.insert(hash) {
+                counts.detail = None;
+            }
+        }
         if collect && let Some(index) = refs {
             let id = id
                 .filter(|v| !v.is_empty() && !v.contains('\\'))
@@ -419,6 +431,7 @@ impl<'a> Parser<'a> {
 
 #[derive(Default)]
 struct Nodes {
+    connections: std::collections::BTreeSet<[u8; 32]>,
     current: Option<u32>,
     values: BTreeMap<u32, Node>,
 }
@@ -449,6 +462,14 @@ impl Declarations {
                 position += i64::from(before.position != after.position);
             }
         }
+        out.insert(
+            "connection_declarations_added",
+            b.connections.difference(&a.connections).count() as i64,
+        );
+        out.insert(
+            "connection_declarations_removed",
+            a.connections.difference(&b.connections).count() as i64,
+        );
         out.insert("nodes_added", (b.values.len() - common) as i64);
         out.insert("nodes_removed", (a.values.len() - common) as i64);
         out.insert("nodes_changed", edited);
