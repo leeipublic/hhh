@@ -21,6 +21,7 @@
     "allow-activity-reset",
     "allow-comparison-regions",
     "allow-comparison-policy",
+    "allow-recording-links",
     "allow-scene-action",
     "allow-import-history",
     "allow-choose-folder",

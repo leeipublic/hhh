@@ -1430,6 +1430,7 @@ export function EditLive({
               : tr("이전 버전 확인 불가", "Earlier version unavailable")}
         </p>
       </div>
+      <WorkLinks key={project.id + ":" + row.id} row={row} project={project} />
       <p className={s.notice}>
         {wording(
           "import.original",
@@ -1521,5 +1522,125 @@ export function EditLive({
       )}
       {error && <p role="alert">{error}</p>}
     </Modal>
+  );
+}
+
+function WorkLinks({ row, project }: { row: Row; project: Project }) {
+  const labels = {
+    variant_of: tr("시안의 원본", "Original for this variant"),
+    export_of: tr("출력본의 원본", "Source of this export"),
+    uses: tr("참고한 파일", "Reference file"),
+  };
+  type Edge = { kind: keyof typeof labels; target: number };
+  const [links, setLinks] = useState<Edge[]>([]);
+  const [busy, block] = useState(false);
+  const [error, fail] = useState("");
+  const [kind, setKind] = useState("");
+  const [target, select] = useState("");
+  const candidates = project.rows.filter(
+    (item) => liveVersion(item) && currentPath(item) !== currentPath(row),
+  );
+  if (!candidates.length) return null;
+  const paths = new Map(candidates.map((item) => [item.id, currentPath(item)]));
+  const linked = new Set(links.map((l) => paths.get(l.target)));
+  const choices = Array.from(
+    new Map(candidates.map((item) => [currentPath(item), item.id])),
+  ).filter(([path]) => !linked.has(path));
+  async function update(action: string, id?: number) {
+    if (busy) return;
+    block(true);
+    fail("");
+    try {
+      setLinks(
+        await invoke<Edge[]>("recording_links", {
+          projectId: project.id,
+          rowId: row.id,
+          action,
+          target: id ?? null,
+        }),
+      );
+      select("");
+    } catch (e) {
+      fail(
+        e === "cycle"
+          ? tr(
+              "서로를 원본으로 연결할 수 없습니다.",
+              "This would create a loop.",
+            )
+          : tr("파일을 다시 확인하세요.", "Check the files and retry."),
+      );
+    } finally {
+      block(false);
+    }
+  }
+  return (
+    <details
+      onToggle={(e) => {
+        if (e.currentTarget.open) void update("list");
+      }}
+    >
+      <summary>{tr("작품 연결", "Related files")}</summary>
+      <div className={s.sample}>
+        {links.map(
+          (l) =>
+            paths.has(l.target) && (
+              <div key={l.target}>
+                {labels[l.kind]} · {paths.get(l.target)}
+                <button
+                  className={s.secondary}
+                  disabled={busy}
+                  onClick={() => void update("unlink", l.target)}
+                >
+                  {tr("작품 연결 해제", "Unlink file")}
+                </button>
+              </div>
+            ),
+        )}
+        {!!choices.length && (
+          <>
+            <select
+              style={{ width: "100%" }}
+              aria-label={tr("관계", "Relationship")}
+              value={kind}
+              onChange={(e) => setKind(e.target.value)}
+              disabled={busy}
+            >
+              <option value="">{tr("관계 선택", "Choose relationship")}</option>
+              {Object.entries(labels).map(([v, label]) => (
+                <option key={v} value={v}>
+                  {label}
+                </option>
+              ))}
+            </select>
+            <select
+              style={{ width: "100%" }}
+              aria-label={tr("상대 파일", "Other file")}
+              value={target}
+              onChange={(e) => select(e.target.value)}
+              disabled={busy}
+            >
+              <option value="">{tr("파일 선택", "Choose file")}</option>
+              {choices.map(([path, id]) => (
+                <option key={id} value={id}>
+                  {path}
+                </option>
+              ))}
+            </select>
+            <button
+              className={s.primary}
+              disabled={
+                busy ||
+                !kind ||
+                !choices.some(([, id]) => String(id) === target)
+              }
+              onClick={() => void update(kind, Number(target))}
+            >
+              {tr("연결", "Link")}
+            </button>
+          </>
+        )}
+        {error && <p role="alert">{error}</p>}
+      </div>
+    </details>
   );
 }

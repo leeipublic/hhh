@@ -17,6 +17,7 @@ const COMMANDS: &[&str] = &[
     "activity_reset",
     "comparison_regions",
     "comparison_policy",
+    "recording_links",
     "scene_action",
     "import_history",
     "choose_folder",

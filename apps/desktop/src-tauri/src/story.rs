@@ -75,3 +75,25 @@ pub(crate) async fn comparison_policy(
     })
     .await
 }
+
+#[tauri::command]
+pub(crate) async fn recording_links(
+    app: AppHandle,
+    project_id: String,
+    row_id: i64,
+    action: String,
+    target: Option<i64>,
+) -> Result<Value> {
+    background(move || {
+        app.state::<Host>().call(move |projects| {
+            projects
+                .album(
+                    &project_id,
+                    if action == "list" { "list" } else { "links" },
+                    hhh_core::vault::existing_project_key,
+                )?
+                .recording_links(row_id, &action, target)
+        })
+    })
+    .await
+}

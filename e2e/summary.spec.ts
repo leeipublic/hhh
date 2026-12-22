@@ -36,7 +36,22 @@ function docx(id: number, when: string, delta?: number): Row {
 
 async function open(page: Page, rows: Row[]) {
   const exported: unknown[] = [];
+  let links: { target: number; kind: string }[] = [];
   await page.exposeFunction("summaryHost", (cmd: string, args: unknown) => {
+    if (cmd === "recording_links") {
+      const { action, projectId, rowId, target } = args as {
+        action: string;
+        projectId: string;
+        rowId: number;
+        target: number;
+      };
+      expect([projectId, rowId]).toEqual(["local", 1]);
+      if (action !== "list") {
+        expect(target).toBe(2);
+        links = action === "unlink" ? [] : [{ target, kind: action }];
+      }
+      return links;
+    }
     if (cmd === "comparison_regions") {
       expect(args).toEqual({
         projectId: "local",
@@ -384,4 +399,29 @@ test("map follows the selected save and disappears on revocation", async ({
   await expect(grid).toHaveCount(0);
   await page.keyboard.press("Escape");
   await expect(button).toBeFocused();
+});
+
+test("file relationships are explicit and reversible in the save dialog", async ({
+  page,
+}) => {
+  const rows = [docx(1, "14T08:00:00"), docx(2, "14T08:02:00")];
+  rows[1].relative = "작품.docx";
+  await page.setViewportSize({ width: 320, height: 760 });
+  const { log } = await open(page, rows);
+  const edit = log.getByRole("button", { name: /이력 정정 .*기록 1$/ });
+  await edit.press("Enter");
+  const dialog = page.getByRole("dialog");
+  await dialog.getByText("작품 연결", { exact: true }).press("Enter");
+  await dialog.getByLabel("관계", { exact: true }).selectOption("export_of");
+  await dialog.getByLabel("상대 파일", { exact: true }).selectOption("2");
+  await dialog
+    .getByRole("button", { name: "연결", exact: true })
+    .press("Enter");
+  const unlink = dialog.getByRole("button", { name: "작품 연결 해제" });
+  await expect(unlink).toBeVisible();
+  expect(await noOverflow(dialog)).toBe(0);
+  await unlink.press("Enter");
+  await expect(unlink).toHaveCount(0);
+  await page.keyboard.press("Escape");
+  await expect(edit).toBeFocused();
 });

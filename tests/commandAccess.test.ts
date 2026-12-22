@@ -35,7 +35,11 @@ test("only local scene actions are exposed", () => {
 });
 
 test("only explicit, local comparison actions can read regions", () => {
-  for (const name of ["comparison_regions", "comparison_policy"]) {
+  for (const name of [
+    "comparison_regions",
+    "comparison_policy",
+    "recording_links",
+  ]) {
     expect(read("build.rs")).toContain('"' + name + '"');
     expect(read("capabilities/main.json")).toContain(
       "allow-" + name.replaceAll("_", "-"),
