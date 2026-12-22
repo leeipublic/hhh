@@ -410,13 +410,19 @@ fn paced_acceptance() {
 #[test]
 #[ignore = "native delayed delivery, incomplete package followed by two complete saves"]
 fn repaired_package_does_not_delay_the_next_complete_generation() {
+    for initial_len in [0, 12] {
+        verify_repair(initial_len);
+    }
+}
+
+fn verify_repair(initial_len: usize) {
     let trial = Trial::new();
     let mut live = trial.start();
     let store = trial.store();
     #[cfg(debug_assertions)]
     let path = trial.root.join(NAME);
     pump(&mut live, Instant::now() + Duration::from_millis(600));
-    trial.write(&trial.doc[0][..12]);
+    trial.write(&trial.doc[0][..initial_len]);
     pump(&mut live, Instant::now() + Duration::from_millis(475));
     assert!(live.rows().unwrap().is_empty());
     #[cfg(debug_assertions)]

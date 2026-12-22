@@ -1772,7 +1772,6 @@ impl Tracker {
             #[cfg(any(windows, target_os = "macos"))]
             if job.early.is_some()
                 && (large
-                    || size == 0
                     || job.retry > 0
                     || job
                         .incomplete
@@ -1783,6 +1782,18 @@ impl Tracker {
                         .get(path)
                         .is_some_and(|old| old.as_ref().is_none_or(|s| !s.same_file(&file))))
             {
+                return Err("defer");
+            }
+            #[cfg(any(windows, target_os = "macos"))]
+            if let Some(early) = job.early
+                && size == 0
+            {
+                if early == Early::Package {
+                    // Truncation is an incomplete save. Remember identity only,
+                    // never send empty content to the speculative reader.
+                    job.sample = Some(file.into_stamp());
+                    return Err("incomplete_package");
+                }
                 return Err("defer");
             }
             #[cfg(debug_assertions)]
@@ -2309,7 +2320,10 @@ mod callback_tests {
             let mut job = t.pending.remove(&path).unwrap();
             assert!(job.early == Some(Early::Package));
             let result = t.prepare(&path, &mut job);
-            if size == hashing::THRESHOLD - 1 {
+            if size == 0 {
+                assert_eq!(result, Err("incomplete_package"));
+                assert!(job.sample.is_some());
+            } else if size == hashing::THRESHOLD - 1 {
                 assert_eq!(result, Err("checking"));
             } else {
                 assert_eq!(result, Err("defer"));
