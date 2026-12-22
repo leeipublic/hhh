@@ -793,7 +793,8 @@ export function Detail({
       }
     : undefined;
   const [tab, pick] = useState(
-      returnSave == null &&
+      !(panel.view.screen === "result" && panel.view.timelapse) &&
+        returnSave == null &&
         !panel.returnKey?.startsWith("event-") &&
         s &&
         (pending || s.rows.length)
@@ -1034,6 +1035,7 @@ export function Detail({
       )}
       {s?.media && (
         <WorkTimeline
+          panel={panel}
           key={s.id}
           open={tab === 0}
           returnSave={returnSave}

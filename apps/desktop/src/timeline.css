@@ -62,6 +62,9 @@
 .studio .windowList li[data-state="gap"] {
   color: var(--warning);
 }
+.studio .windowConfirm {
+  overflow-wrap: anywhere;
+}
 .studio .windowConfirm fieldset {
   border: 1px solid var(--line);
   border-radius: 10px;
@@ -118,10 +121,15 @@
   font-size: 13px;
 }
 .studio .laneName {
+  display: flex;
+  gap: 0.25em;
+  min-width: 0;
+  color: var(--sub);
+}
+.studio .laneName > span {
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
-  color: var(--sub);
 }
 .studio .laneRail {
   position: relative;

@@ -3,7 +3,7 @@
 //! Each command checks the project and work session on the tracking thread
 //! and then hands the work to the media thread (see `service`). Builds
 //! without window recording answer `unsupported` to every write. The
-//! webview only ever receives media IDs, aliases, times and counts: never
+//! webview only ever receives media IDs, local application labels, times and counts: never
 //! pixels, video, keys, window handles, titles or paths.
 
 use super::run::GapReason;
@@ -100,12 +100,25 @@ pub struct Support {
     pub intervals: Vec<u32>,
 }
 
+/// Display metadata only. No title, process identity, path or persisted app history.
+#[derive(Clone, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WindowName {
+    /// English fallback for older readers. The current UI translates ordinal.
+    pub alias: String,
+    pub ordinal: u32,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub app_display_name: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub app_index: Option<u32>,
+}
+
 #[derive(Clone, Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct TrackStatus {
     pub id: String,
-    pub alias: String,
-    pub ordinal: u32,
+    #[serde(flatten)]
+    pub name: WindowName,
     /// connecting, recording, paused, gap, stopped or failed.
     pub state: &'static str,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -181,7 +194,8 @@ impl MediaStatus {
 #[serde(rename_all = "camelCase")]
 pub struct Picked {
     pub token: String,
-    pub alias: String,
+    #[serde(flatten)]
+    pub name: WindowName,
     pub expires_at: u64,
 }
 
@@ -225,7 +239,8 @@ pub struct Gap {
 #[derive(Clone, Debug, Serialize)]
 pub struct Track {
     pub id: String,
-    pub alias: String,
+    #[serde(flatten)]
+    pub name: WindowName,
     pub run: String,
     pub spans: Vec<Range>,
     pub gaps: Vec<Gap>,

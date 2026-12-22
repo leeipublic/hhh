@@ -49,6 +49,7 @@ async function mediaHost(
     reason?: string;
     paged?: boolean;
     forget?: boolean;
+    products?: string[];
   },
 ) {
   await page.addInitScript((options) => {
@@ -147,6 +148,7 @@ async function mediaHost(
     const track = (n: number) => ({
       id: "w" + n,
       alias: "창 " + n,
+      appDisplayName: options.products?.[n - 1],
       ordinal: n,
       state: "recording",
       startedAt: Date.now(),
@@ -176,6 +178,7 @@ async function mediaHost(
         return {
           token: "token" + n,
           alias: "창 " + n,
+          appDisplayName: options.products?.[n - 1],
           expiresAt: Date.now() + 60000,
         };
       }
@@ -510,6 +513,34 @@ test("an emergency stop reaches the host even during a pending start", async ({
 
 test.describe("window capture in English", () => {
   test.use({ locale: "en-US", colorScheme: "dark" });
+
+  test("labels use just the selected product, or the localized fallback", async ({
+    page,
+    host,
+  }) => {
+    await host();
+    await mediaHost(page, {
+      built: true,
+      available: true,
+      products: ["Google Chrome"],
+    });
+    await page.goto("/");
+    const panel = page.getByRole("region", { name: "Window recording" });
+    await button(page, "Start recording").click();
+    await button(page, "Record files only").click();
+    for (const label of ["Google Chrome", "Window 2"]) {
+      await button(page, "Add window").click();
+      const dialog = page.getByRole("dialog", { name: "Record this window?" });
+      await expect(dialog).toContainText(label);
+      await expect(dialog).not.toContainText(/창 [0-9]/);
+      await button(page, "Start recording chosen window").click();
+      await expect(button(page, "Stop " + label)).toBeVisible();
+    }
+    await expect(panel).not.toContainText(/창 [0-9]/);
+    await button(page, "Stop Google Chrome").click();
+    await expect(button(page, "Stop Google Chrome")).toHaveCount(0);
+    await expect(button(page, "Stop Window 2")).toBeVisible();
+  });
 
   test("an unsupported device still offers file recording", async ({
     page,

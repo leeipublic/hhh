@@ -28,7 +28,12 @@ const local = [
 export type View =
   | AddedViews[keyof AddedViews]
   | { screen: "record" | "sessions" | "files" | "stats" | "scenes" }
-  | { screen: "result"; session: string; finished?: boolean }
+  | {
+      screen: "result";
+      session: string;
+      finished?: boolean;
+      timelapse?: boolean;
+    }
   | { screen: "file"; file: number };
 /** Whether a view is one of the added screens. */
 export const added = (view: View) => !local.includes(view.screen);

@@ -212,7 +212,7 @@ fn two_windows_a_save_stopping_one_then_all_and_an_auto_timelapse() {
     let status = rig.wait(|s| s.tracks.iter().all(|t| t.state == "recording"));
     assert_eq!(status.state, "recording");
     assert_eq!(status.tracks.len(), 2);
-    assert_eq!(status.tracks[0].alias, "창 1");
+    assert_eq!(status.tracks[0].name.alias, "Window 1");
 
     // Stopping one window leaves the other recording.
     let (run, track) = (first.run.clone(), first.track.clone());
@@ -1209,6 +1209,19 @@ fn a_rendered_timelapse_is_written_by_the_worker_and_committed() {
     });
     let render = status.render.unwrap();
     assert_eq!((render.state, render.reason), ("ready", None));
+    let page = rig.page(vec![]);
+    assert!(page.markers.is_empty());
+    assert!(
+        page.renders
+            .iter()
+            .any(|r| r.job == render.job && r.version.is_some())
+    );
+    assert!(
+        rig.svc
+            .call(|m| m.renders(PROJECT, "another-work"))
+            .unwrap()
+            .is_empty()
+    );
     let job = parse_id(&render.job, 'j').unwrap().1;
     let (len, blobs, dir) = rig
         .svc
@@ -1429,4 +1442,109 @@ fn a_slightly_early_still_after_a_timer_flush_keeps_the_whole_next_segment() {
             Ok(())
         })
         .unwrap();
+}
+
+#[test]
+fn product_names_are_local_to_the_chosen_tracks_even_after_stop() {
+    let rig = rig();
+    let named = |label: &str| {
+        let mut choice = rig.fake.pick(&[]).unwrap();
+        choice.app = Some(label.into());
+        let (db, epoch) = (rig.db(), rig.svc.link().unwrap().epoch(PROJECT));
+        rig.svc
+            .call(move |m| m.register(choice, PROJECT.into(), SESSION.into(), 3, db, epoch))
+            .unwrap()
+    };
+    let pick = named("  Codex  ");
+    assert_eq!(pick.name.app_display_name.as_deref(), Some("Codex"));
+    assert_eq!(pick.name.app_index, None);
+    let first = rig.start(pick.token, "a").unwrap();
+    for label in ["그림판", "Codex", "https://secret.example/doc"] {
+        let next = named(label);
+        let run = first.run.clone();
+        let epoch = rig.svc.link().unwrap().epoch(PROJECT);
+        rig.svc
+            .call(move |m| m.add(PROJECT, &run, &next.token, Vec::new(), label.into(), epoch))
+            .unwrap();
+    }
+    let status = rig.status();
+    assert_eq!(status.tracks.len(), 4);
+    assert_eq!(status.tracks[0].name.app_index, Some(1));
+    assert_eq!(
+        status.tracks[1].name.app_display_name.as_deref(),
+        Some("그림판")
+    );
+    assert_eq!(status.tracks[2].name.app_index, Some(2));
+    assert_eq!(status.tracks[3].name.app_display_name, None);
+    let json = serde_json::to_value(&status.tracks).unwrap();
+    assert_eq!(json[0]["appDisplayName"], "Codex");
+    assert_eq!(json[3]["ordinal"], 4);
+    assert!(!json.to_string().contains("secret"));
+    rig.svc
+        .call(move |m| m.stop(PROJECT, &first.run, Some(&first.track)))
+        .unwrap();
+    assert_eq!(named("Codex").name.app_index, Some(3));
+    let page = rig.page(vec![]);
+    assert!(page.markers.is_empty());
+    assert_eq!(page.tracks[2].name.app_index, Some(2));
+    rig.svc
+        .call(|m| {
+            m.names.clear();
+            Ok(())
+        })
+        .unwrap();
+    let reopened = rig.page(vec![]);
+    assert!(
+        reopened
+            .tracks
+            .iter()
+            .all(|t| t.name.app_display_name.is_none())
+    );
+    assert_eq!(reopened.tracks[2].name.ordinal, 3);
+}
+
+#[test]
+fn unsafe_or_missing_products_do_not_become_window_labels() {
+    for bad in [
+        "",
+        " ",
+        "app\u{202e}name",
+        "a\nb",
+        "visit.example",
+        "a@example.test",
+        "/Users/me/image.psd",
+        "C:\\private",
+        "Window 1",
+        "창 2",
+        &"가".repeat(81),
+    ] {
+        assert!(display_name(bad.into()).is_none());
+    }
+}
+
+#[test]
+fn numbered_products_and_duplicate_windows_stay_distinct() {
+    let mut names = SessionNames {
+        project: PROJECT.into(),
+        session: SESSION.into(),
+        tracks: BTreeMap::new(),
+    };
+    for (id, product) in ["Studio", "Studio 1", "Studio", "Studio 2"]
+        .into_iter()
+        .enumerate()
+    {
+        names.add(id as i64, Some(product.into()));
+    }
+    let listed = names
+        .tracks
+        .values()
+        .map(|n| {
+            format!(
+                "{} {}",
+                n.app_display_name.as_ref().unwrap(),
+                n.app_index.unwrap()
+            )
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(listed, ["Studio 1", "Studio 1 1", "Studio 2", "Studio 2 1"]);
 }

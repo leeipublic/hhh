@@ -132,6 +132,14 @@ export type Slots = {
   RailTop?: FC<AppPlace>;
   /** Last in the rail, in place of the settings button. */
   RailEnd?: FC<RailEndPlace>;
+  /** A secondary action on a finished, versioned timelapse. */
+  TimelapseAction?: FC<{
+    panel: Panel;
+    project: string;
+    session: string;
+    job: string;
+    version: string;
+  }>;
   /** In the project tabs, after Explore. */
   ProjectNav?: FC<{ panel: Panel }>;
   /** Changes the rows the work log shows for a view. */

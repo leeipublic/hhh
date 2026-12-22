@@ -199,10 +199,10 @@ impl Demo {
         }
     }
 
-    fn register(&self, window: u32, alias: u32) -> String {
+    fn register(&self, window: u32) -> String {
         let picked = Picked {
             token: token(window),
-            alias,
+            app: None,
         };
         let db = self.db.clone();
         let epoch = self.svc.link().unwrap().epoch(PROJECT);
@@ -269,8 +269,8 @@ fn first_demo_end_to_end() {
     std::thread::sleep(Duration::from_millis(500));
 
     // 2. One run, both windows, the automatic timelapse on.
-    let first = demo.register(red_window, 1);
-    let second = demo.register(teal_window, 2);
+    let first = demo.register(red_window);
+    let second = demo.register(teal_window);
     let epoch = hub.epoch(PROJECT);
     let start = Start {
         project: PROJECT.into(),

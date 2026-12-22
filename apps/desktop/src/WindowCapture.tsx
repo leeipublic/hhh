@@ -14,6 +14,7 @@ import {
   clock,
   hourlyBytes,
   media,
+  windowLabel,
   requestId,
   type AutoTimelapse,
   type Mask,
@@ -271,7 +272,7 @@ export function WindowCapture({
                   }
                 />
                 <span>
-                  <b>{t.alias}</b> · {trackText(t)}
+                  <b>{windowLabel(t)}</b> · {trackText(t)}
                   {t.reason && " · " + gapText(t.reason)}
                 </span>
               </span>
@@ -297,7 +298,7 @@ export function WindowCapture({
                   }
                 >
                   <Icon name="stop" />
-                  {tr(`${t.alias} 중지`, `Stop ${t.alias}`)}
+                  {tr(`${windowLabel(t)} 중지`, `Stop ${windowLabel(t)}`)}
                 </button>
               )}
             </li>
@@ -525,7 +526,7 @@ function ConfirmWindow({
         </button>
       </div>
       <p>
-        <strong>{picked.alias}</strong>
+        <strong>{windowLabel(picked)}</strong>
       </p>
       <p>
         {tr(

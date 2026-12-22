@@ -14,7 +14,7 @@ use super::capture::{self, Capture, CaptureError, Event, Handle, StreamConfig, T
 use super::clock::{RunClock, Span, Us};
 use super::commands::{
     Affected, AutoTimelapse, Gap, Layout, Marker, MediaStatus, Mode, PAGE_LIMIT, Page, Picked,
-    Range, Render, RenderStatus, Started, Stopped, Support, Track, TrackStatus,
+    Range, Render, RenderStatus, Started, Stopped, Support, Track, TrackStatus, WindowName,
 };
 use super::gate::Gate;
 use super::hub::Saved;
@@ -305,6 +305,7 @@ impl Service {
             runs: BTreeMap::new(),
             ended: VecDeque::new(),
             tokens: Vec::new(),
+            names: VecDeque::new(),
             requests: VecDeque::new(),
             render: None,
             rendering: BTreeMap::new(),
@@ -513,7 +514,7 @@ struct Pending {
     project: String,
     session: String,
     scope: u64,
-    alias: u32,
+    app: Option<String>,
     expires: Instant,
     db: PathBuf,
 }
@@ -537,7 +538,6 @@ struct Writer {
     handle: Option<Handle>,
     final_gap: Option<(Us, GapReason)>,
     ordinal: u32,
-    alias: u32,
     started_ms: u64,
     ended_ms: Option<u64>,
     state: &'static str,
@@ -609,6 +609,7 @@ pub struct Media {
     runs: BTreeMap<String, Live>,
     ended: VecDeque<Ended>,
     tokens: Vec<Pending>,
+    names: VecDeque<SessionNames>,
     requests: VecDeque<(String, Result<Started>)>,
     render: Option<jobs::Worker>,
     /// Jobs queued or running in this process: `(project, job) → cancel`.
@@ -824,6 +825,15 @@ impl Media {
         self.expire();
         let token = uuid::Uuid::new_v4().simple().to_string();
         let ttl = Duration::from_secs(capture::PICK_TTL_SECS);
+        let app = picked.app.and_then(display_name);
+        let name = self
+            .names
+            .iter()
+            .find(|n| n.matches(&project, &session))
+            .map_or_else(
+                || WindowName::new(1, app.clone()),
+                |n| n.preview(app.clone()),
+            );
         self.tokens.push(Pending {
             epoch,
             token: token.clone(),
@@ -831,13 +841,13 @@ impl Media {
             project,
             session,
             scope,
-            alias: picked.alias,
+            app,
             expires: Instant::now() + ttl,
             db,
         });
         Ok(Picked {
             token,
-            alias: alias(picked.alias),
+            name,
             expires_at: now_ms() + ttl.as_millis() as u64,
         })
     }
@@ -1049,6 +1059,28 @@ impl Media {
                 return Err(error);
             }
         };
+        // Keep names only for recent work sessions in this process. Never
+        // discard the names of a live run to make room for another project.
+        let mut names = match self.names.iter().position(|n| n.matches(project, &session)) {
+            Some(ix) => self.names.remove(ix).unwrap(),
+            None => SessionNames {
+                project: project.into(),
+                session,
+                tracks: BTreeMap::new(),
+            },
+        };
+        names.add(id, pending.app);
+        self.names.push_back(names);
+        if self.names.len() > 64
+            && let Some(ix) = self.names.iter().position(|n| {
+                !self
+                    .runs
+                    .get(&n.project)
+                    .is_some_and(|r| r.session == n.session)
+            })
+        {
+            self.names.remove(ix);
+        }
         let live = self.runs.get_mut(project).ok_or("stale")?;
         live.tracks.push(Writer {
             generation,
@@ -1057,7 +1089,6 @@ impl Media {
             handle: Some(handle),
             final_gap: None,
             ordinal,
-            alias: pending.alias,
             started_ms: utc(clock.origin_utc_ms(), at) as u64,
             ended_ms: None,
             state: "connecting",
@@ -1550,6 +1581,10 @@ impl Media {
                     })
                     .then_some("overload")
             });
+            let labels = self
+                .names
+                .iter()
+                .find(|n| n.matches(project, &live.session));
             status.tracks = live
                 .tracks
                 .iter()
@@ -1557,8 +1592,10 @@ impl Media {
                     let gap = w.handle.as_ref().and_then(|h| h.stream().interruption());
                     TrackStatus {
                         id: id_of(project, 't', w.id),
-                        alias: alias(w.alias),
-                        ordinal: w.ordinal,
+                        name: labels
+                            .and_then(|n| n.tracks.get(&w.id))
+                            .cloned()
+                            .unwrap_or_else(|| WindowName::new(w.ordinal, None)),
                         state: if gap.is_some() { "gap" } else { w.state },
                         reason: gap.or(w.reason),
                         started_at: w.started_ms,
@@ -1681,7 +1718,7 @@ impl Media {
                 span.map_or_else(Vec::new, |span| subtract(span, gaps.iter().map(|g| g.span)));
             tracks.push(Track {
                 id: id_of(project, 't', info.id),
-                alias: alias(info.ordinal as u32),
+                name: WindowName::new(tracks.len() as u32 + 1, None),
                 run: id_of(project, 'r', info.run),
                 spans: footage
                     .iter()
@@ -1706,6 +1743,13 @@ impl Media {
             .map(|m| (m.row, m))
             .collect();
         let links = store.links_for(session)?;
+        if let Some(names) = self.names.iter().find(|n| n.matches(project, session)) {
+            for (track, info) in tracks.iter_mut().zip(&infos) {
+                if let Some(name) = names.tracks.get(&info.id) {
+                    track.name = name.clone();
+                }
+            }
+        }
         let ids: Vec<String> = ranges
             .iter()
             .map(|(_, id, _)| id_of(project, 't', *id))
@@ -2253,9 +2297,110 @@ struct Running {
     task: u64,
 }
 
-/// The alias windows get on screen, in pick order.
-fn alias(n: u32) -> String {
-    format!("창 {n}")
+/// Reject unsafe product strings rather than trying to salvage a filename.
+fn display_name(name: String) -> Option<String> {
+    if name.chars().any(|c| {
+        c.is_control()
+            || matches!(
+                c,
+                '\u{061c}' | '\u{200b}'..='\u{200f}' | '\u{2028}'..='\u{202e}'
+                    | '\u{2060}'..='\u{206f}' | '\u{feff}'
+            )
+    }) {
+        return None;
+    }
+    let text = name.trim();
+    if text.is_empty()
+        || text.chars().count() > 80
+        || text.contains(['/', '\\', '@', ':'])
+        || text.split_whitespace().any(|s| {
+            s.split_once('.')
+                .is_some_and(|(a, b)| !a.is_empty() && b.chars().any(char::is_alphabetic))
+        })
+        || ["Window ", "창 "].iter().any(|prefix| {
+            text.strip_prefix(prefix)
+                .is_some_and(|n| n.parse::<u32>().is_ok())
+        })
+    {
+        return None;
+    }
+    Some(text.to_owned())
+}
+
+impl WindowName {
+    fn new(ordinal: u32, app: Option<String>) -> Self {
+        Self {
+            alias: format!("Window {ordinal}"),
+            ordinal,
+            app_display_name: app,
+            app_index: None,
+        }
+    }
+}
+
+/// Work-scoped numbering lives across pauses and stopped windows, but never
+/// goes into the track database, analytics or a rendered file.
+struct SessionNames {
+    project: String,
+    session: String,
+    tracks: BTreeMap<i64, WindowName>,
+}
+impl SessionNames {
+    fn matches(&self, project: &str, session: &str) -> bool {
+        self.project == project && self.session == session
+    }
+
+    fn preview(&self, app: Option<String>) -> WindowName {
+        let mut name = WindowName::new(self.tracks.len() as u32 + 1, app);
+        if let Some(app) = &name.app_display_name {
+            let count = self
+                .tracks
+                .values()
+                .filter(|t| t.app_display_name.as_ref() == Some(app))
+                .count();
+            // A literal product such as "Studio 2" can coincide with the
+            // second window of "Studio". Give the literal its own index too.
+            let numbered = app.rsplit_once(' ').is_some_and(|(base, suffix)| {
+                let Ok(i) = suffix.parse::<u32>() else {
+                    return false;
+                };
+                self.tracks
+                    .values()
+                    .any(|t| t.app_display_name.as_deref() == Some(base) && t.app_index == Some(i))
+            });
+            if count > 0 || numbered {
+                name.app_index = Some(count as u32 + 1);
+            }
+        }
+        name
+    }
+
+    fn add(&mut self, id: i64, app: Option<String>) {
+        let name = self.preview(app);
+        if name.app_index == Some(2)
+            && let Some(first) = self
+                .tracks
+                .values_mut()
+                .find(|t| t.app_display_name == name.app_display_name)
+        {
+            first.app_index = Some(1);
+        }
+        if let (Some(app), Some(n)) = (&name.app_display_name, name.app_index) {
+            let first = format!("{app} 1");
+            let next = format!("{app} {n}");
+            for existing in self.tracks.values_mut() {
+                if existing.app_index.is_none()
+                    && existing
+                        .app_display_name
+                        .as_ref()
+                        .is_some_and(|s| s == &first || s == &next)
+                {
+                    existing.app_index = Some(1);
+                }
+            }
+        }
+        self.tracks.insert(id, name);
+    }
 }
 
 fn id_of(project: &str, kind: char, n: i64) -> String {

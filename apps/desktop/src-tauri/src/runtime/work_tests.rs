@@ -686,3 +686,36 @@ fn a_closed_gate_never_blocks_pause_stop_or_saving() {
     assert_eq!(projects.journal.history[0].id, session);
     idle(&projects, &id);
 }
+
+#[test]
+fn app_captures_stay_with_their_own_zero_save_work_across_reload() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut projects, id) = ready(&dir.path().canonicalize().unwrap());
+    let mut expected = Vec::new();
+    for _ in 0..2 {
+        start(&mut projects, &id, choice(true, false));
+        assert!(pause_and_resume(&mut projects, &id, choice(true, false)));
+        let work = &projects.journal.active[&id];
+        assert_eq!(work.captures.len(), 2);
+        expected.push((work.id.clone(), work.captures.clone()));
+        projects
+            .change(&id, Phase::Ended, crate::now_ms(), false)
+            .unwrap();
+        projects.service_round();
+    }
+    let store = projects.sessions.existing().unwrap();
+    let mut history = crate::journal::Journal::default();
+    history.load(store).unwrap();
+    assert_eq!(history.history.len(), 2);
+    assert!(expected[0].1.iter().all(|c| !expected[1].1.contains(c)));
+    for (session, captures) in expected {
+        let work = history.history.iter().find(|s| s.id == session).unwrap();
+        assert_eq!(work.state, Phase::Ended);
+        assert!(work.rows.is_empty());
+        assert_eq!(work.captures, captures);
+        for capture in captures {
+            assert_eq!(store.verified(&capture).unwrap().project, id);
+            assert!(projects.sessions.preview(&capture, "other", None).is_err());
+        }
+    }
+}

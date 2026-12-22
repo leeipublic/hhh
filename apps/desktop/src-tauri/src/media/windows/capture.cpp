@@ -4,6 +4,7 @@
 #define NOMINMAX
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
+#include <winver.h>
 #include <dwmapi.h>
 #include <psapi.h>
 #include <wtsapi32.h>
@@ -922,8 +923,39 @@ extern "C" int hhh_media_supported() noexcept {
     } catch (...) { return 0; }
 }
 
+// Use the handle kept from the selection. Never use the WGC display name
+// (it may be a document title), the executable path, or the leaf filename.
+static size_t productName(HANDLE process, uint8_t *out, size_t capacity) {
+    wchar_t path[1024]{};
+    DWORD length = ARRAYSIZE(path);
+    if (!QueryFullProcessImageNameW(process, 0, path, &length) ||
+        length < 3 || path[1] != L':' || path[2] != L'\\') return 0;
+    wchar_t root[]{path[0], L':', L'\\', 0};
+    if (GetDriveTypeW(root) != DRIVE_FIXED) return 0;
+    DWORD ignored{};
+    DWORD n = GetFileVersionInfoSizeW(path, &ignored);
+    if (!n || n > 1024 * 1024) return 0;
+    std::vector<BYTE> data(n);
+    if (!GetFileVersionInfoW(path, 0, n, data.data())) return 0;
+    void *value{};
+    UINT bytes{};
+    if (!VerQueryValueW(data.data(), L"\\VarFileInfo\\Translation", &value, &bytes) ||
+        !value || bytes < 2 * sizeof(WORD)) return 0;
+    auto lang = static_cast<const WORD *>(value);
+    wchar_t key[64]{};
+    if (swprintf_s(key, ARRAYSIZE(key), L"\\StringFileInfo\\%04x%04x\\ProductName",
+                   unsigned(lang[0]), unsigned(lang[1])) < 0) return 0;
+    UINT chars{};
+    if (!VerQueryValueW(data.data(), key, &value, &chars) || !value ||
+        chars <= 1 || chars > capacity + 1) return 0;
+    const auto *text = static_cast<const wchar_t *>(value);
+    if (text[chars - 1] != 0) return 0;
+    return WideCharToMultiByte(CP_UTF8, WC_ERR_INVALID_CHARS, text, int(chars - 1),
+                               reinterpret_cast<char *>(out), int(capacity), nullptr, nullptr);
+}
+
 extern "C" int hhh_media_pick(const char *const *excluded, size_t count,
-                               uint64_t *token, uint32_t *alias) noexcept {
+                               uint64_t *token, uint8_t *app, size_t capacity, size_t *written) noexcept {
     if (picking.test_and_set()) return Busy;
     struct Done { ~Done() { picking.clear(); } } done;
     try {
@@ -936,9 +968,11 @@ extern "C" int hhh_media_pick(const char *const *excluded, size_t count,
         auto result = picker.show();
         if (result != Ok) return result;
         if (!picker.chosen || !picker.chosen->valid() || !unlocked()) return Refused;
+        try { *written = productName(picker.chosen->process.get(), app, capacity); }
+        catch (...) { *written = 0; }
+        if (!picker.chosen->valid() || !unlocked()) return Refused;
         picker.chosen->pending = std::move(pending);
         *token = remember(picker.chosen);
-        *alias = uint32_t(*token);
         return *token ? Ok : Busy;
     } catch (...) { return Failed; }
 }

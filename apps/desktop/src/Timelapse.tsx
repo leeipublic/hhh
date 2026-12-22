@@ -1,6 +1,8 @@
 // Timelapse settings, progress and results for one work session. Results
-// stay on this device until the person exports one to a folder they pick.
+// stay on this device unless the person takes an explicit action.
 import { useEffect, useMemo, useRef, useState } from "react";
+import type { Panel } from "./ProjectPanel";
+import { useSlots } from "./slots";
 import { tr } from "./i18n.js";
 import { Icon } from "./Icons";
 import { mediaMessage } from "./errorText";
@@ -9,6 +11,7 @@ import {
   bytes,
   clock,
   media,
+  windowLabel,
   requestId,
   span,
   type Affected,
@@ -49,6 +52,7 @@ const stateText = (state: Render["state"]) =>
   })[state];
 
 export function Timelapse({
+  panel,
   project,
   session,
   tracks,
@@ -58,6 +62,7 @@ export function Timelapse({
   changed,
   seek,
 }: {
+  panel: Panel;
   project: string;
   session: string;
   tracks: Track[];
@@ -70,6 +75,7 @@ export function Timelapse({
   /** Moves the timeline to an original instant. */
   seek: (at: number) => void;
 }) {
+  const { TimelapseAction } = useSlots();
   const [preset, setPreset] = useState(60);
   const [custom, setCustom] = useState(false);
   // The custom field keeps what is typed; the length is read from it, so a
@@ -232,7 +238,7 @@ export function Timelapse({
                   )
                 }
               />{" "}
-              {t.alias}
+              {windowLabel(t)}
             </label>
           ))}
       </fieldset>
@@ -346,8 +352,8 @@ export function Timelapse({
       {!!partial.length && !!seconds && (
         <small>
           {tr(
-            `${partial.map((t) => t.alias).join(", ")}에는 녹화 공백이 있어요. 그 구간은 빼고 만들어요.`,
-            `${partial.map((t) => t.alias).join(", ")} ${partial.length === 1 ? "has" : "have"} recording gaps. Those ranges are left out.`,
+            `${partial.map(windowLabel).join(", ")}에는 녹화 공백이 있어요. 그 구간은 빼고 만들어요.`,
+            `${partial.map(windowLabel).join(", ")} ${partial.length === 1 ? "has" : "have"} recording gaps. Those ranges are left out.`,
           )}
         </small>
       )}
@@ -412,8 +418,8 @@ export function Timelapse({
           <h4>{tr("이 기기의 타임랩스", "Timelapses on this device")}</h4>
           <small>
             {tr(
-              "앱 안에서만 재생하는 결과예요. MP4 파일이 필요하면 내보내기를 누르세요.",
-              "These play inside the app only. Use Export for an MP4 file.",
+              "기기에 저장된 결과예요. MP4 파일이 필요하면 내보내기를 누르세요.",
+              "These results are saved on this device. Use Export for an MP4 file.",
             )}
           </small>
           <ul className="renders">
@@ -471,6 +477,15 @@ export function Timelapse({
                       {tr("MP4로 내보내기…", "Export as MP4…")}
                     </button>
                   )}
+                  {TimelapseAction && r.state === "ready" && r.version && (
+                    <TimelapseAction
+                      panel={panel}
+                      project={project}
+                      session={session}
+                      job={r.job}
+                      version={r.version}
+                    />
+                  )}
                   <DeleteMedia
                     project={project}
                     target={{ render: r.job }}
@@ -489,7 +504,7 @@ export function Timelapse({
 }
 
 /** Steps through a result and names the original moment and windows. */
-function FrameBrowser({
+export function FrameBrowser({
   render,
   tracks,
   seek,
@@ -518,9 +533,8 @@ function FrameBrowser({
         <small>
           {tr("원래 시각 ", "Original time ")}
           {clock(frame.at)} ·{" "}
-          {covering(tracks, frame.at)
-            .map((t) => t.alias)
-            .join(", ") || tr("창 없음", "No window")}{" "}
+          {covering(tracks, frame.at).map(windowLabel).join(", ") ||
+            tr("창 없음", "No window")}{" "}
           <button onClick={() => seek(frame.at)}>
             {tr("타임라인에서 보기", "Show on timeline")}
           </button>

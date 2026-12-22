@@ -67,7 +67,9 @@ unsafe extern "C" {
         count: usize,
         #[cfg(target_os = "macos")] max_streams: usize,
         token: *mut u64,
-        alias: *mut u32,
+        app: *mut u8,
+        capacity: usize,
+        written: *mut usize,
     ) -> i32;
     fn hhh_media_start(
         token: u64,
@@ -260,7 +262,8 @@ impl Capture for Platform {
             .map(|id| CString::new(*id).map_err(|_| CaptureError::Invalid))
             .collect::<Result<_, _>>()?;
         let pointers: Vec<*const c_char> = ids.iter().map(|id| id.as_ptr()).collect();
-        let (mut token, mut alias) = (0, 0);
+        let mut app = [0u8; 320];
+        let (mut token, mut written) = (0, 0);
         // SAFETY: the strings and output slots outlive the blocking call.
         let result = unsafe {
             hhh_media_pick(
@@ -269,13 +272,19 @@ impl Capture for Platform {
                 #[cfg(target_os = "macos")]
                 super::service::MAX_WINDOWS,
                 &mut token,
-                &mut alias,
+                app.as_mut_ptr(),
+                app.len(),
+                &mut written,
             )
         };
         status(result, 0)?;
         Ok(Picked {
             token: Token(token),
-            alias,
+            app: app
+                .get(..written)
+                .and_then(|bytes| std::str::from_utf8(bytes).ok())
+                .filter(|name| !name.is_empty())
+                .map(str::to_owned),
         })
     }
 

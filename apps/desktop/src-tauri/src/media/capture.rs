@@ -39,11 +39,11 @@ pub const FIT_SLACK: u32 = 2;
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct Token(pub u64);
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(PartialEq, Eq)]
 pub struct Picked {
     pub token: Token,
-    /// "Window 1", "Window 2", … in pick order within this process.
-    pub alias: u32,
+    /// Optional OS product label, never a window title or executable path.
+    pub app: Option<String>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -803,7 +803,7 @@ pub mod fake {
             let alias = self.next.fetch_add(1, Ordering::Relaxed) as u32 + 1;
             let token = Token(0x5eed_0000 + u64::from(alias));
             self.issued.lock().unwrap().push(token);
-            Ok(Picked { token, alias })
+            Ok(Picked { token, app: None })
         }
 
         fn start(
@@ -982,7 +982,7 @@ mod tests {
         let gate = Arc::new(Gate::open(0, 7));
         let (tx, _rx) = sync_channel(8);
         let picked = fake.pick(&[]).unwrap();
-        assert_eq!(picked.alias, 1);
+        assert_eq!(picked.token, Token(0x5eed_0001));
         let mut bad = config(1, gate.clone(), 7, clock, Mode::Interval(3));
         assert_eq!(
             fake.start(picked.token, bad, tx.clone()).err(),
@@ -1011,7 +1011,7 @@ mod tests {
             .lock()
             .unwrap()
             .push_back(Err(CaptureError::Cancelled));
-        assert_eq!(fake.pick(&[]), Err(CaptureError::Cancelled));
+        assert_eq!(fake.pick(&[]).err(), Some(CaptureError::Cancelled));
     }
 
     #[test]

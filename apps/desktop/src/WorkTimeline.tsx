@@ -16,10 +16,13 @@ import { Icon } from "./Icons";
 import { gapText, mediaMessage } from "./errorText";
 import { currentPath, unionMs, type Row, type Session } from "./log";
 import { rowTime } from "./workSummary";
+import type { Panel } from "./ProjectPanel";
 import type { Preview } from "./SessionApps";
 import {
   clock,
   media,
+  windowLabel,
+  windowSuffix,
   span,
   type Layout,
   type Marker,
@@ -88,6 +91,7 @@ function distance(ms: number, before: boolean) {
 }
 
 export function WorkTimeline({
+  panel,
   s,
   rows,
   open,
@@ -95,6 +99,7 @@ export function WorkTimeline({
   change,
   go,
 }: {
+  panel: Panel;
   s: Session;
   open: boolean;
   change: (row: Row) => ReactNode;
@@ -188,6 +193,19 @@ export function WorkTimeline({
     [page, rows],
   );
   const tracks = page?.tracks ?? [];
+  const timelapseTools = useRef<HTMLDetailsElement>(null);
+  const focusTools = useRef(
+    panel.view.screen === "result" && panel.view.timelapse,
+  );
+  useLayoutEffect(() => {
+    const tools = timelapseTools.current;
+    if (open && focusTools.current && tools) {
+      focusTools.current = false;
+      tools.open = true;
+      tools.querySelector("summary")?.focus();
+      tools.scrollIntoView({ block: "nearest" });
+    }
+  }, [open, tracks.length]);
   // The state poll re-renders this panel; measure footage once per page.
   const covered = useMemo(() => coveredMs(page?.tracks ?? []), [page]);
   const renders = page?.renders ?? [];
@@ -200,7 +218,7 @@ export function WorkTimeline({
     [view, tracks, single],
   );
   const alias = (id?: string | null) =>
-    tracks.find((t) => t.id === id)?.alias ?? tr("창", "Window");
+    windowLabel(tracks.find((t) => t.id === id));
   const current =
     chosen?.row != null ? markers.findIndex((m) => m.row === chosen.row) : -1;
   const marker = current >= 0 ? markers[current] : undefined;
@@ -260,7 +278,7 @@ export function WorkTimeline({
   const next = useMemo(() => nextScene(shown, at ?? -Infinity), [shown, at]);
   const label = useResult
     ? tr("타임랩스", "Timelapse") + " · " + layoutText(result.layout)
-    : source?.alias;
+    : source && windowLabel(source);
   const viewer = useRef<HTMLDivElement>(null);
   function seekTo(at: number, row?: number, event?: string, fromList = false) {
     if (zoomed && (at < axis.start || at > axis.end))
@@ -324,14 +342,14 @@ export function WorkTimeline({
       : e.kind === "save"
         ? name(byRow.get(e.marker.row))
         : e.kind === "gap"
-          ? e.track.alias +
+          ? windowLabel(e.track) +
             " · " +
             tr("공백", "gap") +
             " " +
             span(e.end - e.at) +
             " · " +
             gapText(e.reason)
-          : e.track.alias +
+          : windowLabel(e.track) +
             " · " +
             (e.kind === "start"
               ? tr("녹화 시작", "recording starts")
@@ -524,7 +542,7 @@ export function WorkTimeline({
                   >
                     {tracks.map((t) => (
                       <option key={t.id} value={t.id}>
-                        {t.alias}
+                        {windowLabel(t)}
                       </option>
                     ))}
                   </select>
@@ -621,7 +639,11 @@ export function WorkTimeline({
                 </Lane>
               )}
               {shown.map((t) => (
-                <Lane key={t.id} label={t.alias}>
+                <Lane
+                  key={t.id}
+                  label={t.appDisplayName || windowLabel(t)}
+                  index={t.appIndex}
+                >
                   {t.spans.map((r, i) => {
                     const at = place(r, axis);
                     return (
@@ -853,7 +875,7 @@ export function WorkTimeline({
                       {tracks.length > 0 && (
                         <small>
                           {covering(tracks, chosen.at)
-                            .map((t) => t.alias)
+                            .map(windowLabel)
                             .join(", ") ||
                             tr(
                               "이 시각에 녹화된 창이 없어요.",
@@ -937,13 +959,14 @@ export function WorkTimeline({
             </div>
           </div>
           {!!tracks.length && (
-            <details className="mediaTools">
+            <details className="mediaTools" ref={timelapseTools}>
               <summary>
                 <Icon name="arrow" />
                 {tr("타임랩스", "Timelapse")}
                 <small>{tr("만들기 및 내보내기", "Create and export")}</small>
               </summary>
               <Timelapse
+                panel={panel}
                 project={s.project}
                 session={s.id}
                 tracks={tracks}
@@ -967,14 +990,14 @@ export function WorkTimeline({
               <ul className="plain trackDelete">
                 {tracks.map((t) => (
                   <li key={t.id}>
-                    {t.alias} ·{" "}
+                    {windowLabel(t)} ·{" "}
                     {span(t.spans.reduce((n, r) => n + r.end - r.start, 0))}{" "}
                     <DeleteMedia
                       project={s.project}
                       target={{ track: t.id }}
                       label={tr(
-                        `${t.alias} 녹화 삭제`,
-                        `Delete ${t.alias} recording`,
+                        `${windowLabel(t)} 녹화 삭제`,
+                        `Delete ${windowLabel(t)} recording`,
                       )}
                       changed={() => reload((n) => n + 1)}
                     />
@@ -989,10 +1012,22 @@ export function WorkTimeline({
   );
 }
 
-function Lane({ label, children }: { label: string; children: ReactNode }) {
+function Lane({
+  label,
+  index,
+  children,
+}: {
+  label: string;
+  index?: number;
+  children: ReactNode;
+}) {
+  const suffix = windowSuffix(label, index);
   return (
     <div className="lane">
-      <span className="laneName">{label}</span>
+      <span className="laneName" title={label + suffix}>
+        <span>{label}</span>
+        {suffix}
+      </span>
       <div className="laneRail">{children}</div>
     </div>
   );
@@ -1118,9 +1153,12 @@ function SaveLinks({
         <ul className="plain">
           {others.map((t) => (
             <li key={t.id}>
-              {t.alias}{" "}
+              {windowLabel(t)}{" "}
               <button
-                aria-label={tr(`${t.alias} 연결`, `Link ${t.alias}`)}
+                aria-label={tr(
+                  `${windowLabel(t)} 연결`,
+                  `Link ${windowLabel(t)}`,
+                )}
                 onClick={() => link(marker, t.id)}
               >
                 {tr("연결", "Link")}

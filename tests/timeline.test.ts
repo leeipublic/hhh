@@ -1,3 +1,6 @@
+import { windowLabel } from "../apps/desktop/src/media.js";
+import { language, selectLanguage } from "../apps/desktop/src/i18n.js";
+
 import { expect, test } from "vitest";
 import {
   around,
@@ -395,4 +398,29 @@ test("a per-window build is followed until every job has ended", () => {
     jobs: [job("j1", "cancelled"), job("j2", "rendering", 0.3)],
     ended: false,
   });
+});
+
+test("selected application labels and legacy window numbers follow the language", () => {
+  const before = language();
+  try {
+    const old = { alias: "창 3" };
+    selectLanguage("en");
+    expect(windowLabel(old)).toBe("Window 3");
+    expect(
+      windowLabel({ ...old, appDisplayName: "Studio 2", appIndex: 1 }),
+    ).toBe("Studio 2 · 1");
+    expect(windowLabel({ alias: "Secret - Document", ordinal: 4 })).toBe(
+      "Window 4",
+    );
+    expect(windowLabel({ alias: "창 2 - private" })).toBe("Window");
+    expect(windowLabel({ ...old, appDisplayName: "Codex" })).toBe("Codex");
+    expect(windowLabel({ ...old, appDisplayName: "Codex", appIndex: 2 })).toBe(
+      "Codex 2",
+    );
+    selectLanguage("ko");
+    expect(windowLabel({ alias: "Window 3" })).toBe("창 3");
+    expect(windowLabel({ ...old, appDisplayName: "그림판" })).toBe("그림판");
+  } finally {
+    selectLanguage(before);
+  }
 });

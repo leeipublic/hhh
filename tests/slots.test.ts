@@ -809,3 +809,34 @@ test("scene album: a failed load asks for load codes and a failed action for act
   expect(await albumAction(async () => {}, failure, wording)).toBe("");
   expect(steps).toEqual([]);
 });
+
+test("only versioned completed timelapses offer an optional result action", async () => {
+  const { Timelapse } = await load("Timelapse.tsx");
+  const place = panel({ screen: "result", session: "sessionA" });
+  const base = { seconds: 15, layout: "single", state: "ready" };
+  const node = () =>
+    h(Timelapse, {
+      panel: place,
+      project: "projectA",
+      session: "sessionA",
+      tracks: [],
+      renders: [
+        { ...base, job: "one", version: "7" },
+        { ...base, job: "two", state: "rendering" },
+        { ...base, job: "three" },
+      ],
+      changed: nothing,
+      seek: nothing,
+    });
+  expect(same(node)).not.toContain("result-action");
+  const action = vi.fn(() => h("button", null, "result-action"));
+  expect(html(node(), { TimelapseAction: action })).toContain("result-action");
+  expect(action).toHaveBeenCalledTimes(1);
+  expect(action.mock.calls[0]).toContainEqual({
+    panel: place,
+    project: "projectA",
+    session: "sessionA",
+    job: "one",
+    version: "7",
+  });
+});

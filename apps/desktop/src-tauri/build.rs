@@ -251,6 +251,7 @@ fn windows_media() {
         "user32",
         "psapi",
         "wtsapi32",
+        "version",
         "mfreadwrite",
         "shlwapi",
         "mfplat",

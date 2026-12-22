@@ -521,10 +521,9 @@ static void hhh_encoded(void *refcon, void *frame, OSStatus status, VTEncodeInfo
 
 static os_unfair_lock tokens_lock = OS_UNFAIR_LOCK_INIT;
 static NSMutableDictionary<NSNumber *, HHHPicked *> *tokens;
-static uint32_t aliases;
 static atomic_bool picking;
 
-static uint64_t hhh_keep(SCContentFilter *filter, uint32_t *alias) {
+static uint64_t hhh_keep(SCContentFilter *filter) {
     uint64_t token = 0;
     while (!token) arc4random_buf(&token, sizeof token);
     HHHPicked *entry = [HHHPicked new];
@@ -538,7 +537,6 @@ static uint64_t hhh_keep(SCContentFilter *filter, uint32_t *alias) {
         if (tokens[key]->expires < now) [tokens removeObjectForKey:key];
     }
     tokens[@(token)] = entry;
-    if (alias) *alias = ++aliases;
     os_unfair_lock_unlock(&tokens_lock);
     return token;
 }
@@ -617,7 +615,7 @@ static void hhh_set_picker_limit(SCContentSharingPicker *picker, size_t maxStrea
 // Shows the system picker for one window and waits for the answer. Called
 // on a blocking worker, never the main thread, which presents the picker.
 int32_t hhh_media_pick(const char *const *excluded, size_t count, size_t maxStreams,
-                       uint64_t *token, uint32_t *alias) {
+                       uint64_t *token, uint8_t *app, size_t capacity, size_t *written) {
     if (NSThread.isMainThread) return HHH_MAIN_THREAD;
     if (@available(macOS 15.2, *)) {
     } else {
@@ -656,7 +654,23 @@ int32_t hhh_media_pick(const char *const *excluded, size_t count, size_t maxStre
         });
         result = observer->result;
         if (result == HHH_OK) result = hhh_verify(observer->filter, bundles);
-        if (result == HHH_OK) *token = hhh_keep(observer->filter, alias);
+        if (result == HHH_OK) {
+            *token = hhh_keep(observer->filter);
+            // Only the verified single window. Copy the application name, not
+            // the window title. An absent or oversized name leaves no label.
+            *written = 0;
+            if (@available(macOS 15.2, *)) {
+                NSString *name = observer->filter.includedWindows.firstObject.owningApplication.applicationName;
+                NSUInteger count = [name lengthOfBytesUsingEncoding:NSUTF8StringEncoding];
+                if (count && count <= capacity) {
+                    NSData *data = [name dataUsingEncoding:NSUTF8StringEncoding];
+                    if (data.length == count) {
+                        [data getBytes:app length:count];
+                        *written = count;
+                    }
+                }
+            }
+        }
     }
     atomic_store(&picking, false);
     return result;
@@ -821,7 +835,7 @@ int32_t hhh_media_test_token(uint32_t window, uint64_t *token) {
     if (!found) return code ? HHH_REFUSED : HHH_FAILED;
     SCContentFilter *filter = [[SCContentFilter alloc] initWithDesktopIndependentWindow:found];
     if (hhh_verify(filter, @[]) == HHH_REFUSED) return HHH_REFUSED;
-    *token = hhh_keep(filter, NULL);
+    *token = hhh_keep(filter);
     return HHH_OK;
 }
 

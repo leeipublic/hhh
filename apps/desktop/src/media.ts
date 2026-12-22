@@ -2,7 +2,7 @@
 // IDs, aliases, times and counts: never pixels, video, keys or paths. Times
 // are UTC milliseconds.
 import { invoke } from "@tauri-apps/api/core";
-import { locale } from "./i18n.js";
+import { locale, tr } from "./i18n.js";
 
 export type Mode = "smart" | "interval" | "normal";
 export type Layout = "single" | "split" | "active";
@@ -36,9 +36,34 @@ export type RenderState =
   | "ready"
   | "failed"
   | "cancelled";
-export type MediaTrack = {
-  id: string;
+type WindowName = {
   alias: string;
+  ordinal?: number;
+  appDisplayName?: string;
+  appIndex?: number;
+};
+
+/** Keep a duplicate number distinct from a digit ending the product name. */
+export function windowSuffix(product: string, index?: number) {
+  if (!index) return "";
+  return /[0-9]$/.test(product) ? ` · ${index}` : ` ${index}`;
+}
+
+/** Display only. Legacy versions returned an already localized alias. */
+export function windowLabel(window?: WindowName) {
+  if (window?.appDisplayName) {
+    const { appDisplayName, appIndex } = window;
+    return appDisplayName + windowSuffix(appDisplayName, appIndex);
+  }
+  const number =
+    window?.ordinal ??
+    /^(?:창|Window) ([1-9]\d*)$/.exec(window?.alias ?? "")?.[1];
+  const noun = tr("창", "Window");
+  return number ? `${noun} ${number}` : noun;
+}
+
+export type MediaTrack = WindowName & {
+  id: string;
   ordinal: number;
   state: TrackState;
   reason?: string;
@@ -78,7 +103,7 @@ export type JobStatus = {
   progress: number;
   reason?: string;
 };
-export type Picked = { token: string; alias: string; expiresAt: number };
+export type Picked = WindowName & { token: string; expiresAt: number };
 export type Started = { run: string; track: string; generation: number };
 export type Source = "local_snapshot" | "rescan" | "historical_import";
 export type Marker = {
@@ -90,9 +115,8 @@ export type Marker = {
   revision: number;
 };
 export type Gap = Range & { reason: string };
-export type Track = {
+export type Track = WindowName & {
   id: string;
-  alias: string;
   run: string;
   spans: Range[];
   gaps: Gap[];
