@@ -1,6 +1,7 @@
 import { expect, test } from "vitest";
 import {
   mkdtempSync,
+  mkdirSync,
   readFileSync,
   writeFileSync,
   unlinkSync,
@@ -42,6 +43,23 @@ test("catalog generation discovers files, rejects invalid or ambiguous translati
     write("en");
     run();
     const original = readFileSync(out, "utf8");
+    const folder = join(root, "drafts");
+    mkdirSync(folder);
+    const draft = join(folder, "ja.json");
+    const partial = {
+      ...pack("ja"),
+      messages: { "file.open": "{name}を開く" },
+    };
+    writeFileSync(draft, JSON.stringify(partial));
+    run();
+    expect(readFileSync(out, "utf8")).toBe(original);
+    writeFileSync(draft, JSON.stringify(partial).replace("{name}", "{bad}"));
+    run(/file.open/);
+    expect(readFileSync(out, "utf8")).toBe(original);
+    unlinkSync(draft);
+    writeFileSync(file("ja"), JSON.stringify(partial));
+    run(/file.count/);
+    unlinkSync(file("ja"));
     write("yue-Hant");
     run();
     const expanded = readFileSync(out, "utf8");

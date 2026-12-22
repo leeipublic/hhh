@@ -1,6 +1,7 @@
 // Only direct child files enter a catalog. Browser input never becomes a path.
 import {
   existsSync,
+  lstatSync,
   mkdirSync,
   readdirSync,
   readFileSync,
@@ -117,7 +118,7 @@ function validate(data, file) {
   }
 }
 
-function readPacks(root) {
+function readDirectory(root) {
   const packs = new Map();
   for (const entry of readdirSync(root, { withFileTypes: true })) {
     const file = entry.name;
@@ -127,6 +128,31 @@ function readPacks(root) {
     validate(data, file);
     packs.set(data.tag, data);
   }
+  return packs;
+}
+
+// Drafts may contain a subset of keys. They must never be bundled, offered
+// in the picker or used as a fallback for a published language.
+function checkDrafts(root, reference) {
+  const folder = join(root, "drafts");
+  const info = lstatSync(folder, { throwIfNoEntry: false });
+  if (!info) return;
+  check(info.isDirectory(), folder, "expected a regular directory");
+  for (const { tag, messages } of readDirectory(folder).values()) {
+    for (const [key, value] of Object.entries(messages)) {
+      const where = "drafts/" + tag + ".json " + key;
+      check(Object.hasOwn(reference, key), where, "unknown key");
+      check(
+        contract(value, where) === contract(reference[key], key),
+        where,
+        "message kind or arguments differ",
+      );
+    }
+  }
+}
+
+function readPacks(root) {
+  const packs = readDirectory(root);
   for (const name of ["ko", "en"])
     check(packs.has(name), root, "missing " + name + ".json");
   const tags = [
@@ -135,6 +161,7 @@ function readPacks(root) {
     ...[...packs.keys()].filter((t) => t !== "ko" && t !== "en").sort(),
   ];
   const reference = packs.get("en").messages;
+  checkDrafts(root, reference);
   for (const lang of tags) {
     const { messages } = packs.get(lang);
     for (const key of new Set([
