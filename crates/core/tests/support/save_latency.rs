@@ -3,6 +3,7 @@ use std::time::Instant;
 
 #[derive(Default)]
 pub(super) struct Sample {
+    earlier_hint: usize,
     missed: [usize; 4],
     durations: [Vec<u128>; 5],
 }
@@ -11,6 +12,13 @@ impl Sample {
     pub(super) fn record(&mut self, watcher: &mut Tracker, id: i64, start: Instant) {
         let t = watcher.take_save_timing().expect("live save timing");
         assert_eq!(t.id, id);
+        // A hint can precede the bytes it ultimately samples. Its latency
+        // cannot be attributed to this write. Keep counting the actual head.
+        if t.received < start {
+            assert!([t.received, t.observed, t.stable, t.analyzed, t.committed].is_sorted());
+            self.earlier_hint += 1;
+            return;
+        }
         let stamps = [
             start,
             t.received,
@@ -36,6 +44,8 @@ impl Sample {
 
     pub(super) fn report(self, matched: usize) {
         assert_eq!(self.missed.iter().sum::<usize>() + matched, 39);
+        let matched = matched - self.earlier_hint;
+        eprintln!("AT04 matched with prior hint={}", self.earlier_hint);
         let p95 = self.durations.map(|mut values| {
             assert_eq!(values.len(), matched);
             values.sort_unstable();

@@ -340,3 +340,54 @@ fn continuous_docx_watch() {
     }
     assert_eq!(live.rows().unwrap().len(), count as usize);
 }
+
+/// Count retained intermediate states separately from the final head. A cold
+/// start may coalesce notices before sampling, so row IDs are not state IDs.
+#[test]
+#[ignore = "controlled native saves, 30 trials per start mode and interval"]
+fn paced_acceptance() {
+    for ms in [500, 1000, 2000, 5000] {
+        for warm in [false, true] {
+            let mut matched = 0;
+            let mut finals = 0;
+            for _ in 0..30 {
+                let trial = Trial::new();
+                let mut live = trial.start();
+                let store = trial.store();
+                if warm {
+                    pump(&mut live, Instant::now() + Duration::from_millis(600));
+                }
+                for (i, bytes) in trial.doc.iter().enumerate() {
+                    trial.write(bytes);
+                    if i == 2 {
+                        finish(&mut live);
+                    } else {
+                        pump(&mut live, Instant::now() + Duration::from_millis(ms));
+                    }
+                    let expected = Sha256::digest(bytes)
+                        .iter()
+                        .map(|b| format!("{b:02x}"))
+                        .collect::<String>();
+                    if store
+                        .head(NAME)
+                        .unwrap()
+                        .is_some_and(|head| head.hash == expected)
+                    {
+                        if i == 2 {
+                            finals += 1;
+                        } else {
+                            matched += 1;
+                        }
+                    }
+                }
+                assert!(live.rows().unwrap().len() <= 3);
+                assert_eq!(store.queue_status().unwrap().pending, 0);
+            }
+            eprintln!("warm={warm} interval_ms={ms} intermediate={matched}/60 final={finals}/30");
+            assert_eq!(finals, 30);
+            if ms >= 2000 {
+                assert_eq!(matched, 60);
+            }
+        }
+    }
+}
