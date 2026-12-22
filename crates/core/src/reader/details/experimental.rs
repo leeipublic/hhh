@@ -3,10 +3,11 @@
 use super::{
     BAD, BTreeMap, Component, File, LIMIT, Path, Result, Scope, Tag, Value, fingerprint, json, tag,
 };
+mod aseprite;
 mod pages;
 pub(super) fn format(path: &Path) -> Option<&'static str> {
     let ext = path.extension()?.to_str()?;
-    ["cmc"]
+    ["cmc", "ase", "aseprite"]
         .into_iter()
         .find(|candidate| ext.eq_ignore_ascii_case(candidate))
 }
@@ -18,6 +19,7 @@ struct Sample {
 fn read(file: &File, ext: &str, key: &Tag) -> Result<Sample> {
     let mut sample = Sample::default();
     match ext {
+        "ase" | "aseprite" => aseprite::read(file, &mut sample)?,
         "cmc" => pages::read(file, key, &mut sample)?,
         _ => return Err("unsupported"),
     }

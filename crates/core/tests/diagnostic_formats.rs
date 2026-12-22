@@ -46,3 +46,52 @@ fn page_order_comes_from_the_tree() {
     assert!(pair("cmc", &a, &cmc(&[2, 3, 2])).is_err());
     assert!(pair("cmc", &a, &a[..100]).is_err());
 }
+
+fn ase(frames: u16, cycle: bool) -> Vec<u8> {
+    let mut file = vec![0; 128];
+    file[4..6].copy_from_slice(&0xa5e0u16.to_le_bytes());
+    file[6..8].copy_from_slice(&frames.to_le_bytes());
+    file[8..14].copy_from_slice(&[1, 0, 1, 0, 32, 0]);
+    for i in 0..frames {
+        let mut frame = vec![0; 16];
+        frame[4..6].copy_from_slice(&0xf1fau16.to_le_bytes());
+        frame[6] = if i == 0 { 2 } else { 1 };
+        frame[8] = 100;
+        if i == 0 {
+            frame.extend(24u32.to_le_bytes());
+            frame.extend(0x2004u16.to_le_bytes());
+            frame.extend([0; 18]);
+        }
+        let mut cel = vec![0; 16];
+        if i % 2 == 0 {
+            cel.extend([1, 0, 1, 0, 1, 2, 3, 255]);
+        } else {
+            cel[7] = 1;
+            cel.extend((if cycle { i } else { i - 1 }).to_le_bytes());
+        }
+        frame.extend(((cel.len() + 6) as u32).to_le_bytes());
+        frame.extend(0x2005u16.to_le_bytes());
+        frame.extend(cel);
+        let size = frame.len() as u32;
+        frame[..4].copy_from_slice(&size.to_le_bytes());
+        file.extend(frame);
+    }
+    let size = file.len() as u32;
+    file[..4].copy_from_slice(&size.to_le_bytes());
+    file
+}
+#[test]
+fn links_are_not_independent_cels() {
+    let a = ase(6, false);
+    let b = ase(8, false);
+    for ext in ["ase", "aseprite"] {
+        let r = pair(ext, &a, &b).unwrap();
+        assert_eq!(r["changes"]["frames"], 2);
+        assert_eq!(r["changes"]["image_cels"], 1);
+        assert_eq!(r["changes"]["linked_cels"], 1);
+        assert_eq!(r["metrics"]["playback_ms"], 800);
+        assert!(pair(ext, &a, &ase(6, true)).is_err());
+        assert!(pair(ext, &a, &b[..b.len() - 1]).is_err());
+        assert!(pair(ext, &a, b"ASEF").is_err());
+    }
+}
