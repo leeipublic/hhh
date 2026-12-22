@@ -452,6 +452,7 @@ fn unknown_paragraph_matches_do_not_claim_character_edits() {
     };
     for (old, new) in [
         (vec!["abc"], vec!["abcd"]),
+        (vec!["A", " ", "B", "C"], vec!["C", "A", "   ", "B"]),
         (vec!["A", "B", "C", "D"], vec!["A", "X", "Y", "D"]),
         (vec!["A", "B", "C", "D"], vec!["A", "C", "D", "B!"]),
         (vec!["A", "B", "B", "C"], vec!["A", "B", "B", "B", "C"]),

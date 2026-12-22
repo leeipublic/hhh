@@ -473,10 +473,10 @@ test("date filters hide jumps outside the displayed saves", async ({
   await expect(log.getByRole("button", { name: "저장본 비교" })).toBeVisible();
 });
 
-for (const bad of [undefined, 2]) {
+for (const reason of ["removed", "unreadable", "revoked"]) {
+  const bad = reason === "unreadable" ? 2 : undefined;
   test(
-    "compare only a complete pair of retained thumbnails " +
-      (bad ? "unreadable" : "before and after"),
+    "compare only a complete pair of retained thumbnails " + reason,
     async ({ page }) => {
       const rows = [
         docx(1, "14T08:00:00"),
@@ -523,8 +523,13 @@ for (const bad of [undefined, 2]) {
           0,
         );
         expect(await noOverflow(dialog)).toBe(0);
-        pictures.items = [3];
-        rows.push(docx(4, "14T08:08:00"));
+        if (reason === "revoked") {
+          // The host drops access while the number of saves is unchanged.
+          pictures.enabled = false;
+        } else {
+          pictures.items = [3];
+          rows.push(docx(4, "14T08:08:00"));
+        }
       }
       await expect(before).toHaveCount(0);
       await expect(after).toHaveCount(0);

@@ -232,6 +232,8 @@ mod tests {
     fn optional_write_failure_never_blocks_or_partially_advances_a_save() {
         for failure in [
             "DROP TABLE recording_basis",
+            "ALTER TABLE recording_basis RENAME COLUMN version TO broken",
+            "CREATE TRIGGER reject_retirement BEFORE DELETE ON recording_basis BEGIN SELECT RAISE(ABORT, 'retirement failed'); END;",
             "CREATE TRIGGER reject_optional BEFORE INSERT ON recording_detail BEGIN SELECT RAISE(ABORT, 'optional write failed'); END;",
         ] {
             let tmp = tempfile::tempdir().unwrap();
@@ -274,7 +276,16 @@ mod tests {
                 .db
                 .query_row("SELECT count(*) FROM recording_basis", [], |r| r.get(0))
                 .unwrap();
-            assert_eq!(bases, 0, "{failure}");
+            // If cleanup itself is unavailable, only the unreachable old basis remains.
+            let blocked = failure.starts_with("ALTER") || failure.contains("BEFORE DELETE");
+            assert_eq!(bases, i64::from(blocked), "{failure}");
+            if blocked {
+                let old: i64 = store
+                    .db
+                    .query_row("SELECT * FROM recording_basis", [], |r| r.get(0))
+                    .unwrap();
+                assert_eq!(old, first);
+            }
         }
     }
     #[test]

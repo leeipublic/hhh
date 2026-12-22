@@ -76,7 +76,7 @@ pub fn suggest(scope: &Scope, current: &Path, alternatives: &[PathBuf]) -> Resul
         {
             return abstain("repeated_input");
         }
-        let Some(story) = read(&input.handle.file, ext, &key)?.paragraphs else {
+        let Some(story) = read(&input.handle.file, ext, &key, false)?.paragraphs else {
             return abstain("story_unavailable");
         };
         inputs.push(input);

@@ -64,6 +64,9 @@ impl Layout {
                 if !paragraph.trim().is_empty() {
                     spans.push(first..offset);
                     ordered.push(tag(&scope, 1, paragraph));
+                } else if !paragraph.is_empty() {
+                    // Whitespace can be real content, but is not a stable anchor.
+                    exact = false;
                 }
             }
             out.push((scope, ordered, spans));
@@ -83,7 +86,13 @@ impl Layout {
     }
 }
 
-pub(super) fn read(file: &File, ext: &str, key: &Tag, out: &mut Snapshot) -> Result<()> {
+pub(super) fn read(
+    file: &File,
+    ext: &str,
+    key: &Tag,
+    out: &mut Snapshot,
+    comparing: bool,
+) -> Result<()> {
     let mut layout = Layout::default();
     let parts = if ext == "docx" {
         let doc = docx::with_layout(file, Some(&mut layout)).map_err(|e| match e {
@@ -110,7 +119,7 @@ pub(super) fn read(file: &File, ext: &str, key: &Tag, out: &mut Snapshot) -> Res
     }
     out.count("paragraphs", layout.starts.len() as u32);
     out.paragraphs = layout.collect(key, &parts);
-    if out.paragraphs.as_ref().is_some_and(|p| p.1.is_some()) {
+    if comparing && out.paragraphs.as_ref().is_some_and(|p| p.1.is_some()) {
         let deadline = Instant::now() + Duration::from_secs(2);
         let mut values = Vec::new();
         for (_, body) in &parts {

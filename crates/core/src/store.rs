@@ -617,25 +617,29 @@ impl Store {
             Some(next),
             local_changes.and_then(|x| x.legacy.as_ref()),
         )?;
-        if let Some(extra) = local_changes {
-            // The optional basis and the row it describes must succeed together.
-            // Failure to roll back the savepoint is fatal: SQLite may have
-            // already aborted the enclosing transaction (e.g. SQLITE_FULL).
-            let part = tx.savepoint().map_err(storage)?;
-            if self.put_detail(&part, id, &input, extra).is_ok() {
-                part.commit().map_err(storage)?;
-            } else {
+        if local_changes.is_some() || current.is_some() {
+            // Keep optional writes and retirement in one savepoint. If a detail
+            // fails, undo its partial basis and still try to retire the old one.
+            // A failed rollback (e.g. SQLite aborted the outer transaction)
+            // must stop the entire save.
+            let mut part = tx.savepoint().map_err(storage)?;
+            if let Some(extra) = local_changes
+                && self.put_detail(&part, id, &input, extra).is_err()
+            {
+                part.rollback().map_err(storage)?;
+            }
+            if let Some((old, _)) = &current
+                && part
+                    .execute("DELETE FROM recording_basis WHERE version=?", [old])
+                    .is_err()
+            {
                 part.finish().map_err(storage)?;
+            } else {
+                part.commit().map_err(storage)?;
             }
         }
         next.append(tx, &self.cipher, id, &tag, input.identity)?;
         if let Some((old, prior)) = current {
-            if let Err(error) = tx.execute("DELETE FROM recording_basis WHERE version=?", [old])
-                && (tx.is_autocommit()
-                    || tx.table_exists(None, "recording_basis").map_err(storage)?)
-            {
-                return Err(storage(error));
-            }
             tx.execute("DELETE FROM bindings WHERE version=?", [old])
                 .map_err(storage)?;
             if prior.evidence.is_none() {

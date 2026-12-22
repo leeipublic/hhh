@@ -140,10 +140,10 @@ pub fn inspect(scope: &Scope, current: &Path, previous: Option<&Path>) -> Result
     let before = previous.map(|p| Input::open(scope, p)).transpose()?;
     let mut key = [0; 32];
     getrandom::fill(&mut key).map_err(|_| "unavailable")?;
-    let mut now = read(&after.handle.file, ext, &key)?;
+    let mut now = read(&after.handle.file, ext, &key, before.is_some())?;
     let mut changes = BTreeMap::new();
     if let Some(old) = &before {
-        let then = read(&old.handle.file, ext, &key)?;
+        let then = read(&old.handle.file, ext, &key, true)?;
         for (&field, &n) in &now.metrics {
             if field == "editor_seconds" {
                 continue;
@@ -214,7 +214,7 @@ pub fn inspect(scope: &Scope, current: &Path, previous: Option<&Path>) -> Result
     Ok(report)
 }
 
-fn read(file: &File, ext: &str, key: &[u8; 32]) -> Result<Snapshot> {
+fn read(file: &File, ext: &str, key: &[u8; 32], comparing: bool) -> Result<Snapshot> {
     let mut result = Snapshot::default();
     match probe(file, ext) {
         Probe::Damaged => return Err(BAD),
@@ -224,7 +224,7 @@ fn read(file: &File, ext: &str, key: &[u8; 32]) -> Result<Snapshot> {
         Probe::Matched => (),
     }
     match ext {
-        "docx" | "hwpx" => paragraphs::read(file, ext, key, &mut result)?,
+        "docx" | "hwpx" => paragraphs::read(file, ext, key, &mut result, comparing)?,
         "kra" | "psd" => {
             if ext == "kra" {
                 let data = crate::kra::read_kra(file)?;
@@ -417,7 +417,7 @@ pub(super) fn inspect_file(file: &File, ext: &str) -> Result<Value> {
     let initial = fingerprint(file)?;
     let mut key = [0; 32];
     getrandom::fill(&mut key).map_err(|_| "unavailable")?;
-    let now = read(file, ext, &key)?;
+    let now = read(file, ext, &key, false)?;
     if fingerprint(file)? != initial {
         return Err("unstable");
     }
