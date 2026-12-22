@@ -591,7 +591,7 @@ export function localDetailText(row: Row) {
     ]
       .filter(Boolean)
       .join(" · ");
-  return (
+  const labels = (
     Object.keys(detailLabels()) as (keyof ReturnType<typeof detailLabels>)[]
   )
     .filter((key) => detail[key])
@@ -601,8 +601,27 @@ export function localDetailText(row: Row) {
         " " +
         detail[key]!.toLocaleString(locale()) +
         tr("개", ""),
-    )
-    .join(" · ");
+    );
+  // The comparison method is a qualifier, never an activity count.
+  const n = row.local_changes?.address_compared_sheets;
+  const sheets = detail.worksheets_changed;
+  if (
+    format === "xlsx" &&
+    count(n) &&
+    n > 0 &&
+    count(sheets) &&
+    n <= sheets &&
+    sheets <= 256
+  )
+    labels.push(
+      n === sheets
+        ? tr("셀 주소 기준", "By cell address")
+        : tr(
+            `${n}개 시트는 셀 주소 기준`,
+            `${n} ${n === 1 ? "sheet" : "sheets"} by cell address`,
+          ),
+    );
+  return labels.join(" · ");
 }
 
 // Local-only detail for other files (.txt, .md, .png, .svg). Each count is

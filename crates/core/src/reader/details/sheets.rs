@@ -516,6 +516,7 @@ pub(crate) fn compare(a: &Contents, b: &Contents, out: &mut BTreeMap<&'static st
             let mut added = 0;
             let mut removed = 0;
             let mut sheets = 0;
+            let mut by_address = 0;
             for ((id, x), (next, y)) in a.iter().zip(b) {
                 if id != next {
                     return false;
@@ -523,7 +524,7 @@ pub(crate) fn compare(a: &Contents, b: &Contents, out: &mut BTreeMap<&'static st
                 let before = (formulas, values, added, removed);
                 let mut skipped_old = std::collections::HashSet::new();
                 let mut skipped_new = std::collections::HashSet::new();
-                if let (Some(old), Some(current)) = (unique_rows(x), unique_rows(y)) {
+                let by_row = if let (Some(old), Some(current)) = (unique_rows(x), unique_rows(y)) {
                     for (values, first) in old {
                         if let Some(last) = current.get(&values)
                             && first != *last
@@ -532,7 +533,10 @@ pub(crate) fn compare(a: &Contents, b: &Contents, out: &mut BTreeMap<&'static st
                             skipped_new.insert(*last);
                         }
                     }
-                }
+                    true
+                } else {
+                    false
+                };
                 let mut x: HashMap<_, _> = x
                     .iter()
                     .filter_map(|Cell(addr, value, loc)| {
@@ -557,9 +561,13 @@ pub(crate) fn compare(a: &Contents, b: &Contents, out: &mut BTreeMap<&'static st
                     }
                 }
                 removed += x.len() as i64;
-                sheets += i64::from(
-                    !skipped_old.is_empty() || before != (formulas, values, added, removed),
-                );
+                if !skipped_old.is_empty() || before != (formulas, values, added, removed) {
+                    sheets += 1;
+                    by_address += i64::from(!by_row);
+                }
+            }
+            if by_address > 0 {
+                out.insert("address_compared_sheets", by_address);
             }
             out.insert("worksheets_changed", sheets);
             out.insert("cell_values_changed", values);
