@@ -71,6 +71,10 @@ pub(crate) struct Stamp {
 pub(crate) const MAX_FOLDER_FILES: usize = 4096;
 
 impl Stamp {
+    #[cfg(windows)]
+    pub(crate) fn identity(&self) -> &str {
+        &self.identity
+    }
     pub(crate) fn len(&self) -> u64 {
         self.size
     }
