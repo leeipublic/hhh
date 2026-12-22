@@ -526,13 +526,27 @@ export function localDetailText(row: Row) {
     !row.correction &&
     (format === "docx" || format === "hwpx")
   ) {
-    const { paragraph_moves: m, paragraph_edits: e } = v.facts;
+    const {
+      paragraph_moves: m,
+      paragraph_edits: e,
+      edit_characters_added: added,
+      edit_characters_removed: removed,
+    } = v.facts;
+    const moved = count(m) && m > 0 && m <= 10000;
     return [
-      count(m) && m > 0 && m <= 10000
-        ? tr(`문단 ${m}개 이동`, `Paragraphs moved · ${m}`)
-        : "",
+      moved ? tr(`문단 ${m}개 이동`, `Paragraphs moved · ${m}`) : "",
       count(e) && e > 0 && e <= 10000
         ? tr(`문단 ${e}개 수정`, `Paragraphs edited · ${e}`)
+        : "",
+      moved &&
+      count(added) &&
+      added <= 1000000 &&
+      count(removed) &&
+      removed <= 1000000
+        ? tr(
+            `이동 제외 +${added}자 −${removed}자`,
+            `Excluding moves +${added} −${removed} characters`,
+          )
         : "",
     ]
       .filter(Boolean)

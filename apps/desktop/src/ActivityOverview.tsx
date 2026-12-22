@@ -1,6 +1,12 @@
 import { invoke } from "@tauri-apps/api/core";
 import { tr, displayDate, locale } from "./i18n.js";
-import { useEffect, useLayoutEffect, useRef, useState } from "react";
+import {
+  useCallback,
+  useEffect,
+  useLayoutEffect,
+  useRef,
+  useState,
+} from "react";
 import { Icon } from "./Icons";
 import { type Project, type Row, summary } from "./log";
 import {
@@ -361,6 +367,51 @@ function comparisonText(row: Row) {
     ? formatChange({ added, removed, net: added - removed })
     : summary(row);
 }
+// Load the two previously approved frames as one pair. A missing or
+// unreadable side must never leave the other image labelled as a comparison.
+function SavedPictures({
+  project,
+  before,
+  after,
+}: {
+  project: string;
+  before: number;
+  after: number;
+}) {
+  const [shown, show] = useState(after);
+  const [loaded, mark] = useState(0);
+  const report = useCallback(
+    (id: number, bad: boolean) => {
+      mark((value) =>
+        bad || value === -1 ? -1 : value | (id === before ? 1 : 2),
+      );
+    },
+    [before],
+  );
+  if (loaded === -1) return null;
+  return (
+    <div hidden={loaded !== 3} className={a.pictures}>
+      <div role="group" aria-label={tr("그림 비교", "Compare pictures")}>
+        {[before, after].map((id, index) => (
+          <button
+            key={id}
+            type="button"
+            aria-pressed={shown === id}
+            onClick={() => show(id)}
+          >
+            {index === 0 ? tr("이전", "Before") : tr("이후", "After")}
+          </button>
+        ))}
+      </div>
+      {[before, after].map((id) => (
+        <div key={id} hidden={shown !== id}>
+          <ImageView id={project} scene={id} report={report} />
+        </div>
+      ))}
+    </div>
+  );
+}
+
 export function CompareDialog({
   project,
   scenes,
@@ -374,6 +425,12 @@ export function CompareDialog({
   scenes: ReadonlyMap<number, { id: number }[]>;
 } & Comparison) {
   const ref = useRef<HTMLDialogElement>(null);
+  const singleFrame = (id: number) => {
+    const frames = scenes.get(id);
+    return frames?.length === 1 ? frames[0].id : undefined;
+  };
+  const before = singleFrame(previous.id);
+  const after = singleFrame(current.id);
   useLayoutEffect(() => {
     ref.current?.showModal();
   }, []);
@@ -412,12 +469,23 @@ export function CompareDialog({
                 tr("시각 미상", "Unknown time")}
             </span>
             {row.relative !== current.relative && <span>{row.relative}</span>}
-            {scenes.get(row.id)?.map((frame) => (
-              <ImageView key={frame.id} id={project} scene={frame.id} />
-            ))}
           </div>
         ))}
       </div>
+      {before !== undefined && after !== undefined && before !== after && (
+        <SavedPictures
+          key={JSON.stringify([
+            project,
+            previous.id,
+            current.id,
+            before,
+            after,
+          ])}
+          project={project}
+          before={before}
+          after={after}
+        />
+      )}
       <Values current={current} previous={previous} group={group} />
       <strong>{comparisonText(current)}</strong>
       {previous.id === current.detail_v2?.basis && (

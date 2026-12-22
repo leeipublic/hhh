@@ -388,7 +388,7 @@
   font-size: 11px;
 }
 .thumbnail img,
-.comparison img {
+.pictures img {
   width: 100%;
   height: 100%;
   min-width: 0;
@@ -401,14 +401,22 @@
   gap: 8px;
   font-size: 13px;
 }
-.comparison img {
+.pictures img {
   height: auto;
   max-height: 30vh;
 }
-@media (max-width: 420px) {
-  .comparison {
-    grid-template-columns: minmax(0, 1fr);
-  }
+.pictures {
+  text-align: center;
+}
+.pictures button {
+  padding: 0 1em;
+  min-height: 44px;
+}
+.pictures button[aria-pressed="true"] {
+  background: var(--wash);
+  font-weight: 600;
+  text-decoration: underline;
+  text-underline-offset: 4px;
 }
 
 .regionMap {
@@ -418,7 +426,7 @@
   margin: 0.5rem auto;
   border: 1px solid currentColor;
 }
-@media (max-width: 400px) {
+@media (max-width: 420px) {
   .comparison {
     grid-template-columns: minmax(0, 1fr);
   }

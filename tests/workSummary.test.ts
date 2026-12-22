@@ -306,3 +306,30 @@ test("hidden layers can change while the composite stays the same", () => {
   } as unknown as Row;
   expect(localDetailText(row)).toBe("레이어 표시 변경 1개");
 });
+
+test("document body edits are shown apart from moves only for the selected pair", () => {
+  const facts = {
+    paragraph_moves: 1,
+    paragraph_edits: 1,
+    edit_characters_added: 1,
+    edit_characters_removed: 0,
+  };
+  const row = {
+    id: 3,
+    previous: 2,
+    record: { observation: { format: "hwpx" } },
+    detail_v2: { state: "compared", basis: 2, facts },
+  } as unknown as Row;
+  expect(localDetailText(row)).toBe(
+    "문단 1개 이동 · 문단 1개 수정 · 이동 제외 +1자 −0자",
+  );
+  facts.edit_characters_added = 0;
+  expect(localDetailText(row)).toContain("이동 제외 +0자 −0자");
+  for (const bad of [-1, 0.5, 1000001, NaN]) {
+    facts.edit_characters_added = bad;
+    expect(localDetailText(row)).not.toContain("이동 제외");
+  }
+  facts.edit_characters_added = 1;
+  row.previous = 1;
+  expect(localDetailText(row)).toBe("");
+});
