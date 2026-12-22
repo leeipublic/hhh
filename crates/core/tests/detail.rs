@@ -146,6 +146,12 @@ fn late_after_revoke() {
         serde_json::json!({"columns":2,"rows":2,"changed":[3]})
     );
     assert!(store.comparison_regions(2, 2, rev).is_err());
+    use hhh_core::store::Correction;
+    store.correct(2, Correction::Separate).unwrap();
+    assert!(store.comparison_regions(2, 1, rev).is_err());
+    assert!(store.rows().unwrap()[1].get("detail_v2").is_none());
+    store.correct(2, Correction::Restore).unwrap();
+    assert!(store.comparison_regions(2, 1, rev).is_ok());
     store.set_region_retention(false, true).unwrap();
     store.set_region_retention(true, false).unwrap();
     write(2);

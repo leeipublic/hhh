@@ -79,7 +79,10 @@ impl Store {
         if action != Correction::Separate {
             lineage::check_chain(&rows, id)?;
         }
-        detail::invalidate(&tx, &self.cipher)?;
+        // A correction is an overlay. Discard mutable comparison bases, but
+        // retain immutable evidence for Restore and for unrelated files.
+        tx.execute("DELETE FROM recording_basis", [])
+            .map_err(storage)?;
         tx.commit().map_err(storage)
     }
 }

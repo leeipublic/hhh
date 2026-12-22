@@ -141,6 +141,12 @@ impl Store {
         if !p.keep || p.revision != revision {
             return Err("stale");
         }
+        if !read_rows(&tx, &self.cipher)?
+            .iter()
+            .any(|r| r["id"] == id && r["previous"] == basis && r["detail_v2"]["regions"] == true)
+        {
+            return Err("unavailable");
+        }
         let bytes:Vec<u8>=tx.query_row("SELECT d.regions FROM recording_detail d JOIN versions v ON v.id=d.version WHERE d.version=? AND v.previous=? AND d.rule=2 AND length(d.regions)<=524288",params![id,basis],|r|r.get(0)).map_err(|_|"unavailable")?;
         let grid: Grid = read(
             &self.cipher,
@@ -192,6 +198,19 @@ pub(super) fn project(db: &Connection, c: &Aes256Gcm, rows: &mut [Value]) -> Res
     let p = policy(db, c)?;
     let mut stmt=db.prepare("SELECT version,payload,regions IS NOT NULL FROM recording_detail WHERE rule=2 AND length(payload)<=8192 ORDER BY version").map_err(storage)?;
     let mut cursor = stmt.query([]).map_err(storage)?;
+    // Withhold comparisons across corrected chains until their source
+    // relationships are restored, including older A-B-A references.
+    let mut hidden = std::collections::BTreeSet::new();
+    for row in rows.iter() {
+        if (row.get("correction").is_some()
+            || row["previous"]
+                .as_i64()
+                .is_some_and(|i| hidden.contains(&i)))
+            && let Some(i) = row["id"].as_i64()
+        {
+            hidden.insert(i);
+        }
+    }
     let mut visible = rows.iter_mut().peekable();
     while let Some(r) = cursor.next().map_err(storage)? {
         let id: i64 = r.get(0).map_err(storage)?;
@@ -201,6 +220,9 @@ pub(super) fn project(db: &Connection, c: &Aes256Gcm, rows: &mut [Value]) -> Res
         let Some(row) = visible.next_if(|v| v["id"] == id) else {
             continue;
         };
+        if hidden.contains(&id) {
+            continue;
+        }
         let basis = row["previous"].as_i64();
         let data: Vec<u8> = r.get(1).map_err(storage)?;
         let Ok(facts) = read::<BTreeMap<String, i64>>(c, &aad(id, basis), &data) else {
