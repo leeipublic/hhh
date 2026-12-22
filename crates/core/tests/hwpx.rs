@@ -186,3 +186,37 @@ fn paragraph_comparison_is_scoped_to_the_verified_spine() {
     assert_eq!(align_paragraphs(&t, &table("가", "끝")), Some((0, 0)));
     assert_eq!(align_paragraphs(&t, &table("끝", "가")), None);
 }
+
+#[test]
+fn section_order_and_grapheme_edits_are_independent() {
+    use std::io::Read;
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().canonicalize().unwrap().join("work");
+    std::fs::create_dir(&root).unwrap();
+    let db = tmp.path().join("history");
+    let mut t = hhh_core::watch::Tracker::with_key(&root, &db, &[], [9; 32]).unwrap();
+    let reverse = INDEX.replace(
+        "<opf:itemref idref=\"s0\"/><opf:itemref idref=\"s1\"/>",
+        "<opf:itemref idref=\"s1\"/><opf:itemref idref=\"s0\"/>",
+    );
+    assert_ne!(reverse, INDEX);
+    for (index, body) in [(INDEX, "앞|가👨‍👩‍👧|뒤|이동"), (&reverse, "이동|앞|가날|뒤")]
+    {
+        let content = format!(
+            "<hp:t>{}</hp:t>",
+            body.replace('|', "</hp:t></hp:run></hp:p><hp:p><hp:run><hp:t>")
+        );
+        let mut file = doc(index, &content);
+        file.rewind().unwrap();
+        let mut bytes = Vec::new();
+        file.read_to_end(&mut bytes).unwrap();
+        std::fs::write(root.join("page.hwpx"), &bytes).unwrap();
+        t.reconcile().unwrap();
+    }
+    let rows = t.rows().unwrap();
+    assert_eq!(rows.len(), 2);
+    let f = &rows[1]["detail_v2"]["facts"];
+    assert_eq!(f["paragraph_moves"], 1, "{f}");
+    assert_eq!(f["edit_characters_added"], 1, "{f}");
+    assert_eq!(f["edit_characters_removed"], 1, "{f}");
+}

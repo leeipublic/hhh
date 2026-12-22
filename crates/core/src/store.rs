@@ -502,9 +502,10 @@ impl Store {
     ) -> Result<Option<i64>> {
         let detailed =
             input.previous.is_some() && input.record["observation"]["source"] == "local_snapshot";
-        let tx = rusqlite::Transaction::new_unchecked(&self.db, TransactionBehavior::Immediate)
+        let mut tx = rusqlite::Transaction::new_unchecked(&self.db, TransactionBehavior::Immediate)
             .map_err(storage)?;
-        let id = self.write_observed(&tx, input, moved_from, intent, expected, local_changes)?;
+        let id =
+            self.write_observed(&mut tx, input, moved_from, intent, expected, local_changes)?;
         if let Some(receipt) = repair
             && !(detailed && id.is_some())
         {
@@ -517,16 +518,16 @@ impl Store {
         &self,
         entries: impl Iterator<Item = (Commit<'a>, Option<Revision>, Option<&'a detail::Extras>)>,
     ) -> Result<()> {
-        let tx = rusqlite::Transaction::new_unchecked(&self.db, TransactionBehavior::Immediate)
+        let mut tx = rusqlite::Transaction::new_unchecked(&self.db, TransactionBehavior::Immediate)
             .map_err(storage)?;
         for (input, expected, changes) in entries {
-            self.write_observed(&tx, input, None, None, expected, changes)?;
+            self.write_observed(&mut tx, input, None, None, expected, changes)?;
         }
         tx.commit().map_err(storage)
     }
     fn write_observed(
         &self,
-        tx: &rusqlite::Transaction<'_>,
+        tx: &mut rusqlite::Transaction<'_>,
         input: Commit<'_>,
         moved_from: Option<&str>,
         intent: Option<i64>,
@@ -616,13 +617,29 @@ impl Store {
             Some(next),
             local_changes.and_then(|x| x.legacy.as_ref()),
         )?;
-        if let Some(extra) = local_changes {
-            let _ = self.put_detail(tx, id, &input, extra);
+        if local_changes.is_some() || current.is_some() {
+            // Keep optional writes and retirement in one savepoint. If a detail
+            // fails, undo its partial basis and still try to retire the old one.
+            // A failed rollback (e.g. SQLite aborted the outer transaction)
+            // must stop the entire save.
+            let mut part = tx.savepoint().map_err(storage)?;
+            if let Some(extra) = local_changes
+                && self.put_detail(&part, id, &input, extra).is_err()
+            {
+                part.rollback().map_err(storage)?;
+            }
+            if let Some((old, _)) = &current
+                && part
+                    .execute("DELETE FROM recording_basis WHERE version=?", [old])
+                    .is_err()
+            {
+                part.finish().map_err(storage)?;
+            } else {
+                part.commit().map_err(storage)?;
+            }
         }
         next.append(tx, &self.cipher, id, &tag, input.identity)?;
         if let Some((old, prior)) = current {
-            tx.execute("DELETE FROM recording_basis WHERE version=?", [old])
-                .map_err(storage)?;
             tx.execute("DELETE FROM bindings WHERE version=?", [old])
                 .map_err(storage)?;
             if prior.evidence.is_none() {

@@ -34,10 +34,32 @@ function docx(id: number, when: string, delta?: number): Row {
   };
 }
 
-async function open(page: Page, rows: Row[]) {
+async function open(
+  page: Page,
+  rows: Row[],
+  pictures?: { enabled: boolean; items: number[]; bad?: number },
+) {
   const exported: unknown[] = [];
   let links: { target: number; kind: string }[] = [];
   await page.exposeFunction("summaryHost", (cmd: string, args: unknown) => {
+    if (cmd === "scene_action" && pictures) {
+      const { input } = args as { input: { op: string; scene: number } };
+      if (input.op === "list")
+        return {
+          enabled: pictures.enabled,
+          items: pictures.items.map((id) => ({
+            id,
+            version: id,
+            source: "observed",
+            date: "2026-12-14",
+            favorite: false,
+            palette: [id],
+          })),
+        };
+      if (input.op === "image" && input.scene !== pictures.bad)
+        return "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMB/awKkO8AAAAASUVORK5CYII=";
+      throw Error("missing");
+    }
     if (cmd === "recording_links") {
       const { action, projectId, rowId, target } = args as {
         action: string;
@@ -64,6 +86,7 @@ async function open(page: Page, rows: Row[]) {
     if (cmd === "export_record") return void exported.push(args);
     if (cmd !== "state") throw new Error(cmd);
     return {
+      scenes: pictures?.enabled,
       projects: [
         {
           id: "local",
@@ -448,4 +471,123 @@ test("date filters hide jumps outside the displayed saves", async ({
   await overview.getByRole("button", { name: "오늘", exact: true }).click();
   await expect(jump).toHaveCount(0, { timeout: 1800 });
   await expect(log.getByRole("button", { name: "저장본 비교" })).toBeVisible();
+});
+
+for (const reason of ["removed", "unreadable", "revoked"]) {
+  const bad = reason === "unreadable" ? 2 : undefined;
+  test(
+    "compare only a complete pair of retained thumbnails " + reason,
+    async ({ page }) => {
+      const rows = [
+        docx(1, "14T08:00:00"),
+        docx(2, "14T08:01:00", 0),
+        docx(3, "14T08:02:00", 0),
+      ];
+      for (const row of rows) {
+        row.relative = "책/표지.psd";
+        row.record.analyzer!.id = "hhh.psd";
+        row.record.observation.format = "psd";
+        if (row.id > 1) {
+          row.record.observation.changes = { layers_net_change: 0 };
+          row.local_changes = {
+            composite_changed: true,
+            tiles_total: 4,
+            tiles_changed: 1,
+          };
+        }
+      }
+      await page.setViewportSize({ width: 320, height: 760 });
+      const pictures = { enabled: true, items: [2, 3], bad };
+      const { log } = await open(page, rows, pictures);
+      await log
+        .getByRole("button", { name: /저장 2건 · 파일 내용 변경 2건/ })
+        .press("Enter");
+      const compare = log
+        .locator('[data-observation="3"]')
+        .getByRole("button", { name: "저장본 비교" });
+      await expect(
+        log.getByRole("button", { name: "장면 3 보기" }).first(),
+      ).toBeVisible();
+      await compare.press("Enter");
+      const dialog = page.getByRole("dialog", { name: "기기 저장본 비교" });
+      const before = dialog.getByRole("button", { name: "이전", exact: true });
+      const after = dialog.getByRole("button", { name: "이후", exact: true });
+      await expect(dialog).toContainText("4개 구역 중 1개 변경");
+      if (!bad) {
+        await expect(after).toHaveAttribute("aria-pressed", "true");
+        await expect(dialog.getByRole("img", { name: "장면 3" })).toBeVisible();
+        await before.press("Enter");
+        await expect(before).toHaveAttribute("aria-pressed", "true");
+        await expect(dialog.getByRole("img", { name: "장면 2" })).toBeVisible();
+        await expect(dialog.getByRole("img", { name: "장면 3" })).toHaveCount(
+          0,
+        );
+        expect(await noOverflow(dialog)).toBe(0);
+        if (reason === "revoked") {
+          // The host drops access while the number of saves is unchanged.
+          pictures.enabled = false;
+        } else {
+          pictures.items = [3];
+          rows.push(docx(4, "14T08:08:00"));
+        }
+      }
+      await expect(before).toHaveCount(0);
+      await expect(after).toHaveCount(0);
+      await expect(dialog.locator("img")).toHaveCount(0);
+      await expect(dialog).toContainText("4개 구역 중 1개 변경");
+      await page.keyboard.press("Escape");
+      await expect(compare).toBeFocused();
+    },
+  );
+}
+
+test("adjacent comparisons stay on verified edges and preserve the opening row", async ({
+  page,
+}) => {
+  const rows = [
+    docx(1, "14T08:00:00"),
+    docx(2, "14T08:01:00", 10),
+    docx(3, "14T08:02:00", 8),
+  ];
+  await page.setViewportSize({ width: 320, height: 760 });
+  const { log } = await open(page, rows);
+  await log
+    .getByRole("button", { name: /저장 2건 · 파일 내용 변경 2건/ })
+    .press("Enter");
+  const trigger = log
+    .locator('[data-observation="3"]')
+    .getByRole("button", { name: "저장본 비교" });
+  await trigger.press("Enter");
+  const dlg = page.getByRole("dialog");
+  const back = dlg.getByRole("button", { name: "이전 변경" });
+  const next = dlg.getByRole("button", { name: "다음 변경" });
+  await expect(next).toBeDisabled();
+  await back.press("Enter");
+  await expect(dlg).toContainText("비교 기준 · 기록 1");
+  await expect(dlg).toContainText("선택 · 기록 2");
+  await expect(next).toBeFocused();
+  rows.push(docx(4, "14T08:03:00", 1));
+  rows[2].detail_v2 = {
+    source: "live",
+    state: "compared",
+    basis: 2,
+    revision: 0,
+    facts: {
+      paragraph_moves: 1,
+      edit_characters_added: 1,
+      edit_characters_removed: 0,
+    },
+  };
+  await expect(log.locator('[data-observation="3"]')).toContainText(
+    "이동 제외 +1자 −0자",
+  );
+  await expect(dlg).toContainText("선택 · 기록 2");
+  await expect(dlg).not.toContainText("이동 제외");
+  await next.press("Enter");
+  await expect(dlg).toContainText("이동 제외 +1자 −0자");
+  await expect(next).toBeEnabled();
+  expect(await noOverflow(dlg)).toBe(0);
+  await back.press("Enter");
+  await page.keyboard.press("Escape");
+  await expect(trigger).toBeFocused();
 });

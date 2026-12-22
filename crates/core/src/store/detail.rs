@@ -75,6 +75,7 @@ pub(super) fn invalidate(db: &Connection, c: &Aes256Gcm) -> Result<()> {
 pub(crate) struct Extras {
     pub layers: Option<Vec<crate::reader::details::layers::Item>>,
     pub paragraphs: Option<Paragraphs>,
+    pub prior_text: Option<crate::text::Tokens>,
     pub pixels: Option<Tag>,
     pub legacy: Option<Value>,
     pub policy: Option<Policy>,
@@ -280,6 +281,9 @@ struct Mark {
 struct Trail {
     layers: Option<Vec<crate::reader::details::layers::Item>>,
     paragraphs: Option<Paragraphs>,
+    // Separate optional field keeps the old paragraph digest list readable.
+    #[serde(default)]
+    paragraph_spans: Option<Vec<std::ops::Range<usize>>>,
     marks: Vec<Mark>,
 }
 impl Trail {
@@ -339,9 +343,16 @@ impl Store {
                 trail = read(&self.cipher, &format!("trail:2:{old}"), &data).unwrap_or_default();
             }
         }
-        if let (Some(a), Some(b)) = (&trail.paragraphs, &x.paragraphs)
+        if let (Some(a), Some(b)) = (&mut trail.paragraphs, &x.paragraphs)
             && let Some(delta) = align(a, b)
         {
+            a.1 = trail.paragraph_spans.take();
+            if let Some((plus, minus)) =
+                delta.edit_counts(a, b, x.prior_text.as_deref(), input.tokens)
+            {
+                facts.insert("edit_characters_added".into(), plus);
+                facts.insert("edit_characters_removed".into(), minus);
+            }
             facts.insert("paragraph_moves".into(), delta.moves as i64);
             facts.insert("paragraph_edits".into(), delta.edits as i64);
             facts.insert("paragraphs_added".into(), delta.added as i64);
@@ -352,6 +363,7 @@ impl Store {
         }
         trail.layers = x.layers.clone();
         trail.paragraphs = x.paragraphs.clone();
+        trail.paragraph_spans = trail.paragraphs.as_mut().and_then(|p| p.1.take());
         let observation = &input.record["observation"];
         if observation["source"] != "local_snapshot" {
             trail.marks.clear();

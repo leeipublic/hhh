@@ -600,6 +600,17 @@ function Entries({
           )?.group,
     [entries, comparing],
   );
+  // Move between existing adjacent comparisons only, never apply a delta
+  // to a different baseline or cross a correction, branch or date boundary.
+  const adjacent = (step: -1 | 1) => {
+    if (!compared || !comparedGroup) return;
+    const ids = comparedGroup.ids;
+    const id = ids[ids.indexOf(compared.id) + step];
+    const row = displayed.get(id);
+    if (!row?.previous || !byId.has(row.previous)) return;
+    if (step === -1 ? compared.previous === id : row.previous === compared.id)
+      return () => compare(id);
+  };
   useLayoutEffect(() => {
     if (comparing != null && (!comparedGroup || !compared || !prior))
       compare(undefined);
@@ -1400,6 +1411,8 @@ function Entries({
           project={project.id}
           scenes={scenes}
           group={comparedGroup}
+          older={adjacent(-1)}
+          newer={adjacent(1)}
           current={compared}
           previous={prior}
           close={() => compare(undefined)}

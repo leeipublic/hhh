@@ -229,6 +229,104 @@ mod tests {
         }
     }
     #[test]
+    fn optional_write_failure_never_blocks_or_partially_advances_a_save() {
+        for failure in [
+            "DROP TABLE recording_basis",
+            "ALTER TABLE recording_basis RENAME COLUMN version TO broken",
+            "CREATE TRIGGER reject_retirement BEFORE DELETE ON recording_basis BEGIN SELECT RAISE(ABORT, 'retirement failed'); END;",
+            "CREATE TRIGGER reject_optional BEFORE INSERT ON recording_detail BEGIN SELECT RAISE(ABORT, 'optional write failed'); END;",
+        ] {
+            let tmp = tempfile::tempdir().unwrap();
+            let path = tmp.path().join("db");
+            let mut store = Store::open(&path, tmp.path(), KEY).unwrap();
+            let epoch = store.begin_epoch().unwrap();
+            let mut extra = detail::Extras::default();
+            extra.policy = store.detail_policy();
+            let first = store
+                .commit_observed(
+                    write(epoch, None, "file", "A"),
+                    None,
+                    None,
+                    None,
+                    Some(&extra),
+                )
+                .unwrap()
+                .unwrap();
+            let expected = store.head(NAME).unwrap().unwrap().revision;
+            store.db.execute_batch(failure).unwrap();
+            extra.facts.insert("paragraph_moves".into(), 1);
+            let next = store
+                .commit_observed(
+                    write(epoch, Some(first), "file", "B"),
+                    None,
+                    None,
+                    expected,
+                    Some(&extra),
+                )
+                .unwrap()
+                .unwrap();
+            assert_eq!(store.head(NAME).unwrap().unwrap().id, next);
+            drop(store);
+            let store = Store::open(&path, tmp.path(), KEY).unwrap();
+            let rows = store.rows().unwrap();
+            assert_eq!(rows.len(), 2);
+            assert_eq!(rows[1]["previous"], first);
+            assert!(rows[1].get("detail_v2").is_none());
+            let bases: i64 = store
+                .db
+                .query_row("SELECT count(*) FROM recording_basis", [], |r| r.get(0))
+                .unwrap();
+            // If cleanup itself is unavailable, only the unreachable old basis remains.
+            let blocked = failure.starts_with("ALTER") || failure.contains("BEFORE DELETE");
+            assert_eq!(bases, i64::from(blocked), "{failure}");
+            if blocked {
+                let old: i64 = store
+                    .db
+                    .query_row("SELECT * FROM recording_basis", [], |r| r.get(0))
+                    .unwrap();
+                assert_eq!(old, first);
+            }
+        }
+    }
+    #[test]
+    fn full_database_leaves_the_last_confirmed_head_and_can_retry() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("db");
+        let mut store = Store::open(&path, tmp.path(), KEY).unwrap();
+        let epoch = store.begin_epoch().unwrap();
+        let first = store
+            .commit(write(epoch, None, "file", "A"))
+            .unwrap()
+            .unwrap();
+        let expected = store.head(NAME).unwrap().unwrap().revision;
+        let mut extra = detail::Extras::default();
+        extra.policy = store.detail_policy();
+        // Restrict only this connection's temporary database, never the volume.
+        let pages: i64 = store
+            .db
+            .query_row("PRAGMA page_count", [], |r| r.get(0))
+            .unwrap();
+        let limit: i64 = store
+            .db
+            .query_row(&format!("PRAGMA max_page_count={pages}"), [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(limit, pages);
+        let payload = vec![[7; 32]; 16384];
+        let submit = |s: &mut Store| {
+            let mut value = write(epoch, Some(first), "file", "B");
+            value.tokens = Some(&payload);
+            s.commit_observed(value, None, None, expected, Some(&extra))
+        };
+        assert!(submit(&mut store).is_err());
+        assert_eq!(store.rows().unwrap().len(), 1);
+        assert_eq!(store.head(NAME).unwrap().unwrap().id, first);
+        drop(store);
+        let mut store = Store::open(&path, tmp.path(), KEY).unwrap();
+        let next = submit(&mut store).unwrap().unwrap();
+        assert_eq!(store.head(NAME).unwrap().unwrap().id, next);
+        assert_eq!(store.rows().unwrap().len(), 2);
+    }
+    #[test]
     fn replacement_and_changed_consent_retire_the_old_comparison_head() {
         let tmp = tempfile::tempdir().unwrap();
         let path = tmp.path().join("db");

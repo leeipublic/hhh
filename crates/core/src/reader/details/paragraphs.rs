@@ -2,7 +2,13 @@
 //! XML interpretation. Movement and edit candidates require unambiguous text.
 use super::{File, LIMIT, Result, Snapshot, Tag, tag};
 use crate::{docx, hwpx, text};
-use std::{collections::HashMap, hash::Hash};
+use std::{
+    collections::HashMap,
+    hash::Hash,
+    ops::Range,
+    time::{Duration, Instant},
+};
+use unicode_segmentation::UnicodeSegmentation;
 #[derive(Default)]
 pub(crate) struct Layout {
     pub table: bool,
@@ -24,6 +30,8 @@ impl Layout {
             return None;
         }
         let mut out = Vec::new();
+        let mut offset = 0usize;
+        let mut exact = true;
         for (i, (name, body)) in parts.iter().enumerate() {
             let a = self.sections.get(i).copied().unwrap_or(0);
             let b = self
@@ -37,17 +45,39 @@ impl Layout {
             }
             let scope = tag(key, 0, name);
             let mut ordered = Vec::new();
+            // HWPX stores a length and a section identifier before each body.
+            if !self.sections.is_empty() {
+                offset += 2;
+            }
+            let mut spans = Vec::new();
+            let mut boundaries = body.grapheme_indices(true).peekable();
             for (pos, &start) in starts.iter().enumerate() {
                 let end = starts.get(pos + 1).copied().unwrap_or(body.len());
                 let paragraph = body.get(start..end)?;
+                let first = offset;
+                while boundaries.peek().is_some_and(|(i, _)| *i < end) {
+                    boundaries.next();
+                    offset += 1;
+                }
+                // A combining sequence may straddle two paragraph tags.
+                exact &= boundaries.peek().map_or(body.len(), |p| p.0) == end;
                 if !paragraph.trim().is_empty() {
+                    spans.push(first..offset);
                     ordered.push(tag(&scope, 1, paragraph));
+                } else if !paragraph.is_empty() {
+                    // Whitespace can be real content, but is not a stable anchor.
+                    exact = false;
                 }
             }
-            out.push((scope, ordered));
+            out.push((scope, ordered, spans));
         }
         out.sort_unstable_by_key(|v| v.0);
-        Some(Paragraphs(out))
+        let (sections, spans): (Vec<_>, Vec<_>) =
+            out.into_iter().map(|(s, o, r)| ((s, o), r)).unzip();
+        Some(Paragraphs(
+            sections,
+            exact.then(|| spans.into_iter().flatten().collect()),
+        ))
     }
     pub fn mark(&mut self, offset: usize) {
         if self.starts.len() <= 10000 {
@@ -56,7 +86,13 @@ impl Layout {
     }
 }
 
-pub(super) fn read(file: &File, ext: &str, key: &Tag, out: &mut Snapshot) -> Result<()> {
+pub(super) fn read(
+    file: &File,
+    ext: &str,
+    key: &Tag,
+    out: &mut Snapshot,
+    comparing: bool,
+) -> Result<()> {
     let mut layout = Layout::default();
     let parts = if ext == "docx" {
         let doc = docx::with_layout(file, Some(&mut layout)).map_err(|e| match e {
@@ -83,6 +119,20 @@ pub(super) fn read(file: &File, ext: &str, key: &Tag, out: &mut Snapshot) -> Res
     }
     out.count("paragraphs", layout.starts.len() as u32);
     out.paragraphs = layout.collect(key, &parts);
+    if comparing && out.paragraphs.as_ref().is_some_and(|p| p.1.is_some()) {
+        let deadline = Instant::now() + Duration::from_secs(2);
+        let mut values = Vec::new();
+        for (_, body) in &parts {
+            if ext == "hwpx" {
+                values.extend([[0; 32]; 2]);
+            }
+            let Some(tokens) = text::tokens(body, key, deadline) else {
+                return Ok(());
+            };
+            values.extend(tokens);
+        }
+        out.body_tokens = Some(values);
+    }
     if out.paragraphs.is_none() {
         out.limit("paragraph_alignment_unavailable");
     }
@@ -90,7 +140,11 @@ pub(super) fn read(file: &File, ext: &str, key: &Tag, out: &mut Snapshot) -> Res
 }
 
 #[derive(Clone, serde::Serialize, serde::Deserialize)]
-pub(crate) struct Paragraphs(pub(super) Vec<(Tag, Vec<Tag>)>);
+#[serde(transparent)]
+pub(crate) struct Paragraphs(
+    pub(super) Vec<(Tag, Vec<Tag>)>,
+    #[serde(skip)] pub Option<Vec<Range<usize>>>,
+);
 
 // Never align across HWPX section boundaries or reuse an ambiguous anchor.
 pub(crate) fn align(a: &Paragraphs, b: &Paragraphs) -> Option<Alignment> {
@@ -98,6 +152,7 @@ pub(crate) fn align(a: &Paragraphs, b: &Paragraphs) -> Option<Alignment> {
         return None;
     }
     let mut total = Alignment::default();
+    let (mut left_offset, mut right_offset) = (0, 0);
     for ((left, x), (right, y)) in a.0.iter().zip(&b.0) {
         if left != right {
             return None;
@@ -110,6 +165,20 @@ pub(crate) fn align(a: &Paragraphs, b: &Paragraphs) -> Option<Alignment> {
         total.edits += found.edits;
         total.added += found.added;
         total.removed += found.removed;
+        total.edited.extend(
+            found
+                .edited
+                .into_iter()
+                .map(|(i, j)| (i + left_offset, j + right_offset)),
+        );
+        total
+            .inserted
+            .extend(found.inserted.into_iter().map(|i| i + right_offset));
+        total
+            .deleted
+            .extend(found.deleted.into_iter().map(|i| i + left_offset));
+        left_offset += x.len();
+        right_offset += y.len();
     }
     Some(total)
 }
@@ -129,6 +198,43 @@ pub(crate) struct Alignment {
     pub moved: Vec<(usize, usize)>,
     /// Old and new positions of the edited pairs.
     pub edited: Vec<(usize, usize)>,
+    inserted: Vec<usize>,
+    deleted: Vec<usize>,
+}
+
+impl Alignment {
+    /// Sum only confirmed paragraph bodies. No cross-section or cross-paragraph
+    /// matching, and no partial total if even one edit cannot be measured.
+    pub fn edit_counts(
+        &self,
+        a: &Paragraphs,
+        b: &Paragraphs,
+        old: Option<&[Tag]>,
+        new: Option<&[Tag]>,
+    ) -> Option<(i64, i64)> {
+        // Two unmatched sides can be a replacement at the document edge,
+        // or a paragraph moved and edited. Neither side is a confirmed total.
+        if self.added != 0 && self.removed != 0 {
+            return None;
+        }
+        let (x, y) = (a.1.as_ref()?, b.1.as_ref()?);
+        let (mut plus, mut minus) = (0i64, 0i64);
+        for &i in &self.inserted {
+            plus += y.get(i)?.len() as i64;
+        }
+        for &i in &self.deleted {
+            minus += x.get(i)?.len() as i64;
+        }
+        let deadline = Instant::now() + Duration::from_millis(15);
+        for &(i, j) in &self.edited {
+            let before = old?.get(x.get(i)?.clone())?;
+            let after = new?.get(y.get(j)?.clone())?;
+            let (p, m) = text::compare_text(before, after, deadline)?;
+            plus += i64::from(p);
+            minus += i64::from(m);
+        }
+        Some((plus, minus))
+    }
 }
 
 /// Unique-anchor alignment. A digest that occurs exactly once on each side
@@ -205,6 +311,10 @@ fn align_gaps<T: Hash + Eq>(old: &[T], new: &[T], single: bool) -> Alignment {
                 .edited
                 .extend(a.iter().copied().zip(b.iter().copied()));
         } else {
+            if single {
+                result.deleted.extend_from_slice(a);
+                result.inserted.extend_from_slice(b);
+            }
             result.removed += a.len();
             result.added += b.len();
         }
@@ -249,7 +359,12 @@ mod tests {
 
     #[test]
     fn moves_inside_a_replacement_gap_do_not_make_edits_certain() {
-        let doc = |s: &str| Paragraphs(vec![([0; 32], s.bytes().map(|ch| [ch; 32]).collect())]);
+        let doc = |s: &str| {
+            Paragraphs(
+                vec![([0; 32], s.bytes().map(|ch| [ch; 32]).collect())],
+                None,
+            )
+        };
         assert!(align(&doc("AxMyBCD"), &doc("AuvBCDM")).is_none());
     }
     #[test]
