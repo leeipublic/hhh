@@ -1907,16 +1907,13 @@ impl Tracker {
             return Ok(());
         }
         let linked = previous.is_some();
-        let (moved, basis) = match relocation {
+        let (moved, mut basis) = match relocation {
             Some((from, proof, head)) => (Some((from, proof)), Some(head)),
             None => (None, if linked { destination } else { None }),
         };
         let key = self.key;
-        let source = if self.staged.is_some() {
-            Source::Recovery
-        } else {
-            job.source
-        };
+        let staged = self.staged.is_some();
+        let source = if staged { Source::Recovery } else { job.source };
         version.extra.policy = self.store.detail_policy();
         let capture = match crate::registry::format(path).filter(|_| self.staged.is_none()) {
             Some(ext @ ("kra" | "psd")) => self.store.capture()?.map(|token| (ext, token)),
@@ -1925,6 +1922,12 @@ impl Tracker {
         worker.verify(opened, move |opened, stop, slot| {
             version.read_reserved(&opened.file, stop, slot);
             let (record, tokens) = measure(opened, &mut version, basis.as_ref(), source, &key)?;
+            // Move the already loaded comparison into the pending write. Avoid
+            // decrypting it again under the write lock, or pinning an extra
+            // document per file in a staged recovery batch.
+            if version.extra.paragraphs.is_some() && !staged {
+                version.extra.prior_text = basis.as_mut().and_then(|head| head.tokens.take());
+            }
             Ok(Write {
                 local_changes: Some(version.extra),
                 scene: capture.map(|(ext, token)| {

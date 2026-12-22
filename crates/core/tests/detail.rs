@@ -384,3 +384,84 @@ fn explicit_links_do_not_edit_history() {
     assert_eq!(s.rows().unwrap(), before);
     assert_eq!(fs::read_dir(root).unwrap().count(), 21);
 }
+
+#[test]
+fn measured_edits_skip_moves_and_blank_lines() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().canonicalize().unwrap().join("selected");
+    fs::create_dir(&root).unwrap();
+    let path = root.join("draft.docx");
+    let db = tmp.path().join("history");
+    let mut states = Vec::new();
+    for words in [
+        vec!["처음", "가👩‍💻", "사이", "마지막", "이동"],
+        vec!["이동", "처음", "가👩‍💻!", "사이", "마지막"],
+        vec!["새😀", "이동", "처음", "가👩‍💻!", "사이", "마지막"],
+        vec!["이동", "처음", "가👩‍💻!", "사이", "마지막"],
+    ] {
+        let items = words
+            .iter()
+            .map(|w| format!("<w:p><w:r><w:t>{w}</w:t></w:r></w:p>"))
+            .collect::<Vec<_>>()
+            .join("<w:p/>");
+        docx::write_package(
+            &path,
+            &format!(
+                r#"<w:document xmlns:w="{}"><w:body>{items}</w:body></w:document>"#,
+                docx::WORD
+            ),
+            "",
+        );
+        states.push(fs::read(&path).unwrap());
+        let mut t = hhh_core::watch::Tracker::with_key(&root, &db, &[], [7; 32]).unwrap();
+        t.reconcile().unwrap();
+    }
+    let store = hhh_core::store::Store::open(&db, &root, [7; 32]).unwrap();
+    let rows = store.rows().unwrap();
+    assert_eq!(rows.len(), 4);
+    for (i, (added, removed, moves)) in [(1, 0, 1), (2, 0, 0), (0, 2, 0)].into_iter().enumerate() {
+        let d = compare("docx", &states[i], &states[i + 1]);
+        let row = &rows[i + 1];
+        for f in [&d["changes"], &row["detail_v2"]["facts"]] {
+            assert_eq!(f["paragraph_moves"], moves, "{f}");
+            assert_eq!(f["edit_characters_added"], added, "{f}");
+            assert_eq!(f["edit_characters_removed"], removed, "{f}");
+        }
+        assert!(!row["record"].to_string().contains("edit_"));
+    }
+}
+
+#[test]
+fn unknown_paragraph_matches_do_not_claim_character_edits() {
+    let root = tempfile::tempdir().unwrap();
+    let make = |words: &[&str]| {
+        let path = root.path().join("case.docx");
+        let items = words
+            .iter()
+            .map(|s| format!("<w:p><w:r><w:t>{s}</w:t></w:r></w:p>"))
+            .collect::<String>();
+        docx::write_package(
+            &path,
+            &format!(
+                r#"<w:document xmlns:w="{}"><w:body>{items}</w:body></w:document>"#,
+                docx::WORD
+            ),
+            "",
+        );
+        fs::read(path).unwrap()
+    };
+    for (old, new) in [
+        (vec!["abc"], vec!["abcd"]),
+        (vec!["A", "B", "C", "D"], vec!["A", "X", "Y", "D"]),
+        (vec!["A", "B", "C", "D"], vec!["A", "C", "D", "B!"]),
+        (vec!["A", "B", "B", "C"], vec!["A", "B", "B", "B", "C"]),
+        (
+            vec!["A", "e", "\u{301}", "C"],
+            vec!["A", "e", "\u{301}", "C", "D"],
+        ),
+    ] {
+        let d = compare("docx", &make(&old), &make(&new));
+        assert!(d["changes"].get("edit_characters_added").is_none(), "{d}");
+        assert!(d["changes"].get("edit_characters_removed").is_none(), "{d}");
+    }
+}

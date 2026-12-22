@@ -46,6 +46,7 @@ struct Snapshot {
     samples: Option<tiles::TileSet>,
     composite: Option<Composite>,
     paragraphs: Option<paragraphs::Paragraphs>,
+    body_tokens: Option<crate::text::Tokens>,
     metrics: BTreeMap<&'static str, u64>,
     limits: BTreeSet<&'static str>,
 }
@@ -153,6 +154,15 @@ pub fn inspect(scope: &Scope, current: &Path, previous: Option<&Path>) -> Result
         }
         if let (Some(a), Some(b)) = (&then.paragraphs, &now.paragraphs) {
             if let Some(found) = paragraphs::align(a, b) {
+                if let Some((plus, minus)) = found.edit_counts(
+                    a,
+                    b,
+                    then.body_tokens.as_deref(),
+                    now.body_tokens.as_deref(),
+                ) {
+                    changes.insert("edit_characters_added", plus);
+                    changes.insert("edit_characters_removed", minus);
+                }
                 changes.insert("paragraph_edits", found.edits as i64);
                 changes.insert("paragraph_moves", found.moves as i64);
                 changes.insert("paragraphs_added", found.added as i64);
