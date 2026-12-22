@@ -120,7 +120,13 @@ pub(crate) fn safe(path: &str) -> bool {
 }
 
 impl<'a> Package<'a> {
-    pub(crate) fn open(mut file: &'a File) -> Result<Self> {
+    pub(crate) fn open(file: &'a File) -> Result<Self> {
+        Self::selected(file, |_| false)
+    }
+    pub(crate) fn contains(&self, name: &str) -> bool {
+        self.entries.contains_key(name)
+    }
+    pub(crate) fn selected(mut file: &'a File, include: impl Fn(&str) -> bool) -> Result<Self> {
         let deadline = Instant::now() + Duration::from_secs(30);
         if expired(deadline) {
             return Err(LIMIT);
@@ -154,6 +160,7 @@ impl<'a> Package<'a> {
             if entry.is_file()
                 && (name.ends_with(".xml")
                     || name.ends_with(".rels")
+                    || include(name)
                     || name.starts_with("ppt/media/")
                     || name == "Contents/content.hpf")
             {

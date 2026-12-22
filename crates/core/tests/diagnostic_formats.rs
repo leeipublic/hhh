@@ -95,3 +95,70 @@ fn links_are_not_independent_cels() {
         assert!(pair(ext, &a, b"ASEF").is_err());
     }
 }
+
+fn package(entries: &[(&str, &[u8])]) -> Vec<u8> {
+    use std::io::{Cursor, Write};
+    let mut out = zip::ZipWriter::new(Cursor::new(Vec::new()));
+    for (key, value) in entries {
+        out.start_file(
+            *key,
+            zip::write::SimpleFileOptions::default()
+                .compression_method(zip::CompressionMethod::Stored),
+        )
+        .unwrap();
+        out.write_all(value).unwrap();
+    }
+    out.finish().unwrap().into_inner()
+}
+#[test]
+fn hidden_pixels_do_not_change_the_merged_image() {
+    let ora = |n: u8, path: &str| {
+        let pixel = |v: u8| {
+            let mut bytes = Vec::new();
+            let mut e = png::Encoder::new(&mut bytes, 1, 1);
+            e.set_color(png::ColorType::Rgba);
+            e.set_depth(png::BitDepth::Eight);
+            e.write_header()
+                .unwrap()
+                .write_image_data(&[v, 0, 0, 255])
+                .unwrap();
+            bytes
+        };
+        let xml = format!(
+            r#"<image w="1" h="1"><stack><layer name="PRIVATE" visibility="hidden" src="{path}"/></stack></image>"#
+        );
+        package(&[
+            ("mimetype", b"image/openraster"),
+            ("stack.xml", xml.as_bytes()),
+            ("data/layer.png", &pixel(n)),
+            ("mergedimage.png", &pixel(0)),
+        ])
+    };
+    let a = ora(2, "data/layer.png");
+    let b = ora(3, "data/layer.png");
+    let r = pair("ora", &a, &b).unwrap();
+    assert_eq!(r["changes"]["hidden_images_changed"], 1);
+    assert_eq!(r["changes"]["composite_changed"], 0);
+    assert!(pair("ora", &a, &ora(3, "../layer.png")).is_err());
+}
+
+#[test]
+fn groups_move_once_and_zoom_is_ignored() {
+    let sketch = |x: u8, zoom: u8| {
+        let user = format!(r#"{{"zoom":{zoom}}}"#);
+        let page = format!(
+            r#"{{"_class":"page","do_objectID":"id","layers":[{{"_class":"group","do_objectID":"g","name":"PRIVATE","frame":{{"x":{x},"y":0,"width":4,"height":4}},"layers":[{{"_class":"rectangle","do_objectID":"r","frame":{{"x":0,"y":0,"width":4,"height":4}}}}]}}]}}"#
+        );
+        package(&[("meta.json",br#"{"version":136,"compatibilityVersion":99}"#),("user.json",user.as_bytes()),("document.json",br#"{"_class":"document","pages":[{"_class":"MSJSONFileReference","_ref":"pages/id"}]}"#),("pages/id.json",page.as_bytes())])
+    };
+    let a = sketch(0, 1);
+    assert_eq!(
+        pair("sketch", &a, &sketch(0, 2)).unwrap()["changes"]["objects_moved"],
+        0
+    );
+    assert_eq!(
+        pair("sketch", &a, &sketch(5, 1)).unwrap()["changes"]["objects_moved"],
+        1
+    );
+    assert!(pair("sketch", &a, &a[..60]).is_err());
+}

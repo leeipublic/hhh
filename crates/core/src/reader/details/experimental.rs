@@ -4,22 +4,25 @@ use super::{
     BAD, BTreeMap, Component, File, LIMIT, Path, Result, Scope, Tag, Value, fingerprint, json, tag,
 };
 mod aseprite;
+mod drawings;
 mod pages;
 pub(super) fn format(path: &Path) -> Option<&'static str> {
     let ext = path.extension()?.to_str()?;
-    ["cmc", "ase", "aseprite"]
+    ["cmc", "ase", "aseprite", "sketch", "ora"]
         .into_iter()
         .find(|candidate| ext.eq_ignore_ascii_case(candidate))
 }
 #[derive(Default)]
 struct Sample {
     counts: BTreeMap<&'static str, u64>,
+    drawing: Option<drawings::Drawing>,
     pages: Option<Vec<i64>>,
 }
 fn read(file: &File, ext: &str, key: &Tag) -> Result<Sample> {
     let mut sample = Sample::default();
     match ext {
         "ase" | "aseprite" => aseprite::read(file, &mut sample)?,
+        "ora" | "sketch" => drawings::read(file, ext, key, &mut sample)?,
         "cmc" => pages::read(file, key, &mut sample)?,
         _ => return Err("unsupported"),
     }
@@ -60,6 +63,9 @@ pub(super) fn inspect(
         }
         if let (Some(a), Some(b)) = (&then.pages, &now.pages) {
             changes.insert("page_moves", super::alignment(a, b).moves as i64);
+        }
+        if let (Some(a), Some(b)) = (&then.drawing, &now.drawing) {
+            a.compare(b, &mut changes);
         }
         report["changes"] = json!(changes);
         report["bytes_changed"] = json!(old != digest);
