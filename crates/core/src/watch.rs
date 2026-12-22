@@ -123,6 +123,15 @@ impl Source {
     }
 }
 
+#[cfg(any(windows, target_os = "macos"))]
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Early {
+    Package,
+    // Only the first metadata sample overlaps the quiet period. No bytes
+    // are read and no version can commit before the full quiet period.
+    Version,
+}
+
 struct Job {
     detailed_change: bool,
     // First notice of this save generation; live jobs only.
@@ -135,7 +144,7 @@ struct Job {
     #[cfg(any(windows, target_os = "macos"))]
     queued: Instant,
     #[cfg(any(windows, target_os = "macos"))]
-    early: bool,
+    early: Option<Early>,
     // A package that was incomplete can be sampled early again only if
     // a later notice leads to changed metadata on the very same file.
     #[cfg(any(windows, target_os = "macos"))]
@@ -153,7 +162,7 @@ struct Job {
 impl Job {
     fn defer(&mut self) {
         // Keep the admitted ticket, but discard BOTH samples and the worker.
-        self.early = false;
+        self.early = None;
         self.sample = None;
         #[cfg(debug_assertions)]
         {
@@ -846,12 +855,20 @@ impl Tracker {
         #[cfg(any(windows, target_os = "macos"))]
         let mut incomplete = None;
         #[cfg(any(windows, target_os = "macos"))]
-        let mut early = direct_write
-            && source == Source::Live
-            && matches!(
-                crate::registry::format(&path),
-                Some("docx" | "hwpx" | "xlsx" | "pptx" | "kra")
-            );
+        let mut early = if direct_write && source == Source::Live {
+            match crate::registry::format(&path) {
+                Some("docx" | "hwpx" | "xlsx" | "pptx" | "kra") => Some(Early::Package),
+                Some(ext)
+                    if crate::registry::reader_route(ext)
+                        == Some(crate::registry::ReaderRoute::VersionOnly) =>
+                {
+                    Some(Early::Version)
+                }
+                _ => None,
+            }
+        } else {
+            None
+        };
         #[cfg(windows)]
         let mut move_from = None;
         if let Some(old) = self.pending.remove(&path) {
@@ -870,13 +887,21 @@ impl Tracker {
             // Keep rename/recovery/identity guards across a burst. A failed
             // package read has a separate witness checked at the next sample.
             #[cfg(any(windows, target_os = "macos"))]
-            if early {
-                early = old.early || (old.incomplete.is_some() && old.retry == 0);
-                incomplete = old.incomplete;
-                if !old.early && early {
-                    // Do not date the repaired generation by the partial write.
-                    received = None;
+            let prior_notice = if old.early.is_none() && old.incomplete.is_some() {
+                None
+            } else {
+                old.received
+            };
+            #[cfg(not(any(windows, target_os = "macos")))]
+            let prior_notice = old.received;
+            #[cfg(any(windows, target_os = "macos"))]
+            if early.is_some() {
+                let repaired =
+                    early == Some(Early::Package) && old.incomplete.is_some() && old.retry == 0;
+                if !repaired && early != old.early {
+                    early = None;
                 }
+                incomplete = old.incomplete;
             }
             // A delayed startup hint cannot date an unobserved save. A live
             // save arriving during an ordinary periodic scan does supersede it.
@@ -891,23 +916,20 @@ impl Tracker {
             if old.first.is_none()
                 && old.worker.is_none()
                 && old.retry == 0
-                && let (Some(earlier), Some(now)) = (old.received, received)
+                && let (Some(earlier), Some(now)) = (prior_notice, received)
                 && now.saturating_duration_since(earlier) <= BURST
             {
                 received = Some(earlier);
             }
         }
-        if received.is_none() && source == Source::Live {
-            received = hint.map(|h| h.0);
-        }
         let queued = Instant::now();
         #[cfg(any(windows, target_os = "macos"))]
-        let due = if early {
+        let due = match early {
             // Count quiet time already spent in the callback queue. The
             // timeline's first notice and rename pairing clock stay separate.
-            hint.map_or(queued, |h| h.0.min(queued)) + PACKAGE_QUIET
-        } else {
-            queued + QUIET
+            Some(Early::Package) => hint.map_or(queued, |h| h.0.min(queued)) + PACKAGE_QUIET,
+            Some(Early::Version) => queued + (QUIET - VERIFY),
+            None => queued + QUIET,
         };
         #[cfg(not(any(windows, target_os = "macos")))]
         let due = queued + QUIET;
@@ -1600,7 +1622,7 @@ impl Tracker {
             newer.source = Source::Recovery;
             newer.received = None;
             #[cfg(any(windows, target_os = "macos"))]
-            if newer.early {
+            if newer.early.is_some() {
                 newer.defer();
             }
             #[cfg(debug_assertions)]
@@ -1622,10 +1644,14 @@ impl Tracker {
             Err(
                 reason @ ("defer" | "damaged" | "limited" | "unreadable" | "mismatch" | "unstable"
                 | "read" | "locked" | "unavailable" | "incomplete_package"),
-            ) if job.early => {
+            ) if job.early.is_some() => {
                 // A partial ZIP at the speculative deadline is not a failed save.
                 job.incomplete = match reason {
-                    "incomplete_package" | "damaged" | "mismatch" => job.sample.take(),
+                    "incomplete_package" | "damaged" | "mismatch"
+                        if job.early == Some(Early::Package) =>
+                    {
+                        job.sample.take()
+                    }
                     _ => None,
                 };
                 job.defer();
@@ -1744,7 +1770,7 @@ impl Tracker {
             let size = file.file.metadata().map_err(|_| "read")?.len();
             let large = size >= hashing::THRESHOLD;
             #[cfg(any(windows, target_os = "macos"))]
-            if job.early
+            if job.early.is_some()
                 && (large
                     || size == 0
                     || job.retry > 0
@@ -1805,7 +1831,7 @@ impl Tracker {
         }
         let destination = self.store.head(&opened.relative)?;
         #[cfg(any(windows, target_os = "macos"))]
-        if job.early
+        if job.early.is_some()
             && destination
                 .as_ref()
                 .is_some_and(|h| h.identity != opened.identity)
@@ -1839,7 +1865,7 @@ impl Tracker {
         #[cfg(not(any(windows, target_os = "macos")))]
         let source: Option<PathBuf> = None;
         #[cfg(any(windows, target_os = "macos"))]
-        if job.early && source.is_some() {
+        if job.early.is_some() && source.is_some() {
             return Err("defer");
         }
         let source = source.filter(|_| self.staged.is_none());
@@ -2001,7 +2027,7 @@ impl Tracker {
         // A readable ZIP directory alone cannot establish a completed save.
         // All five package readers return a comparison basis on success.
         #[cfg(any(windows, target_os = "macos"))]
-        if job.early && write.tokens.is_none() {
+        if job.early == Some(Early::Package) && write.tokens.is_none() {
             return Err("incomplete_package");
         }
         self.drain(Some(path))?;
@@ -2157,6 +2183,60 @@ mod callback_tests {
     use notify::event::Flag;
     #[cfg(any(windows, target_os = "macos"))]
     #[test]
+    fn small_version_headers_start_verification_inside_the_quiet_window() {
+        let tmp = tempfile::tempdir().unwrap();
+        let base = tmp.path().canonicalize().unwrap();
+        let root = base.join("root");
+        std::fs::create_dir(&root).unwrap();
+        let mut t = Tracker::with_key(&root, &base.join("db"), &[], [24; 32]).unwrap();
+        let data = EventKind::Modify(ModifyKind::Data(notify::event::DataChange::Content));
+        for ext in ["ai", "blend", "clip", "prproj", "dwg", "rpp"] {
+            let file = root.join(format!("draft.{ext}"));
+            t.schedule(
+                file.clone(),
+                Source::Live,
+                None,
+                Some((Instant::now(), data)),
+            );
+            let job = &t.pending.jobs[&file];
+            assert_eq!(job.due + VERIFY, job.queued + QUIET);
+            t.schedule(
+                file.clone(),
+                Source::Live,
+                None,
+                Some((
+                    Instant::now(),
+                    EventKind::Modify(ModifyKind::Name(RenameMode::Any)),
+                )),
+            );
+            t.schedule(
+                file.clone(),
+                Source::Live,
+                None,
+                Some((Instant::now(), data)),
+            );
+            let job = &t.pending.jobs[&file];
+            assert_eq!(job.due, job.queued + QUIET);
+        }
+        let path = root.join("big.blend");
+        std::fs::File::create(&path)
+            .unwrap()
+            .set_len(hashing::THRESHOLD)
+            .unwrap();
+        t.schedule(
+            path.clone(),
+            Source::Live,
+            None,
+            Some((Instant::now(), data)),
+        );
+        let mut job = t.pending.remove(&path).unwrap();
+        assert_eq!(t.prepare(&path, &mut job), Err("defer"));
+        job.defer();
+        assert_eq!(job.due, job.queued + QUIET);
+    }
+
+    #[cfg(any(windows, target_os = "macos"))]
+    #[test]
     fn package_quiet_time_counts_from_latest_callback_even_when_the_owner_is_busy() {
         let tmp = tempfile::tempdir().unwrap();
         let base = tmp.path().canonicalize().unwrap();
@@ -2181,7 +2261,7 @@ mod callback_tests {
 
     #[cfg(any(windows, target_os = "macos"))]
     #[test]
-    fn early_sampling_stays_with_small_live_packages_only() {
+    fn early_package_reads_stay_with_small_live_packages_only() {
         use notify::event::{DataChange, MetadataKind};
         use std::fs;
         let tmp = tempfile::tempdir().unwrap();
@@ -2205,29 +2285,29 @@ mod callback_tests {
             let at = Instant::now();
             t.schedule(file.clone(), Source::Live, None, Some((at, kind)));
             let job = &t.pending.jobs[&file];
-            assert!(job.early);
+            assert!(job.early == Some(Early::Package));
             assert_eq!(job.due, at + PACKAGE_QUIET);
         }
         for kind in [rename, meta, data] {
             send(&mut t, &file, kind);
             let job = &t.pending.jobs[&file];
-            assert!(!job.early);
+            assert!(job.early.is_none());
             assert_eq!(job.due, job.queued + QUIET);
         }
         for (name, source) in [("a.pptx", Source::Recovery), ("b.kra", Source::Periodic)] {
             let path = root.join(name);
             t.queue(path.clone(), source, None);
-            assert!(!t.pending.jobs[&path].early);
+            assert!(t.pending.jobs[&path].early.is_none());
         }
         let scene = root.join("scene.tscn");
         send(&mut t, &scene, data);
-        assert!(!t.pending.jobs[&scene].early);
+        assert!(t.pending.jobs[&scene].early.is_none());
         for size in [0, hashing::THRESHOLD - 1, hashing::THRESHOLD] {
             let path = root.join(format!("draft{size}.xlsx"));
             fs::File::create(&path).unwrap().set_len(size).unwrap();
             send(&mut t, &path, data);
             let mut job = t.pending.remove(&path).unwrap();
-            assert!(job.early);
+            assert!(job.early == Some(Early::Package));
             let result = t.prepare(&path, &mut job);
             if size == hashing::THRESHOLD - 1 {
                 assert_eq!(result, Err("checking"));
@@ -2235,7 +2315,7 @@ mod callback_tests {
                 assert_eq!(result, Err("defer"));
             }
             job.defer();
-            assert!(job.first.is_none() && job.worker.is_none() && !job.early);
+            assert!(job.first.is_none() && job.worker.is_none() && job.early.is_none());
             assert_eq!(job.due, job.queued + QUIET);
         }
     }
