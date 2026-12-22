@@ -1,4 +1,4 @@
-import { tr, quantity } from "./i18n.js";
+import { tr, t } from "./i18n.js";
 import type { MediaStatus } from "./media.js";
 export type Mode = "ask" | "always" | "never";
 export type Choice = { enabled: boolean; remember: boolean };
@@ -447,12 +447,8 @@ export function summary({ correction, record: { observation: o } }: Row) {
     minus = o.changes?.characters_removed;
   if (plus === 0 && minus === 0) return tr("본문 변화 없음", "Text unchanged");
   const parts = [
-    plus && plus > 0
-      ? quantity(plus, "자 추가", "character added", "characters added")
-      : "",
-    minus && minus > 0
-      ? quantity(minus, "자 삭제", "character deleted", "characters deleted")
-      : "",
+    plus && plus > 0 ? t("changes.added", { count: plus }) : "",
+    minus && minus > 0 ? t("changes.removed", { count: minus }) : "",
   ].filter(Boolean);
   if (parts.length) return tr("본문 ", "") + parts.join(" · ");
   if (o.state === "standalone" || o.state === "baseline")

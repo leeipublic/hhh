@@ -1,4 +1,4 @@
-import { tr, quantity, displayDate, locale } from "./i18n.js";
+import { tr, t, displayDate, locale } from "./i18n.js";
 import {
   useLayoutEffect,
   useMemo,
@@ -744,8 +744,7 @@ export function Import({
                 : stopped
                   ? tr("폴더 이어서 가져오기", "Resume folder import")
                   : project.scopeRevision !== undefined
-                    ? tr("파일 ", "Import ") +
-                      quantity(counts?.candidates ?? 0, "개 가져오기", "file")
+                    ? t("import.files", { count: counts?.candidates ?? 0 })
                     : !show || single
                       ? tr("폴더 전체 가져오기", "Import entire folder")
                       : tr("폴더 다시 가져오기", "Import folder again")}

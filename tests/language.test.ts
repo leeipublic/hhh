@@ -91,3 +91,32 @@ test("desktop copy has paired translations and no untranslated Korean literals",
   }
   expect(issues).toEqual([]);
 });
+
+test("the label in the catalog follows the current language despite failed persistence", async () => {
+  const api = await import("../apps/desktop/src/i18n.js");
+  const before = api.language();
+  try {
+    expect(api.selectLanguage("en")).toBe(false);
+    expect(api.t("language.label")).toBe("Language");
+    expect(api.selectLanguage("ko")).toBe(false);
+    expect(api.t("language.label")).toBe("언어");
+  } finally {
+    api.selectLanguage(before);
+  }
+});
+
+test("file and journal count messages preserve the entire phrase", async () => {
+  const { language, t } = await import("../apps/desktop/src/i18n.js");
+  const before = language();
+  try {
+    selectLanguage("ko");
+    expect(t("import.files", { count: 1000 })).toBe("파일 1,000개 가져오기");
+    expect(t("changes.removed", { count: 2 })).toBe("2자 삭제");
+    selectLanguage("en");
+    expect(t("import.files", { count: 1 })).toBe("Import 1 file");
+    expect(t("import.files", { count: 0 })).toBe("Import 0 files");
+    expect(t("changes.removed", { count: 2 })).toBe("2 characters deleted");
+  } finally {
+    selectLanguage(before);
+  }
+});

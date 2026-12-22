@@ -1,4 +1,4 @@
-import { tr, displayDate, quantity, locale, language } from "./i18n.js";
+import { tr, displayDate, t, locale, language } from "./i18n.js";
 import { useLayoutEffect } from "react";
 import type { Panel } from "./ProjectPanel";
 import { useEffect, useState, useMemo, useRef, type ReactNode } from "react";
@@ -485,20 +485,10 @@ function Chips({ r, inList = false }: { r: Row; inList?: boolean }) {
       {safe && o.state === "changed" && (add || del) ? (
         <>
           {!!add && (
-            <span data-tone="green">
-              +{quantity(add, "자 추가", "character added", "characters added")}
-            </span>
+            <span data-tone="green">+{t("changes.added", { count: add })}</span>
           )}
           {!!del && (
-            <span data-tone="red">
-              −
-              {quantity(
-                del,
-                "자 삭제",
-                "character deleted",
-                "characters deleted",
-              )}
-            </span>
+            <span data-tone="red">−{t("changes.removed", { count: del })}</span>
           )}
         </>
       ) : net && net[0] != null ? (
@@ -644,7 +634,7 @@ function Chart({
       <header className="spread">
         <b>{title}</b>
         <small>
-          {tr("최근", "Latest")} {quantity(visible.length, "개 저장본", "save")}{" "}
+          {t("journal.latest", { count: visible.length })}{" "}
           {tr("· 최대", "· Peak")} {peak.toLocaleString(locale())}
         </small>
       </header>
@@ -962,12 +952,9 @@ export function Detail({
             </strong>
             {!!versions.length && (
               <span>
-                {tr("파일 ", "")}
-                {quantity(
-                  new Set(versions.map(currentPath)).size,
-                  "개",
-                  "file",
-                )}
+                {t("journal.files", {
+                  count: new Set(versions.map(currentPath)).size,
+                })}
               </span>
             )}
             <span>
@@ -1182,9 +1169,15 @@ function SessionChanges({
   }
   return add || remove ? (
     <span className="chips sessionChanges">
-      {!!add && <span data-tone="green">+{quantity(add, "자", "char")}</span>}
+      {!!add && (
+        <span data-tone="green">
+          +{t("journal.characters", { count: add })}
+        </span>
+      )}
       {!!remove && (
-        <span data-tone="red">−{quantity(remove, "자", "char")}</span>
+        <span data-tone="red">
+          −{t("journal.characters", { count: remove })}
+        </span>
       )}
     </span>
   ) : null;
@@ -1430,7 +1423,7 @@ function Stats({
                 (day
                   ? seconds(day.ms) +
                     " · " +
-                    quantity(day.count, "회", "session") +
+                    t("journal.sessions", { count: day.count }) +
                     (day.gap
                       ? tr(" · 일부 확인 불가", " · Partly unknown")
                       : "")
@@ -1474,7 +1467,8 @@ function Stats({
       <div className="spread">
         <h3>{tr("시작일별 작업 시간", "Work time by start date")}</h3>
         <small>
-          {tr("눈금 범위 ", "Scale ")}0 – {quantity(axis, "분", "minute")}
+          {tr("눈금 범위 ", "Scale ")}0 –{" "}
+          {t("journal.minutes", { count: axis })}
         </small>
       </div>
       {all.length ? (

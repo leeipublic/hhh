@@ -1,14 +1,14 @@
 import { LANGUAGE_KEY } from "./edition.js";
 
-export type Language = "en" | "ko";
-
-export function preferredLanguage(
-  saved: string | null,
-  system: string,
-): Language {
-  if (saved === "en" || saved === "ko") return saved;
-  return /^ko(?:-|$)/i.test(system) ? "ko" : "en";
-}
+import {
+  catalog,
+  resolveLocale,
+  translate,
+  type Key,
+  type Locale,
+} from "./catalogRuntime.js";
+export type Language = Locale;
+export const preferredLanguage = resolveLocale;
 
 function initialLanguage(): Language {
   // CLI readers have no app preferences. Keep their original display language.
@@ -24,10 +24,11 @@ function initialLanguage(): Language {
 
 let current = initialLanguage();
 export const language = () => current;
-export const locale = () => (current === "ko" ? "ko-KR" : "en-US");
+export const locale = () => catalog[current].formatLocale;
+export const t = (key: Key, values?: Record<string, string | number>) =>
+  translate(current, key, values);
 
-// Keep each UI string and its translation together. Only UI literals belong
-// here. User data, record fields and paths are interpolated by the caller.
+// Compatibility for screens that still pass inline Korean and English strings.
 export const tr = (ko: string, en: string) => (current === "ko" ? ko : en);
 export function quantity(
   value: number,

@@ -7,6 +7,38 @@
   "messages": {
     "language.label": "Language",
     "language.unsaved": "Could not save your choice. It applies until you quit.",
-    "window.workLog": "Work log"
+    "window.workLog": "Work log",
+    "import.files": {
+      "one": "Import {count} file",
+      "other": "Import {count} files"
+    },
+    "changes.added": {
+      "one": "{count} character added",
+      "other": "{count} characters added"
+    },
+    "changes.removed": {
+      "one": "{count} character deleted",
+      "other": "{count} characters deleted"
+    },
+    "journal.latest": {
+      "one": "Latest {count} save",
+      "other": "Latest {count} saves"
+    },
+    "journal.files": {
+      "one": "{count} file",
+      "other": "{count} files"
+    },
+    "journal.characters": {
+      "one": "{count} char",
+      "other": "{count} chars"
+    },
+    "journal.sessions": {
+      "one": "{count} session",
+      "other": "{count} sessions"
+    },
+    "journal.minutes": {
+      "one": "{count} minute",
+      "other": "{count} minutes"
+    }
   }
 }

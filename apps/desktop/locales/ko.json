@@ -7,6 +7,30 @@
   "messages": {
     "language.label": "언어",
     "language.unsaved": "언어 설정을 저장하지 못했어요. 이번 실행에만 적용돼요.",
-    "window.workLog": "작업 기록"
+    "window.workLog": "작업 기록",
+    "import.files": {
+      "other": "파일 {count}개 가져오기"
+    },
+    "changes.added": {
+      "other": "{count}자 추가"
+    },
+    "changes.removed": {
+      "other": "{count}자 삭제"
+    },
+    "journal.latest": {
+      "other": "최근 {count}개 저장본"
+    },
+    "journal.files": {
+      "other": "파일 {count}개"
+    },
+    "journal.characters": {
+      "other": "{count}자"
+    },
+    "journal.sessions": {
+      "other": "{count}회"
+    },
+    "journal.minutes": {
+      "other": "{count}분"
+    }
   }
 }
