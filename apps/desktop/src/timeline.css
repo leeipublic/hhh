@@ -87,7 +87,7 @@
   );
 }
 
-.studio .workTimeline .detail {
+.studio .timelineBody {
   display: grid;
   gap: 10px;
 }
@@ -138,9 +138,11 @@
   border: 0;
   border-radius: 0;
 }
-.studio .laneRail i[data-kind="running"],
+.studio .laneRail i[data-kind="running"] {
+  background: var(--activity);
+}
 .studio .laneRail .footage {
-  background: var(--sub);
+  background: color-mix(in srgb, var(--activity) 35%, var(--paper));
 }
 .studio .laneRail i[data-kind="manual"],
 .studio .laneRail i[data-kind="auto"] {
@@ -181,7 +183,7 @@
 }
 .studio .lanes .cursor {
   position: absolute;
-  top: 0;
+  top: 24px;
   bottom: 0;
   width: 2px;
   background: var(--ink);
@@ -269,5 +271,335 @@
 @media (max-width: 599px) {
   .studio .lanes {
     display: none;
+  }
+}
+
+/* A shared time scale and a stable list beside the selected event. */
+.v3 .studio .workTimeline {
+  min-width: 0;
+  font-variant-numeric: tabular-nums;
+  overflow-wrap: anywhere;
+  container-type: inline-size;
+  .timelineBody {
+    grid-template-columns: minmax(0, 1fr);
+    gap: 12px;
+  }
+  .timeStats {
+    display: flex;
+    gap: 5px 14px;
+    flex-wrap: wrap;
+    font-size: 13px;
+    color: var(--sub);
+  }
+  .timelineTools {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+  }
+  .choices {
+    gap: 2px;
+    align-items: center;
+  }
+  .choices button,
+  .timelineMoment button {
+    font-size: 13px;
+    padding: 6px 10px;
+    min-height: 34px;
+    white-space: normal;
+  }
+  .choices button[aria-pressed="true"] {
+    color: var(--activity);
+    background: var(--selected);
+  }
+  select {
+    color: var(--ink);
+    background: var(--paper);
+    min-height: 34px;
+    border-radius: 8px;
+    border: 1px solid var(--line);
+    padding-inline: 8px;
+    font-size: 13px;
+    max-width: 100%;
+  }
+  .lanesFrame {
+    padding: 4px 8px 6px;
+  }
+  .lanes {
+    gap: 6px;
+  }
+  .axisTimes {
+    display: flex;
+    justify-content: space-between;
+    margin-left: 96px;
+    font-size: 12px;
+    color: var(--sub);
+    height: 18px;
+  }
+  .laneRail {
+    height: 20px;
+  }
+  .laneRail i[data-kind],
+  .laneRail .footage {
+    border-radius: 3px;
+  }
+  .laneRail .diamond {
+    display: grid;
+    place-items: center;
+    min-height: 20px;
+    padding: 0;
+    z-index: 1;
+  }
+  .diamond i {
+    width: 8px;
+    height: 8px;
+    background: var(--activity);
+    transform: rotate(45deg);
+    border-radius: 1px;
+    box-shadow: 0 0 0 1px var(--paper);
+  }
+  .diamond[aria-current="true"] i,
+  .diamond:hover i {
+    background: var(--ink);
+    outline: 2px solid var(--paper);
+  }
+  .lanesStatus {
+    margin: 8px 0 0;
+    color: var(--sub);
+    font-size: 13px;
+  }
+  .position {
+    display: flex;
+    align-items: center;
+    flex-wrap: wrap;
+    gap: 4px 12px;
+    color: var(--sub);
+    font-size: 13px;
+    min-height: 36px;
+    margin: 0;
+  }
+  .position input {
+    accent-color: var(--activity);
+    flex: 1 1 100px;
+    min-width: 0;
+    padding: 0;
+    margin: 0;
+    cursor: pointer;
+  }
+  .position small {
+    min-width: 134px;
+    text-align: right;
+  }
+  .timelineReview {
+    display: grid;
+    grid-template-columns: minmax(0, 1.15fr) minmax(0, 1fr);
+    gap: 16px;
+    border-top: 1px solid var(--divider);
+    padding-top: 12px;
+  }
+  .eventHeader {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 6px;
+    flex-wrap: wrap;
+    margin-bottom: 6px;
+  }
+  .eventHeader h3 {
+    font-size: 14px;
+  }
+  .eventColumn,
+  .inspector {
+    min-width: 0;
+  }
+  .timeList {
+    gap: 1px;
+    max-height: clamp(190px, 31vh, 340px);
+    overflow-y: auto;
+    scrollbar-gutter: stable;
+    padding: 3px;
+  }
+  .timeList li {
+    font-size: 13px;
+    gap: 6px;
+    align-items: center;
+    border-radius: 8px;
+    padding: 0 6px;
+    position: relative;
+  }
+  .timeList time {
+    font-size: 12px;
+  }
+  .timeList li:before {
+    content: "";
+    flex: none;
+    width: 7px;
+    height: 7px;
+    border-radius: 50%;
+    background: var(--sub);
+  }
+  .timeList li[data-kind="save"]:before {
+    background: var(--activity);
+    border-radius: 1px;
+    transform: rotate(45deg);
+  }
+  .timeList
+    li:is([data-kind="manual"], [data-kind="auto"], [data-kind="gap"]):before {
+    background: var(--warning);
+  }
+  .timeList li:hover {
+    background: var(--mist);
+  }
+  .timeList li[aria-current="true"] {
+    background: var(--selected);
+    color: var(--activity);
+  }
+  .timeList button {
+    min-width: 0;
+    flex: 1;
+    justify-content: flex-start;
+    padding: 6px;
+    min-height: 38px;
+    white-space: normal;
+    overflow-wrap: anywhere;
+    font-size: 13px;
+    font-weight: 500;
+  }
+  .timeList button:after {
+    content: "";
+    position: absolute;
+    inset: 0;
+  }
+  .momentEmpty,
+  .timelineMoment {
+    border: 0;
+    background: var(--panel);
+    border-radius: 12px;
+    padding: 14px;
+    min-height: 220px;
+    gap: 8px;
+    align-content: start;
+    line-height: 1.5;
+    font-size: 14px;
+  }
+  .momentEmpty {
+    display: grid;
+    justify-items: center;
+    align-content: center;
+    text-align: center;
+  }
+  .momentEmpty svg {
+    color: var(--activity);
+    width: 24px;
+    height: 24px;
+  }
+  .timelineMoment .clearMoment {
+    width: 34px;
+    padding: 0;
+    justify-content: center;
+  }
+  .timelineMoment small,
+  .momentEmpty small {
+    color: var(--sub);
+    font-size: 13px;
+  }
+  .saveLinks > span:first-child,
+  .saveLinks > ul > li,
+  .trackDelete li {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    flex-wrap: wrap;
+    gap: 3px 6px;
+  }
+  .saveLinks button {
+    color: var(--activity);
+  }
+  .saveLinks p {
+    margin: 0;
+  }
+  .mediaTools {
+    border-top: 1px solid var(--divider);
+  }
+  .mediaTools summary {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    padding: 12px 0 2px;
+    cursor: pointer;
+    list-style: none;
+    font-weight: 600;
+  }
+  summary::-webkit-details-marker {
+    display: none;
+  }
+  .mediaTools summary > svg {
+    width: 16px;
+    height: 16px;
+    flex: none;
+  }
+  .mediaTools[open] summary > svg {
+    transform: rotate(90deg);
+  }
+  .mediaTools summary small {
+    margin-left: auto;
+    color: var(--sub);
+    font-weight: 400;
+    font-size: 13px;
+  }
+  .timelapse {
+    border: 0;
+    padding: 14px 0;
+    gap: 14px;
+  }
+  .timelapse > h3 {
+    display: none;
+  }
+  .timelapse fieldset {
+    min-width: 0;
+  }
+  .trackDelete {
+    padding: 8px 0;
+  }
+  .trackDelete button {
+    color: var(--loss);
+  }
+}
+@container (max-width:590px) {
+  .v3 .studio .workTimeline {
+    .timelineReview {
+      grid-template-columns: minmax(0, 1fr);
+      gap: 8px;
+    }
+    .momentEmpty {
+      display: none;
+    }
+    .timelineMoment {
+      min-height: 0;
+    }
+    .timeList {
+      max-height: 200px;
+    }
+    .timelineTools {
+      justify-content: flex-start;
+      gap: 4px 8px;
+    }
+    .position small {
+      min-width: 0;
+    }
+    .choices button {
+      padding-inline: 7px;
+    }
+    .lanesFrame {
+      padding: 0;
+    }
+    .mediaTools summary {
+      flex-wrap: wrap;
+    }
+  }
+}
+@media (prefers-reduced-motion: no-preference) {
+  .studio .mediaTools summary svg {
+    transition: transform 150ms ease-out;
   }
 }

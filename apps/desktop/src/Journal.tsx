@@ -313,8 +313,11 @@ export function SessionControl({
                 </small>
               </>
             ) : (
-              <small className="recordScope">
-                <span>{tr("폴더 전체", "Entire folder")}</span>
+              <div className="recordScope">
+                <strong>
+                  <Icon name="folder" />
+                  {tr("프로젝트 폴더", "Project folder")}
+                </strong>
                 <span>
                   {tr("앱 활동 · ", "App activity · ")}
                   {scope}
@@ -329,7 +332,7 @@ export function SessionControl({
                           : tr("꺼짐", "Off"))}
                   </span>
                 )}
-              </small>
+              </div>
             )}
           </div>
           <div className="actions">
@@ -525,24 +528,44 @@ function Chips({ r, inList = false }: { r: Row; inList?: boolean }) {
     </div>
   );
 }
+// A timestamp with a zone denotes an instant. Imported dates without
+// a time or zone must keep their original calendar day.
+function localSaveTime(row: Row) {
+  const raw = rowTime(row.record);
+  if (!raw || !/T.*(Z|[+-]\d\d:\d\d)$/.test(raw)) return raw;
+  const at = Date.parse(raw.replace(/\.(\d{3})\d+/, ".$1"));
+  return Number.isFinite(at)
+    ? date(at) +
+        "T" +
+        stamp(at) +
+        ":" +
+        String(new Date(at).getSeconds()).padStart(2, "0")
+    : raw;
+}
 function FileLine({
+  fromTimeline = false,
   r,
   onClick,
   count,
 }: {
+  fromTimeline?: boolean;
   r: Row;
   onClick: () => void;
   count?: number;
 }) {
+  const raw = localSaveTime(r);
   const when =
-    displayDate(rowTime(r.record)?.replace("T", " ").slice(0, 16)) ??
+    displayDate(raw?.slice(0, 16).replace("T", " · ")) ??
     r.record.observation.date ??
     tr("날짜 미상", "Unknown date");
   return (
     <button
-      data-return-key={"file-" + r.id}
+      data-return-key={(fromTimeline ? "event-" : "file-") + r.id}
       className="entry"
-      onClick={onClick}
+      onClick={(e) => {
+        e.currentTarget.focus({ preventScroll: true });
+        onClick();
+      }}
     >
       <span
         className="format"
@@ -588,7 +611,7 @@ function seriesFor(rows: Row[]) {
 
 function versionStamp(r: Row) {
   return (
-    displayDate(rowTime(r.record)?.replace("T", " ").slice(0, 19)) ??
+    displayDate(localSaveTime(r)?.replace("T", " ").slice(0, 19)) ??
     r.record.observation.date ??
     tr("날짜 미상", "Unknown date")
   );
@@ -760,7 +783,23 @@ export function Detail({
   live?: Live;
   stale: boolean;
 }) {
-  const [tab, pick] = useState(s ? 1 : 0),
+  const previousSave =
+    s?.media && panel.returnKey?.match(/^timeline-(save|all)-(\d+)$/);
+  const returnSave = previousSave
+    ? {
+        row: Number(previousSave[2]),
+        filter:
+          previousSave[1] === "save" ? ("save" as const) : ("all" as const),
+      }
+    : undefined;
+  const [tab, pick] = useState(
+      returnSave == null &&
+        !panel.returnKey?.startsWith("event-") &&
+        s &&
+        (pending || s.rows.length)
+        ? 1
+        : 0,
+    ),
     [limit, more] = useState(30),
     [editing, edit] = useState(false);
   const [title, rename] = useState(s?.title ?? "");
@@ -803,13 +842,14 @@ export function Detail({
       r,
       part: undefined as Part | undefined,
     }));
-    if (s && tab === 0)
+    if (s && tab === 0 && !s.media)
       for (const part of s.parts) list.push({ at: part.at, part });
     return list.sort((a, b) => b.at - a.at);
   }, [versions, s, tab]);
   return (
     <section
       className="sheetDetail resultPage"
+      data-session={s ? "" : undefined}
       aria-label={
         s ? tr("세션 상세", "Session details") : tr("파일 상세", "File details")
       }
@@ -866,11 +906,12 @@ export function Detail({
       )}
       {s && (
         <>
-          <small>
-            {new Date(began(s)).toLocaleDateString(locale())} ·{" "}
-            {stamp(began(s))} – {stamp(end(s))} · {labels()[s.state]}
-          </small>
           <div className="actions shareLine">
+            {" "}
+            <small>
+              {new Date(began(s)).toLocaleDateString(locale())} ·{" "}
+              {stamp(began(s))} – {stamp(end(s))} · {labels()[s.state]}
+            </small>
             {!editing ? (
               <button onClick={() => edit(true)}>
                 <Icon name="pencil" />
@@ -914,7 +955,10 @@ export function Detail({
             {added.actions}
           </div>
           <div className="summaryLine">
-            <strong>{timer(duration(s))}</strong>
+            <strong>
+              <small>{tr("작업 시간", "Work time")}</small>
+              {timer(duration(s))}
+            </strong>
             {!!versions.length && (
               <span>
                 {tr("파일 ", "")}
@@ -937,36 +981,47 @@ export function Detail({
             </span>
           </div>
           {added.summary}
-          <Strip s={s} />
+          {!s.media && s.parts.length > 1 && <Strip s={s} />}
           {added.strip}
-          {s.media && (
-            <WorkTimeline
-              key={s.id}
-              s={s}
-              rows={versions}
-              go={(file) => go({ file })}
-            />
-          )}
           {finished && (
             <small role="status">
               {tr("이 기기에 저장됨", "Saved on this device")}
             </small>
           )}
           {!pending && !s.rows.length && (
-            <p>
-              {tr(
-                "이번 세션에서 확인한 파일 저장은 없어요. 작업 시간은 기록됐어요. 기록 중에 이 프로젝트의 지원 형식 파일(" +
-                  FORMATS +
-                  ")을 저장하면 저장 기록이 남아요.",
-                "No saves were recorded in this session. Your work time was recorded. Saves are recorded when you save a supported file (" +
-                  FORMATS +
-                  ") in this project while recording.",
-              )}
-            </p>
-          )}{" "}
-          <div className="switches">
+            <div className="noSessionSaves">
+              <p>
+                {tr(
+                  "작업 시간은 기록됐어요. 이번 세션에는 파일 저장이 없어요.",
+                  "Your work time was recorded. No file saves were detected.",
+                )}
+              </p>
+              <details>
+                <summary>
+                  {tr("파일 저장이 보이지 않나요?", "Missing a save?")}
+                </summary>
+                <p>
+                  {tr(
+                    "기록 중에 이 프로젝트의 지원 형식 파일(" +
+                      FORMATS +
+                      ")을 저장하면 저장 기록이 남아요.",
+                    "Save a supported file (" +
+                      FORMATS +
+                      ") in this project while recording to see it here.",
+                  )}
+                </p>
+              </details>
+            </div>
+          )}
+          <div
+            className="switches sessionViews"
+            role="group"
+            aria-label={tr("세션 보기", "Session view")}
+          >
             {[
-              tr("타임라인", "Timeline"),
+              s.media
+                ? tr("작업 타임라인", "Work timeline")
+                : tr("타임라인", "Timeline"),
               tr("파일", "Files"),
               tr("앱", "Apps"),
             ].map((v, i) => (
@@ -977,7 +1032,18 @@ export function Detail({
           </div>
         </>
       )}
-      {s && tab === 2 ? (
+      {s?.media && (
+        <WorkTimeline
+          key={s.id}
+          open={tab === 0}
+          returnSave={returnSave}
+          change={(row) => <Chips r={row} inList />}
+          s={s}
+          rows={versions}
+          go={(file) => go({ file })}
+        />
+      )}
+      {s?.media && tab === 0 ? null : s && tab === 2 ? (
         <>
           {live && <LiveTable live={live} stale={stale} />}
           {!s.captures.length && !live && (
@@ -999,12 +1065,18 @@ export function Detail({
           {!timeline.length && !!pending && (
             <p>{tr("파일 분석 중…", "Analyzing files…")}</p>
           )}
-          <div className="trace">
+          <div
+            className="trace"
+            data-view={s ? (tab === 1 ? "saves" : "events") : undefined}
+          >
             {timeline.slice(0, limit).map(({ r, part }, i) =>
               part ? (
-                <div className="moment" key={"part" + i}>
-                  {stamp(part.at)} · {labels()[part.kind]} ·{" "}
-                  {seconds(part.to - part.at)}
+                <div className="moment" data-kind={part.kind} key={"part" + i}>
+                  {stamp(part.at)} ·{" "}
+                  {part.kind === "running"
+                    ? tr("작업", "Work")
+                    : labels()[part.kind]}{" "}
+                  · {seconds(part.to - part.at)}
                 </div>
               ) : !r ? null : (
                 <div
@@ -1015,7 +1087,11 @@ export function Detail({
                   onMouseLeave={s ? undefined : () => preview(undefined)}
                 >
                   {s ? (
-                    <FileLine r={r} onClick={() => go({ file: r.id })} />
+                    <FileLine
+                      r={r}
+                      fromTimeline={tab === 0}
+                      onClick={() => go({ file: r.id })}
+                    />
                   ) : (
                     <>
                       <button
@@ -1117,9 +1193,10 @@ export function SessionLine({ s, note }: { s: Session; note?: ReactNode }) {
   return (
     <small>
       {s.title && stamp(began(s)) + " · "}
-      {labels()[s.state]} {note}
-      {tr("· 저장", "· Saves")} {s.rows.length}
+      {s.state !== "ended" && <>{labels()[s.state]} · </>}
+      {tr("저장", "Saves")} {s.rows.length}
       {tr("건", "")}
+      {note}
       {duration(s, false) > 0 &&
         tr(" · 휴식 ", " · Break ") + seconds(duration(s, false))}
     </small>
@@ -1570,9 +1647,10 @@ export function JournalView({
             ? historical(r)
             : byRow.has(r.id))) &&
       (page === 2 || currentPath(r).toLowerCase().includes(q)) &&
-      within(
-        (rowTime(r.record) ?? r.record.observation.date ?? "").slice(0, 10),
-      ),
+      (!period ||
+        within(
+          (localSaveTime(r) ?? r.record.observation.date ?? "").slice(0, 10),
+        )),
   );
   const groups = page === 1 ? grouped(rows) : [];
   const match = new Set(rows.map((r) => byRow.get(r.id)?.id));
@@ -1846,7 +1924,7 @@ export function JournalView({
                   className="sessionRow"
                   onClick={() => go({ session: s.id })}
                 >
-                  <span className="medal">
+                  <span className="medal" data-state={s.state}>
                     <Icon
                       name={
                         s.state === "running"
@@ -1878,7 +1956,7 @@ export function JournalView({
                   )}
                   <span className="miniTime">
                     {timer(duration(s))}
-                    <Strip s={s} />
+                    {s.parts.length > 1 && <Strip s={s} />}
                   </span>
                   <Icon name="arrow" />
                 </button>

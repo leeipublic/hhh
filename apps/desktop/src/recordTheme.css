@@ -560,3 +560,258 @@
     grid-row: 1/3;
   }
 }
+
+/* The first action belongs to the selected project. */
+.v3 .studio {
+  .firstProject.center {
+    align-self: center;
+    padding: clamp(24px, 9vh, 96px) 0;
+    text-align: center;
+  }
+  .firstProject.center p {
+    max-width: 43ch;
+    margin: 12px auto 22px;
+    text-wrap: balance;
+    line-height: 1.7;
+    color: var(--sub);
+  }
+  .firstProject .actions {
+    justify-content: center;
+    gap: 12px;
+    flex-wrap: wrap;
+  }
+  .firstProject .solid {
+    min-width: 144px;
+  }
+  .firstProject .actions .border {
+    border-color: transparent;
+    color: var(--sub);
+  }
+  .nowCard .recordScope {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 6px 14px;
+    font-size: 13px;
+    color: var(--sub);
+    min-width: 0;
+  }
+  .recordScope strong {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    flex-basis: 100%;
+    font-size: 20px;
+    color: var(--ink);
+    letter-spacing: -0.025em;
+  }
+  .recordScope strong svg {
+    flex: none;
+    color: var(--activity);
+  }
+  .nowCard .actions:has(.recordScope) {
+    min-width: 0;
+    flex: 1 1 270px;
+  }
+  .nowCard .spread {
+    gap: 12px;
+  }
+  .nowCard .spread:first-child small {
+    display: flex;
+    gap: 5px;
+    align-items: center;
+  }
+  .nowCard .spread .solid {
+    padding-inline: 20px;
+  }
+  .nowCard[data-phase="running"] .ribbon:has(:only-child) {
+    display: none;
+  }
+  .nowCard .readout {
+    letter-spacing: -0.02em;
+  }
+  .scopeLinks {
+    display: flex;
+    gap: 6px 16px;
+    flex-wrap: wrap;
+    border: 0;
+    margin-block: -16px -14px;
+  }
+  .scopeLinks button {
+    font-size: 13px;
+    color: var(--activity);
+    min-height: 36px;
+  }
+  .recordOptions {
+    display: grid;
+    min-width: 0;
+    grid-template-columns: minmax(0, 1fr);
+  }
+  .recordOptions > :is(.otherFiles, .windowCapture) {
+    padding: 18px 4px;
+    border: 0;
+    border-top: 1px solid var(--divider);
+    border-radius: 0;
+    font-size: 14px;
+    line-height: 1.5;
+    display: grid;
+    gap: 6px;
+  }
+  .recordOptions .byteChoice {
+    margin: 0;
+  }
+  .recordOptions .otherFiles details {
+    border: 0;
+    padding: 4px 0;
+  }
+  .recordOptions summary {
+    color: var(--activity);
+  }
+  .recordOptions small {
+    font-size: 13px;
+    color: var(--sub);
+    max-width: 70ch;
+  }
+  .recordOptions .windowCapture > .actions {
+    margin-top: 4px;
+  }
+  .recordOptions .windowCapture .border {
+    min-height: 36px;
+  }
+  .recordOptions .windowCapture .spread strong {
+    font-size: 14px;
+  }
+  .journal.recent h3,
+  .journal .dateTag {
+    font-size: 14px;
+  }
+  .journal .dateTag {
+    margin: 20px 0 3px;
+    color: var(--ink);
+  }
+  .journal .filters {
+    gap: 8px;
+  }
+  .journal .sessionRow .fileInfo small {
+    color: var(--sub);
+    font-size: 13px;
+  }
+  .journal .sessionRow .medal[data-state="ended"] {
+    background: var(--mist);
+    color: var(--sub);
+  }
+  .journal .sessionRow .miniTime {
+    font-size: 15px;
+    letter-spacing: 0;
+  }
+  .journal button.sessionRow {
+    min-height: 68px;
+    padding-block: 12px;
+  }
+  .resultPage[data-session] {
+    gap: 12px;
+    container-type: inline-size;
+  }
+  .resultPage[data-session] .detailTitle h2 {
+    font-size: 21px;
+    letter-spacing: -0.025em;
+  }
+  .resultPage[data-session] .shareLine {
+    display: flex;
+    align-items: center;
+    gap: 4px 12px;
+    margin: -8px 0 0;
+  }
+  .resultPage[data-session] .shareLine small {
+    color: var(--sub);
+  }
+  .resultPage[data-session] .summaryLine {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: baseline;
+    gap: 6px 18px;
+    margin: 0;
+    font-size: 14px;
+  }
+  .resultPage[data-session] .summaryLine strong {
+    display: inline-flex;
+    align-items: baseline;
+    gap: 10px;
+    font-size: 26px;
+    letter-spacing: -0.02em;
+  }
+  .summaryLine strong small {
+    font-size: 13px;
+    font-weight: 500;
+    letter-spacing: 0;
+    color: var(--sub);
+  }
+  .noSessionSaves {
+    font-size: 14px;
+    line-height: 1.65;
+    overflow-wrap: anywhere;
+  }
+  .noSessionSaves summary {
+    cursor: pointer;
+    font-weight: 550;
+    color: var(--activity);
+    padding: 6px 0;
+  }
+  .noSessionSaves details p {
+    color: var(--sub);
+    font-size: 13px;
+  }
+  .resultPage .sessionViews {
+    margin-top: 4px;
+    display: flex;
+    max-width: 100%;
+    flex-wrap: wrap;
+  }
+  .sessionViews button {
+    min-height: 36px;
+  }
+  .sheetDetail .trace[data-view="saves"] {
+    border: none;
+    gap: 0;
+    padding: 0;
+    margin: 0;
+  }
+  .trace[data-view="saves"] > div {
+    padding: 0;
+    border-bottom: 1px solid var(--divider);
+  }
+  .trace[data-view="saves"] > div:before {
+    display: none;
+  }
+  .trace[data-view="saves"] .entry {
+    border: 0;
+    border-radius: 8px;
+    padding: 12px 6px;
+  }
+  .trace[data-view="saves"] .entry:hover {
+    background: var(--mist);
+  }
+  .trace[data-view="saves"] .entry small {
+    color: var(--sub);
+  }
+  .trace[data-view="events"] .moment {
+    padding: 8px 0;
+    margin: 0;
+    border: none;
+  }
+  .trace[data-view="events"] > div:before {
+    background: var(--activity);
+  }
+  .trace[data-view="events"]
+    > div[data-kind]:not([data-kind="running"]):before {
+    background: var(--warning);
+  }
+}
+@container (max-width:450px) {
+  .v3 .studio .resultPage[data-session] .summaryLine strong {
+    flex-basis: 100%;
+  }
+  .v3 .studio .sessionViews button {
+    padding-inline: 9px;
+  }
+}

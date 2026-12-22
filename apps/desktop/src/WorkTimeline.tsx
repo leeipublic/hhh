@@ -4,7 +4,7 @@
 // never makes a window the author of that save: the person links it.
 import {
   useEffect,
-  useId,
+  useLayoutEffect,
   useMemo,
   useRef,
   useState,
@@ -49,10 +49,19 @@ import {
 import { DeleteMedia, Timelapse, layoutText } from "./Timelapse";
 import "./timeline.css";
 
-type Selection = { at: number; row?: number };
+type Selection = { at: number; row?: number; event?: string };
+type TimelineEntry =
+  | Entry
+  | { kind: "part"; index: number; at: number; part: Session["parts"][number] };
+const eventId = (item: TimelineEntry) =>
+  item.kind === "save"
+    ? "save-" + item.marker.row
+    : item.kind === "part"
+      ? "part-" + item.index
+      : [item.kind, item.track.id, item.at].join("-");
 
 const kindText = () => ({
-  running: tr("기록 중", "Recording"),
+  running: tr("작업", "Work"),
   manual: tr("일시정지", "Paused"),
   auto: tr("자동 일시정지", "Auto-pause"),
   gap: tr("확인 불가", "Unknown"),
@@ -86,32 +95,51 @@ function distance(ms: number, before: boolean) {
 export function WorkTimeline({
   s,
   rows,
+  open,
+  returnSave,
+  change,
   go,
 }: {
   s: Session;
+  open: boolean;
+  change: (row: Row) => ReactNode;
+  returnSave?: { row: number; filter: "save" | "all" };
   /** The session's saves, as the detail screen already lists them. */
   rows: Row[];
   go: (row: number) => void;
 }) {
-  const [open, toggle] = useState(false);
+  const [filter, setFilter] = useState<"all" | "save" | "recording">(
+    returnSave?.filter ?? "all",
+  );
+  const events = useRef<HTMLOListElement>(null);
+  const lanes = useRef<HTMLDivElement>(null);
   const [page, setPage] = useState<Page>();
   const [problem, fail] = useState<string>();
   const [loading, load] = useState(false);
   const [zoomed, zoom] = useState<Range>();
-  const [chosen, select] = useState<Selection>();
+  const [chosen, select] = useState<Selection | undefined>(() => {
+    const row = rows.find((r) => r.id === returnSave?.row);
+    return row && Number.isFinite(rowAt(row))
+      ? { at: rowAt(row), row: row.id }
+      : undefined;
+  });
   const [view, setView] = useState<Layout>("split");
   const [single, pickTrack] = useState<string>();
   const [position, setPosition] = useState<string>();
   const [apps, setApps] = useState<Range[]>([]);
   const [reloads, reload] = useState(0);
-  const panel = useId();
+
   const seeks = useRef(sequence());
   const pages = useRef(sequence());
   const whole = { start: s.parts[0].at, end: s.parts.at(-1)!.to };
   const axis = zoomed ?? whole;
   // Load the first page when opened and after every change.
   useEffect(() => {
-    if (!open) return;
+    if (!open) {
+      pages.current.next();
+      seeks.current.next();
+      return;
+    }
     const n = pages.current.next();
     load(true);
     media("timeline_page", { project: s.project, session: s.id, limit: 200 })
@@ -179,13 +207,37 @@ export function WorkTimeline({
   const current =
     chosen?.row != null ? markers.findIndex((m) => m.row === chosen.row) : -1;
   const marker = current >= 0 ? markers[current] : undefined;
-  const list = useMemo(
-    () =>
-      entries(markers, tracks).filter(
-        (e) => e.at >= axis.start && e.at <= axis.end,
-      ),
-    [markers, tracks, axis.start, axis.end],
-  );
+  const savedRow = marker && byRow.get(marker.row);
+  const visibleFilter =
+    tracks.length || filter !== "recording" ? filter : "all";
+  const list = useMemo(() => {
+    const items: TimelineEntry[] = entries(markers, page?.tracks ?? []);
+    s.parts.forEach((part, index) =>
+      items.push({ kind: "part", index, at: part.at, part }),
+    );
+    return items
+      .filter(
+        (e) =>
+          e.at >= axis.start &&
+          e.at <= axis.end &&
+          (visibleFilter === "all" ||
+            (visibleFilter === "save"
+              ? e.kind === "save"
+              : e.kind !== "save" && e.kind !== "part")),
+      )
+      .sort((a, b) => a.at - b.at);
+  }, [markers, page, s.parts, axis.start, axis.end, visibleFilter]);
+  // Follow the selection inside the list only. Never scroll the app body.
+  useLayoutEffect(() => {
+    const el = events.current;
+    const active = el?.querySelector<HTMLElement>('[aria-current="true"]');
+    if (!el || !active) return;
+    const item = active.getBoundingClientRect(),
+      bounds = el.getBoundingClientRect();
+    if (item.top < bounds.top) el.scrollTop += item.top - bounds.top;
+    else if (item.bottom > bounds.bottom)
+      el.scrollTop += item.bottom - bounds.bottom;
+  }, [chosen, visibleFilter, open, axis.start, axis.end, page]);
   // The player shows the chosen layout's result, else one window: the one
   // the person linked, the chosen one, or the first with footage.
   const target = (at: number, row?: number) => {
@@ -196,11 +248,15 @@ export function WorkTimeline({
     return track ? { track } : undefined;
   };
   // Moves the native player; only the newest answer is shown.
-  function seekTo(at: number, row?: number) {
-    select({ at, row });
-    const goal = target(at, row);
-    if (!goal) return;
+  function seekTo(at: number, row?: number, event?: string) {
+    if (zoomed && (at < axis.start || at > axis.end))
+      zoom(around(at, whole, axis.end - axis.start));
+    if (row != null && filter === "recording") setFilter("all");
+    select({ at, row, event });
     const seq = seeks.current.next();
+    const goal = target(at, row);
+    setPosition(undefined);
+    if (!goal) return;
     media("media_seek", { target: goal, at, seq }).then(
       (v) => {
         if (seeks.current.current(seq) && v?.seq === seq)
@@ -257,463 +313,572 @@ export function WorkTimeline({
     latest && chosen
       ? kept.some((r) => r.start <= chosen.at && chosen.at < r.end)
       : true;
-  const describe = (e: Entry) =>
-    e.kind === "save"
-      ? "◆ " + name(byRow.get(e.marker.row))
-      : e.kind === "gap"
-        ? e.track.alias +
-          " · " +
-          tr("공백", "gap") +
-          " " +
-          clock(e.at) +
-          " – " +
-          clock(e.end) +
-          " · " +
-          gapText(e.reason)
-        : e.track.alias +
-          " · " +
-          (e.kind === "start"
-            ? tr("녹화 시작", "recording starts")
-            : tr("녹화 끝", "recording ends"));
+  const describe = (e: TimelineEntry) =>
+    e.kind === "part"
+      ? kindText()[e.part.kind] + " · " + span(e.part.to - e.part.at)
+      : e.kind === "save"
+        ? name(byRow.get(e.marker.row))
+        : e.kind === "gap"
+          ? e.track.alias +
+            " · " +
+            tr("공백", "gap") +
+            " " +
+            span(e.end - e.at) +
+            " · " +
+            gapText(e.reason)
+          : e.track.alias +
+            " · " +
+            (e.kind === "start"
+              ? tr("녹화 시작", "recording starts")
+              : tr("녹화 끝", "recording ends"));
   return (
-    <section className="box workTimeline">
-      <button
-        className="fold"
-        aria-expanded={open}
-        aria-controls={panel}
-        onClick={() => toggle(!open)}
-      >
-        <span>
-          <Icon name={open ? "down" : "arrow"} />
-          {tr("작업 타임라인", "Work timeline")}
-        </span>
-        <span className="hint">
-          {tr("작업 시간 ", "Work time ")}
-          {span(unionMs([s]))}
+    <section
+      className="workTimeline"
+      hidden={!open}
+      aria-label={tr("작업 타임라인", "Work timeline")}
+    >
+      {open && (
+        <div className="timelineBody">
           {!!tracks.length && (
-            <>
-              {" · "}
-              {tr("창 녹화 ", "Window footage ")}
-              {span(covered)}
-            </>
-          )}{" "}
-          · {open ? tr("접기", "Collapse") : tr("펼치기", "Expand")}
-        </span>
-      </button>
-      <div id={panel} className="detail" hidden={!open}>
-        {open && (
-          <>
-            {loading && !page && (
-              <small role="status">{tr("불러오는 중…", "Loading…")}</small>
-            )}
-            {problem && (
-              <div role="alert">
-                {mediaMessage(problem)}{" "}
-                <button onClick={() => reload((n) => n + 1)}>
-                  {tr("다시 시도", "Retry")}
-                </button>
-              </div>
-            )}
-            <div className="timelineTools">
-              <div
-                role="group"
-                aria-label={tr("확대", "Zoom")}
-                className="choices"
+            <div className="timeStats">
+              <span>
+                {tr("작업 시간 ", "Work time ")}
+                {span(unionMs([s]))}
+              </span>
+              <span>
+                {tr("창 녹화 ", "Window footage ")}
+                {span(covered)}
+              </span>
+            </div>
+          )}
+          {loading && !page && (
+            <small role="status">{tr("불러오는 중…", "Loading…")}</small>
+          )}
+          {problem && (
+            <div role="alert">
+              {mediaMessage(problem)}{" "}
+              <button onClick={() => reload((n) => n + 1)}>
+                {tr("다시 시도", "Retry")}
+              </button>
+            </div>
+          )}
+          <div className="timelineTools">
+            <div
+              role="group"
+              aria-label={tr("확대", "Zoom")}
+              className="choices"
+            >
+              <button aria-pressed={!zoomed} onClick={() => zoom(undefined)}>
+                {tr("전체", "Full range")}
+              </button>
+              <button
+                aria-pressed={!!zoomed}
+                disabled={!chosen}
+                onClick={() =>
+                  chosen &&
+                  zoom(
+                    around(
+                      chosen.at,
+                      whole,
+                      Math.max(300000, (whole.end - whole.start) / 10),
+                    ),
+                  )
+                }
               >
-                <button aria-pressed={!zoomed} onClick={() => zoom(undefined)}>
-                  {tr("전체", "Whole")}
-                </button>
-                <button
-                  aria-pressed={!!zoomed}
-                  disabled={!chosen}
-                  onClick={() =>
-                    chosen &&
-                    zoom(
-                      around(
-                        chosen.at,
-                        whole,
-                        Math.max(300000, (whole.end - whole.start) / 10),
-                      ),
-                    )
-                  }
-                >
-                  {tr("선택 구간 확대", "Zoom to selection")}
-                </button>
-              </div>
-              <div
-                role="group"
-                aria-label={tr("저장 이동", "Move between saves")}
-                className="choices"
-              >
-                <button disabled={!markers.length} onClick={() => move(-1)}>
-                  {tr("이전 저장", "Previous save")}
-                </button>
-                <button disabled={!markers.length} onClick={() => move(1)}>
-                  {tr("다음 저장", "Next save")}
-                </button>
-              </div>
-              {!!tracks.length && (
-                <div
-                  role="group"
-                  aria-label={tr("보기", "View")}
-                  className="choices"
-                >
-                  {(["single", "split", "active"] as Layout[]).map((v) => (
-                    <button
-                      key={v}
-                      aria-pressed={view === v}
-                      disabled={
-                        v === "active" &&
-                        !ready.some((r) => r.layout === "active")
-                      }
-                      onClick={() => setView(v)}
-                    >
-                      {layoutText(v)}
-                    </button>
-                  ))}
-                  {view === "single" && tracks.length > 1 && (
-                    <select
-                      aria-label={tr("볼 창", "Window to show")}
-                      value={single ?? tracks[0].id}
-                      onChange={(e) => pickTrack(e.target.value)}
-                    >
-                      {tracks.map((t) => (
-                        <option key={t.id} value={t.id}>
-                          {t.alias}
-                        </option>
-                      ))}
-                    </select>
-                  )}
-                </div>
-              )}
+                {tr("선택 구간 확대", "Zoom to selection")}
+              </button>
             </div>
             <div
-              className="lanesFrame"
               role="group"
-              tabIndex={0}
-              aria-label={tr(
-                "작업 타임라인. 왼쪽·오른쪽 화살표로 저장 사이를 이동해요.",
-                "Work timeline. Use the left and right arrows to move between saves.",
-              )}
-              onKeyDown={(e) => {
-                if (e.key === "ArrowRight" || e.key === "ArrowLeft") {
-                  e.preventDefault();
-                  move(e.key === "ArrowRight" ? 1 : -1);
-                } else if (e.key === "Home" || e.key === "End") {
-                  e.preventDefault();
-                  const m = e.key === "Home" ? markers[0] : markers.at(-1);
-                  if (m) seekTo(m.at, m.row);
-                } else if (e.key === "Escape" && (chosen || zoomed)) {
-                  // Consumed here, so the detail screen stays open.
-                  e.preventDefault();
-                  select(undefined);
-                  zoom(undefined);
-                }
-              }}
+              aria-label={tr("저장 이동", "Move between saves")}
+              className="choices"
             >
-              <div className="lanes" aria-hidden="true">
-                <Lane label={tr("작업 상태", "Work state")}>
-                  {s.parts.map((p, i) => {
-                    const at = place({ start: p.at, end: p.to }, axis);
+              <button disabled={!markers.length} onClick={() => move(-1)}>
+                {tr("이전 저장", "Previous save")}
+              </button>
+              <button disabled={!markers.length} onClick={() => move(1)}>
+                {tr("다음 저장", "Next save")}
+              </button>
+            </div>
+            {!!tracks.length && (
+              <div
+                role="group"
+                aria-label={tr("보기", "View")}
+                className="choices"
+              >
+                {(["single", "split", "active"] as Layout[]).map((v) => (
+                  <button
+                    key={v}
+                    aria-pressed={view === v}
+                    disabled={
+                      v === "active" &&
+                      !ready.some((r) => r.layout === "active")
+                    }
+                    onClick={() => setView(v)}
+                  >
+                    {layoutText(v)}
+                  </button>
+                ))}
+                {view === "single" && tracks.length > 1 && (
+                  <select
+                    aria-label={tr("볼 창", "Window to show")}
+                    value={single ?? tracks[0].id}
+                    onChange={(e) => pickTrack(e.target.value)}
+                  >
+                    {tracks.map((t) => (
+                      <option key={t.id} value={t.id}>
+                        {t.alias}
+                      </option>
+                    ))}
+                  </select>
+                )}
+              </div>
+            )}
+          </div>
+          <div
+            className="lanesFrame"
+            ref={lanes}
+            role="group"
+            tabIndex={0}
+            aria-label={tr(
+              "작업 타임라인. 왼쪽·오른쪽 화살표로 저장 사이를 이동해요.",
+              "Work timeline. Use the left and right arrows to move between saves.",
+            )}
+            onKeyDown={(e) => {
+              if (e.key === "ArrowRight" || e.key === "ArrowLeft") {
+                e.preventDefault();
+                move(e.key === "ArrowRight" ? 1 : -1);
+              } else if (e.key === "Home" || e.key === "End") {
+                e.preventDefault();
+                const m = e.key === "Home" ? markers[0] : markers.at(-1);
+                if (m) seekTo(m.at, m.row);
+              } else if (e.key === "Escape" && (chosen || zoomed)) {
+                // Consumed here, so the detail screen stays open.
+                e.preventDefault();
+                select(undefined);
+                zoom(undefined);
+                seeks.current.next();
+                setPosition(undefined);
+              }
+            }}
+          >
+            <div className="lanes" aria-hidden="true">
+              <div className="axisTimes">
+                <span>{clock(axis.start)}</span>
+                <span>{clock(axis.start + (axis.end - axis.start) / 2)}</span>
+                <span>{clock(axis.end)}</span>
+              </div>
+              <Lane label={tr("작업 상태", "Work state")}>
+                {s.parts.map((p, i) => {
+                  const at = place({ start: p.at, end: p.to }, axis);
+                  return (
+                    at && (
+                      <i
+                        key={i}
+                        data-kind={p.kind}
+                        title={kindText()[p.kind]}
+                        style={{ left: at.left + "%", width: at.width + "%" }}
+                      />
+                    )
+                  );
+                })}
+              </Lane>
+              <Lane label={tr("저장", "Saves")}>
+                {markers.map((m) => {
+                  const at = point(m.at, axis);
+                  return (
+                    at != null && (
+                      <button
+                        key={m.row}
+                        tabIndex={-1}
+                        className="diamond"
+                        title={clock(m.at) + " · " + name(byRow.get(m.row))}
+                        aria-current={chosen?.row === m.row}
+                        style={{ left: at + "%" }}
+                        onClick={() => seekTo(m.at, m.row)}
+                      >
+                        <i />
+                      </button>
+                    )
+                  );
+                })}
+              </Lane>
+              {!!apps.length && (
+                <Lane label={tr("실행 앱", "Apps")}>
+                  {apps.map((r, i) => {
+                    const at = place(r, axis);
                     return (
                       at && (
                         <i
                           key={i}
-                          data-kind={p.kind}
-                          title={kindText()[p.kind]}
-                          style={{ left: at.left + "%", width: at.width + "%" }}
+                          className="appSpan"
+                          style={{
+                            left: at.left + "%",
+                            width: at.width + "%",
+                          }}
                         />
                       )
                     );
                   })}
                 </Lane>
-                <Lane label={tr("저장", "Saves")}>
-                  {markers.map((m) => {
-                    const at = point(m.at, axis);
+              )}
+              {shown.map((t) => (
+                <Lane key={t.id} label={t.alias}>
+                  {t.spans.map((r, i) => {
+                    const at = place(r, axis);
                     return (
-                      at != null && (
+                      at && (
                         <button
-                          key={m.row}
+                          key={i}
                           tabIndex={-1}
-                          className="diamond"
-                          aria-current={chosen?.row === m.row}
-                          style={{ left: at + "%" }}
-                          onClick={() => seekTo(m.at, m.row)}
-                        >
-                          ◆
-                        </button>
+                          className="footage"
+                          style={{
+                            left: at.left + "%",
+                            width: at.width + "%",
+                          }}
+                          onClick={(e) => {
+                            const box =
+                              e.currentTarget.parentElement!.getBoundingClientRect();
+                            const x =
+                              (e.clientX - box.left) / Math.max(1, box.width);
+                            seekTo(
+                              Math.round(
+                                axis.start + x * (axis.end - axis.start),
+                              ),
+                            );
+                          }}
+                        />
+                      )
+                    );
+                  })}
+                  {t.gaps.map((g, i) => {
+                    const at = place(g, axis);
+                    return (
+                      at && (
+                        <i
+                          key={"g" + i}
+                          className="gap"
+                          title={gapText(g.reason)}
+                          style={{
+                            left: at.left + "%",
+                            width: at.width + "%",
+                          }}
+                        />
                       )
                     );
                   })}
                 </Lane>
-                {!!apps.length && (
-                  <Lane label={tr("실행 앱", "Apps")}>
-                    {apps.map((r, i) => {
-                      const at = place(r, axis);
-                      return (
-                        at && (
-                          <i
-                            key={i}
-                            className="appSpan"
-                            style={{
-                              left: at.left + "%",
-                              width: at.width + "%",
-                            }}
-                          />
-                        )
-                      );
-                    })}
-                  </Lane>
-                )}
-                {shown.map((t) => (
-                  <Lane key={t.id} label={t.alias}>
-                    {t.spans.map((r, i) => {
-                      const at = place(r, axis);
-                      return (
-                        at && (
-                          <button
-                            key={i}
-                            tabIndex={-1}
-                            className="footage"
-                            style={{
-                              left: at.left + "%",
-                              width: at.width + "%",
-                            }}
-                            onClick={(e) => {
-                              const box =
-                                e.currentTarget.parentElement!.getBoundingClientRect();
-                              const x =
-                                (e.clientX - box.left) / Math.max(1, box.width);
-                              seekTo(
-                                Math.round(
-                                  axis.start + x * (axis.end - axis.start),
-                                ),
-                              );
-                            }}
-                          />
-                        )
-                      );
-                    })}
-                    {t.gaps.map((g, i) => {
-                      const at = place(g, axis);
-                      return (
-                        at && (
-                          <i
-                            key={"g" + i}
-                            className="gap"
-                            title={gapText(g.reason)}
-                            style={{
-                              left: at.left + "%",
-                              width: at.width + "%",
-                            }}
-                          />
-                        )
-                      );
-                    })}
-                  </Lane>
-                ))}
-                {latest && (
-                  <Lane label={tr("타임랩스", "Timelapse")}>
-                    {kept.map((r, i) => {
-                      const at = place(r, axis);
-                      return (
-                        at && (
-                          <i
-                            key={i}
-                            className="kept"
-                            style={{
-                              left: at.left + "%",
-                              width: Math.max(0.4, at.width) + "%",
-                            }}
-                          >
-                            ★
-                          </i>
-                        )
-                      );
-                    })}
-                  </Lane>
-                )}
-                {chosen && point(chosen.at, axis) != null && (
-                  // The rails start after the 88px names and an 8px gap.
-                  <span
-                    className="cursor"
-                    style={{
-                      left: `calc(96px + (100% - 96px) * ${point(chosen.at, axis)! / 100})`,
-                    }}
-                  />
-                )}
-              </div>
-              <p className="lanesStatus" aria-live="polite">
-                {chosen
-                  ? (marker ? "◆ " + name(byRow.get(marker.row)) + " · " : "") +
-                    clock(chosen.at)
-                  : tr("선택한 시각 없음", "Nothing selected")}
-              </p>
-            </div>
-            {tracks.length > 0 && (
-              <label className="position">
-                {tr("재생 위치", "Playback position")}
-                <input
-                  type="range"
-                  min={axis.start}
-                  max={axis.end}
-                  step={1000}
-                  value={Math.min(
-                    axis.end,
-                    Math.max(axis.start, chosen?.at ?? axis.start),
-                  )}
-                  onChange={(e) => seekTo(+e.target.value)}
-                />
-                {position && <small>{position}</small>}
-              </label>
-            )}
-            {chosen && (
-              <div
-                className="timelineMoment"
-                role="region"
-                aria-label={tr("선택한 시각", "Selected moment")}
-              >
-                <strong>{clock(chosen.at)}</strong>
-                {marker ? (
-                  <SaveLinks
-                    marker={marker}
-                    file={name(byRow.get(marker.row))}
-                    tracks={tracks}
-                    alias={alias}
-                    link={link}
-                    open={() => go(marker.row)}
-                    // A save the loaded pages lack has no candidates or
-                    // revision yet: its page has to load first.
-                    more={
-                      page?.next &&
-                      !page.markers.some((m) => m.row === marker.row)
-                        ? more
-                        : undefined
-                    }
-                    loading={loading}
-                  />
-                ) : (
-                  <>
-                    <small>
-                      {covering(tracks, chosen.at)
-                        .map((t) => t.alias)
-                        .join(", ") ||
-                        tr(
-                          "이 시각에 녹화된 창이 없어요.",
-                          "No window was recorded at this time.",
-                        )}
-                    </small>
-                    {!covering(tracks, chosen.at).length &&
-                      nextScene(tracks, chosen.at) != null && (
-                        <button
-                          onClick={() => seekTo(nextScene(tracks, chosen.at)!)}
+              ))}
+              {latest && (
+                <Lane label={tr("타임랩스", "Timelapse")}>
+                  {kept.map((r, i) => {
+                    const at = place(r, axis);
+                    return (
+                      at && (
+                        <i
+                          key={i}
+                          className="kept"
+                          style={{
+                            left: at.left + "%",
+                            width: Math.max(0.4, at.width) + "%",
+                          }}
                         >
-                          {tr("다음 장면", "Next scene")}
-                        </button>
-                      )}
-                    {near && (
-                      <ul className="plain">
-                        {near.near.map((m) => (
-                          <li key={m.row}>
-                            <button onClick={() => seekTo(m.at, m.row)}>
-                              ◆ {name(byRow.get(m.row))} · {clock(m.at)}
-                            </button>
-                          </li>
-                        ))}
-                        {!near.near.length && near.before && (
-                          <li>
-                            <button
-                              onClick={() =>
-                                seekTo(
-                                  near.before!.marker.at,
-                                  near.before!.marker.row,
-                                )
-                              }
-                            >
-                              {tr("이전 저장", "Previous save")} ·{" "}
-                              {name(byRow.get(near.before.marker.row))} ·{" "}
-                              {distance(near.before.ms, true)}
-                            </button>
-                          </li>
-                        )}
-                        {!near.near.length && near.after && (
-                          <li>
-                            <button
-                              onClick={() =>
-                                seekTo(
-                                  near.after!.marker.at,
-                                  near.after!.marker.row,
-                                )
-                              }
-                            >
-                              {tr("다음 저장", "Next save")} ·{" "}
-                              {name(byRow.get(near.after.marker.row))} ·{" "}
-                              {distance(near.after.ms, false)}
-                            </button>
-                          </li>
-                        )}
-                        {!near.near.length && !near.before && !near.after && (
-                          <li>
-                            {tr(
-                              "이 세션에 확인된 저장이 없어요.",
-                              "No confirmed saves in this session.",
-                            )}
-                          </li>
-                        )}
-                      </ul>
-                    )}
-                  </>
+                          ★
+                        </i>
+                      )
+                    );
+                  })}
+                </Lane>
+              )}
+              {chosen && point(chosen.at, axis) != null && (
+                // The rails start after the 88px names and an 8px gap.
+                <span
+                  className="cursor"
+                  style={{
+                    left: `calc(96px + (100% - 96px) * ${point(chosen.at, axis)! / 100})`,
+                  }}
+                />
+              )}
+            </div>
+            <p className="lanesStatus" aria-live="polite">
+              {chosen
+                ? (marker ? name(byRow.get(marker.row)) + " · " : "") +
+                  clock(chosen.at)
+                : tr(
+                    "저장 표시나 아래 목록을 선택하세요.",
+                    "Choose a save marker or an event below.",
+                  )}
+            </p>
+          </div>
+          {tracks.length > 0 && (
+            <label className="position">
+              {tr("재생 위치", "Playback position")}
+              <input
+                type="range"
+                aria-label={tr("재생 위치", "Playback position")}
+                aria-valuetext={clock(
+                  Math.max(
+                    axis.start,
+                    Math.min(chosen?.at ?? axis.start, axis.end),
+                  ),
                 )}
-                {!inRender && (
-                  <small>
-                    {tr(
-                      "타임랩스에 포함되지 않음",
-                      "Not included in timelapse",
-                    )}
-                  </small>
+                min={axis.start}
+                max={axis.end}
+                step={1000}
+                value={Math.min(
+                  axis.end,
+                  Math.max(axis.start, chosen?.at ?? axis.start),
                 )}
-              </div>
-            )}
-            <ol
-              className="timeList"
-              aria-label={tr("시간순 목록", "Time list")}
-            >
-              {list.map((e, i) => (
-                <li
-                  key={i}
-                  aria-current={
-                    e.kind === "save" && chosen?.row === e.marker.row
-                  }
+                onChange={(e) => seekTo(+e.target.value)}
+              />
+              <small>{position ?? clock(chosen?.at ?? axis.start)}</small>
+            </label>
+          )}
+          <div className="timelineReview">
+            <div className="eventColumn">
+              <div className="eventHeader">
+                <h3>{tr("시간순 목록", "Events")}</h3>
+                <select
+                  aria-label={tr("기록 종류", "Event type")}
+                  value={visibleFilter}
+                  onChange={(e) => {
+                    setFilter(e.currentTarget.value as typeof filter);
+                    if (events.current) events.current.scrollTop = 0;
+                  }}
                 >
-                  <time dateTime={new Date(e.at).toISOString()}>
-                    {clock(e.at)}
-                  </time>{" "}
-                  <button
-                    onClick={() =>
+                  <option value="all">{tr("모두 보기", "All events")}</option>
+                  <option value="save">{tr("저장만", "Saves only")}</option>
+                  {!!tracks.length && (
+                    <option value="recording">
+                      {tr("창 녹화만", "Window recordings")}
+                    </option>
+                  )}
+                </select>
+              </div>
+              <ol
+                className="timeList"
+                ref={events}
+                aria-label={tr("시간순 목록", "Time list")}
+              >
+                {list.map((e) => (
+                  <li
+                    key={eventId(e)}
+                    data-kind={e.kind === "part" ? e.part.kind : e.kind}
+                    aria-current={
                       e.kind === "save"
-                        ? seekTo(e.at, e.marker.row)
-                        : seekTo(e.at)
+                        ? chosen?.row === e.marker.row
+                        : chosen?.event === eventId(e)
                     }
                   >
-                    {describe(e)}
-                  </button>
-                </li>
-              ))}
-              {!list.length && (
-                <li>
-                  {tr(
-                    "이 구간에는 저장이나 녹화가 없어요.",
-                    "No saves or recordings in this range.",
-                  )}
-                </li>
+                    <time dateTime={new Date(e.at).toISOString()}>
+                      {clock(e.at)}
+                    </time>{" "}
+                    <button
+                      onClick={() =>
+                        e.kind === "save"
+                          ? seekTo(e.at, e.marker.row)
+                          : seekTo(e.at, undefined, eventId(e))
+                      }
+                    >
+                      {describe(e)}
+                    </button>
+                  </li>
+                ))}
+                {!list.length && (
+                  <li>
+                    {tr(
+                      "이 구간에 해당하는 기록이 없어요.",
+                      "No matching events in this range.",
+                    )}
+                  </li>
+                )}
+              </ol>
+              {page?.next && (
+                <button disabled={loading} onClick={more}>
+                  {tr("이전 기록 더 보기", "Load earlier records")}
+                </button>
               )}
-            </ol>
-            {page?.next && (
-              <button disabled={loading} onClick={more}>
-                {tr("이전 기록 더 보기", "Load earlier records")}
-              </button>
-            )}
-            {!!tracks.length && (
+            </div>
+            <div className="inspector">
+              {!chosen && (
+                <div className="momentEmpty">
+                  <Icon name="history" />
+                  <strong>{tr("기록을 선택하세요", "Select an event")}</strong>
+                  <small>
+                    {tr(
+                      "저장한 파일과 같은 시각의 활동을 확인할 수 있어요.",
+                      "See the saved file and activity at that time.",
+                    )}
+                  </small>
+                </div>
+              )}
+              {chosen && (
+                <div
+                  className="timelineMoment"
+                  role="region"
+                  aria-label={tr("선택한 시각", "Selected moment")}
+                >
+                  <div className="spread">
+                    <strong>{clock(chosen.at)}</strong>
+                    <button
+                      className="clearMoment"
+                      aria-label={tr("시각 선택 해제", "Clear selection")}
+                      onClick={() => {
+                        select(undefined);
+                        seeks.current.next();
+                        setPosition(undefined);
+                        lanes.current?.focus({ preventScroll: true });
+                      }}
+                    >
+                      <Icon name="close" />
+                    </button>
+                  </div>
+                  {marker ? (
+                    <SaveLinks
+                      marker={marker}
+                      filter={visibleFilter === "save" ? "save" : "all"}
+                      file={name(savedRow)}
+                      change={savedRow && change(savedRow)}
+                      tracks={tracks}
+                      alias={alias}
+                      link={link}
+                      open={() => go(marker.row)}
+                      // A save the loaded pages lack has no candidates or
+                      // revision yet: its page has to load first.
+                      more={
+                        page?.next &&
+                        !page.markers.some((m) => m.row === marker.row)
+                          ? more
+                          : undefined
+                      }
+                      loading={loading}
+                    />
+                  ) : (
+                    <>
+                      {chosen.event?.startsWith("part-") && (
+                        <strong>
+                          {
+                            kindText()[
+                              s.parts[Number(chosen.event.slice(5))]?.kind ??
+                                "gap"
+                            ]
+                          }
+                        </strong>
+                      )}
+                      {tracks.length > 0 && (
+                        <small>
+                          {covering(tracks, chosen.at)
+                            .map((t) => t.alias)
+                            .join(", ") ||
+                            tr(
+                              "이 시각에 녹화된 창이 없어요.",
+                              "No window was recorded at this time.",
+                            )}
+                        </small>
+                      )}
+                      {!covering(tracks, chosen.at).length &&
+                        nextScene(tracks, chosen.at) != null && (
+                          <button
+                            onClick={() =>
+                              seekTo(nextScene(tracks, chosen.at)!)
+                            }
+                          >
+                            {tr("다음 장면", "Next scene")}
+                          </button>
+                        )}
+                      {near && (
+                        <ul className="plain">
+                          {near.near.map((m) => (
+                            <li key={m.row}>
+                              <button onClick={() => seekTo(m.at, m.row)}>
+                                ◆ {name(byRow.get(m.row))} · {clock(m.at)}
+                              </button>
+                            </li>
+                          ))}
+                          {!near.near.length && near.before && (
+                            <li>
+                              <button
+                                onClick={() =>
+                                  seekTo(
+                                    near.before!.marker.at,
+                                    near.before!.marker.row,
+                                  )
+                                }
+                              >
+                                {tr("이전 저장", "Previous save")} ·{" "}
+                                {name(byRow.get(near.before.marker.row))} ·{" "}
+                                {distance(near.before.ms, true)}
+                              </button>
+                            </li>
+                          )}
+                          {!near.near.length && near.after && (
+                            <li>
+                              <button
+                                onClick={() =>
+                                  seekTo(
+                                    near.after!.marker.at,
+                                    near.after!.marker.row,
+                                  )
+                                }
+                              >
+                                {tr("다음 저장", "Next save")} ·{" "}
+                                {name(byRow.get(near.after.marker.row))} ·{" "}
+                                {distance(near.after.ms, false)}
+                              </button>
+                            </li>
+                          )}
+                          {!near.near.length && !near.before && !near.after && (
+                            <li>
+                              {tr(
+                                "이 세션에 확인된 저장이 없어요.",
+                                "No confirmed saves in this session.",
+                              )}
+                            </li>
+                          )}
+                        </ul>
+                      )}
+                    </>
+                  )}
+                  {!inRender && (
+                    <small>
+                      {tr(
+                        "타임랩스에 포함되지 않음",
+                        "Not included in timelapse",
+                      )}
+                    </small>
+                  )}
+                </div>
+              )}
+            </div>
+          </div>
+          {!!tracks.length && (
+            <details className="mediaTools">
+              <summary>
+                <Icon name="arrow" />
+                {tr("타임랩스", "Timelapse")}
+                <small>{tr("만들기 및 내보내기", "Create and export")}</small>
+              </summary>
+              <Timelapse
+                project={s.project}
+                session={s.id}
+                tracks={tracks}
+                renders={renders}
+                at={chosen?.at}
+                zoom={zoomed}
+                changed={() => reload((n) => n + 1)}
+                seek={(at) => seekTo(at)}
+              />
+            </details>
+          )}
+          {!!tracks.length && (
+            <details className="mediaTools">
+              <summary>
+                <Icon name="arrow" />
+                {tr("창 녹화 관리", "Manage recordings")}
+                <small>
+                  {tr("녹화 길이 및 삭제", "Duration and deletion")}
+                </small>
+              </summary>
               <ul className="plain trackDelete">
                 {tracks.map((t) => (
                   <li key={t.id}>
@@ -731,22 +896,10 @@ export function WorkTimeline({
                   </li>
                 ))}
               </ul>
-            )}
-            {!!tracks.length && (
-              <Timelapse
-                project={s.project}
-                session={s.id}
-                tracks={tracks}
-                renders={renders}
-                at={chosen?.at}
-                zoom={zoomed}
-                changed={() => reload((n) => n + 1)}
-                seek={(at) => seekTo(at)}
-              />
-            )}
-          </>
-        )}
-      </div>
+            </details>
+          )}
+        </div>
+      )}
     </section>
   );
 }
@@ -764,6 +917,8 @@ function Lane({ label, children }: { label: string; children: ReactNode }) {
  * that moment as candidates. */
 function SaveLinks({
   marker,
+  change,
+  filter,
   file,
   tracks,
   alias,
@@ -773,6 +928,8 @@ function SaveLinks({
   loading,
 }: {
   marker: Marker;
+  change: ReactNode;
+  filter: "save" | "all";
   file: string;
   tracks: Track[];
   alias: (id?: string | null) => string;
@@ -782,18 +939,33 @@ function SaveLinks({
   more?: () => void;
   loading: boolean;
 }) {
+  // Keep the focused button at the same child position while tracks load.
   const header = (
     <span>
       ◆ {file}{" "}
-      <button onClick={open}>
+      <button
+        data-return-key={"timeline-" + filter + "-" + marker.row}
+        onClick={(e) => {
+          e.currentTarget.focus({ preventScroll: true });
+          open();
+        }}
+      >
         {tr("파일 보기", "View file")} <Icon name="arrow" />
       </button>
     </span>
   );
+  if (!tracks.length && !marker.linked)
+    return (
+      <div className="saveLinks">
+        {header}
+        {change}
+      </div>
+    );
   if (more)
     return (
       <div className="saveLinks">
         {header}
+        {change}
         <small>
           {tr(
             "이 저장의 창 연결은 아직 불러오지 않았어요.",
@@ -811,6 +983,7 @@ function SaveLinks({
   return (
     <div className="saveLinks">
       {header}
+      {change}
       {marker.linked && (
         <p>
           {tr("직접 연결한 창", "Linked by you")}: <b>{alias(marker.linked)}</b>{" "}

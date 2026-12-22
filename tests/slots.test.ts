@@ -336,11 +336,18 @@ test("work log: status line, row note and action, and content after entries", ()
   expect(html(log(), { useWorkLog: () => ({}) })).toBe(plain);
 });
 
+// Store the same local instant as UTC for both views.
+const localRows = project.rows.map((row) => ({
+  ...row,
+  record: { ...row.record, observed_at: new Date(at).toISOString() },
+}));
+const localProject = { ...project, rows: localRows };
+
 test("journal: an added screen replaces the view, others render as before", () => {
   const view = (screen: object) =>
     h(JournalView, {
       j: journal,
-      p: project,
+      p: localProject,
       panel: panel(screen),
       scenes: false,
       importButton: null,
@@ -366,7 +373,7 @@ test("journal: an added screen replaces the view, others render as before", () =
   expect(html(view({ screen: "extra" }), { useJournal })).toBe(
     '<section id="added"></section>',
   );
-  expect(seen.project).toBe(project);
+  expect(seen.project).toBe(localProject);
   expect(seen.sessions).toEqual([]);
   expect(html(view({ screen: "sessions" }), { useJournal })).toBe(loading);
   // A file opened from the journal passes the detail parts to its view.
@@ -401,24 +408,26 @@ const session = {
 
 test("listed sessions: state, saves and breaks, with a note between", () => {
   const line = (s: object, note?: unknown) => html(h(SessionLine, { s, note }));
-  expect(line(session)).toBe(
-    "<small>기록 완료 · 저장 2건 · 휴식 5분 0초</small>",
-  );
+  expect(line(session)).toBe("<small>저장 2건 · 휴식 5분 0초</small>");
   expect(line({ ...session, title: "초안", parts: [session.parts[0]] })).toBe(
-    "<small>09:00 · 기록 완료 · 저장 2건</small>",
+    "<small>09:00 · 저장 2건</small>",
+  );
+  expect(line({ ...session, state: "recovered" })).toBe(
+    "<small>중단된 기록 · 저장 2건 · 휴식 5분 0초</small>",
   );
   expect(line(session, h("i", null, "메모 "))).toBe(
-    "<small>기록 완료 <i>메모 </i>· 저장 2건 · 휴식 5분 0초</small>",
+    "<small>저장 2건<i>메모 </i> · 휴식 5분 0초</small>",
   );
 });
 
 test("session details: the done button and added parts in their places", () => {
+  const rows = localRows;
   const detail = (extra: object = {}) =>
     h(Detail, {
       panel: panel({ screen: "result", session: "s", finished: true }),
       pending: 0,
       s: session,
-      rows: project.rows,
+      rows,
       byRow: new Map(),
       go: nothing,
       back: nothing,
@@ -466,8 +475,8 @@ test("session details: the done button and added parts in their places", () => {
     h(Detail, {
       panel: panel({ screen: "file", file: 2 }),
       pending: 0,
-      row: project.rows[1],
-      rows: project.rows,
+      row: rows[1],
+      rows,
       byRow: new Map(),
       go: nothing,
       back: nothing,
