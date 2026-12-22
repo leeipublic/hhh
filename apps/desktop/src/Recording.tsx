@@ -84,7 +84,7 @@ export function useSurvey(
   };
 }
 function startTime(date: Date) {
-  if (language() === "en")
+  if (language() !== "ko")
     return date.toLocaleTimeString(locale(), {
       hour: "numeric",
       minute: "2-digit",

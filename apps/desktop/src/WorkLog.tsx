@@ -189,7 +189,7 @@ export function WorkLog(props: LogProps) {
 }
 function dateTitle(day: Day) {
   const date =
-    day.day && language() === "en"
+    day.day && language() !== "ko"
       ? new Date(day.day).toLocaleDateString(locale(), { timeZone: "UTC" })
       : (day.day?.replaceAll("-", ". ") ?? localize("workLog.unknownDate"));
   switch (day.source) {

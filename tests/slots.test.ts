@@ -228,7 +228,21 @@ const journal = {
 };
 const data = { projects: [], apps: [], autostart: false, journal };
 
-test("settings: pages, the privacy start page and added pages before About", () => {
+test("settings: pages, the privacy start page and added pages before About", async () => {
+  const { locales, catalog } = await load("generated/locales.ts");
+  // Verify the entire generated tail, then compare the original bilingual snapshot.
+  const additional = locales
+    .slice(2)
+    .map((tag: string) =>
+      html(h("option", { value: tag, lang: tag }, catalog[tag].name)),
+    )
+    .join("");
+  function originalOptions(markup: string) {
+    const english = '<option value="en" lang="en">English</option>';
+    if (!markup.includes(english)) return markup;
+    expect(markup).toContain(english + additional + "</select>");
+    return markup.replace(english + additional, english);
+  }
   const prefs = (extra: object = {}) =>
     h(Preferences, {
       scopePage: false,
@@ -243,9 +257,9 @@ test("settings: pages, the privacy start page and added pages before About", () 
       error: "",
       ...extra,
     });
-  expect(pin(same(() => prefs()))).toMatchSnapshot();
+  expect(pin(originalOptions(same(() => prefs())))).toMatchSnapshot();
   const privacy = same(() => prefs({ privacy: true }));
-  expect(pin(privacy)).toMatchSnapshot();
+  expect(pin(originalOptions(privacy))).toMatchSnapshot();
   expect(privacy).toContain("<h3>개인정보</h3>");
   expect(privacy).toContain("작업 기록은 이 기기에만 저장돼요.");
   expect(
