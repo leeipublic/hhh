@@ -125,6 +125,8 @@ mod tests {
             queued: Instant::now(),
             #[cfg(any(windows, target_os = "macos"))]
             early: false,
+            #[cfg(any(windows, target_os = "macos"))]
+            incomplete: None,
             first: None,
             worker: None,
             due,
