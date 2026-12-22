@@ -19,7 +19,7 @@ hmac = "0.13"
 jsonschema = { version = "0.66", default-features = false }
 getrandom = "0.4"
 
-rusqlite = { version = "0.44", features = ["bundled","backup"] }
+rusqlite = { version = "0.44", features = ["bundled","backup","serialize","limits","hooks"] }
 aes-gcm = "0.11"
 notify = "9"
 keyring = { version = "3.6", features = ["windows-native","apple-native"] }

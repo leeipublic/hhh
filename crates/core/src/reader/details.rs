@@ -16,6 +16,7 @@ use std::{
 
 mod candidates;
 mod creative;
+mod experimental;
 pub use candidates::suggest;
 mod geometry;
 pub(crate) mod layers;
@@ -112,6 +113,9 @@ impl Input {
 /// is chosen by the caller. This function does not infer chronological order.
 /// Run in an isolated process with a deadline (as in the CLI).
 pub fn inspect(scope: &Scope, current: &Path, previous: Option<&Path>) -> Result<Value> {
+    if let Some(ext) = experimental::format(current) {
+        return experimental::inspect(scope, ext, current, previous);
+    }
     let ext = format(current).ok_or("unsupported")?;
     if previous.is_some_and(|p| format(p) != Some(ext)) {
         return Err("different_format");
