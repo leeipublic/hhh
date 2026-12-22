@@ -1,8 +1,53 @@
-//! REAPER 0.1 declaration counts only. Never decode media or FX payloads.
+//! REAPER 0.1 explicit declaration diagnostics. Never decode media or FX payloads.
 use super::{BAD, File, LIMIT, Read, Result, Seek};
 use std::io::{BufRead, BufReader};
 
-pub(super) fn read(mut file: &File) -> Result<(u32, u32)> {
+use std::collections::BTreeMap;
+#[derive(Default)]
+struct Item {
+    id: Option<super::Tag>,
+    position: Option<f64>,
+    length: Option<f64>,
+}
+#[derive(Default)]
+pub(super) struct Placement {
+    timing: Vec<super::Tag>,
+    values: BTreeMap<super::Tag, (f64, f64)>,
+}
+impl Placement {
+    pub fn compare(&self, new: &Self, out: &mut BTreeMap<&'static str, i64>) {
+        if self.timing != new.timing
+            || self.values.is_empty()
+            || self.values.keys().ne(new.values.keys())
+        {
+            return;
+        }
+        let (mut moved, mut resized) = (0, 0);
+        for (id, (pos, len)) in &self.values {
+            let (p, l) = new.values[id];
+            moved += i64::from((p - pos).abs() > 1e-9);
+            resized += i64::from((l - len).abs() > 1e-9);
+        }
+        out.insert("items_moved", moved);
+        out.insert("length_changes", resized);
+    }
+}
+fn guid(raw: &str) -> bool {
+    raw.len() == 38
+        && raw.starts_with('{')
+        && raw.ends_with('}')
+        && raw[1..37].bytes().enumerate().all(|(i, c)| {
+            if matches!(i, 8 | 13 | 18 | 23) {
+                c == b'-'
+            } else {
+                c.is_ascii_hexdigit()
+            }
+        })
+}
+pub(super) fn read(mut file: &File, key: &super::Tag) -> Result<(u32, u32, Option<Placement>)> {
+    let mut candidate = None::<Item>;
+    let mut valid = true;
+    let mut layout = Placement::default();
     const MAX_BYTES: u64 = 8 * 1024 * 1024;
     file.rewind().map_err(|_| BAD)?;
     let mut input = BufReader::new(file.take(MAX_BYTES + 1));
@@ -48,20 +93,80 @@ pub(super) fn read(mut file: &File) -> Result<(u32, u32)> {
         } else if depth == 0 || first == "<REAPER_PROJECT" {
             return Err(BAD);
         } else if text == ">" {
+            if depth == 3
+                && let Some(item) = candidate.take()
+            {
+                if let (Some(id), Some(p), Some(l)) = (item.id, item.position, item.length) {
+                    valid &= layout.values.insert(id, (p, l)).is_none();
+                } else {
+                    valid = false;
+                }
+            }
             depth -= 1;
         } else if let Some(tag) = first.strip_prefix('<') {
             if tag.is_empty() || tag.contains('>') {
                 return Err(BAD);
+            }
+            if tag == "TEMPOENVEX" {
+                valid = false;
             }
             if depth == 1 {
                 track = tag == "TRACK";
                 tracks += u32::from(track);
             } else if track && depth == 2 && tag == "ITEM" {
                 items += 1;
+                if items <= 10000 {
+                    candidate = Some(Item::default())
+                } else {
+                    valid = false;
+                }
             }
             depth += 1;
             if depth > 128 {
                 return Err(LIMIT);
+            }
+        } else if depth == 1
+            && matches!(
+                first,
+                "TEMPO" | "TIMEMODE" | "TIMELOCKMODE" | "TEMPOENVLOCKMODE" | "PROJECT_TIMEBASE"
+            )
+        {
+            if layout.timing.len() < 32 {
+                layout.timing.push(super::tag(key, 9, text));
+            } else {
+                valid = false;
+            }
+        } else if depth == 3
+            && let Some(item) = candidate.as_mut()
+            && matches!(first, "IGUID" | "POSITION" | "LENGTH" | "BEATATTACHMODE")
+        {
+            let raw = fields.next().unwrap_or_default();
+            if fields.next().is_some() {
+                valid = false;
+            }
+            match first {
+                "IGUID" if guid(raw) => {
+                    valid &= item
+                        .id
+                        .replace(super::tag(key, 8, &raw.to_ascii_lowercase()))
+                        .is_none()
+                }
+                "POSITION" | "LENGTH" => {
+                    if let Ok(n) = raw.parse::<f64>()
+                        && n.is_finite()
+                        && (first == "POSITION" || n >= 0.0)
+                    {
+                        let dest = if first == "POSITION" {
+                            &mut item.position
+                        } else {
+                            &mut item.length
+                        };
+                        valid &= dest.replace(n).is_none();
+                    } else {
+                        valid = false;
+                    }
+                }
+                _ => valid = false,
             }
         } else if first.starts_with('>') {
             return Err(BAD);
@@ -70,5 +175,5 @@ pub(super) fn read(mut file: &File) -> Result<(u32, u32)> {
     if !started || depth != 0 {
         return Err(BAD);
     }
-    Ok((tracks, items))
+    Ok((tracks, items, valid.then_some(layout)))
 }

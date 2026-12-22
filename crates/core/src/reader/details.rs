@@ -39,6 +39,7 @@ const MAX_INPUT: u64 = 128 * 1024 * 1024;
 
 #[derive(Default)]
 struct Snapshot {
+    placement: Option<music::Placement>,
     office: Option<sheets::Contents>,
     samples: Option<tiles::TileSet>,
     composite: Option<Composite>,
@@ -172,6 +173,9 @@ pub fn inspect(scope: &Scope, current: &Path, previous: Option<&Path>) -> Result
                 now.limit("sample_geometry_changed");
             }
         }
+        if let (Some(a), Some(b)) = (&then.placement, &now.placement) {
+            a.compare(b, &mut changes);
+        }
         if let (Some(a), Some(b)) = (&then.office, &now.office)
             && !sheets::compare(a, b, &mut changes)
         {
@@ -242,8 +246,9 @@ fn read(file: &File, ext: &str, key: &[u8; 32]) -> Result<Snapshot> {
             result.count("labels", counts.labels);
             result.count("nodes_2d", counts.nodes_2d);
         }
-        "rpp" => match music::read(file) {
-            Ok((tracks, items)) => {
+        "rpp" => match music::read(file, key) {
+            Ok((tracks, items, placement)) => {
+                result.placement = placement;
                 result.count("declared_tracks", tracks);
                 result.count("declared_items", items);
             }

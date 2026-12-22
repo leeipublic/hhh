@@ -258,3 +258,23 @@ fn tracked_paragraphs_are_private() {
     assert!(!rows[1]["record"].to_string().contains("paragraph_moves"));
     assert!(!serde_json::to_string(&rows).unwrap().contains("SECRET"));
 }
+
+#[test]
+fn only_stable_item_ids_and_time_bases_support_placement() {
+    let project = |n, tempo| {
+        format!(
+            "<REAPER_PROJECT 0.1\nTEMPO {tempo} 4 4\n<TRACK\n<ITEM\nIGUID {{31B50534-E633-43E3-9A49-F4B791205EC9}}\nPOSITION {n}\nLENGTH 2.5\n<SOURCE WAVE\nFILE missing.wav\n>\n>\n>\n>\n"
+        )
+    };
+    let a = project(1, 120);
+    let b = project(2, 120);
+    let change = compare("rpp", a.as_bytes(), b.as_bytes());
+    assert_eq!(change["changes"]["items_moved"], 1);
+    assert_eq!(change["changes"]["length_changes"], 0);
+    assert!(
+        compare("rpp", a.as_bytes(), project(2, 90).as_bytes())["changes"]
+            .get("items_moved")
+            .is_none()
+    );
+    assert!(!change.to_string().contains("31B5"));
+}
