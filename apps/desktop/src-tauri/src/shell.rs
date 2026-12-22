@@ -22,13 +22,12 @@ pub fn language() -> &'static str {
     *LANGUAGE.lock().unwrap_or_else(|err| err.into_inner())
 }
 
-#[cfg(hhh_online)]
 pub fn native_text(language: &str, key: &str) -> Option<&'static str> {
     MENUS.get(language)?.get(key).map(String::as_str)
 }
 
 pub fn file_label() -> &'static str {
-    &MENUS[language()]["native.files"]
+    native_text(language(), "native.files").expect("validated file menu label")
 }
 
 pub fn tray_text(language: &str) -> Option<(String, &'static str, &'static str)> {
