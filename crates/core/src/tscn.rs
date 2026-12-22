@@ -1,5 +1,7 @@
 //! Count direct Godot scene declarations without resolving resources or running scripts.
 //! https://docs.godotengine.org/en/stable/engine_details/file_formats/tscn.html
+use sha2::{Digest, Sha256};
+use std::collections::BTreeMap;
 use std::{
     fs::File,
     io::{Read, Seek, SeekFrom},
@@ -23,10 +25,11 @@ pub(crate) struct Declarations {
     pub nodes_2d: u32,
     pub instances: u32,
     pub external: u32,
+    detail: Option<Nodes>,
 }
 pub(crate) fn declarations(mut file: &File) -> Result<Declarations> {
     let original = file.stream_position().map_err(|_| BAD)?;
-    let result = inspect(file, None);
+    let result = inspect(file, None, false);
     file.seek(SeekFrom::Start(original)).map_err(|_| BAD)?;
     result
 }
@@ -34,10 +37,17 @@ pub(crate) fn declarations(mut file: &File) -> Result<Declarations> {
 pub(crate) type DeclaredPaths = Vec<(String, Option<String>)>;
 pub(crate) fn paths(file: &File) -> Result<(u32, DeclaredPaths)> {
     let mut paths = Vec::new();
-    let count = inspect(file, Some(&mut paths))?;
+    let count = inspect(file, Some(&mut paths), false)?;
     Ok((count.external, paths))
 }
-fn inspect(mut file: &File, mut refs: Option<&mut DeclaredPaths>) -> Result<Declarations> {
+pub(crate) fn diagnostic(file: &File) -> Result<Declarations> {
+    inspect(file, None, true)
+}
+fn inspect(
+    mut file: &File,
+    mut refs: Option<&mut DeclaredPaths>,
+    detailed: bool,
+) -> Result<Declarations> {
     let deadline = Instant::now() + Duration::from_secs(30);
     let size = file.metadata().map_err(|_| BAD)?.len();
     if size > MAX_BYTES {
@@ -57,7 +67,10 @@ fn inspect(mut file: &File, mut refs: Option<&mut DeclaredPaths>) -> Result<Decl
     }
     let mut scene = Parser(bytes.strip_prefix(b"\xef\xbb\xbf").unwrap_or(&bytes));
     let mut sections = 0;
-    let mut counts = Declarations::default();
+    let mut counts = Declarations {
+        detail: detailed.then(Nodes::default),
+        ..Default::default()
+    };
     loop {
         scene.skip();
         if Instant::now() >= deadline {
@@ -87,8 +100,20 @@ fn inspect(mut file: &File, mut refs: Option<&mut DeclaredPaths>) -> Result<Decl
             if sections == 0 {
                 return Err(BAD);
             }
-            scene.key()?;
+            let key = scene.key()?;
+            let start = scene.0;
             scene.value()?;
+            if let Some(info) = &mut counts.detail
+                && let Some(node) = info.current.and_then(|id| info.values.get_mut(&id))
+            {
+                let raw = &start[..start.len() - scene.0.len()];
+                let tag = Sha256::digest(raw.trim_ascii());
+                node.properties.update(Sha256::digest(key));
+                node.properties.update(tag);
+                if matches!(key, b"position" | b"global_position") {
+                    node.position = Some(tag.into());
+                }
+            }
         }
     }
 }
@@ -269,6 +294,11 @@ impl<'a> Parser<'a> {
         }
         let collect = tag == b"ext_resource" && refs.is_some() && counts.external <= 256;
         let (mut path, mut id, mut kind) = (None, None, None);
+        let mut node = Node::default();
+        let mut uid = None;
+        if let Some(info) = &mut counts.detail {
+            info.current = None;
+        }
         let mut name = false;
         let mut parent = false;
         let mut direct = false;
@@ -302,6 +332,21 @@ impl<'a> Parser<'a> {
                         return Err("unsupported");
                     }
                 }
+                (b"node", b"unique_id") if counts.detail.is_some() => {
+                    let start = self.0;
+                    self.value()?;
+                    let data = &start[..start.len() - self.0.len()];
+                    if uid.is_some() {
+                        counts.detail = None;
+                    }
+                    uid = std::str::from_utf8(data.trim_ascii())
+                        .ok()
+                        .and_then(|s| s.parse::<u32>().ok())
+                        .filter(|v| *v > 0);
+                    if uid.is_none() {
+                        counts.detail = None;
+                    }
+                }
                 (b"node", b"name" | b"parent" | b"type" | b"instance_placeholder") => {
                     let field = match key {
                         b"name" => &mut name,
@@ -309,6 +354,14 @@ impl<'a> Parser<'a> {
                         _ => &mut direct,
                     };
                     let value = self.quoted()?.trim_ascii();
+                    if counts.detail.is_some() {
+                        if key == b"name" {
+                            node.name = Sha256::digest(value).into();
+                        }
+                        if key == b"parent" {
+                            node.parent = Some(Sha256::digest(value).into());
+                        }
+                    }
                     if *field || value.is_empty() {
                         return Err(BAD);
                     }
@@ -351,6 +404,56 @@ impl<'a> Parser<'a> {
         if tag == b"node" && (!name || parent == root || (root && !direct)) {
             return Err(BAD);
         }
+        if direct && let Some(info) = &mut counts.detail {
+            if let Some(uid) = uid
+                && info.values.insert(uid, node).is_none()
+            {
+                info.current = Some(uid);
+            } else {
+                counts.detail = None;
+            }
+        }
         Ok(direct)
+    }
+}
+
+#[derive(Default)]
+struct Nodes {
+    current: Option<u32>,
+    values: BTreeMap<u32, Node>,
+}
+#[derive(Default)]
+struct Node {
+    name: [u8; 32],
+    parent: Option<[u8; 32]>,
+    properties: Sha256,
+    position: Option<[u8; 32]>,
+}
+impl Declarations {
+    // Explicit comparison only. Node IDs are scoped to the selected scene.
+    pub(crate) fn compare(&self, next: &Self, out: &mut BTreeMap<&'static str, i64>) {
+        let (Some(a), Some(b)) = (&self.detail, &next.detail) else {
+            return;
+        };
+        let (mut common, mut edited, mut renamed, mut parents, mut position) = (0, 0, 0, 0, 0);
+        for (id, before) in &a.values {
+            if let Some(after) = b.values.get(id) {
+                common += 1;
+                let name = before.name != after.name;
+                let parent = before.parent != after.parent;
+                let properties =
+                    before.properties.clone().finalize() != after.properties.clone().finalize();
+                edited += i64::from(name || parent || properties);
+                renamed += i64::from(name);
+                parents += i64::from(parent);
+                position += i64::from(before.position != after.position);
+            }
+        }
+        out.insert("nodes_added", (b.values.len() - common) as i64);
+        out.insert("nodes_removed", (a.values.len() - common) as i64);
+        out.insert("nodes_changed", edited);
+        out.insert("nodes_renamed", renamed);
+        out.insert("nodes_repositioned", position);
+        out.insert("parent_paths_changed", parents);
     }
 }

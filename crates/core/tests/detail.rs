@@ -278,3 +278,18 @@ fn only_stable_item_ids_and_time_bases_support_placement() {
     );
     assert!(!change.to_string().contains("31B5"));
 }
+#[test]
+fn node_identity_and_direct_property_changes() {
+    let a = "[gd_scene format=3]\n[node name=\"Root\" type=\"Node2D\" unique_id=11]\n[node name=\"Title\" type=\"Label\" parent=\".\" unique_id=12]\nposition = Vector2(1, 1)\n";
+    let b = a.replace("Title", "Name").replace("(1, 1)", "(2, 1)");
+    let report = compare("tscn", a.as_bytes(), b.as_bytes());
+    for field in ["nodes_changed", "nodes_renamed", "nodes_repositioned"] {
+        assert_eq!(report["changes"][field], 1);
+    }
+    let duplicate = b.replace("=12", "=11");
+    assert!(
+        compare("tscn", a.as_bytes(), duplicate.as_bytes())["changes"]
+            .get("nodes_changed")
+            .is_none()
+    );
+}

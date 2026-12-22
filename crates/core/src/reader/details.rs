@@ -39,6 +39,7 @@ const MAX_INPUT: u64 = 128 * 1024 * 1024;
 
 #[derive(Default)]
 struct Snapshot {
+    scene: Option<crate::tscn::Declarations>,
     placement: Option<music::Placement>,
     office: Option<sheets::Contents>,
     samples: Option<tiles::TileSet>,
@@ -173,6 +174,9 @@ pub fn inspect(scope: &Scope, current: &Path, previous: Option<&Path>) -> Result
                 now.limit("sample_geometry_changed");
             }
         }
+        if let (Some(a), Some(b)) = (&then.scene, &now.scene) {
+            a.compare(b, &mut changes);
+        }
         if let (Some(a), Some(b)) = (&then.placement, &now.placement) {
             a.compare(b, &mut changes);
         }
@@ -239,12 +243,13 @@ fn read(file: &File, ext: &str, key: &[u8; 32]) -> Result<Snapshot> {
         }
         "pptx" | "xlsx" => sheets::read(file, ext, key, &mut result)?,
         "tscn" => {
-            let counts = crate::tscn::declarations(file)?;
+            let counts = crate::tscn::diagnostic(file)?;
             result.count("nodes", counts.nodes);
             result.count("instances", counts.instances);
             result.count("external_declarations", counts.external);
             result.count("labels", counts.labels);
             result.count("nodes_2d", counts.nodes_2d);
+            result.scene = Some(counts);
         }
         "rpp" => match music::read(file, key) {
             Ok((tracks, items, placement)) => {
