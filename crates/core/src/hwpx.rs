@@ -69,6 +69,9 @@ fn sections(
         if !section_path(&path) {
             return Err(UNKNOWN);
         }
+        if let Some(l) = layout.as_deref_mut() {
+            l.section();
+        }
         let mut body = String::new();
         archive.read(&path, |input, deadline| {
             parse(
@@ -333,12 +336,18 @@ use hmac::{Hmac, KeyInit, Mac};
 use sha2::Sha256;
 use std::time::Duration;
 
-pub(crate) fn capture(file: &File, key: &[u8; 32]) -> Result<(usize, Tokens)> {
+pub(crate) fn capture(
+    file: &File,
+    key: &[u8; 32],
+    extra: &mut crate::store::detail::Extras,
+) -> Result<(usize, Tokens)> {
     let deadline = Instant::now() + Duration::from_secs(30);
     let mut out = vec![];
     let mut count = 0;
-    for (id, body) in read_hwpx(file)? {
-        let values = tokens(&body, key, deadline).ok_or(LIMIT)?;
+    let mut layout = crate::reader::details::Layout::default();
+    let parts = with_layout(file, Some(&mut layout))?;
+    for (id, body) in &parts {
+        let values = tokens(body, key, deadline).ok_or(LIMIT)?;
         count += values.len();
         if count > MAX_GRAPHEMES {
             return Err(LIMIT);
@@ -352,6 +361,7 @@ pub(crate) fn capture(file: &File, key: &[u8; 32]) -> Result<(usize, Tokens)> {
         out.push(mac.finalize().into_bytes().into());
         out.extend(values);
     }
+    extra.paragraphs = layout.collect(key, &parts);
     Ok((count, out))
 }
 fn unpack(mut blocks: &[[u8; 32]]) -> Option<std::collections::BTreeMap<[u8; 32], Tokens>> {

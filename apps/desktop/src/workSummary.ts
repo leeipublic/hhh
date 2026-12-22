@@ -513,6 +513,27 @@ function regionText(changed: number, total: number) {
   );
 }
 export function localDetailText(row: Row) {
+  const v = row.detail_v2;
+  const format = row.record.observation.format;
+  if (
+    v?.state === "compared" &&
+    row.previous &&
+    v.basis === row.previous &&
+    !row.correction &&
+    (format === "docx" || format === "hwpx")
+  ) {
+    const { paragraph_moves: m, paragraph_edits: e } = v.facts;
+    return [
+      count(m) && m > 0 && m <= 10000
+        ? tr(`문단 ${m}개 이동`, `Paragraphs moved · ${m}`)
+        : "",
+      count(e) && e > 0 && e <= 10000
+        ? tr(`문단 ${e}개 수정`, `Paragraphs edited · ${e}`)
+        : "",
+    ]
+      .filter(Boolean)
+      .join(" · ");
+  }
   const detail = localDetail(row);
   if (!detail) return "";
   const regions =

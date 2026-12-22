@@ -18,7 +18,7 @@ mod candidates;
 mod creative;
 pub use candidates::suggest;
 mod geometry;
-mod paragraphs;
+pub(crate) mod paragraphs;
 pub(crate) mod sheets;
 pub(crate) mod tiles;
 pub(crate) use paragraphs::{Layout, alignment};
@@ -41,7 +41,7 @@ struct Snapshot {
     office: Option<sheets::Contents>,
     samples: Option<tiles::TileSet>,
     composite: Option<Composite>,
-    paragraphs: Option<(Tag, Vec<Tag>)>,
+    paragraphs: Option<paragraphs::Paragraphs>,
     metrics: BTreeMap<&'static str, u64>,
     limits: BTreeSet<&'static str>,
 }

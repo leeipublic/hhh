@@ -7,8 +7,48 @@ use std::{collections::HashMap, hash::Hash};
 pub(crate) struct Layout {
     pub table: bool,
     starts: Vec<usize>,
+    sections: Vec<usize>,
 }
 impl Layout {
+    pub fn section(&mut self) {
+        if self.sections.len() <= 10000 {
+            self.sections.push(self.starts.len());
+        }
+    }
+    pub fn collect(&self, key: &Tag, parts: &[(String, String)]) -> Option<Paragraphs> {
+        if self.table
+            || self.starts.len() > 10000
+            || self.starts.is_empty()
+            || parts.len() != self.sections.len().max(1)
+        {
+            return None;
+        }
+        let mut out = Vec::new();
+        for (i, (name, body)) in parts.iter().enumerate() {
+            let a = self.sections.get(i).copied().unwrap_or(0);
+            let b = self
+                .sections
+                .get(i + 1)
+                .copied()
+                .unwrap_or(self.starts.len());
+            let starts = self.starts.get(a..b)?;
+            if starts.first() != Some(&0) {
+                return None;
+            }
+            let scope = tag(key, 0, name);
+            let mut ordered = Vec::new();
+            for (pos, &start) in starts.iter().enumerate() {
+                let end = starts.get(pos + 1).copied().unwrap_or(body.len());
+                let paragraph = body.get(start..end)?;
+                if !paragraph.trim().is_empty() {
+                    ordered.push(tag(&scope, 1, paragraph));
+                }
+            }
+            out.push((scope, ordered));
+        }
+        out.sort_unstable_by_key(|v| v.0);
+        Some(Paragraphs(out))
+    }
     pub fn mark(&mut self, offset: usize) {
         if self.starts.len() <= 10000 {
             self.starts.push(offset);
@@ -18,7 +58,7 @@ impl Layout {
 
 pub(super) fn read(file: &File, ext: &str, key: &Tag, out: &mut Snapshot) -> Result<()> {
     let mut layout = Layout::default();
-    let mut parts = if ext == "docx" {
+    let parts = if ext == "docx" {
         let doc = docx::with_layout(file, Some(&mut layout)).map_err(|e| match e {
             docx::Fault::Damaged => "damaged",
             docx::Fault::Limited => LIMIT,
@@ -42,37 +82,41 @@ pub(super) fn read(file: &File, ext: &str, key: &Tag, out: &mut Snapshot) -> Res
         return Ok(());
     }
     out.count("paragraphs", layout.starts.len() as u32);
-    if layout.table || parts.len() != 1 || layout.starts.is_empty() {
+    out.paragraphs = layout.collect(key, &parts);
+    if out.paragraphs.is_none() {
         out.limit("paragraph_alignment_unavailable");
-        return Ok(());
     }
-    let (part, body) = parts.pop().ok_or("damaged")?;
-    if layout.starts[0] != 0 {
-        return Err("damaged");
-    }
-    let scope = tag(key, 0, &part);
-    layout.starts.push(body.len());
-    let mut ordered = Vec::new();
-    for pair in layout.starts.windows(2) {
-        let paragraph = body.get(pair[0]..pair[1]).ok_or("damaged")?;
-        if paragraph.trim().is_empty() {
-            out.limit("paragraph_alignment_unavailable");
-            return Ok(());
-        }
-        ordered.push(tag(&scope, 1, paragraph));
-    }
-    out.paragraphs = Some((scope, ordered));
     Ok(())
 }
 
-/// Paragraph alignment in one scope. Counts keep the old meaning for the
-/// existing diagnostic: any ambiguous region makes the whole result unknown.
-pub(super) fn align(a: &(Tag, Vec<Tag>), b: &(Tag, Vec<Tag>)) -> Option<Alignment> {
-    if a.0 != b.0 {
+#[derive(Clone, serde::Serialize, serde::Deserialize)]
+pub(crate) struct Paragraphs(pub(super) Vec<(Tag, Vec<Tag>)>);
+
+// Never align across HWPX section boundaries or reuse an ambiguous anchor.
+pub(crate) fn align(a: &Paragraphs, b: &Paragraphs) -> Option<Alignment> {
+    if a.0.len() != b.0.len() {
         return None;
     }
-    let found = alignment(&a.1, &b.1);
-    (found.undecided == 0).then_some(found)
+    let mut total = Alignment::default();
+    for ((left, x), (right, y)) in a.0.iter().zip(&b.0) {
+        if left != right {
+            return None;
+        }
+        let found = alignment(x, y);
+        if found.undecided != 0
+            || found
+                .edited
+                .windows(2)
+                .any(|v| v[1].0 == v[0].0 + 1 && v[1].1 == v[0].1 + 1)
+        {
+            return None;
+        }
+        total.moves += found.moves;
+        total.edits += found.edits;
+        total.added += found.added;
+        total.removed += found.removed;
+    }
+    Some(total)
 }
 
 /// Paragraph changes between two ordered digest lists.

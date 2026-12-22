@@ -56,11 +56,18 @@ impl Version {
     }
     /// Keep a content-free version when a known document exceeds parser limits.
     pub fn document(&mut self, file: &File) -> Result<Option<crate::docx::Snapshot>, &'static str> {
-        use crate::docx::{Fault, read_docx};
+        self.document_layout(file, None)
+    }
+    pub fn document_layout(
+        &mut self,
+        file: &File,
+        layout: Option<&mut reader::details::Layout>,
+    ) -> Result<Option<crate::docx::Snapshot>, &'static str> {
+        use crate::docx::Fault;
         if reader_route(self.format) != Some(ReaderRoute::DirectDocx) {
             return Ok(None);
         }
-        match read_docx(file) {
+        match crate::docx::with_layout(file, layout) {
             Ok(snapshot) => return Ok(Some(snapshot)),
             Err(Fault::Limited) if !self.uncertain => self.reason = "limited",
             Err(Fault::Encrypted) => self.reason = "encrypted",
@@ -106,7 +113,7 @@ impl Version {
         }
         let obs = &mut record["observation"];
         if route == ReaderRoute::DirectHwpx {
-            let (count, blocks) = match crate::hwpx::capture(file, key) {
+            let (count, blocks) = match crate::hwpx::capture(file, key, &mut self.extra) {
                 Ok(data) => data,
                 Err(reason) => {
                     obs["limits"][0] = json!(reason);

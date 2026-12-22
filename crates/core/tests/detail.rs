@@ -221,3 +221,40 @@ fn live_return_preserves_the_intermediate() {
     assert!(rows[2]["detail_v2"].get("regions").is_none());
     assert!(!rows[2]["record"].to_string().contains("same_pixels"));
 }
+#[test]
+fn blank_move() {
+    assert_eq!(
+        paragraphs("<w:p><w:r><w:t> </w:t></w:r></w:p>")["changes"]["paragraph_moves"],
+        1
+    );
+}
+
+#[test]
+fn tracked_paragraphs_are_private() {
+    use hhh_core::watch::Tracker;
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().canonicalize().unwrap().join("selected");
+    fs::create_dir(&root).unwrap();
+    let db = tmp.path().join("history");
+    let mut tracker = Tracker::with_key(&root, &db, &[], [3; 32]).unwrap();
+    for words in [["A", "B", "SECRET"], ["SECRET", "A", "B"]] {
+        let items = words
+            .map(|word| format!("<w:p><w:r><w:t>{word}</w:t></w:r></w:p>"))
+            .join("<w:p/>");
+        docx::write_package(
+            &root.join("draft.docx"),
+            &format!(
+                r#"<w:document xmlns:w="{}"><w:body>{items}</w:body></w:document>"#,
+                docx::WORD
+            ),
+            "",
+        );
+        tracker.reconcile().unwrap();
+    }
+    let rows = tracker.rows().unwrap();
+    let facts = &rows[1]["detail_v2"]["facts"];
+    assert_eq!(facts["paragraph_moves"], 1);
+    assert_eq!(facts["paragraph_edits"], 0);
+    assert!(!rows[1]["record"].to_string().contains("paragraph_moves"));
+    assert!(!serde_json::to_string(&rows).unwrap().contains("SECRET"));
+}

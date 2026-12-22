@@ -1,6 +1,6 @@
 //! Explicit, local predecessor review. No global discovery, saved decisions,
 //! made-up chronology, template matching or automatic lineage changes.
-use super::{Input, LIMIT, Result, Scope, Tag, format, paragraphs, read};
+use super::{Input, LIMIT, Result, Scope, format, paragraphs, read};
 use serde_json::{Value, json};
 use std::{
     collections::HashMap,
@@ -20,8 +20,11 @@ fn ordinal(path: &Path) -> Option<(&str, u32)> {
     (value != 0).then_some((stem, value))
 }
 
-fn edited_position(a: &(Tag, Vec<Tag>), b: &(Tag, Vec<Tag>)) -> Option<usize> {
+fn edited_position(a: &paragraphs::Paragraphs, b: &paragraphs::Paragraphs) -> Option<usize> {
     let found = paragraphs::align(a, b)?;
+    let ([a], [b]) = (a.0.as_slice(), b.0.as_slice()) else {
+        return None;
+    };
     if a.1.len() < 5 || (found.edits, found.moves, found.added, found.removed) != (1, 0, 0, 0) {
         return None;
     }

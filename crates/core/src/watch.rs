@@ -324,7 +324,10 @@ fn measure(
     source: Source,
     key: &[u8; 32],
 ) -> Result<Metrics> {
-    let snapshot = version.document(&opened.file).map_err(|_| "unreadable")?;
+    let mut layout = crate::reader::details::Layout::default();
+    let snapshot = version
+        .document_layout(&opened.file, Some(&mut layout))
+        .map_err(|_| "unreadable")?;
     let (record, current) = if snapshot.is_none() {
         version.analyze(
             &opened.file,
@@ -345,6 +348,9 @@ fn measure(
         let snapshot = snapshot.ok_or("unreadable")?;
         let deadline = Instant::now() + Duration::from_secs(30);
         let current = tokens(&snapshot.body, key, deadline);
+        if current.is_some() {
+            version.extra.paragraphs = layout.collect(key, &[(String::new(), snapshot.body)]);
+        }
         let now = OffsetDateTime::now_local()
             .unwrap_or_else(|_| OffsetDateTime::now_utc())
             .format(&Rfc3339)

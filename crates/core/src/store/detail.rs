@@ -1,6 +1,9 @@
 //! Device-only measurements. No original pixels, paths or document text.
 use super::*;
-use crate::reader::details::tiles;
+use crate::reader::details::{
+    paragraphs::{Paragraphs, align},
+    tiles,
+};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
@@ -59,6 +62,7 @@ pub(super) fn invalidate(db: &Connection, c: &Aes256Gcm) -> Result<()> {
 
 #[derive(Default)]
 pub(crate) struct Extras {
+    pub paragraphs: Option<Paragraphs>,
     pub pixels: Option<Tag>,
     pub legacy: Option<Value>,
     pub policy: Option<Policy>,
@@ -227,6 +231,7 @@ struct Mark {
 }
 #[derive(Default, Serialize, Deserialize)]
 struct Trail {
+    paragraphs: Option<Paragraphs>,
     marks: Vec<Mark>,
 }
 impl Trail {
@@ -286,6 +291,15 @@ impl Store {
                 trail = read(&self.cipher, &format!("trail:2:{old}"), &data).unwrap_or_default();
             }
         }
+        if let (Some(a), Some(b)) = (&trail.paragraphs, &x.paragraphs)
+            && let Some(delta) = align(a, b)
+        {
+            facts.insert("paragraph_moves".into(), delta.moves as i64);
+            facts.insert("paragraph_edits".into(), delta.edits as i64);
+            facts.insert("paragraphs_added".into(), delta.added as i64);
+            facts.insert("paragraphs_removed".into(), delta.removed as i64);
+        }
+        trail.paragraphs = x.paragraphs.clone();
         let observation = &input.record["observation"];
         if observation["source"] != "local_snapshot" {
             trail.marks.clear();

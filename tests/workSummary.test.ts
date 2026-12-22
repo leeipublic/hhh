@@ -276,3 +276,19 @@ test("a map must match the count, dimensions, order and exact baseline", async (
   expect(regionLabel({ ...grid, changed: [4] }, 4, 1)).toBe("");
   expect(regionLabel({ ...grid, changed: [2, 2] }, 4, 2)).toBe("");
 });
+
+test("show confirmed movement only on the compared document", () => {
+  const row = {
+    id: 2,
+    previous: 1,
+    record: { observation: { format: "docx", source: "local_snapshot" } },
+    detail_v2: {
+      basis: 1,
+      state: "compared",
+      facts: { paragraph_moves: 1, paragraph_edits: 0 },
+    },
+  } as unknown as Row;
+  expect(localDetailText(row)).toBe("문단 1개 이동");
+  row.previous = null;
+  expect(localDetailText(row)).toBe("");
+});
