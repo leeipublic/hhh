@@ -1,0 +1,118 @@
+use hhh_core::{reader::details::inspect, scope::Scope};
+use std::{fs, path::Path};
+#[allow(dead_code)]
+#[path = "../../../fixtures/docx/mod.rs"]
+mod docx;
+
+fn compare(ext: &str, a: &[u8], b: &[u8]) -> serde_json::Value {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().canonicalize().unwrap();
+    let (a_name, b_name) = (format!("a.{ext}"), format!("b.{ext}"));
+    fs::write(root.join(&a_name), a).unwrap();
+    fs::write(root.join(&b_name), b).unwrap();
+    inspect(
+        &Scope::new(&root, &[]).unwrap(),
+        Path::new(&b_name),
+        Some(Path::new(&a_name)),
+    )
+    .unwrap()
+}
+
+fn psd(width: usize, height: usize, compressed: bool, last: u8) -> Vec<u8> {
+    let mut out = b"8BPS\0\x01\0\0\0\0\0\0\0\x03".to_vec();
+    out.extend((height as u32).to_be_bytes());
+    out.extend((width as u32).to_be_bytes());
+    out.extend([0, 8, 0, 3]);
+    out.extend([0; 12]);
+    out.extend([0, u8::from(compressed)]);
+    let mut data = Vec::new();
+    for y in 0..height * 3 {
+        let mut row = vec![0; width];
+        if y == height * 3 - 1 {
+            row[width - 1] = last;
+        }
+        if compressed {
+            let start = data.len();
+            for chunk in row.chunks(128) {
+                if chunk.len() > 1 && chunk.iter().all(|b| *b == 0) {
+                    data.extend([(257 - chunk.len()) as u8, 0]);
+                } else {
+                    data.push((chunk.len() - 1) as u8);
+                    data.extend(chunk);
+                }
+            }
+            out.extend(((data.len() - start) as u16).to_be_bytes());
+        } else {
+            data.extend(row);
+        }
+    }
+    out.extend(data);
+    out
+}
+
+#[test]
+fn bounded_rgb_samples() {
+    let a = psd(64, 64, false, 0);
+    let b = psd(64, 64, false, 1);
+    assert_eq!(
+        compare("psd", &a, &b)["changes"]["changed_sample_area_upper_bound"],
+        4096
+    );
+    let mut big = a.clone();
+    big[23] = 16;
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().canonicalize().unwrap();
+    fs::write(root.join("deep.psd"), big).unwrap();
+    assert_eq!(
+        inspect(&Scope::new(&root, &[]).unwrap(), "deep.psd".as_ref(), None).unwrap_err(),
+        "unsupported"
+    );
+}
+
+fn paragraphs(blank: &str) -> serde_json::Value {
+    let tmp = tempfile::tempdir().unwrap();
+    let make = |words: [&str; 3]| {
+        let items = words
+            .map(|word| format!("<w:p><w:r><w:t>{word}</w:t></w:r></w:p>"))
+            .join(blank);
+        let path = tmp.path().join("sample.docx");
+        docx::write_package(
+            &path,
+            &format!(
+                r#"<w:document xmlns:w="{}"><w:body>{items}</w:body></w:document>"#,
+                docx::WORD
+            ),
+            "",
+        );
+        fs::read(path).unwrap()
+    };
+    compare("docx", &make(["A", "B", "C"]), &make(["C", "A", "B"]))
+}
+
+#[test]
+fn unique_paragraph_moves() {
+    assert_eq!(paragraphs("")["changes"]["paragraph_moves"], 1);
+}
+
+#[test]
+fn position_is_not_quantity() {
+    let rpp = |items: &str| format!("<REAPER_PROJECT 0.1\n<TRACK\n{items}>\n>\n");
+    let item = "<ITEM\nPOSITION 1\nLENGTH 2\n>\n";
+    let a = rpp(item);
+    let moved = compare(
+        "rpp",
+        a.as_bytes(),
+        a.replace("POSITION 1", "POSITION 2").as_bytes(),
+    );
+    assert_eq!(moved["changes"]["declared_items"], 0);
+    assert_eq!(
+        compare("rpp", a.as_bytes(), rpp(&item.repeat(2)).as_bytes())["changes"]["declared_items"],
+        1
+    );
+    let scene = "[gd_scene format=3]\n[node name=\"Root\" type=\"Node2D\" unique_id=11]\n[node name=\"Title\" type=\"Label\" parent=\".\" unique_id=12]\nposition = Vector2(1, 1)\n";
+    let other = scene.replace("Title", "Name").replace("(1, 1)", "(2, 1)");
+    assert_eq!(
+        compare("tscn", scene.as_bytes(), other.as_bytes())["changes"]["nodes"],
+        0
+    );
+}
