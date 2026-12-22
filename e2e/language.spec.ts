@@ -18,6 +18,11 @@ test("switch language live without losing a search or translating user data", as
   await page.getByLabel("Search records").fill("봄 여행");
   // The Settings control follows the language too.
   await openSettings(page, "Settings");
+  await expect(
+    page
+      .getByRole("combobox", { name: "Language" })
+      .locator('option[value="ko"], option[value="en"]'),
+  ).toHaveText(["한국어", "English"]);
   await page.getByRole("combobox", { name: "Language" }).selectOption("ko");
   await expect(page.getByRole("dialog", { name: "기록 설정" })).toBeVisible();
   // The window title follows a live language switch, not only a reload.
