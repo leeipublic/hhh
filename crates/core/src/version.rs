@@ -139,6 +139,21 @@ impl Version {
             }
         };
         basis.prepare_cache(key, source != "historical_import");
+        if let reader::Basis::Psd(p) = &basis
+            && let Some((w, h, d)) = p.rgb
+            && let Some(profile) = p.profile
+        {
+            use sha2::{Digest, Sha256};
+            self.extra.pixels = Some(
+                Sha256::new()
+                    .chain_update(w.to_be_bytes())
+                    .chain_update(h.to_be_bytes())
+                    .chain_update(profile)
+                    .chain_update(d)
+                    .finalize()
+                    .into(),
+            );
+        }
         let (changes, local_changes) = previous
             .map(|old| basis.compare_detail(old, &mut self.extra))
             .unwrap_or_default();

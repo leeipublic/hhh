@@ -49,3 +49,25 @@ test("a small local change is not pushed out by colour changes", () => {
     20,
   );
 });
+
+test("only matching saved states on the visible chain can reveal an intermediate", async () => {
+  const { matchingSave } = await import("../apps/desktop/src/story.js");
+  const rows = new Map([
+    [1, { id: 1 }],
+    [2, { id: 2, previous: 1 }],
+    [
+      3,
+      {
+        id: 3,
+        previous: 2,
+        detail_v2: { basis: 2, facts: { same_pixels: 1 } },
+      },
+    ],
+  ]) as unknown as Map<number, import("../apps/desktop/src/log.js").Row>;
+  const check = () => matchingSave(rows.get(3)!, rows);
+  expect(check()).toBe("same_pixels");
+  rows.get(2)!.correction = "separated";
+  expect(check()).toBeUndefined();
+  rows.delete(2);
+  expect(check()).toBeUndefined();
+});

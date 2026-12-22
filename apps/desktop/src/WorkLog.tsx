@@ -1,3 +1,4 @@
+import { matchingSave } from "./story";
 import { tr, locale, language } from "./i18n.js";
 import { useEffect, useRef, useMemo, useLayoutEffect, useState } from "react";
 import {
@@ -562,6 +563,7 @@ function Entries({
   }>();
   const [editing, edit] = useState<number>();
 
+  const [origin, setOrigin] = useState<number>();
   const [comparing, compare] = useState<number>();
   const imported = editing == null ? undefined : byId.get(editing);
   useLayoutEffect(() => {
@@ -845,6 +847,8 @@ function Entries({
       group.total && row.previous ? byId.get(row.previous) : undefined;
     const changed = group.status === "modified";
     const local = group.total && localDetailText(row);
+    const match = previous && matchingSave(row, byId);
+    const back = origin ? byId.get(origin) : undefined;
     const warning = analysisWarning(r.observation.limits);
     const detail = reference
       ? tr("위치 이동 · 새 저장 없음", "Moved · No new save")
@@ -938,6 +942,36 @@ function Entries({
             <span className={a.local}>
               {tr("기기 전용 ·", "Local only ·")} {local}
             </span>
+          )}
+          {match && previous && (
+            <button
+              className={a.compare}
+              data-action="intermediate"
+              onClick={() => {
+                setOrigin(row.id);
+                locate(previous.id, "return");
+              }}
+            >
+              {match === "same_pixels"
+                ? tr("이전 합성 그림과 일치", "Earlier composite matches")
+                : match === "same_body"
+                  ? tr("이전 본문과 일치", "Earlier text matches")
+                  : tr("이전 파일과 일치", "Earlier file matches")}{" "}
+              · {tr("중간 저장 보기", "View intermediate save")}
+            </button>
+          )}
+          {back?.previous === row.id && matchingSave(back, byId) && (
+            <button
+              className={a.compare}
+              data-action="return"
+              onClick={() => {
+                setOrigin(undefined);
+                locate(back.id, "intermediate");
+              }}
+            >
+              <Icon name="back" />
+              {tr("원래 저장으로", "Back to save")}
+            </button>
           )}
           {!reference && parts.note?.(row)}
           {!reference && warning && (

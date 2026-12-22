@@ -5,6 +5,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
 pub(super) const DDL:&str="
+CREATE TABLE IF NOT EXISTS recording_basis(version INTEGER PRIMARY KEY REFERENCES versions(id) ON DELETE CASCADE,payload BLOB NOT NULL) STRICT;
 CREATE TABLE IF NOT EXISTS recording_policy(id INTEGER PRIMARY KEY CHECK(id=1),payload BLOB NOT NULL) STRICT;
 CREATE TABLE IF NOT EXISTS recording_detail(version INTEGER PRIMARY KEY REFERENCES versions(id) ON DELETE CASCADE,
  rule INTEGER NOT NULL,payload BLOB NOT NULL,regions BLOB) STRICT;";
@@ -49,6 +50,8 @@ fn change(db: &Connection, c: &Aes256Gcm, keep: bool) -> Result<()> {
 }
 pub(super) fn invalidate(db: &Connection, c: &Aes256Gcm) -> Result<()> {
     change(db, c, policy(db, c)?.keep)?;
+    db.execute("DELETE FROM recording_basis", [])
+        .map_err(storage)?;
     db.execute("DELETE FROM recording_detail", [])
         .map_err(storage)?;
     Ok(())
@@ -56,6 +59,7 @@ pub(super) fn invalidate(db: &Connection, c: &Aes256Gcm) -> Result<()> {
 
 #[derive(Default)]
 pub(crate) struct Extras {
+    pub pixels: Option<Tag>,
     pub legacy: Option<Value>,
     pub policy: Option<Policy>,
     regions: Option<Grid>,
@@ -150,11 +154,17 @@ impl Store {
         input: &Commit<'_>,
         x: &Extras,
     ) -> Result<()> {
-        if x.facts.is_empty() {
-            return Ok(());
-        }
         let p = policy(tx, &self.cipher)?;
         if x.policy != Some(p) {
+            return Ok(());
+        }
+        let mut facts = x.facts.clone();
+        self.advance_detail(tx, id, input, x, &mut facts)?;
+        if let Some(old) = input.previous {
+            tx.execute("DELETE FROM recording_basis WHERE version=?", [old])
+                .map_err(storage)?;
+        }
+        if facts.is_empty() {
             return Ok(());
         }
         let key = aad(id, input.previous);
@@ -164,7 +174,7 @@ impl Store {
             .filter(|g| g.valid() && p.keep && input.previous.is_some_and(|i| i > p.since))
             .map(|g| encode(&self.cipher, &format!("grid:{key}"), g))
             .transpose()?;
-        let payload = encode(&self.cipher, &key, &x.facts)?;
+        let payload = encode(&self.cipher, &key, &facts)?;
         tx.execute(
             "INSERT INTO recording_detail VALUES(?,2,?,?)",
             params![id, payload, regions],
@@ -203,4 +213,110 @@ pub(super) fn project(db: &Connection, c: &Aes256Gcm, rows: &mut [Value]) -> Res
         row["detail_v2"] = summary;
     }
     Ok(())
+}
+
+// A head owns just the first and last 32 signatures of its own linked run.
+// Consuming the previous head prevents matches across forks and replacements.
+type Tag = [u8; 32];
+#[derive(Serialize, Deserialize)]
+struct Mark {
+    id: i64,
+    file: Tag,
+    pixels: Option<Tag>,
+    body: Option<Tag>,
+}
+#[derive(Default, Serialize, Deserialize)]
+struct Trail {
+    marks: Vec<Mark>,
+}
+impl Trail {
+    fn advance(&mut self, next: Mark, facts: &mut BTreeMap<String, i64>) {
+        if let Some(last) = self.marks.last() {
+            for old in self.marks.iter().rev().skip(1) {
+                let kind = if next.file == old.file && next.file != last.file {
+                    "same_file"
+                } else if next.pixels.is_some()
+                    && next.pixels == old.pixels
+                    && next.pixels != last.pixels
+                    && self
+                        .marks
+                        .iter()
+                        .rev()
+                        .take_while(|m| m.id > old.id)
+                        .all(|m| m.pixels.is_some())
+                {
+                    "same_pixels"
+                } else if next.body.is_some()
+                    && next.body == old.body
+                    && next.body != last.body
+                    && self
+                        .marks
+                        .iter()
+                        .rev()
+                        .take_while(|m| m.id > old.id)
+                        .all(|m| m.body.is_some())
+                {
+                    "same_body"
+                } else {
+                    continue;
+                };
+                facts.insert(kind.into(), old.id);
+                break;
+            }
+        }
+        if self.marks.len() >= 33 {
+            self.marks.remove(1);
+        }
+        self.marks.push(next);
+    }
+}
+impl Store {
+    fn advance_detail(
+        &self,
+        tx: &Connection,
+        id: i64,
+        input: &Commit<'_>,
+        x: &Extras,
+        facts: &mut BTreeMap<String, i64>,
+    ) -> Result<()> {
+        let mut trail = Trail::default();
+        if let Some(old) = input.previous {
+            let blob:Option<Vec<u8>>=tx.query_row("SELECT payload FROM recording_basis WHERE version=? AND length(payload)<=8388608",[old],|r|r.get(0)).optional().map_err(storage)?;
+            if let Some(data) = blob {
+                trail = read(&self.cipher, &format!("trail:2:{old}"), &data).unwrap_or_default();
+            }
+        }
+        let observation = &input.record["observation"];
+        if observation["source"] != "local_snapshot" {
+            trail.marks.clear();
+        }
+        let mut h = self.path_mac.clone();
+        h.update(b"recording:file:2\0");
+        h.update(input.hash.as_bytes());
+        let file = h.finalize().into_bytes().into();
+        let body = if matches!(observation["format"].as_str(), Some("docx" | "hwpx")) {
+            input.tokens.map(|blocks| {
+                use sha2::Digest;
+                Sha256::digest(blocks.as_flattened()).into()
+            })
+        } else {
+            None
+        };
+        trail.advance(
+            Mark {
+                id,
+                file,
+                pixels: x.pixels,
+                body,
+            },
+            facts,
+        );
+        let blob = encode(&self.cipher, &format!("trail:2:{id}"), &trail)?;
+        if blob.len() > 8388608 {
+            return Err("limited");
+        }
+        tx.execute("INSERT INTO recording_basis VALUES(?,?)", params![id, blob])
+            .map_err(storage)?;
+        Ok(())
+    }
 }

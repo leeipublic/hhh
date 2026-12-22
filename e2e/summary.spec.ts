@@ -358,7 +358,7 @@ test("map follows the selected save and disappears on revocation", async ({
     basis: 2,
     revision: 1,
     regions: true,
-    facts: { tiles_total: 4, tiles_changed: 1 },
+    facts: { tiles_total: 4, tiles_changed: 1, same_pixels: 1 },
   };
   await page.setViewportSize({ width: 320, height: 760 });
   const { log } = await open(page, rows);
@@ -367,6 +367,12 @@ test("map follows the selected save and disappears on revocation", async ({
     .press("Enter");
   const third = log.locator('[data-observation="3"]');
   const button = third.getByRole("button", { name: "저장본 비교" });
+  const jump = third.getByRole("button", { name: /중간 저장 보기/ });
+  await jump.press("Enter");
+  const back = log.getByRole("button", { name: "원래 저장으로" });
+  await expect(back).toBeFocused();
+  await back.press("Enter");
+  await expect(jump).toBeFocused();
   await button.press("Enter");
   const dialog = page.getByRole("dialog");
   const grid = dialog.getByRole("img", {

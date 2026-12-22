@@ -192,3 +192,32 @@ fn no_pixel_claim_on_bad_rows_or_changed_profile() {
         );
     }
 }
+
+#[test]
+fn live_return_preserves_the_intermediate() {
+    use hhh_core::watch::Tracker;
+    use std::time::{Duration, Instant};
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().canonicalize().unwrap().join("selected");
+    fs::create_dir(&root).unwrap();
+    let db = tmp.path().join("history");
+    let mut t = Tracker::with_key(&root, &db, &[], [3; 32]).unwrap();
+    for (i, last) in [0, 1, 0].into_iter().enumerate() {
+        fs::write(root.join("file.psd"), psd(128, 128, i == 2, last)).unwrap();
+        let start = Instant::now();
+        loop {
+            t.tick(Duration::from_millis(20)).unwrap();
+            if t.take_saved().is_some() {
+                break;
+            }
+            assert!(start.elapsed().as_secs() < 15);
+        }
+    }
+    let rows = t.rows().unwrap();
+    assert_eq!(rows.len(), 3);
+    assert_eq!(rows[2]["detail_v2"]["facts"]["same_pixels"], 1);
+    assert_eq!(rows[2]["previous"], 2);
+    assert!(rows[2]["detail_v2"]["facts"].get("same_file").is_none());
+    assert!(rows[2]["detail_v2"].get("regions").is_none());
+    assert!(!rows[2]["record"].to_string().contains("same_pixels"));
+}

@@ -75,3 +75,28 @@ export function selected(
     pair: compare.length === 2 && compare.every((i) => i >= 0) ? compare : [],
   };
 }
+
+import type { Row } from "./log.js";
+export function matchingSave(row: Row, visible: ReadonlyMap<number, Row>) {
+  const summary = row.detail_v2;
+  if (
+    !summary ||
+    row.correction ||
+    !row.previous ||
+    summary.basis !== row.previous
+  )
+    return;
+  for (const kind of ["same_file", "same_pixels", "same_body"] as const) {
+    const target = summary.facts[kind];
+    if (!Number.isSafeInteger(target) || target <= 0 || target >= row.previous)
+      continue;
+    let id: number = row.previous;
+    while (id >= target) {
+      const item = visible.get(id);
+      if (!item || item.correction) return;
+      if (id === target) return kind;
+      if (!item.previous || item.previous >= id) return;
+      id = item.previous;
+    }
+  }
+}
