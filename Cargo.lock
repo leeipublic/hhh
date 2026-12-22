@@ -1599,7 +1599,7 @@ checksum = "7f24254aa9a54b5c858eaee2f5bccdb46aaf0e486a595ed5fd8f86ba55232a70"
 
 [[package]]
 name = "hhh-cli"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "hhh-core",
  "hhh-edition",
@@ -1610,7 +1610,7 @@ dependencies = [
 
 [[package]]
 name = "hhh-core"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "aes-gcm",
  "cc",
@@ -1639,7 +1639,7 @@ dependencies = [
 
 [[package]]
 name = "hhh-desktop"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "aes-gcm",
  "base64 0.22.1",
@@ -1675,7 +1675,7 @@ dependencies = [
 
 [[package]]
 name = "hhh-edition"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "hhh-core",
  "serde_json",
