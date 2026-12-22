@@ -47,6 +47,7 @@ pub(super) fn read(mut file: &File, key: &Tag, sample: &mut Sample) -> Result<()
     let mut rows = stmt.query([]).map_err(|_| BAD)?;
     let mut nodes = BTreeMap::new();
     let mut names = HashSet::new();
+    let mut refs = BTreeMap::new();
     while let Some(r) = rows.next().map_err(|_| BAD)? {
         if nodes.len() >= 10000 {
             return Err(LIMIT);
@@ -77,6 +78,7 @@ pub(super) fn read(mut file: &File, key: &Tag, sample: &mut Sample) -> Result<()
             {
                 return Err(BAD);
             }
+            refs.insert(id, tag(key, 0, &page.to_lowercase()));
         } else if link.as_ref().is_some_and(|s| !s.is_empty()) {
             return Err("unsupported");
         }
@@ -102,7 +104,7 @@ pub(super) fn read(mut file: &File, key: &Tag, sample: &mut Sample) -> Result<()
             stack.push((first, depth + 1));
         }
         if kind == 2 {
-            order.push(id);
+            order.push((id, *refs.get(&id).ok_or(BAD)?));
         }
     }
     if seen.len() != nodes.len() {

@@ -17,6 +17,8 @@ CREATE TABLE IF NOT EXISTS recording_detail(version INTEGER PRIMARY KEY REFERENC
 
 #[derive(Default, Serialize, Deserialize, PartialEq, Eq, Clone, Copy)]
 pub(crate) struct Policy {
+    #[serde(default)]
+    scope_revision: i64,
     revision: i64,
     since: i64,
     keep: bool,
@@ -35,12 +37,18 @@ fn policy(db: &Connection, c: &Aes256Gcm) -> Result<Policy> {
         }
     }
 }
-fn change(db: &Connection, c: &Aes256Gcm, keep: bool) -> Result<()> {
-    let revision = policy(db, c)?.revision.checked_add(1).ok_or("limited")?;
+fn change(db: &Connection, c: &Aes256Gcm, keep: bool, changed_scope: bool) -> Result<()> {
+    let previous = policy(db, c)?;
+    let revision = previous.revision.checked_add(1).ok_or("limited")?;
     let since: i64 = db
         .query_row("SELECT coalesce(max(id),0) FROM versions", [], |r| r.get(0))
         .map_err(storage)?;
     let data = serde_json::to_vec(&Policy {
+        scope_revision: if changed_scope {
+            revision
+        } else {
+            previous.scope_revision
+        },
         revision,
         keep,
         since,
@@ -54,9 +62,8 @@ fn change(db: &Connection, c: &Aes256Gcm, keep: bool) -> Result<()> {
     Ok(())
 }
 pub(super) fn invalidate(db: &Connection, c: &Aes256Gcm) -> Result<()> {
-    change(db, c, policy(db, c)?.keep)?;
-    db.execute("DELETE FROM recording_links", [])
-        .map_err(storage)?;
+    change(db, c, policy(db, c)?.keep, true)?;
+    // Manual links have their own scope checks. They are not a comparison cache.
     db.execute("DELETE FROM recording_basis", [])
         .map_err(storage)?;
     db.execute("DELETE FROM recording_detail", [])
@@ -132,7 +139,7 @@ impl Store {
             .db
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(storage)?;
-        change(&tx, &self.cipher, keep)?;
+        change(&tx, &self.cipher, keep, false)?;
         if erase {
             tx.execute("UPDATE recording_detail SET regions=NULL", [])
                 .map_err(storage)?;
@@ -170,15 +177,13 @@ impl Store {
         x: &Extras,
     ) -> Result<()> {
         let p = policy(tx, &self.cipher)?;
-        if x.policy != Some(p) {
+        if x.policy
+            .is_none_or(|old| old.scope_revision != p.scope_revision)
+        {
             return Ok(());
         }
         let mut facts = x.facts.clone();
         self.advance_detail(tx, id, input, x, &mut facts)?;
-        if let Some(old) = input.previous {
-            tx.execute("DELETE FROM recording_basis WHERE version=?", [old])
-                .map_err(storage)?;
-        }
         if facts.is_empty() {
             return Ok(());
         }
@@ -186,7 +191,12 @@ impl Store {
         let regions = x
             .regions
             .as_ref()
-            .filter(|g| g.valid() && p.keep && input.previous.is_some_and(|i| i > p.since))
+            .filter(|g| {
+                g.valid()
+                    && x.policy == Some(p)
+                    && p.keep
+                    && input.previous.is_some_and(|i| i > p.since)
+            })
             .map(|g| encode(&self.cipher, &format!("grid:{key}"), g))
             .transpose()?;
         let payload = encode(&self.cipher, &key, &facts)?;
@@ -202,17 +212,18 @@ pub(super) fn project(db: &Connection, c: &Aes256Gcm, rows: &mut [Value]) -> Res
     let p = policy(db, c)?;
     let mut stmt=db.prepare("SELECT version,payload,regions IS NOT NULL FROM recording_detail WHERE rule=2 AND length(payload)<=8192 ORDER BY version").map_err(storage)?;
     let mut cursor = stmt.query([]).map_err(storage)?;
-    // Withhold comparisons across corrected chains until their source
-    // relationships are restored, including older A-B-A references.
-    let mut hidden = std::collections::BTreeSet::new();
+    // A correction changes one edge, not subsequent direct comparisons.
+    // Suppress only older references that cross that edge.
+    let mut cuts = BTreeMap::new();
     for row in rows.iter() {
-        if (row.get("correction").is_some()
-            || row["previous"]
-                .as_i64()
-                .is_some_and(|i| hidden.contains(&i)))
-            && let Some(i) = row["id"].as_i64()
+        let Some(id) = row["id"].as_i64() else {
+            continue;
+        };
+        if row.get("correction").is_some() {
+            cuts.insert(id, id);
+        } else if let Some(boundary) = row["previous"].as_i64().and_then(|p| cuts.get(&p)).copied()
         {
-            hidden.insert(i);
+            cuts.insert(id, boundary);
         }
     }
     let mut visible = rows.iter_mut().peekable();
@@ -224,14 +235,23 @@ pub(super) fn project(db: &Connection, c: &Aes256Gcm, rows: &mut [Value]) -> Res
         let Some(row) = visible.next_if(|v| v["id"] == id) else {
             continue;
         };
-        if hidden.contains(&id) {
+        if row.get("correction").is_some() {
             continue;
         }
         let basis = row["previous"].as_i64();
         let data: Vec<u8> = r.get(1).map_err(storage)?;
-        let Ok(facts) = read::<BTreeMap<String, i64>>(c, &aad(id, basis), &data) else {
+        let Ok(mut facts) = read::<BTreeMap<String, i64>>(c, &aad(id, basis), &data) else {
             continue;
         };
+        if let Some(boundary) = cuts.get(&id) {
+            facts.retain(|key, v| {
+                !matches!(key.as_str(), "same_file" | "same_body" | "same_pixels")
+                    || *v >= *boundary
+            });
+            if facts.is_empty() {
+                continue;
+            }
+        }
         let source = if row["record"]["observation"]["source"] == "rescan" {
             "rescan"
         } else {

@@ -102,13 +102,8 @@ pub(crate) fn align(a: &Paragraphs, b: &Paragraphs) -> Option<Alignment> {
         if left != right {
             return None;
         }
-        let found = alignment(x, y);
-        if found.undecided != 0
-            || found
-                .edited
-                .windows(2)
-                .any(|v| v[1].0 == v[0].0 + 1 && v[1].1 == v[0].1 + 1)
-        {
+        let found = align_gaps(x, y, true);
+        if found.undecided != 0 {
             return None;
         }
         total.moves += found.moves;
@@ -144,6 +139,10 @@ pub(crate) struct Alignment {
 /// lies before the first or after the last stable anchor, is an addition or
 /// a removal. A repeated digest leaves its region undecided.
 pub(crate) fn alignment<T: Hash + Eq>(old: &[T], new: &[T]) -> Alignment {
+    align_gaps(old, new, false)
+}
+
+fn align_gaps<T: Hash + Eq>(old: &[T], new: &[T], single: bool) -> Alignment {
     let mut counts: HashMap<&T, (usize, usize, usize)> = HashMap::new();
     for (i, k) in old.iter().enumerate() {
         let c = counts.entry(k).or_default();
@@ -194,9 +193,10 @@ pub(crate) fn alignment<T: Hash + Eq>(old: &[T], new: &[T]) -> Alignment {
             .count();
         let (a, b) = (&a[..a.len() - suffix], &b[..b.len() - suffix]);
         let repeated = a.iter().map(|&x| &old[x]).chain(b.iter().map(|&y| &new[y]));
-        if repeated
-            .into_iter()
-            .any(|k| counts[k].0 > 1 || counts[k].1 > 1)
+        if (single && !a.is_empty() && !b.is_empty() && (a.len() != 1 || b.len() != 1))
+            || repeated
+                .into_iter()
+                .any(|k| counts[k].0 > 1 || counts[k].1 > 1)
         {
             result.undecided += a.len().max(b.len());
         } else if a.len() == b.len() && n != 0 && n != last {
@@ -247,6 +247,11 @@ mod tests {
         alignment(&split(old), &split(new))
     }
 
+    #[test]
+    fn moves_inside_a_replacement_gap_do_not_make_edits_certain() {
+        let doc = |s: &str| Paragraphs(vec![([0; 32], s.bytes().map(|ch| [ch; 32]).collect())]);
+        assert!(align(&doc("AxMyBCD"), &doc("AuvBCDM")).is_none());
+    }
     #[test]
     fn inserting_at_the_front_moves_nothing() {
         let found = run("ABCD", "XABCD");

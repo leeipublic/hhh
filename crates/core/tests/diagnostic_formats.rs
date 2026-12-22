@@ -43,6 +43,17 @@ fn page_order_comes_from_the_tree() {
     assert_eq!(report["metrics"]["page_links"], 3);
     assert_eq!(report["changes"]["page_moves"], 1);
     assert_eq!(report["changes"]["page_links"], 0);
+    let mut other = b.clone();
+    for i in 0..other.len() - 7 {
+        if &other[i..i + 7] == b"PRIVATE" {
+            other[i] = b'X';
+        }
+    }
+    assert!(
+        pair("cmc", &a, &other).unwrap()["changes"]
+            .get("page_moves")
+            .is_none()
+    );
     assert!(pair("cmc", &a, &cmc(&[2, 3, 2])).is_err());
     assert!(pair("cmc", &a, &a[..100]).is_err());
 }

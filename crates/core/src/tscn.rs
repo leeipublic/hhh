@@ -328,6 +328,15 @@ impl<'a> Parser<'a> {
                     }
                     *target = Some(std::str::from_utf8(raw).map_err(|_| BAD)?);
                 }
+                (b"gd_scene", b"uid") if counts.detail.is_some() => {
+                    let value = self.quoted()?;
+                    if value.is_empty() || counts.detail.as_ref().is_some_and(|d| d.scene.is_some())
+                    {
+                        counts.detail = None;
+                    } else if let Some(d) = &mut counts.detail {
+                        d.scene = Some(Sha256::digest(value).into());
+                    }
+                }
                 (b"gd_scene", b"format") => {
                     if !matches!(self.atom()?, b"1" | b"2" | b"3") {
                         return Err("unsupported");
@@ -431,6 +440,7 @@ impl<'a> Parser<'a> {
 
 #[derive(Default)]
 struct Nodes {
+    scene: Option<[u8; 32]>,
     connections: std::collections::BTreeSet<[u8; 32]>,
     current: Option<u32>,
     values: BTreeMap<u32, Node>,
@@ -448,6 +458,9 @@ impl Declarations {
         let (Some(a), Some(b)) = (&self.detail, &next.detail) else {
             return;
         };
+        if a.scene != b.scene {
+            return;
+        }
         let (mut common, mut edited, mut renamed, mut parents, mut position) = (0, 0, 0, 0, 0);
         for (id, before) in &a.values {
             if let Some(after) = b.values.get(id) {

@@ -564,6 +564,13 @@ function Entries({
   const [editing, edit] = useState<number>();
 
   const [origin, setOrigin] = useState<number>();
+  const displayed = useMemo(
+    () =>
+      rows.length === byId.size
+        ? byId
+        : new Map(rows.map((row) => [row.id, row])),
+    [rows, byId],
+  );
   const [comparing, compare] = useState<number>();
   const imported = editing == null ? undefined : byId.get(editing);
   useLayoutEffect(() => {
@@ -847,8 +854,8 @@ function Entries({
       group.total && row.previous ? byId.get(row.previous) : undefined;
     const changed = group.status === "modified";
     const local = group.total && localDetailText(row);
-    const match = previous && matchingSave(row, byId);
-    const back = origin ? byId.get(origin) : undefined;
+    const match = previous && matchingSave(row, displayed);
+    const back = origin ? displayed.get(origin) : undefined;
     const warning = analysisWarning(r.observation.limits);
     const detail = reference
       ? tr("위치 이동 · 새 저장 없음", "Moved · No new save")
@@ -960,7 +967,7 @@ function Entries({
               · {tr("중간 저장 보기", "View intermediate save")}
             </button>
           )}
-          {back?.previous === row.id && matchingSave(back, byId) && (
+          {back?.previous === row.id && matchingSave(back, displayed) && (
             <button
               className={a.compare}
               data-action="return"

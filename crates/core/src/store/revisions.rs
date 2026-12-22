@@ -229,6 +229,43 @@ mod tests {
         }
     }
     #[test]
+    fn replacement_and_changed_consent_retire_the_old_comparison_head() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("db");
+        let mut store = Store::open(&path, tmp.path(), KEY).unwrap();
+        let epoch = store.begin_epoch().unwrap();
+        let mut extra = detail::Extras::default();
+        extra.policy = store.detail_policy();
+        for (identity, hash) in [("a", "A"), ("b", "B"), ("c", "C")] {
+            let expected = store.head(NAME).unwrap().and_then(|h| h.revision);
+            if hash == "C" {
+                store.set_region_retention(false, true).unwrap();
+            }
+            store
+                .commit_observed(
+                    write(epoch, None, identity, hash),
+                    None,
+                    None,
+                    expected,
+                    Some(&extra),
+                )
+                .unwrap();
+            let n: i64 = store
+                .db
+                .query_row("SELECT count(*) FROM recording_basis", [], |r| r.get(0))
+                .unwrap();
+            assert_eq!(n, 1);
+            assert_eq!(
+                store
+                    .db
+                    .query_row("SELECT version FROM recording_basis", [], |r| r
+                        .get::<_, i64>(0))
+                    .unwrap(),
+                store.head(NAME).unwrap().unwrap().id
+            );
+        }
+    }
+    #[test]
     fn late_content_after_an_equal_byte_rebind_cannot_advance_the_same_head() {
         let tmp = tempfile::tempdir().unwrap();
         let path = tmp.path().join("db");

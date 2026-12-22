@@ -146,6 +146,18 @@ fn late_after_revoke() {
         serde_json::json!({"columns":2,"rows":2,"changed":[3]})
     );
     assert!(store.comparison_regions(2, 2, rev).is_err());
+    use hhh_core::{scope::Scope, store::delegation::Delegation};
+    let book = root.join("book");
+    fs::create_dir(&book).unwrap();
+    let split = Delegation {
+        child_id: "b".repeat(64),
+        identity: Scope::new(&book, &[]).unwrap().root_identity().unwrap(),
+        revision: 2,
+        relative: "book".into(),
+    };
+    store.prepare_split(&split).unwrap();
+    store.abort_split(&split).unwrap();
+    assert!(store.comparison_regions(2, 1, rev).is_ok());
     use hhh_core::store::Correction;
     store.correct(2, Correction::Separate).unwrap();
     assert!(store.comparison_regions(2, 1, rev).is_err());
@@ -226,6 +238,27 @@ fn live_return_preserves_the_intermediate() {
     assert!(rows[2]["detail_v2"]["facts"].get("same_file").is_none());
     assert!(rows[2]["detail_v2"].get("regions").is_none());
     assert!(!rows[2]["record"].to_string().contains("same_pixels"));
+    use hhh_core::store::{Correction, Store};
+    let mut store = Store::open(&db, &root, [3; 32]).unwrap();
+    store.correct(2, Correction::Separate).unwrap();
+    let rows = store.rows().unwrap();
+    assert!(rows[2]["detail_v2"]["facts"].get("same_pixels").is_none());
+    assert_eq!(rows[2]["detail_v2"]["facts"]["tiles_changed"], 1);
+    for last in [2, 3, 2] {
+        fs::write(root.join("file.psd"), psd(128, 128, false, last)).unwrap();
+        let start = Instant::now();
+        loop {
+            t.tick(Duration::from_millis(20)).unwrap();
+            if t.take_saved().is_some() {
+                break;
+            }
+            assert!(start.elapsed().as_secs() < 15);
+        }
+    }
+    assert_eq!(
+        store.rows().unwrap()[5]["detail_v2"]["facts"]["same_file"],
+        4
+    );
 }
 #[test]
 fn blank_move() {
@@ -297,6 +330,14 @@ fn node_identity_and_direct_property_changes() {
         compare("tscn", a.as_bytes(), wired.as_bytes())["changes"]["connection_declarations_added"],
         1
     );
+    let different = compare(
+        "tscn",
+        a.replace("format=3", "format=3 uid=\"uid://scene1\"")
+            .as_bytes(),
+        b.replace("format=3", "format=3 uid=\"uid://scene2\"")
+            .as_bytes(),
+    );
+    assert!(different["changes"].get("nodes_renamed").is_none());
     let duplicate = b.replace("=12", "=11");
     assert!(
         compare("tscn", a.as_bytes(), duplicate.as_bytes())["changes"]
@@ -323,6 +364,11 @@ fn explicit_links_do_not_edit_history() {
     for id in 2..=21 {
         s.recording_links(id, "export_of", Some(1)).unwrap();
     }
+    let identity = hhh_core::scope::Scope::new(&root, &[])
+        .unwrap()
+        .root_identity()
+        .unwrap();
+    s.bind_scope(identity, &["elsewhere".into()]).unwrap();
     assert!(s.recording_links(2, "export_of", Some(1)).is_err());
     assert!(s.recording_links(1, "uses", Some(2)).is_err());
     assert!(s.recording_links(1, "variant_of", Some(1)).is_err());

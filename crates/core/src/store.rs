@@ -621,6 +621,8 @@ impl Store {
         }
         next.append(tx, &self.cipher, id, &tag, input.identity)?;
         if let Some((old, prior)) = current {
+            tx.execute("DELETE FROM recording_basis WHERE version=?", [old])
+                .map_err(storage)?;
             tx.execute("DELETE FROM bindings WHERE version=?", [old])
                 .map_err(storage)?;
             if prior.evidence.is_none() {

@@ -22,7 +22,7 @@ struct Sample {
     paragraphs: Option<super::paragraphs::Paragraphs>,
     drawing: Option<drawings::Drawing>,
     source: Option<godot::Source>,
-    pages: Option<Vec<i64>>,
+    pages: Option<Vec<(i64, Tag)>>,
 }
 fn read(file: &File, ext: &str, key: &Tag) -> Result<Sample> {
     let mut sample = Sample::default();
@@ -84,7 +84,10 @@ pub(super) fn inspect(
         if let (Some(a), Some(b)) = (&then.source, &now.source) {
             a.compare(b, ext, &mut changes);
         }
-        if let (Some(a), Some(b)) = (&then.pages, &now.pages) {
+        if let (Some(a), Some(b)) = (&then.pages, &now.pages)
+            && a.iter().copied().collect::<BTreeMap<_, _>>()
+                == b.iter().copied().collect::<BTreeMap<_, _>>()
+        {
             changes.insert("page_moves", super::alignment(a, b).moves as i64);
         }
         if let (Some(a), Some(b)) = (&then.drawing, &now.drawing) {

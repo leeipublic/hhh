@@ -58,6 +58,7 @@ impl Store {
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(storage)?;
         let mut grant = read_grant(&tx, &self.cipher)?;
+        let previous = grant.exclusions.clone();
         grant.manual = Some(manual(&grant));
         change(&mut grant)?;
         grant.exclusions =
@@ -68,7 +69,9 @@ impl Store {
             [seal(&self.cipher, b"root", &bytes)?],
         )
         .map_err(storage)?;
-        detail::invalidate(&tx, &self.cipher)?;
+        if grant.exclusions != previous {
+            detail::invalidate(&tx, &self.cipher)?;
+        }
         tx.commit().map_err(storage)
     }
     pub fn delegations(&self) -> Result<Vec<Delegation>> {

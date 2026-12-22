@@ -425,3 +425,27 @@ test("file relationships are explicit and reversible in the save dialog", async 
   await page.keyboard.press("Escape");
   await expect(edit).toBeFocused();
 });
+
+test("date filters hide jumps outside the displayed saves", async ({
+  page,
+}) => {
+  await page.clock.setFixedTime(new Date("2026-12-15T08:00:00Z"));
+  const rows = [
+    docx(1, "14T23:40:00"),
+    docx(2, "14T23:42:00", 8),
+    docx(3, "15T01:00:00", -8),
+  ];
+  rows[2].detail_v2 = {
+    source: "live",
+    state: "compared",
+    basis: 2,
+    revision: 0,
+    facts: { same_body: 1 },
+  };
+  const { log, overview } = await open(page, rows);
+  const jump = log.getByRole("button", { name: /중간 저장 보기/ });
+  await expect(jump).toBeVisible();
+  await overview.getByRole("button", { name: "오늘", exact: true }).click();
+  await expect(jump).toHaveCount(0, { timeout: 1800 });
+  await expect(log.getByRole("button", { name: "저장본 비교" })).toBeVisible();
+});
