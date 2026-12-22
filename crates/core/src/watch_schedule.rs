@@ -240,6 +240,21 @@ mod tests {
         seq
     }
 
+    #[cfg(debug_assertions)]
+    #[test]
+    fn a_merged_hint_is_current_even_when_the_marker_stays_earlier() {
+        use crate::watch::SaveStage;
+        let tmp = tempfile::tempdir().unwrap();
+        let (mut t, file) = tracked(&tmp);
+        let first = Instant::now();
+        let boundary = first + Duration::from_millis(10);
+        notice(&mut t, &file, first);
+        assert_eq!(t.save_stage(&file, boundary), SaveStage::NoCurrentHint);
+        notice(&mut t, &file, boundary);
+        assert_eq!(t.pending.jobs[&file].received, Some(first));
+        assert_eq!(t.save_stage(&file, boundary), SaveStage::Waiting);
+    }
+
     #[test]
     fn one_burst_keeps_its_first_notice_and_a_rewrite_after_sampling_does_not() {
         let tmp = tempfile::tempdir().unwrap();

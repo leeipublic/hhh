@@ -358,6 +358,8 @@ fn paced_acceptance() {
                     pump(&mut live, Instant::now() + Duration::from_millis(600));
                 }
                 for (i, bytes) in trial.doc.iter().enumerate() {
+                    #[cfg(debug_assertions)]
+                    let since = Instant::now();
                     trial.write(bytes);
                     if i == 2 {
                         finish(&mut live);
@@ -377,6 +379,16 @@ fn paced_acceptance() {
                             finals += 1;
                         } else {
                             matched += 1;
+                        }
+                    } else {
+                        #[cfg(debug_assertions)]
+                        {
+                            let path = trial.root.join(NAME);
+                            eprintln!(
+                                "miss warm={warm} interval={ms} state={i} stage={:?} hint_wait_fallback={:?}",
+                                live.save_stage(&path, since),
+                                live.save_wait(&path, since)
+                            );
                         }
                     }
                 }

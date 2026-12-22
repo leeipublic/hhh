@@ -3,6 +3,10 @@ use super::{Instant, Path, Tracker};
 
 #[derive(Default)]
 pub(super) struct Progress {
+    // Unlike the first notice used for the timeline, this one can tell us
+    // whether another hint has been handled since a synthetic overwrite.
+    pub(super) latest: Option<Instant>,
+    pub(super) deferred: bool,
     pub(super) observed: Option<Instant>,
     pub(super) stable: Option<Instant>,
 }
@@ -48,7 +52,7 @@ impl Tracker {
         let Some(job) = self.pending.jobs.get(path) else {
             return SaveStage::NoCurrentHint;
         };
-        if job.received.is_none_or(|at| at < since) {
+        if job.progress.latest.is_none_or(|at| at < since) {
             SaveStage::NoCurrentHint
         } else if job.worker.is_some() {
             SaveStage::Reading
@@ -57,6 +61,21 @@ impl Tracker {
         } else {
             SaveStage::Waiting
         }
+    }
+
+    /// Elapsed time until the latest handled hint, remaining scheduled wait
+    /// and whether an early attempt fell back. No file names or byte content.
+    pub fn save_wait(
+        &self,
+        path: &Path,
+        since: Instant,
+    ) -> Option<(std::time::Duration, std::time::Duration, bool)> {
+        let job = self.pending.jobs.get(path)?;
+        Some((
+            job.progress.latest?.checked_duration_since(since)?,
+            job.due.saturating_duration_since(Instant::now()),
+            job.progress.deferred,
+        ))
     }
 
     /// Only the most recent inserted live version. Check its id against last_insert.

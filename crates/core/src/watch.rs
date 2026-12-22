@@ -150,6 +150,10 @@ impl Job {
     fn defer(&mut self) {
         // Keep the admitted ticket, but discard BOTH samples and the worker.
         self.early = false;
+        #[cfg(debug_assertions)]
+        {
+            self.progress.deferred = true;
+        }
         self.first = None;
         self.worker = None;
         self.due = self.queued + QUIET;
@@ -892,7 +896,10 @@ impl Tracker {
                 move_from,
                 received: received.filter(|_| source == Source::Live),
                 #[cfg(debug_assertions)]
-                progress: Default::default(),
+                progress: timing::Progress {
+                    latest: hint.map(|h| h.0).filter(|_| source == Source::Live),
+                    ..Default::default()
+                },
                 #[cfg(any(windows, target_os = "macos"))]
                 queued,
                 #[cfg(any(windows, target_os = "macos"))]
