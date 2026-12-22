@@ -126,7 +126,7 @@ mod tests {
             #[cfg(any(windows, target_os = "macos"))]
             early: None,
             #[cfg(any(windows, target_os = "macos"))]
-            incomplete: None,
+            interrupted: None,
             first: None,
             worker: None,
             due,
