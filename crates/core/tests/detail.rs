@@ -69,7 +69,7 @@ fn bounded_rgb_samples() {
     );
 }
 
-fn paragraphs(blank: &str) -> serde_json::Value {
+fn paragraph_pair(blank: &str) -> (Vec<u8>, Vec<u8>) {
     let tmp = tempfile::tempdir().unwrap();
     let make = |words: [&str; 3]| {
         let items = words
@@ -86,7 +86,12 @@ fn paragraphs(blank: &str) -> serde_json::Value {
         );
         fs::read(path).unwrap()
     };
-    compare("docx", &make(["A", "B", "C"]), &make(["C", "A", "B"]))
+    (make(["A", "B", "C"]), make(["C", "A", "B"]))
+}
+
+fn paragraphs(blank: &str) -> serde_json::Value {
+    let (a, b) = paragraph_pair(blank);
+    compare("docx", &a, &b)
 }
 
 #[test]
@@ -466,3 +471,6 @@ fn unknown_paragraph_matches_do_not_claim_character_edits() {
         assert!(d["changes"].get("edit_characters_removed").is_none(), "{d}");
     }
 }
+
+#[path = "support/comparison_pairs.rs"]
+mod comparison_pairs;
