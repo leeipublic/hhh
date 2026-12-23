@@ -395,3 +395,61 @@ test("private format summaries respect the selected comparison and never show op
     }),
   ).not.toContain("NaN");
 });
+
+test("project saves show measured edits without opaque container flags", () => {
+  const summary = (format: string, facts: Record<string, number>) =>
+    localDetailText({
+      previous: 7,
+      record: { observation: { format } },
+      detail_v2: {
+        basis: 7,
+        state: "compared",
+        facts: {
+          ["optional_format_" + format]: 1,
+          optional_baseline: 0,
+          ...Object.fromEntries(
+            Object.entries(facts).map(([k, v]) => ["optional_" + k, v]),
+          ),
+        },
+      },
+    } as unknown as Row);
+  expect(
+    summary("blend", {
+      objects_moved: 1,
+      object_blocks: 0,
+      block_data_changed: 1,
+    }),
+  ).toBe("개체 이동 1");
+  expect(
+    summary("blend", { vertices: 0, faces: 0, block_data_changed: 1 }),
+  ).toBe("측정 항목 변화 없음");
+  expect(
+    summary("clip", {
+      layers: 0,
+      layers_added: 1,
+      layers_removed: 1,
+      opacity_changes: 1,
+      layer_rows: 2,
+    }),
+  ).toBe("레이어 +1 −1 · 불투명도 변경 1");
+  expect(
+    summary("prproj", {
+      video_duration_ms: -1250,
+      clips_moved: 1,
+      project_xml_changed: 1,
+    }),
+  ).toBe("영상 클립 길이 합 −1.25초 · 클립 이동 1");
+  expect(
+    summary("ai", {
+      painted_paths: 0,
+      path_paint_changes: 2,
+      stream_data_changed: 1,
+    }),
+  ).toBe("경로 채색 변경 2");
+  expect(
+    summary("dwg", { cad_lines: 0, radii_changed: 1, sections_changed: 2 }),
+  ).toBe("반지름 변경 1");
+  expect(summary("dwg", { cad_lines: 1, cad_circles: -1 })).toBe(
+    "선 +1 · 원 −1",
+  );
+});

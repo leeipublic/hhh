@@ -536,6 +536,27 @@ function optionalText(values: Record<string, unknown>, baseline: boolean) {
     resources: localize("formats.resources"),
     declared_tracks: localize("formats.tracks"),
     declared_items: localize("formats.items"),
+    painted_paths: localize("formats.paintedPaths"),
+    line_segments: localize("formats.lineSegments"),
+    curve_segments: localize("formats.curveSegments"),
+    fills: localize("formats.fills"),
+    strokes: localize("formats.strokes"),
+    text_runs: localize("formats.textRuns"),
+    cad_lines: localize("formats.cadLines"),
+    cad_circles: localize("formats.cadCircles"),
+    cad_arcs: localize("formats.cadArcs"),
+    cad_points: localize("formats.cadPoints"),
+    cad_polylines: localize("formats.cadPolylines"),
+    cad_inserts: localize("formats.cadInserts"),
+    cad_texts: localize("formats.cadTexts"),
+    cad_mtexts: localize("formats.cadMtexts"),
+    vertices: localize("formats.vertices"),
+    edges: localize("formats.edges"),
+    faces: localize("formats.faces"),
+    timeline_video: localize("formats.timelineVideo"),
+    timeline_audio: localize("formats.timelineAudio"),
+    video_duration_ms: localize("formats.videoDurationMs"),
+    audio_duration_ms: localize("formats.audioDurationMs"),
     layer_rows: localize("formats.layerRows"),
     external_chunks: localize("formats.chunks"),
     object_blocks: localize("formats.objectBlocks"),
@@ -547,6 +568,27 @@ function optionalText(values: Record<string, unknown>, baseline: boolean) {
     audio_elements: localize("formats.audio"),
   };
   const edits: Record<string, string> = {
+    path_differences: localize("formats.pathDifferences"),
+    text_runs_different: localize("formats.textRunsDifferent"),
+    path_paint_changes: localize("formats.pathPaintChanges"),
+    layers_renamed: localize("formats.layersRenamed"),
+    opacity_changes: localize("formats.opacityChanges"),
+    blend_mode_changes: localize("formats.blendModeChanges"),
+    layers_moved: localize("formats.layersMoved"),
+    rendered_layers_changed: localize("formats.renderedLayersChanged"),
+    endpoints_changed: localize("formats.endpointsChanged"),
+    centers_changed: localize("formats.centersChanged"),
+    radii_changed: localize("formats.radiiChanged"),
+    arc_angles_changed: localize("formats.arcAnglesChanged"),
+    objects_rotated: localize("formats.objectsRotated"),
+    objects_scaled: localize("formats.objectsScaled"),
+    mesh_positions_changed: localize("formats.meshPositionsChanged"),
+    vertex_positions_changed: localize("formats.vertexPositionsChanged"),
+    clips_moved: localize("formats.clipsMoved"),
+    clip_lengths_changed: localize("formats.clipLengthsChanged"),
+    source_ranges_changed: localize("formats.sourceRangesChanged"),
+    track_changes: localize("formats.trackChanges"),
+    enable_changes: localize("formats.enableChanges"),
     page_moves: localize("formats.pagesMoved"),
     function_bodies_changed: localize("formats.bodies"),
     function_signatures_changed: localize("formats.signatures"),
@@ -573,10 +615,40 @@ function optionalText(values: Record<string, unknown>, baseline: boolean) {
   };
   const parts: string[] = [];
   let measured = false;
+  // Prefer interpretable measurements when both saves have the same
+  // structured coverage. Older rows retain their container summaries.
+  const detail = [
+    "painted_paths",
+    "layers",
+    "cad_lines",
+    "vertices",
+    "timeline_video",
+    "video_duration_ms",
+    "audio_duration_ms",
+    ...Object.keys(edits).filter((k) => k !== "sections_changed"),
+  ].some((k) => Number.isSafeInteger(values[k]));
+  const skip = new Set(
+    detail
+      ? [
+          "layer_rows",
+          "external_chunks",
+          "pdf_streams",
+          "nonempty_sections",
+          "video_elements",
+          "audio_elements",
+          "sections_changed",
+          "stream_data_changed",
+          "external_data_changed",
+          "block_data_changed",
+          "project_xml_changed",
+        ]
+      : [],
+  );
   for (const [key, label] of Object.entries(totals)) {
+    if (skip.has(key)) continue;
     if (
       !baseline &&
-      ["functions", "properties", "objects"].includes(key) &&
+      ["functions", "properties", "objects", "layers"].includes(key) &&
       values[key + "_added"] !== undefined &&
       values[key + "_removed"] !== undefined
     ) {
@@ -601,22 +673,28 @@ function optionalText(values: Record<string, unknown>, baseline: boolean) {
     )
       continue;
     measured = true;
-    if (v)
-      parts.push(
-        label +
-          " " +
-          (baseline ? "" : v > 0 ? "+" : "−") +
-          Math.abs(v).toLocaleString(locale()),
-      );
+    if (!v) continue;
+    const sign = baseline ? "" : v > 0 ? "+" : "−";
+    const duration = key === "video_duration_ms" || key === "audio_duration_ms";
+    const magnitude = Math.abs(v) / (duration ? 1000 : 1);
+    const number =
+      sign + magnitude.toLocaleString(locale(), { maximumFractionDigits: 3 });
+    parts.push(
+      label +
+        " " +
+        (duration
+          ? localize("windowCapture.secondsS", { seconds: number })
+          : number),
+    );
   }
   if (!baseline) {
     for (const [key, label] of Object.entries(edits)) {
       const v = values[key];
-      if (count(v) && v > 0)
+      if (!skip.has(key) && count(v) && v > 0)
         parts.push(label + " " + v.toLocaleString(locale()));
     }
     for (const [key, label] of Object.entries(flags))
-      if (values[key] === 1) parts.push(label);
+      if (!skip.has(key) && values[key] === 1) parts.push(label);
   }
   if (baseline) parts.unshift(localize("workSummary.baselineSaved"));
   if (!parts.length && measured) return localize("formats.noDelta");
