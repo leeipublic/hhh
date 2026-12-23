@@ -355,7 +355,22 @@ import { mergeReport, type Report, type Policy } from "./changeReport";
 import type { LocalChoice, LocalFileDetail } from "./log";
 import { localFileText } from "./workSummary";
 // Formats that may get a local-only comparison, never on by default.
-const LOCAL_FORMATS = ["txt", "md", "png", "svg"];
+const PROJECT_FORMATS = ["ai", "clip", "dwg", "blend", "prproj", "rpp"];
+const LOCAL_FORMATS = [
+  ...PROJECT_FORMATS,
+  "txt",
+  "md",
+  "png",
+  "svg",
+  "cmc",
+  "ase",
+  "aseprite",
+  "ora",
+  "hwp",
+  "gd",
+  "tres",
+  "sketch",
+];
 type Detailed = Report & { local?: LocalChoice };
 export function OtherFiles({
   p,
@@ -379,6 +394,8 @@ export function OtherFiles({
   const [retire, confirmRetire] = useState(false),
     [reinclude, include] = useState(false);
   const [report, set] = useState<Detailed>(),
+    [erasing, erase] = useState<string>(),
+    [deleted, deletedFormat] = useState<string>(),
     [showAll, setShowAll] = useState(false),
     [candidates, count] = useState<LocalChoice["candidates"]>(),
     [open, expand] = useState(false),
@@ -497,7 +514,9 @@ export function OtherFiles({
   // Per-folder candidates read the whole index once, so not on every poll.
   const tracking = report?.policy.enabled === true;
   useEffect(() => {
-    if (!open || !tracking) {
+    if (!open) {
+      erase(undefined);
+      deletedFormat(undefined);
       setShowAll(false);
       count(undefined);
       return;
@@ -518,6 +537,7 @@ export function OtherFiles({
   const update = async (query: {
     reset?: boolean;
     policy?: Policy;
+    eraseLocal?: string;
     local?: { formats: string[] };
   }) => {
     block(true);
@@ -529,6 +549,8 @@ export function OtherFiles({
       });
       latest.current = undefined;
       page([]);
+      erase(undefined);
+      deletedFormat(query.eraseLocal);
       set(v);
       reload((n) => n + 1);
       if (!query.reset) refresh();
@@ -540,7 +562,9 @@ export function OtherFiles({
   };
   const policy = report?.policy ?? { enabled: false, skip: true };
   const formats = report?.local?.formats ?? [];
-  const choices = LOCAL_FORMATS.map((format) => ({
+  const choices = LOCAL_FORMATS.filter(
+    (f) => policy.enabled || PROJECT_FORMATS.includes(f) || formats.includes(f),
+  ).map((format) => ({
     format,
     found: candidates?.reduce((n, c) => n + (c.counts[format] ?? 0), 0),
   }));
@@ -651,7 +675,7 @@ export function OtherFiles({
             {summary && "(" + summary.suggested + " · " + summary.bytes + " B)"}
           </label>
         )}
-        {policy.enabled && report?.local && (
+        {report?.local && (
           <div
             className="localFormats"
             role="group"
@@ -661,42 +685,103 @@ export function OtherFiles({
               {localize("recordingIndex.closerComparisonOnThisDevice")}
             </strong>
             <small>
-              {localize(
-                "recordingIndex.selectedFormatsAreComparedByParagraphRegion",
-              )}
+              {localize("formats.optIn")}{" "}
+              {!policy.enabled && localize("formats.others")}
             </small>
-            {(showAll ? choices : suggested).map(({ format: f, found }) => {
-              return (
-                <label key={f}>
-                  <input
-                    type="checkbox"
-                    disabled={busy || locked}
-                    checked={formats.includes(f)}
-                    onChange={() =>
-                      update({
-                        local: {
-                          formats: formats.includes(f)
-                            ? formats.filter((x) => x !== f)
-                            : [...formats, f],
-                        },
-                      })
-                    }
-                  />
-                  .{f}
-                  {found !== undefined && " · " + found.toLocaleString()}
-                </label>
-              );
-            })}
-            {suggested.length < choices.length && (
+            <div className="formatChoices">
+              {(showAll ? choices : suggested).map(({ format: f, found }) => {
+                return (
+                  <label key={f} title={"." + f}>
+                    <input
+                      type="checkbox"
+                      disabled={busy || locked || erasing !== undefined}
+                      checked={formats.includes(f)}
+                      onChange={() =>
+                        update({
+                          local: {
+                            formats: formats.includes(f)
+                              ? formats.filter((x) => x !== f)
+                              : [...formats, f],
+                          },
+                        })
+                      }
+                    />
+                    .{f}
+                    {found !== undefined && " · " + found.toLocaleString()}
+                  </label>
+                );
+              })}
+            </div>
+            {(suggested.length < choices.length ||
+              showAll ||
+              !policy.enabled) && (
               <button
                 type="button"
                 aria-expanded={showAll}
-                onClick={() => setShowAll((v) => !v)}
+                onClick={() => {
+                  erase(undefined);
+                  setShowAll((v) => !v);
+                }}
               >
                 {showAll
                   ? localize("recordingIndex.showLess")
                   : localize("recordingIndex.showAll")}
               </button>
+            )}
+            {showAll &&
+              erasing === undefined &&
+              LOCAL_FORMATS.some((f) => !formats.includes(f)) && (
+                <button
+                  type="button"
+                  disabled={busy || locked}
+                  onClick={() => {
+                    erase("");
+                    deletedFormat(undefined);
+                  }}
+                >
+                  {localize("formats.erase")}
+                </button>
+              )}
+            {erasing !== undefined && (
+              <div className="eraseFormat">
+                <select
+                  aria-label={localize("formats.choose")}
+                  value={erasing}
+                  disabled={busy || locked}
+                  onChange={(e) => erase(e.target.value)}
+                >
+                  <option value="">{localize("formats.choose")}</option>
+                  {LOCAL_FORMATS.filter((f) => !formats.includes(f)).map(
+                    (f) => (
+                      <option key={f} value={f}>
+                        .{f}
+                      </option>
+                    ),
+                  )}
+                </select>
+                <small>{localize("formats.eraseHint")}</small>
+                <button
+                  type="button"
+                  onClick={() => erase(undefined)}
+                  disabled={busy}
+                >
+                  {localize("recordingIndex.cancel")}
+                </button>
+                <button
+                  type="button"
+                  disabled={
+                    !erasing || busy || locked || formats.includes(erasing)
+                  }
+                  onClick={() => update({ eraseLocal: erasing })}
+                >
+                  {localize("sceneAlbum.delete")}
+                </button>
+              </div>
+            )}
+            {deleted && (
+              <small role="status">
+                .{deleted} · {localize("formats.eraseDone")}
+              </small>
             )}
             {!!candidates?.length && (
               <div>

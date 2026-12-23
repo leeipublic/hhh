@@ -1117,6 +1117,27 @@ impl Projects {
             .unwrap_or_default())
     }
 
+    pub(crate) fn forget_comparison(&mut self, id: &str, ext: &str) {
+        let Some(project) = self.items.iter_mut().find(|p| p.view.id == id) else {
+            return;
+        };
+        let key = format!("optional_format_{ext}");
+        for row in &mut project.view.rows {
+            if let Some(facts) = row
+                .get_mut("detail_v2")
+                .and_then(|d| d.get_mut("facts"))
+                .and_then(|v| v.as_object_mut())
+                && facts.contains_key(&key)
+            {
+                facts.retain(|name, _| !name.starts_with("optional_"));
+                if facts.is_empty()
+                    && let Some(item) = row.as_object_mut()
+                {
+                    item.remove("detail_v2");
+                }
+            }
+        }
+    }
     pub(crate) fn reset_preparation(&mut self, id: &str, clear: bool) -> Result<()> {
         if self.splitting.as_deref() == Some(id) {
             return Err("busy");
@@ -1595,6 +1616,26 @@ mod tests {
         let bytes = projects.export("selected", 42).unwrap();
         let record: Value = serde_json::from_slice(&bytes).unwrap();
         assert_eq!(record, projects.items[0].view.rows[0]["record"]);
+    }
+
+    #[test]
+    fn erased_metrics_leave_the_cached_log_immediately() {
+        let mut p = Projects {
+            items: vec![example_project(PathBuf::new())],
+            ..Default::default()
+        };
+        let row = &mut p.items[0].view.rows[0];
+        row["detail_v2"] = serde_json::json!({"facts":{"optional_format_ai":1,"optional_pdf_streams":3,"same_file":1}});
+        p.forget_comparison("selected", "clip");
+        assert_eq!(
+            p.items[0].view.rows[0]["detail_v2"]["facts"]["optional_pdf_streams"],
+            3
+        );
+        p.forget_comparison("selected", "ai");
+        assert_eq!(
+            p.items[0].view.rows[0]["detail_v2"]["facts"],
+            serde_json::json!({"same_file":1})
+        );
     }
 
     #[test]

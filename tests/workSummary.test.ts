@@ -347,3 +347,51 @@ test("only changed sheets with ambiguous rows identify address-based comparison"
     expect(text(invalid)).not.toContain("셀 주소 기준");
   }
 });
+
+test("private format summaries respect the selected comparison and never show opaque fields", () => {
+  const row = {
+    previous: 1,
+    record: { observation: { format: "clip" } },
+    detail_v2: {
+      basis: 1,
+      state: "compared",
+      facts: {
+        optional_format_clip: 1,
+        optional_baseline: 0,
+        optional_layer_rows: -2,
+        optional_private: 100,
+      },
+    },
+  } as unknown as Row;
+  expect(localDetailText(row)).toBe("레이어 행 −2");
+  row.previous = 3;
+  expect(localDetailText(row)).toBe("");
+  expect(
+    localFileText({
+      format: "gd",
+      state: "compared",
+      changes: { function_bodies_changed: 2, private: 42 },
+    }),
+  ).toContain("함수 본문 변경 2");
+  expect(
+    localFileText({
+      format: "ase",
+      state: "compared",
+      changes: { frames: 2, linked_cels: 1 },
+    }),
+  ).toContain("프레임 +2");
+  expect(
+    localFileText({
+      format: "hwp",
+      state: "compared",
+      changes: { characters: -3 },
+    }),
+  ).toContain("글자 −3");
+  expect(
+    localFileText({
+      format: "tres",
+      state: "compared",
+      changes: { properties_changed: NaN },
+    }),
+  ).not.toContain("NaN");
+});

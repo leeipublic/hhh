@@ -354,3 +354,26 @@
 .studio .otherFiles > small + details {
   margin-top: 10px;
 }
+
+.studio .otherFiles .formatChoices {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 9rem), 1fr));
+  gap: 2px 8px;
+  margin: 8px 0;
+}
+.studio .otherFiles .formatChoices label {
+  min-height: 32px;
+  margin: 0;
+  overflow-wrap: anywhere;
+  font-variant-numeric: tabular-nums;
+}
+.studio .otherFiles .eraseFormat {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+.studio .otherFiles .eraseFormat select {
+  max-width: 100%;
+  min-height: 32px;
+}

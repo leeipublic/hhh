@@ -112,7 +112,12 @@ async fn index_report(
                 let (scope, _) = p.folder(&target, revision, vec![])?;
                 let (path, key, _) = p.index_access(&target, revision, true)?;
                 p.reset_preparation(&target, query.reset == Some(true) && query.policy.is_none())?;
-                hhh_core::store::catalog::report(&path, &scope, key, query)
+                let erased = query.erase_local.clone();
+                let report = hhh_core::store::catalog::report(&path, &scope, key, query)?;
+                if let Some(ext) = erased {
+                    p.forget_comparison(&target, &ext);
+                }
+                Ok(report)
             });
         }
         let ((scope, _), (path, key, _)) = host.call(move |p| {

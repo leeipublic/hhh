@@ -514,9 +514,134 @@ function regionText(changed: number, total: number) {
     all: String(all),
   });
 }
+// Only named, measured values reach the log. Totals on the first read
+// and signed count differences on later saves have distinct meanings.
+function optionalText(values: Record<string, unknown>, baseline: boolean) {
+  const totals: Record<string, string> = {
+    page_links: localize("formats.links"),
+    frames: localize("formats.frames"),
+    image_cels: localize("formats.cels"),
+    linked_cels: localize("formats.linked"),
+    playback_ms: localize("formats.duration"),
+    tags: localize("formats.tags"),
+    palette_entries: localize("formats.palette"),
+    layers: localize("workSummary.layers"),
+    groups: localize("formats.groups"),
+    pages: localize("formats.pages"),
+    objects: localize("formats.objects"),
+    characters: localize("workSummary.characters"),
+    sections: localize("formats.sections"),
+    functions: localize("formats.functions"),
+    properties: localize("formats.properties"),
+    resources: localize("formats.resources"),
+    declared_tracks: localize("formats.tracks"),
+    declared_items: localize("formats.items"),
+    layer_rows: localize("formats.layerRows"),
+    external_chunks: localize("formats.chunks"),
+    object_blocks: localize("formats.objectBlocks"),
+    mesh_blocks: localize("formats.meshBlocks"),
+    nonempty_sections: localize("formats.sections"),
+    pdf_streams: localize("formats.streams"),
+    sequence_elements: localize("formats.sequences"),
+    video_elements: localize("formats.video"),
+    audio_elements: localize("formats.audio"),
+  };
+  const edits: Record<string, string> = {
+    page_moves: localize("formats.pagesMoved"),
+    function_bodies_changed: localize("formats.bodies"),
+    function_signatures_changed: localize("formats.signatures"),
+    properties_changed: localize("formats.propertyEdits"),
+    paragraph_moves: localize("workSummary.paragraphsMoved"),
+    paragraph_edits: localize("workSummary.paragraphsEdited"),
+    images_changed: localize("workSummary.embeddedImagesChanged"),
+    hidden_images_changed: localize("formats.hidden"),
+    visibility_changes: localize("formats.visibility"),
+    parents_changed: localize("formats.parents"),
+    styles_changed: localize("formats.styles"),
+    sizes_changed: localize("formats.sizes"),
+    objects_moved: localize("workSummary.objectsMoved"),
+    items_moved: localize("formats.moved"),
+    length_changes: localize("formats.length"),
+    sections_changed: localize("formats.sectionsChanged"),
+  };
+  const flags: Record<string, string> = {
+    composite_changed: localize("workSummary.compositeChanged"),
+    stream_data_changed: localize("formats.streamsChanged"),
+    external_data_changed: localize("formats.chunksChanged"),
+    block_data_changed: localize("formats.chunksChanged"),
+    project_xml_changed: localize("formats.xml"),
+  };
+  const parts: string[] = [];
+  let measured = false;
+  for (const [key, label] of Object.entries(totals)) {
+    if (
+      !baseline &&
+      ["functions", "properties", "objects"].includes(key) &&
+      values[key + "_added"] !== undefined &&
+      values[key + "_removed"] !== undefined
+    ) {
+      const plus = values[key + "_added"],
+        minus = values[key + "_removed"];
+      if (count(plus) && count(minus)) {
+        measured = true;
+        if (plus || minus)
+          parts.push(
+            label +
+              (plus ? " +" + plus.toLocaleString(locale()) : "") +
+              (minus ? " −" + minus.toLocaleString(locale()) : ""),
+          );
+      }
+      continue;
+    }
+    const v = values[key];
+    if (
+      typeof v !== "number" ||
+      !Number.isSafeInteger(v) ||
+      (baseline && v < 0)
+    )
+      continue;
+    measured = true;
+    if (v)
+      parts.push(
+        label +
+          " " +
+          (baseline ? "" : v > 0 ? "+" : "−") +
+          Math.abs(v).toLocaleString(locale()),
+      );
+  }
+  if (!baseline) {
+    for (const [key, label] of Object.entries(edits)) {
+      const v = values[key];
+      if (count(v) && v > 0)
+        parts.push(label + " " + v.toLocaleString(locale()));
+    }
+    for (const [key, label] of Object.entries(flags))
+      if (values[key] === 1) parts.push(label);
+  }
+  if (baseline) parts.unshift(localize("workSummary.baselineSaved"));
+  if (!parts.length && measured) return localize("formats.noDelta");
+  return parts.join(" · ");
+}
 export function localDetailText(row: Row) {
   const v = row.detail_v2;
   const format = row.record.observation.format;
+  if (
+    format &&
+    v?.facts?.["optional_format_" + format] === 1 &&
+    !row.correction &&
+    (row.previous ?? null) === v.basis
+  ) {
+    if (v.facts.optional_unavailable === 1)
+      return localize("workSummary.containsUnsupportedContent");
+    const baseline = v.facts.optional_baseline === 1;
+    if (!baseline && (!row.previous || v.state !== "compared")) return "";
+    const metrics = Object.fromEntries(
+      Object.entries(v.facts)
+        .filter(([k]) => k.startsWith("optional_"))
+        .map(([k, n]) => [k.slice(9), n]),
+    );
+    return optionalText(metrics, baseline);
+  }
   if (
     v?.state === "compared" &&
     row.previous &&
@@ -662,6 +787,17 @@ export function localFileText(detail: LocalFileDetail | undefined) {
   const prefix = localize("workSummary.detail") + " · ";
   if (detail.state === "unavailable")
     return prefix + unavailableText(detail.reason);
+  if (
+    ["cmc", "ase", "aseprite", "ora", "hwp", "sketch", "gd", "tres"].includes(
+      detail.format,
+    )
+  ) {
+    const text = optionalText(
+      (detail.state === "baseline" ? detail.metrics : detail.changes) ?? {},
+      detail.state === "baseline",
+    );
+    return text ? prefix + text : "";
+  }
   if (detail.state === "baseline")
     return prefix + localize("workSummary.baselineSaved");
   const c = detail.changes;

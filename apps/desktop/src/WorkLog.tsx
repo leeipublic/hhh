@@ -841,7 +841,12 @@ function Entries({
     const previous =
       group.total && row.previous ? byId.get(row.previous) : undefined;
     const changed = group.status === "modified";
-    const local = group.total && localDetailText(row);
+    const local =
+      !reference &&
+      !historical &&
+      (group.total ||
+        row.detail_v2?.facts?.["optional_format_" + group.format] === 1) &&
+      localDetailText(row);
     const match = previous && matchingSave(row, displayed);
     const back = origin ? displayed.get(origin) : undefined;
     const warning = analysisWarning(r.observation.limits);

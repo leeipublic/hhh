@@ -10,12 +10,17 @@ test("independent recording, failure retry, selection and local byte report", as
     const orig = ipc.invoke;
     const sessions: Record<string, any> = {};
     let retry = false;
+    let formats = ["md"];
     ipc.invoke = async (cmd: string, args: any = {}) => {
+      if (cmd === "index_report" && args.query?.local)
+        formats = args.query.local.formats;
+      if (cmd === "index_report" && args.query?.eraseLocal)
+        Reflect.set(window, "erased", args.query.eraseLocal);
       if (cmd === "index_report")
         return {
           policy: { enabled: true, skip: true },
           local: {
-            formats: ["md"],
+            formats,
             candidates: [{ folder: "", counts: { txt: 2 }, examples: [] }],
           },
           totals: { changed: 1 },
@@ -34,6 +39,10 @@ test("independent recording, failure retry, selection and local byte report", as
             },
           ],
         };
+      if (cmd === "pause_tracking") {
+        sessions[args.id].state = "manual";
+        return;
+      }
       if (cmd === "recording_item") {
         const { kind, id, session } = args.item;
         if (id === "b" && !retry) {
@@ -150,7 +159,28 @@ test("independent recording, failure retry, selection and local byte report", as
   await expect(choices.getByRole("checkbox")).toHaveCount(2);
   const show = choices.getByRole("button", { name: "전체 보기" });
   await show.click();
-  await expect(choices.getByRole("checkbox")).toHaveCount(4);
+  await expect(choices.getByRole("checkbox")).toHaveCount(18);
+  await expect(choices.getByLabel(".gd · 0")).toBeDisabled();
+  await button("일시정지").click();
+  await expect(choices.getByLabel(".gd · 0")).toBeEnabled();
+  await choices.getByLabel(".gd · 0").check();
+  await expect(choices.getByLabel(".gd · 0")).toBeChecked();
+  await choices.getByLabel(".clip · 0").check();
+  await expect(choices.getByLabel(".clip · 0")).toBeChecked();
+  await choices.getByLabel(".gd · 0").uncheck();
+  await choices.getByLabel(".clip · 0").uncheck();
+  await choices.getByRole("button", { name: "비교 내역 삭제" }).click();
+  await choices.getByRole("combobox").selectOption("gd");
+  await choices.getByRole("button", { name: "취소" }).click();
+  expect(
+    await page.evaluate(() => Reflect.get(window, "erased")),
+  ).toBeUndefined();
+  await choices.getByRole("button", { name: "비교 내역 삭제" }).click();
+  await choices.getByRole("combobox").selectOption("clip");
+  await choices.getByRole("button", { name: "삭제", exact: true }).click();
+  await expect
+    .poll(() => page.evaluate(() => Reflect.get(window, "erased")))
+    .toBe("clip");
   await expect(choices.getByLabel(".png · 0")).not.toBeChecked();
   await choices.getByRole("button", { name: "접기" }).press("Enter");
   await expect(show).toBeFocused();
