@@ -275,11 +275,28 @@ void CALLBACK selectSynthetic(HWND, UINT, UINT_PTR, DWORD) {
     auto list = GetDlgItem(dialog,10);
     SendMessageW(list,LB_SETCURSEL,0,0);
     SendMessageW(dialog,WM_COMMAND,MAKEWPARAM(10,LBN_SELCHANGE),LPARAM(list));
+    // Exercise the same labels and tab order without sending keyboard
+    // events to any other window. The selected synthetic target must be valid.
+    auto same = [](HWND h, const wchar_t *expected) {
+        wchar_t actual[128]{};
+        return GetWindowTextW(h, actual, ARRAYSIZE(actual)) && !wcscmp(expected, actual);
+    };
+    auto ok = GetDlgItem(dialog,IDOK);
+    auto cancel = GetDlgItem(dialog,IDCANCEL);
+    auto &text = testing->text;
+    if (!same(dialog,text.title) || !same(GetDlgItem(dialog,11),text.hint) ||
+        !same(ok,text.select) || !same(cancel,text.cancel) ||
+        GetNextDlgTabItem(dialog,list,FALSE) != ok || GetNextDlgTabItem(dialog,ok,FALSE) != cancel ||
+        GetNextDlgTabItem(dialog,cancel,FALSE) != list ||
+        SendMessageW(dialog,DM_GETDEFID,0,0) != MAKELONG(IDOK,DC_HASDEFID)) {
+        EndDialog(dialog,Failed);
+        return;
+    }
     SendMessageW(dialog,WM_COMMAND,IDOK,0);
 }
 using Handle = std::unique_ptr<void, decltype(&hhh_media_stop)>;
 Handle start(HWND h, DWORD pid, Stats &s) {
-    Picker picker;
+    Picker picker{{L"합성 창", L"Déplacez la fenêtre", L"選択(&S)", L"Annulla"}};
     picker.add(h);
     if (picker.choices.size() != 1 || picker.choices.front().second->pid != pid) {
         printf("choice failed %d\n",s.id);

@@ -297,7 +297,13 @@ bool Target::ready() const {
     return false;
 }
 
+// Borrowed for the blocking call only. Mirrors PickerText in native_capture.rs.
+struct PickerText {
+    const wchar_t *title, *hint, *select, *cancel;
+};
+
 struct Picker {
+    PickerText text;
     Factory interop = factory();
     std::vector<std::wstring> excluded;
     std::vector<std::pair<std::wstring, Choice>> choices;
@@ -353,34 +359,38 @@ struct Picker {
                 return TRUE;
             }
             SetWindowLongPtrW(h, DWLP_USER, l);
-            bool ko = PRIMARYLANGID(GetUserDefaultUILanguage()) == LANG_KOREAN;
-            SetWindowTextW(h, ko ? L"녹화할 창 하나 선택" : L"Choose one window to record");
+            if (!SetWindowTextW(h, p->text.title)) {
+                EndDialog(h, Failed);
+                return TRUE;
+            }
+            // Use the dialog's font and units together, including at high DPI.
             auto control = [h](int id, const wchar_t *cls, const wchar_t *text, DWORD style, RECT r) {
                 MapDialogRect(h, &r);
                 HWND child = CreateWindowExW(0, cls, text, WS_CHILD | WS_VISIBLE | style,
                     r.left, r.top, r.right - r.left, r.bottom - r.top, h,
                     reinterpret_cast<HMENU>(INT_PTR(id)), GetModuleHandleW(nullptr), nullptr);
-                SendMessageW(child, WM_SETFONT, WPARAM(GetStockObject(DEFAULT_GUI_FONT)), TRUE);
+                if (child) SendMessageW(child, WM_SETFONT, SendMessageW(h, WM_GETFONT, 0, 0), TRUE);
                 return child;
             };
-            auto list = control(10, L"LISTBOX", L"", WS_TABSTOP | WS_VSCROLL | WS_HSCROLL | WS_BORDER | LBS_NOTIFY,
-                                {8,8,332,146});
+            auto list = control(10, L"LISTBOX", L"", WS_TABSTOP | WS_VSCROLL | WS_HSCROLL |
+                                WS_BORDER | LBS_NOTIFY | LBS_NOINTEGRALHEIGHT, {8,8,248,84});
+            auto hint = control(11, L"STATIC", p->text.hint, SS_LEFT | SS_NOPREFIX, {8,88,248,116});
+            auto ok = control(IDOK, L"BUTTON", p->text.select,
+                              WS_TABSTOP | BS_DEFPUSHBUTTON, {66,120,154,138});
+            auto cancel = control(IDCANCEL, L"BUTTON", p->text.cancel, WS_TABSTOP, {160,120,248,138});
+            if (!list || !hint || !ok || !cancel || !SetTimer(h, 1, 500, nullptr)) {
+                EndDialog(h, Failed);
+                return TRUE;
+            }
             SendMessageW(list, LB_SETHORIZONTALEXTENT, 3000, 0);
             for (auto &choice : p->choices)
                 if (SendMessageW(list, LB_ADDSTRING, 0, LPARAM(choice.first.c_str())) < 0) {
                     EndDialog(h, Failed);
                     return TRUE;
                 }
-            control(11, L"STATIC", ko
-                ? L"창 전체가 화면 안에 있어야 녹화됩니다. 창을 옮기거나 크기를 줄인 뒤 선택하세요."
-                : L"Keep the entire window on your displays to record. Move or resize it, then select it.",
-                SS_LEFT | SS_NOPREFIX, {8,150,332,174});
-            ShowWindow(GetDlgItem(h, 11), SW_HIDE);
-            SetTimer(h, 1, 500, nullptr);
-            auto ok = control(IDOK, L"BUTTON", ko ? L"선택(&S)" : L"&Select",
-                              WS_TABSTOP | BS_DEFPUSHBUTTON, {218,178,272,194});
+            ShowWindow(hint, SW_HIDE);
+            SendMessageW(h, DM_SETDEFID, IDOK, 0);
             EnableWindow(ok, FALSE);
-            control(IDCANCEL, L"BUTTON", ko ? L"취소" : L"Cancel", WS_TABSTOP, {278,178,332,194});
             SetFocus(list);
             return FALSE;
         }
@@ -422,9 +432,10 @@ struct Picker {
         if (choices.empty()) return Refused;
         struct alignas(4) Dialog {
             DLGTEMPLATE view;
-            WORD menu, cls, title;
-        } form{{WS_POPUP | WS_CAPTION | WS_SYSMENU | DS_CENTER | DS_MODALFRAME,
-                0, 0, 0, 0, 340, 202}, 0, 0, 0};
+            WORD menu, cls, title, points;
+            wchar_t face[9];
+        } form{{WS_POPUP | WS_CAPTION | WS_SYSMENU | DS_CENTER | DS_MODALFRAME | DS_SETFONT,
+                0, 0, 0, 0, 256, 146}, 0, 0, 0, 9, L"Segoe UI"};
         auto result = DialogBoxIndirectParamW(GetModuleHandleW(nullptr), &form.view, nullptr, dialog, LPARAM(this));
         return result < 0 ? Failed : int(result);
     }
@@ -968,7 +979,7 @@ static size_t productName(HANDLE process, uint8_t *out, size_t capacity) {
                                reinterpret_cast<char *>(out), int(capacity), nullptr, nullptr);
 }
 
-extern "C" int hhh_media_pick(const char *const *excluded, size_t count,
+extern "C" int hhh_media_pick(const char *const *excluded, size_t count, const PickerText *text,
                                uint64_t *token, uint8_t *app, size_t capacity, size_t *written) noexcept {
     if (picking.test_and_set()) return Busy;
     struct Done { ~Done() { picking.clear(); } } done;
@@ -976,7 +987,7 @@ extern "C" int hhh_media_pick(const char *const *excluded, size_t count,
         Apartment apartment;
         if (!GraphicsCaptureSession::IsSupported()) return Unsupported;
         if (!unlocked()) return Refused;
-        Picker picker;
+        Picker picker{*text};
         for (size_t i = 0; i < count; ++i) picker.excluded.emplace_back(winrt::to_hstring(excluded[i]));
         auto pending = std::make_unique<PendingSession>();
         auto result = picker.show();

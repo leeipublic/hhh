@@ -168,7 +168,16 @@ fn menu_catalog() {
                 }
             }
         }
-        for name in ["native.open", "native.quit", "native.stop", "native.files"] {
+        for name in [
+            "native.open",
+            "native.quit",
+            "native.stop",
+            "native.files",
+            "native.pickerTitle",
+            "native.pickerHint",
+            "native.pickerSelect",
+            "native.pickerCancel",
+        ] {
             assert!(messages.contains_key(name), "{tag}: missing {name}");
         }
         assert_eq!(messages["native.open"].matches("{app}").count(), 1);

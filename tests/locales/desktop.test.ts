@@ -21,6 +21,23 @@ test("all installed languages have a native menu, including the app name", () =>
   }
 });
 
+test("every installed catalog supplies a Windows picker with an Alt+S action", () => {
+  for (const tag of locales) {
+    const { messages } = catalog[tag];
+    for (const key of [
+      "native.pickerTitle",
+      "native.pickerHint",
+      "native.pickerSelect",
+      "native.pickerCancel",
+    ] as const) {
+      expect(messages[key].trim(), tag).not.toBe("");
+      expect(messages[key], tag).not.toContain("\0");
+    }
+    expect(messages["native.pickerSelect"], tag).toMatch(/&S/);
+    expect(messages["native.pickerCancel"], tag).not.toContain("&");
+  }
+});
+
 test("recording list, analysis and summary text use catalog keys", () => {
   for (const area of ["log", "recordingIndex", "workSummary"]) {
     for (const tag of locales)

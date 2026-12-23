@@ -10,6 +10,55 @@ use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::Arc;
 use std::sync::mpsc::SyncSender;
 
+// Mirror PickerText in capture.cpp. The dialog reads these NUL-terminated
+// UTF-16 strings synchronously and never stores them in a selected target.
+#[cfg(windows)]
+#[repr(C)]
+struct PickerText {
+    title: *const u16,
+    hint: *const u16,
+    select: *const u16,
+    cancel: *const u16,
+}
+
+#[cfg(windows)]
+fn picker_labels(language: &str) -> Result<[Vec<u16>; 4], CaptureError> {
+    let label = |key| {
+        crate::shell::native_text(language, key)
+            .map(|text| text.encode_utf16().chain([0]).collect())
+            .ok_or(CaptureError::Invalid)
+    };
+    Ok([
+        label("native.pickerTitle")?,
+        label("native.pickerHint")?,
+        label("native.pickerSelect")?,
+        label("native.pickerCancel")?,
+    ])
+}
+
+#[cfg(all(test, windows))]
+#[test]
+fn picker_uses_the_complete_menu_catalog_as_terminated_utf16() {
+    let menus: serde_json::Value =
+        serde_json::from_str(include_str!(concat!(env!("OUT_DIR"), "/menus.json"))).unwrap();
+    for (tag, menu) in menus.as_object().unwrap() {
+        let labels = picker_labels(tag).unwrap();
+        for (field, text) in ["Title", "Hint", "Select", "Cancel"]
+            .into_iter()
+            .zip(labels)
+        {
+            let content = text.strip_suffix(&[0]).unwrap();
+            assert!(!content.contains(&0));
+            assert_eq!(
+                String::from_utf16(content).unwrap(),
+                menu[format!("native.picker{field}")],
+                "{tag}: {field}"
+            );
+        }
+    }
+    assert_eq!(picker_labels(""), Err(CaptureError::Invalid));
+}
+
 #[repr(C)]
 struct RawLayout {
     width: u32,
@@ -66,6 +115,7 @@ unsafe extern "C" {
         excluded: *const *const c_char,
         count: usize,
         #[cfg(target_os = "macos")] max_streams: usize,
+        #[cfg(windows)] text: *const PickerText,
         token: *mut u64,
         app: *mut u8,
         capacity: usize,
@@ -264,6 +314,10 @@ impl Capture for Platform {
         let pointers: Vec<*const c_char> = ids.iter().map(|id| id.as_ptr()).collect();
         let mut app = [0u8; 320];
         let (mut token, mut written) = (0, 0);
+        // Snapshot the tray's selected language once. A later menu switch
+        // cannot invalidate these buffers while the modal picker is open.
+        #[cfg(windows)]
+        let [title, hint, select, cancel] = picker_labels(crate::shell::language())?;
         // SAFETY: the strings and output slots outlive the blocking call.
         let result = unsafe {
             hhh_media_pick(
@@ -271,6 +325,13 @@ impl Capture for Platform {
                 pointers.len(),
                 #[cfg(target_os = "macos")]
                 super::service::MAX_WINDOWS,
+                #[cfg(windows)]
+                &PickerText {
+                    title: title.as_ptr(),
+                    hint: hint.as_ptr(),
+                    select: select.as_ptr(),
+                    cancel: cancel.as_ptr(),
+                },
                 &mut token,
                 app.as_mut_ptr(),
                 app.len(),
