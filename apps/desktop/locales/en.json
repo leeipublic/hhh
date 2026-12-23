@@ -696,9 +696,6 @@
     "recording.firstSeen": "First seen",
     "recording.saveDetected": "Save detected",
     "recording.unknownDate": "Unknown date",
-    "recording.item1Characters": "$1 characters",
-    "recording.item1LayersAdded": "$1 layers added",
-    "recording.item1LayersRemoved": "$1 layers removed",
     "recording.locationAtSave": "Location at save ·",
     "recording.historyOfThisFile": "History of this file ·",
     "recording.showMoreSaves": "Show more saves",
@@ -1501,10 +1498,6 @@
     "workSummary.pixelsIdentical": "Pixels identical",
     "workSummary.lineEndingsOnly": "Line endings only",
     "workSummary.characters": "Characters",
-    "workSummary.text": "Text ",
-    "workSummary.charsAdded": " chars added · ",
-    "workSummary.charsDeletedNet": " chars deleted · Net ",
-    "workSummary.chars": " chars",
     "workSummary.layers": "Layers",
     "workSummary.slides": "Slides",
     "workSummary.worksheets": "Worksheets",
@@ -1580,6 +1573,12 @@
       "one": "{count} file",
       "other": "{count} files"
     },
-    "log.textCount": "Text {shown} chars"
+    "log.textCount": "Text {shown} chars",
+    "affix.recordingBody": "",
+    "recording.layersAdded": "Layers +{shown}",
+    "recording.layersRemoved": "Layers -{shown}",
+    "workSummary.textChange": "Text {added} chars added · {removed} chars deleted · Net {net} chars",
+    "native.unidentifiedApp": "Unidentified app {id}",
+    "native.editionMismatch": "This build's bundle identifier {identifier} does not belong to {name}, so it quits without touching another installation's records or credentials."
   }
 }

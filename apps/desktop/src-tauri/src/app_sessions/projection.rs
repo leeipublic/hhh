@@ -3,6 +3,10 @@ use super::{consent::Consent, store::Record};
 use crate::Result;
 use serde_json::{Value, json};
 pub(super) fn safe_name(name: &str, id: u32) -> String {
+    display_name(name, id, crate::shell::language())
+}
+
+fn display_name(name: &str, id: u32, language: &str) -> String {
     let name = name.trim();
     if name.is_empty()
         || name.chars().count() > 100
@@ -11,7 +15,9 @@ pub(super) fn safe_name(name: &str, id: u32) -> String {
             .chars()
             .any(|c| c.is_control() || matches!(c,'\u{202a}'..='\u{202e}'|'\u{2066}'..='\u{2069}'))
     {
-        format!("식별 불가 앱 {id}")
+        crate::shell::native_text(language, "native.unidentifiedApp")
+            .expect("validated app label")
+            .replace("{id}", &id.to_string())
     } else {
         name.into()
     }
@@ -28,7 +34,9 @@ pub fn project(record: &Record) -> Result<Value> {
     for (id, p) in &record.products {
         let empty = hhh_core::app_session::Row::default();
         let row = s.apps.get(id).unwrap_or(&empty);
-        let mut name = safe_name(&p.name, *id);
+        // This projection is part of the stable export payload. Its original
+        // anonymous label must not change with the viewer's display language.
+        let mut name = display_name(&p.name, *id, "ko");
         if p.product.is_none()
             && record
                 .products
@@ -125,6 +133,12 @@ impl Consent {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn local_fallback_labels_do_not_translate_real_product_names() {
+        assert_eq!(display_name("a/b", 7, "ko"), "식별 불가 앱 7");
+        assert_eq!(display_name("a/b", 7, "en"), "Unidentified app 7");
+        assert_eq!(display_name("Sketch", 7, "ko"), "Sketch");
+    }
     #[test]
     fn private_data_stays_local() {
         let mut r = Record {

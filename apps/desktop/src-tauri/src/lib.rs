@@ -640,13 +640,13 @@ fn edition_mismatch(identifier: &str) -> Option<String> {
     if hhh_edition::accepts_identifier(identifier) {
         return None;
     }
-    let name = hhh_edition::APP_NAME;
-    Some(format!(
-        "이 빌드의 번들 식별자 {identifier:?}는 {name}의 것이 아니어서 실행할 수 없어요. \
-         다른 설치본의 기록과 자격 증명을 건드리지 않도록 종료해요.\n\n\
-         This build's bundle identifier {identifier:?} does not belong to {name}, \
-         so it quits without touching another installation's records or credentials."
-    ))
+    let reason = |tag| {
+        shell::native_text(tag, "native.editionMismatch")
+            .expect("validated startup message")
+            .replace("{name}", hhh_edition::APP_NAME)
+            .replace("{identifier}", &format!("{identifier:?}"))
+    };
+    Some(format!("{}\n\n{}", reason("ko"), reason("en")))
 }
 
 /// Stops a build that carries another edition's identity, before any window,

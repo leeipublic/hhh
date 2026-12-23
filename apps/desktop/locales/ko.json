@@ -688,9 +688,6 @@
     "recording.firstSeen": "처음 확인",
     "recording.saveDetected": "저장 확인",
     "recording.unknownDate": "날짜 미상",
-    "recording.item1Characters": "글자 $1자",
-    "recording.item1LayersAdded": "레이어 $1개 추가",
-    "recording.item1LayersRemoved": "레이어 $1개 감소",
     "recording.locationAtSave": "저장 당시 위치 ·",
     "recording.historyOfThisFile": "이 파일의 기록 ·",
     "recording.showMoreSaves": "저장 기록 더 보기",
@@ -1493,10 +1490,6 @@
     "workSummary.pixelsIdentical": "픽셀 동일",
     "workSummary.lineEndingsOnly": "줄바꿈만 변경",
     "workSummary.characters": "글자",
-    "workSummary.text": "본문 ",
-    "workSummary.charsAdded": "자 추가 · ",
-    "workSummary.charsDeletedNet": "자 삭제 · 순증감 ",
-    "workSummary.chars": "자",
     "workSummary.layers": "레이어",
     "workSummary.slides": "슬라이드",
     "workSummary.worksheets": "워크시트",
@@ -1561,6 +1554,12 @@
     "counts.files": {
       "other": "{count}개"
     },
-    "log.textCount": "본문 {shown}자"
+    "log.textCount": "본문 {shown}자",
+    "affix.recordingBody": "글자 ",
+    "recording.layersAdded": "레이어 {shown}개 추가",
+    "recording.layersRemoved": "레이어 {shown}개 감소",
+    "workSummary.textChange": "본문 {added}자 추가 · {removed}자 삭제 · 순증감 {net}자",
+    "native.unidentifiedApp": "식별 불가 앱 {id}",
+    "native.editionMismatch": "이 빌드의 번들 식별자 {identifier}는 {name}의 것이 아니어서 실행할 수 없어요. 다른 설치본의 기록과 자격 증명을 건드리지 않도록 종료해요."
   }
 }

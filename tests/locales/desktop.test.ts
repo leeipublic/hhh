@@ -32,3 +32,12 @@ test("recording list, analysis and summary text use catalog keys", () => {
       ).toBeGreaterThan(20);
   }
 });
+
+test("startup failures and anonymous app labels use the installed catalog", () => {
+  for (const tag of locales) {
+    const { messages } = catalog[tag];
+    expect(messages["native.unidentifiedApp"], tag).toContain("{id}");
+    expect(messages["native.editionMismatch"], tag).toContain("{identifier}");
+    expect(messages["native.editionMismatch"], tag).toContain("{name}");
+  }
+});

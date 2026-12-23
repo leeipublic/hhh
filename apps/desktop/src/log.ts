@@ -346,7 +346,7 @@ export function summary(row: Row) {
 }
 export function summaryDetail(
   { correction, record: { observation: o } }: Row,
-  badge?: "initial" | "modified",
+  badge?: "initial" | "modified" | "recording",
 ) {
   const warning = analysisLimit(o.limits);
   if (correction)
@@ -439,10 +439,14 @@ export function summaryDetail(
       return (
         (n === 0
           ? localize("log.layerCountUnchanged")
-          : localize("log.layers") +
-            (n > 0 ? "+" : "") +
-            n +
-            localize("affix.items")) +
+          : badge === "recording"
+            ? t(n > 0 ? "recording.layersAdded" : "recording.layersRemoved", {
+                shown: String(Math.abs(n)),
+              })
+            : localize("log.layers") +
+              (n > 0 ? "+" : "") +
+              n +
+              localize("affix.items")) +
         (mask == null
           ? ""
           : mask
@@ -473,7 +477,11 @@ export function summaryDetail(
     plus && plus > 0 ? t("changes.added", { count: plus }) : "",
     minus && minus > 0 ? t("changes.removed", { count: minus }) : "",
   ].filter(Boolean);
-  if (parts.length) return localize("affix.body") + parts.join(" · ");
+  if (parts.length)
+    return (
+      localize(badge === "recording" ? "affix.recordingBody" : "affix.body") +
+      parts.join(" · ")
+    );
   if (o.state === "standalone" || o.state === "baseline") {
     const state =
       o.state === "standalone"

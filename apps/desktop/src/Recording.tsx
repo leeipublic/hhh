@@ -7,7 +7,7 @@ import {
   type Project,
   type Live,
   type Counts,
-  summary,
+  summaryDetail,
   inLocation,
   currentPath,
   connected,
@@ -307,12 +307,6 @@ function when(row: Row, short = false) {
       : stamp.slice(0, 16).replace("T", " ")
     : (row.record.observation.date ?? localize("recording.unknownDate"));
 }
-function changeText(row: Row) {
-  return summary(row)
-    .replace(/^본문 (\d+)자/, localize("recording.item1Characters"))
-    .replace(/^레이어 \+(\d+)개/, localize("recording.item1LayersAdded"))
-    .replace(/^레이어 -(\d+)개/, localize("recording.item1LayersRemoved"));
-}
 function FileDetail({ rows, row }: { rows: Row[]; row: Row }) {
   const [limit, setLimit] = useState(10);
   const versions = useMemo(() => {
@@ -339,7 +333,7 @@ function FileDetail({ rows, row }: { rows: Row[]; row: Row }) {
           {versions.slice(0, limit).map((r) => (
             <li key={r.id} aria-current={r.id === row.id}>
               <time>{when(r)}</time>
-              {changeText(r)}
+              {summaryDetail(r, "recording")}
             </li>
           ))}
         </ol>
@@ -491,7 +485,7 @@ export function FileLog({
                 </span>
                 <span className="fileInfo">
                   <b title={name}>{name}</b>
-                  <small>{changeText(row)}</small>
+                  <small>{summaryDetail(row, "recording")}</small>
                 </span>
                 <span className="pill">{origin(row)}</span>
                 <time title={when(row)}>{when(row, true)}</time>

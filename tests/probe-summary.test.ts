@@ -75,3 +75,79 @@ test("a work log badge replaces the state but never hides the detail", async () 
     selectLanguage(saved);
   }
 });
+
+test("recording details preserve quantities, mask changes and the original Korean and English labels", async () => {
+  const { language, selectLanguage } =
+    await import("../apps/desktop/src/i18n.js");
+  const { locales } = await import("../apps/desktop/src/catalogRuntime.js");
+  const saved = language();
+  try {
+    for (const tag of locales) {
+      selectLanguage(tag);
+      const delta = (n: number) =>
+        summaryDetail(
+          {
+            ...scene("changed", [], "psd"),
+            record: {
+              observation: {
+                ...scene("changed", [], "psd").record.observation,
+                changes: { layers_net_change: n, mask_changed: true },
+              },
+            },
+          },
+          "recording",
+        );
+      for (const n of [-23, 23]) {
+        expect(delta(n), tag).toContain("23");
+        expect(delta(n), tag).not.toMatch(/\$1|\{\w+\}/);
+      }
+      const text = summaryDetail(
+        {
+          ...scene("changed", [], "docx"),
+          record: {
+            observation: {
+              ...scene("changed", [], "docx").record.observation,
+              changes: { characters_added: 3, characters_removed: 2 },
+            },
+          },
+        },
+        "recording",
+      );
+      expect(text, tag).toContain("3");
+      expect(text, tag).toContain("2");
+      if (tag === "ko") {
+        expect(delta(-23)).toBe("레이어 23개 감소 · 마스크 변경");
+        expect(delta(23)).toBe("레이어 23개 추가 · 마스크 변경");
+        expect(text).toBe("글자 3자 추가 · 2자 삭제");
+      }
+      if (tag === "en") expect(delta(-23)).toBe("Layers -23 · Mask changed");
+    }
+  } finally {
+    selectLanguage(saved);
+  }
+});
+
+test("a text change is one localized message with three independent measurements", async () => {
+  const { language, selectLanguage } =
+    await import("../apps/desktop/src/i18n.js");
+  const { locales } = await import("../apps/desktop/src/catalogRuntime.js");
+  const { formatChange } = await import("../apps/desktop/src/workSummary.js");
+  const old = language();
+  try {
+    for (const tag of locales) {
+      selectLanguage(tag);
+      const text = formatChange({ added: 15, removed: 4, net: 11 });
+      for (const value of ["15", "4", "+11"])
+        expect(text, tag).toContain(value);
+      expect(text, tag).not.toMatch(/[$?{}]/);
+      if (tag === "ko")
+        expect(text).toBe("본문 15자 추가 · 4자 삭제 · 순증감 +11자");
+      if (tag === "en")
+        expect(text).toBe(
+          "Text 15 chars added · 4 chars deleted · Net +11 chars",
+        );
+    }
+  } finally {
+    selectLanguage(old);
+  }
+});

@@ -895,16 +895,11 @@ export function linkedDays(
 export function formatChange(change: Change | null) {
   if (!change) return "";
   if ("added" in change)
-    return (
-      localize("workSummary.text") +
-      change.added.toLocaleString(locale()) +
-      localize("workSummary.charsAdded") +
-      change.removed.toLocaleString(locale()) +
-      localize("workSummary.charsDeletedNet") +
-      (change.net > 0 ? "+" : "") +
-      change.net.toLocaleString(locale()) +
-      localize("workSummary.chars")
-    );
+    return localize("workSummary.textChange", {
+      added: change.added,
+      removed: change.removed,
+      net: (change.net > 0 ? "+" : "") + change.net.toLocaleString(locale()),
+    });
   if (change.unit === "composite")
     return change.changed
       ? localize("workSummary.compositeChanged")

@@ -172,6 +172,13 @@ fn menu_catalog() {
             assert!(messages.contains_key(name), "{tag}: missing {name}");
         }
         assert_eq!(messages["native.open"].matches("{app}").count(), 1);
+        assert_eq!(
+            messages["native.unidentifiedApp"].matches("{id}").count(),
+            1
+        );
+        for field in ["{name}", "{identifier}"] {
+            assert_eq!(messages["native.editionMismatch"].matches(field).count(), 1);
+        }
         packs.insert(tag.to_owned(), messages);
     }
     assert!(packs.contains_key("ko") && packs.contains_key("en"));
