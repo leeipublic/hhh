@@ -1421,6 +1421,7 @@
     "formats.objectsRotated": "对象旋转",
     "formats.objectsScaled": "对象缩放",
     "formats.meshPositionsChanged": "坐标更改的网格",
+    "formats.vertexGroupsChanged": "变动的顶点分组",
     "formats.vertexPositionsChanged": "顶点坐标更改",
     "formats.timelineVideo": "视频剪辑",
     "formats.timelineAudio": "音频剪辑",

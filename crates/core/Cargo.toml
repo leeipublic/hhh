@@ -6,6 +6,7 @@ publish.workspace = true
 license.workspace = true
 
 [dependencies]
+base64 = "=0.22.1"
 opendwg = "=0.1.0"
 zstd = { version = "=0.14.6", default-features = false }
 cfb = "=0.14.0"

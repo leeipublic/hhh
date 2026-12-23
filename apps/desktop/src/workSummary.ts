@@ -617,6 +617,7 @@ function optionalText(
     objects_rotated: localize("formats.objectsRotated"),
     objects_scaled: localize("formats.objectsScaled"),
     mesh_positions_changed: localize("formats.meshPositionsChanged"),
+    vertex_groups_changed: localize("formats.vertexGroupsChanged"),
     vertex_positions_changed: localize("formats.vertexPositionsChanged"),
     clips_moved: localize("formats.clipsMoved"),
     clip_lengths_changed: localize("formats.clipLengthsChanged"),

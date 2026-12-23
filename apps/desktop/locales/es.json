@@ -1429,6 +1429,7 @@
     "formats.objectsRotated": "Objetos rotados",
     "formats.objectsScaled": "Objetos escalados",
     "formats.meshPositionsChanged": "Mallas con coordenadas modificadas",
+    "formats.vertexGroupsChanged": "Grupos de vértices modificados",
     "formats.vertexPositionsChanged": "Coordenadas de vértices modificadas",
     "formats.timelineVideo": "Clips de vídeo",
     "formats.timelineAudio": "Clips de audio",

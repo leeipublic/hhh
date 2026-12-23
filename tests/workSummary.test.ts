@@ -421,6 +421,9 @@ test("project saves show measured edits without opaque container flags", () => {
       block_data_changed: 1,
     }),
   ).toBe("개체 이동 1");
+  expect(summary("blend", { vertex_groups_changed: 2 })).toBe(
+    "정점 묶음 변경 2",
+  );
   expect(
     summary("blend", { vertices: 0, faces: 0, block_data_changed: 1 }),
   ).toBe("측정 항목 변화 없음");

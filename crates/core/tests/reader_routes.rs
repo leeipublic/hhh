@@ -156,6 +156,9 @@ fn main() -> ExitCode {
     project_formats::run();
     project_formats::work_saves(None, false);
     project_formats::work_saves(None, true);
+    if let Some(dir) = std::env::var_os("HHH_QA_LARGE_SAMPLES") {
+        project_formats::large_saves(std::path::Path::new(&dir));
+    }
     if let Some(dir) = std::env::var_os("HHH_QA_MODERN_SAMPLES") {
         project_formats::work_saves(Some(std::path::Path::new(&dir)), true);
     }

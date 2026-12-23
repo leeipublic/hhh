@@ -30,6 +30,8 @@ pub(crate) struct Sample {
     parts: Vec<Tag>,
     #[serde(default, skip_serializing_if = "super::work::Work::is_empty")]
     work: super::work::Work,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    points: Vec<super::work::blender::Points>,
 }
 fn read(file: &File, ext: &str, key: &Tag) -> Result<Sample> {
     let mut sample = Sample::default();
@@ -213,6 +215,9 @@ impl Sample {
             mac.finalize().into_bytes().into()
         };
         self.work.protect(protect);
+        for p in &mut self.points {
+            p.protect(protect);
+        }
         for part in &mut self.parts {
             *part = protect(*part)
         }
@@ -259,6 +264,7 @@ impl Sample {
             a.compare(b, &mut changes);
         }
         self.work.compare(&new.work, &mut changes);
+        super::work::blender::compare(&self.points, &new.points, &mut changes);
         if !self.parts.is_empty() && !new.parts.is_empty() {
             let changed = i64::from(self.parts != new.parts);
             match ext {
@@ -311,7 +317,10 @@ impl Sample {
 }
 
 pub(crate) fn capture(file: &File, ext: &str) -> Result<Sample> {
-    if file.metadata().map_err(|_| BAD)?.len() > super::MAX_INPUT {
+    sample(file, ext, true)
+}
+pub(super) fn sample(file: &File, ext: &str, comparing: bool) -> Result<Sample> {
+    if file.metadata().map_err(|_| BAD)?.len() > super::input_limit(ext) {
         return Err(LIMIT);
     }
     if !crate::registry::version_only(ext) {
@@ -338,9 +347,11 @@ pub(crate) fn capture(file: &File, ext: &str) -> Result<Sample> {
                 measurements.apply(&mut s.counts, &mut s.work);
             }
         }
-        "blend" => super::work::blender::read(file, &mut s.parts)
-            .ok_or("unsupported")?
-            .apply(&mut s.counts, &mut s.work),
+        "blend" => {
+            super::work::blender::read(file, &mut s.parts, comparing.then_some(&mut s.points))
+                .ok_or("unsupported")?
+                .apply(&mut s.counts, &mut s.work)
+        }
         _ => super::creative::observe(file, ext, &mut s.counts, &mut s.parts, &mut s.work)
             .ok_or("unsupported")?,
     }

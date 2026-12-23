@@ -1421,6 +1421,7 @@
     "formats.objectsRotated": "개체 회전",
     "formats.objectsScaled": "개체 크기 변경",
     "formats.meshPositionsChanged": "좌표가 바뀐 메시",
+    "formats.vertexGroupsChanged": "정점 묶음 변경",
     "formats.vertexPositionsChanged": "정점 좌표 변경",
     "formats.timelineVideo": "영상 클립",
     "formats.timelineAudio": "오디오 클립",

@@ -39,6 +39,15 @@ const BAD: &str = "damaged";
 const LIMIT: &str = "limited";
 const MAX_INPUT: u64 = 128 * 1024 * 1024;
 
+const BLEND_LIMIT: u64 = 2 << 30;
+// Only opt in readers whose large payloads can be consumed in bounded chunks.
+pub(crate) fn input_limit(ext: &str) -> u64 {
+    match ext {
+        "blend" => BLEND_LIMIT,
+        _ => MAX_INPUT,
+    }
+}
+
 #[derive(Default)]
 struct Snapshot {
     project: Option<experimental::Sample>,
@@ -61,13 +70,16 @@ impl Snapshot {
     }
 }
 
-pub(crate) fn fingerprint(mut file: &File) -> Result<([u8; 32], u64)> {
-    if file.metadata().map_err(|_| BAD)?.len() > MAX_INPUT {
+pub(crate) fn fingerprint(file: &File) -> Result<([u8; 32], u64)> {
+    fingerprint_bounded(file, MAX_INPUT)
+}
+fn fingerprint_bounded(mut file: &File, limit: u64) -> Result<(Tag, u64)> {
+    if file.metadata().map_err(|_| BAD)?.len() > limit {
         return Err(LIMIT);
     }
     file.rewind().map_err(|_| BAD)?;
     let mut hash = Sha256::new();
-    let mut input = file.take(MAX_INPUT + 1);
+    let mut input = file.take(limit + 1);
     let mut buf = [0; 65536];
     let mut n = 0;
     loop {
@@ -78,7 +90,7 @@ pub(crate) fn fingerprint(mut file: &File) -> Result<([u8; 32], u64)> {
         hash.update(&buf[..len]);
         n += len as u64;
     }
-    if n > MAX_INPUT {
+    if n > limit {
         return Err(LIMIT);
     }
     Ok((hash.finalize().into(), n))
@@ -87,6 +99,7 @@ pub(crate) fn fingerprint(mut file: &File) -> Result<([u8; 32], u64)> {
 struct Input {
     handle: Opened,
     digest: ([u8; 32], u64),
+    limit: u64,
 }
 impl Input {
     fn open(scope: &Scope, relative: &Path) -> Result<Self> {
@@ -97,11 +110,16 @@ impl Input {
             return Err("outside_scope");
         }
         let handle = scope.open(&scope.root().join(relative))?;
-        let digest = fingerprint(&handle.file)?;
-        Ok(Self { handle, digest })
+        let limit = input_limit(format(relative).ok_or("unsupported")?);
+        let digest = fingerprint_bounded(&handle.file, limit)?;
+        Ok(Self {
+            handle,
+            digest,
+            limit,
+        })
     }
     fn verify(&self, scope: &Scope) -> Result<()> {
-        if fingerprint(&self.handle.file)? != self.digest
+        if fingerprint_bounded(&self.handle.file, self.limit)? != self.digest
             || !self
                 .handle
                 .unchanged(&scope.open(&scope.root().join(&self.handle.relative))?)
@@ -254,7 +272,7 @@ fn read(file: &File, ext: &str, key: &[u8; 32], comparing: bool) -> Result<Snaps
         }
         "ai" | "clip" | "prproj" | "blend" | "dwg" => {
             let directory = matches!(ext, "blend" | "dwg");
-            match experimental::capture(file, ext) {
+            match experimental::sample(file, ext, comparing) {
                 Ok(mut data) if data.has_work() => {
                     data.protect(key);
                     result.metrics.clone_from(&data.counts);
@@ -426,11 +444,11 @@ fn pixel_diff(a: &Composite, b: &Composite) -> Option<(usize, usize)> {
 /// The parent process must authorize the handle and recheck the path's identity.
 /// A child can independently verify only the contents of its inherited handle.
 pub(super) fn inspect_file(file: &File, ext: &str) -> Result<Value> {
-    let initial = fingerprint(file)?;
+    let initial = fingerprint_bounded(file, input_limit(ext))?;
     let mut key = [0; 32];
     getrandom::fill(&mut key).map_err(|_| "unavailable")?;
     let now = read(file, ext, &key, false)?;
-    if fingerprint(file)? != initial {
+    if fingerprint_bounded(file, input_limit(ext))? != initial {
         return Err("unstable");
     }
     Ok(json!({"format":ext,"bytes":initial.1,"metrics":now.metrics,"limits":now.limits}))

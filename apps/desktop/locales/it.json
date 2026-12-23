@@ -1427,6 +1427,7 @@
     "formats.objectsRotated": "Oggetti ruotati",
     "formats.objectsScaled": "Oggetti ridimensionati",
     "formats.meshPositionsChanged": "Mesh con coordinate modificate",
+    "formats.vertexGroupsChanged": "Gruppi di vertici modificati",
     "formats.vertexPositionsChanged": "Coordinate dei vertici modificate",
     "formats.timelineVideo": "Clip video",
     "formats.timelineAudio": "Clip audio",

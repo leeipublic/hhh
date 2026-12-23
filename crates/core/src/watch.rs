@@ -202,14 +202,16 @@ impl Inspection {
         if self.stop.load(Ordering::Acquire) {
             return Err("cancelled");
         }
-        if file.metadata().map_err(|_| "unavailable")?.len() > 128 * 1024 * 1024 {
+        let format =
+            crate::registry::format(Path::new(&self.opened.relative)).ok_or("unsupported")?;
+        if file.metadata().map_err(|_| "unavailable")?.len()
+            > crate::reader::details::input_limit(format)
+        {
             return Err("limited");
         }
         if digest(file)? != self.hash {
             return Err("stale");
         }
-        let format =
-            crate::registry::format(Path::new(&self.opened.relative)).ok_or("unsupported")?;
         let result = crate::reader::inspect_handle(
             format,
             file.try_clone().map_err(|_| "unavailable")?,
@@ -2019,16 +2021,18 @@ impl Tracker {
         };
         worker.verify(opened, move |opened, stop, slot| {
             if selected && version.extra.policy.is_some() {
-                version.extra.optional = Some(if opened.size > 128 * 1024 * 1024 {
-                    Err("limited")
-                } else {
-                    crate::reader::optional_sample(version.format, &opened.file, stop).map(
-                        |mut s| {
-                            s.protect(&key);
-                            Box::new(s)
-                        },
-                    )
-                });
+                version.extra.optional = Some(
+                    if opened.size > crate::reader::details::input_limit(version.format) {
+                        Err("limited")
+                    } else {
+                        crate::reader::optional_sample(version.format, &opened.file, stop).map(
+                            |mut s| {
+                                s.protect(&key);
+                                Box::new(s)
+                            },
+                        )
+                    },
+                );
             }
             version.read_reserved(&opened.file, stop, slot);
             let (record, tokens) = measure(opened, &mut version, basis.as_ref(), source, &key)?;

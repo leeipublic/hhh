@@ -496,3 +496,58 @@ pub(super) fn work_saves(dir: Option<&std::path::Path>, modern: bool) {
         dir.is_some()
     );
 }
+
+// Optional release-mode run with independent Blender exports. Copy to the
+// sandbox before each save and reopen the ledger between comparisons.
+pub(super) fn large_saves(dir: &std::path::Path) {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().canonicalize().unwrap().join("large");
+    fs::create_dir(&root).unwrap();
+    let db = tmp.path().join("large.sqlite");
+    let scope = Scope::new(&root, &[]).unwrap();
+    let query = |q| catalog::report(&db, &scope, KEY, serde_json::from_value(q).unwrap()).unwrap();
+    query(json!({"local":{"formats":["blend"]}}));
+    for (n, mode, metric, delta) in [
+        (200, "z", "vertex_positions_changed", 3),
+        (1400, "r", "vertex_groups_changed", 2),
+        (1400, "z", "vertex_groups_changed", 2),
+    ] {
+        let name = format!("draft{n}{mode}.blend");
+        for step in ["a", "b"] {
+            fs::copy(
+                dir.join(format!("g{n}{step}{mode}.blend")),
+                root.join(&name),
+            )
+            .unwrap();
+            let mut tracker = Tracker::with_key(&root, &db, &[], KEY).unwrap();
+            tracker.reconcile().unwrap();
+            let rows = tracker.rows().unwrap();
+            let row = rows.last().unwrap();
+            let facts = &row["detail_v2"]["facts"];
+            assert_eq!(
+                facts["optional_baseline"],
+                i64::from(step == "a"),
+                "{name} {facts}"
+            );
+            if step == "b" {
+                assert_eq!(facts[format!("optional_{metric}")], delta, "{name} {facts}");
+                let inspection = tracker
+                    .inspection(&name, row["id"].as_i64().unwrap())
+                    .unwrap();
+                assert_eq!(
+                    inspection.analyze().unwrap()["metrics"]["vertices"],
+                    (n + 1) * (n + 1)
+                );
+            }
+        }
+    }
+    query(json!({"local":{"formats":[]}}));
+    query(json!({"eraseLocal":"blend"}));
+    let rows = Tracker::with_key(&root, &db, &[], KEY)
+        .unwrap()
+        .rows()
+        .unwrap();
+    assert_eq!(rows.len(), 6);
+    assert!(!rows.iter().any(|r| r.to_string().contains("optional_")));
+    println!("6 large mesh saves, manual inspection, reopen and erase passed");
+}

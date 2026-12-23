@@ -293,3 +293,46 @@ fn ai_editing_data_uses_active_page_links_and_complete_compression() {
         assert_eq!(m["metrics"]["painted_paths"], 0);
     }
 }
+
+#[test]
+fn large_blend_preserves_later_blocks_without_retaining_unused_payloads() {
+    use std::io::{Seek, SeekFrom, Write};
+    let tmp = tempfile::tempdir().unwrap();
+    let scope = Scope::new(&tmp.path().canonicalize().unwrap(), &[]).unwrap();
+    let file = tmp.path().join("new.blend");
+    let mut w = std::fs::File::create(&file).unwrap();
+    w.write_all(b"BLENDER-v405TEST").unwrap();
+    w.write_all(&(128u32 << 20).to_le_bytes()).unwrap();
+    w.write_all(&[0; 16]).unwrap();
+    w.seek(SeekFrom::Current(128 << 20)).unwrap();
+    w.write_all(&blend(1., 8)[12..]).unwrap();
+    drop(w);
+    std::fs::write(tmp.path().join("old.blend"), blend(0., 7)).unwrap();
+    let r = inspect(&scope, "new.blend".as_ref(), Some("old.blend".as_ref())).unwrap();
+    assert_eq!(r["changes"]["objects_moved"], 1, "{r}");
+}
+
+#[test]
+fn native_large_mesh_pairs_when_available() {
+    let Some(dir) = std::env::var_os("HHH_QA_LARGE_SAMPLES") else {
+        return;
+    };
+    let scope = Scope::new(std::path::Path::new(&dir), &[]).unwrap();
+    for n in [88, 200, 1100, 1400] {
+        for mode in ["r", "z"] {
+            let old = format!("g{n}a{mode}.blend");
+            let new = format!("g{n}b{mode}.blend");
+            let r = inspect(&scope, new.as_ref(), Some(old.as_ref())).unwrap();
+            let c = &r["changes"];
+            assert_eq!(c["objects_moved"], 1, "{r}");
+            assert_eq!(r["metrics"]["vertices"], (n + 1) * (n + 1), "{r}");
+            if n <= 200 {
+                assert_eq!(c["vertex_positions_changed"], 3, "{r}");
+                assert!(c["vertex_groups_changed"].is_null());
+            } else {
+                assert_eq!(c["vertex_groups_changed"], 2, "{r}");
+                assert!(c["vertex_positions_changed"].is_null());
+            }
+        }
+    }
+}

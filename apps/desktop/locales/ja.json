@@ -1421,6 +1421,7 @@
     "formats.objectsRotated": "オブジェクト回転",
     "formats.objectsScaled": "拡大縮小したオブジェクト",
     "formats.meshPositionsChanged": "座標変更したメッシュ",
+    "formats.vertexGroupsChanged": "頂点グループの変更",
     "formats.vertexPositionsChanged": "頂点座標変更",
     "formats.timelineVideo": "ビデオクリップ",
     "formats.timelineAudio": "オーディオクリップ",

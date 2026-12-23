@@ -166,7 +166,7 @@ impl Report {
         if !consistent
             || self.format != format
             || size != self.bytes
-            || size > 128 * 1024 * 1024
+            || size > super::details::input_limit(format)
             || m.iter()
                 .any(|(k, v)| !keys.contains(&k.as_str()) || *v > i32::MAX as u32)
             || self.limits.windows(2).any(|p| p[0] >= p[1])
