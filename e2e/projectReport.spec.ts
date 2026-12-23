@@ -104,6 +104,7 @@ test("full project from filtered Explore, cancellation, stale preview, issue and
 }) => {
   await host();
   await reportHost(page);
+  await expect(button(page, "탐색")).toBeVisible();
   const external: string[] = [];
   page.on("request", (r) => external.push(r.url()));
   const click = (name: string) => button(page, name).click();
