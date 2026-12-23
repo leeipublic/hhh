@@ -2472,12 +2472,37 @@ mod callback_tests {
             );
         }
         let job = &t.pending.jobs[&file];
+        // Both callbacks were already queued before the first metadata
+        // lookup. Windows cannot prove that they refer to the same save.
+        #[cfg(windows)]
+        assert_eq!(job.received, Some(later));
+        #[cfg(target_os = "macos")]
         assert_eq!(job.received, Some(at));
         assert_eq!(job.due, later + PACKAGE_QUIET);
         // With a callback 200 ms into the 500 ms interval, leave time
         // for both reads and a commit after the full verification gap.
         let next_write = later + Duration::from_millis(300);
         assert!(job.due + VERIFY < next_write);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_verified_package_burst_keeps_the_first_notice_and_latest_quiet_deadline() {
+        let tmp = tempfile::tempdir().unwrap();
+        let base = tmp.path().canonicalize().unwrap();
+        let root = base.join("root");
+        std::fs::create_dir(&root).unwrap();
+        let mut t = Tracker::with_key(&root, &base.join("db"), &[], [25; 32]).unwrap();
+        let file = root.join("draft.docx");
+        std::fs::write(&file, b"unchanged package").unwrap();
+        let kind = EventKind::Create(notify::event::CreateKind::File);
+        let first = Instant::now() - Duration::from_millis(50);
+        t.schedule(file.clone(), Source::Live, None, Some((first, kind)));
+        let latest = Instant::now();
+        t.schedule(file.clone(), Source::Live, None, Some((latest, kind)));
+        let job = &t.pending.jobs[&file];
+        assert_eq!(job.received, Some(first));
+        assert_eq!(job.due, latest + PACKAGE_QUIET);
     }
 
     #[cfg(any(windows, target_os = "macos"))]
