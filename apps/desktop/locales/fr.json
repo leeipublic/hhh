@@ -1382,6 +1382,7 @@
     "formats.eraseHint": "Seules les comparaisons de ce format seront supprimées. L’historique est conservé.",
     "formats.eraseDone": "Comparaisons supprimées.",
     "formats.choose": "Choisir un format",
+    "formats.hwpNotice": "Ce produit a été développé à partir de la spécification publique du format HWP (.hwp) de Hancom.",
     "formats.optIn": "Expérimental · Comparaison des modifications internes sur cet appareil uniquement. Certaines versions sont prises en charge.",
     "formats.others": "Activez le suivi des autres fichiers pour choisir plus de formats.",
     "formats.noDelta": "Aucun changement mesuré",

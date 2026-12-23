@@ -1380,6 +1380,7 @@
     "formats.eraseHint": "Elimina solo i confronti di questo formato. La cronologia resta.",
     "formats.eraseDone": "Confronti eliminati.",
     "formats.choose": "Scegli formato",
+    "formats.hwpNotice": "Questo prodotto è stato sviluppato consultando le specifiche pubbliche di Hancom per i documenti HWP (.hwp).",
     "formats.optIn": "Sperimentale · Confronta le modifiche interne solo su questo dispositivo. Supporta alcune versioni.",
     "formats.others": "Attiva il monitoraggio degli altri file per scegliere altri formati.",
     "formats.noDelta": "Nessuna variazione misurata",

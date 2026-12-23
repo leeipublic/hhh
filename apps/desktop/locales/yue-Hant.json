@@ -1374,6 +1374,7 @@
     "formats.eraseHint": "只會刪除所選格式嘅比較記錄，保留儲存歷史。",
     "formats.eraseDone": "已刪除比較記錄。",
     "formats.choose": "揀選格式",
+    "formats.hwpNotice": "本產品開發時參考咗 Hancom 公開嘅 HWP 文件（.hwp）規格。",
     "formats.optIn": "試驗功能 · 只喺呢部裝置比較所選格式嘅內部變化。支援部分版本。",
     "formats.others": "開啟其他檔案記錄就可以揀更多格式。",
     "formats.noDelta": "量度項目冇變化",

@@ -1374,6 +1374,7 @@
     "formats.eraseHint": "선택한 형식의 비교 내역만 삭제합니다. 저장 이력은 유지됩니다.",
     "formats.eraseDone": "비교 내역을 삭제했어요.",
     "formats.choose": "형식 선택",
+    "formats.hwpNotice": "본 제품은 한컴의 HWP 문서 파일(.hwp) 공개 문서를 참고하여 개발하였습니다.",
     "formats.optIn": "시험 기능 · 선택한 형식의 내부 변경을 이 기기에서만 비교해요. 일부 버전만 지원해요.",
     "formats.others": "추가 형식은 ‘다른 파일의 변경도 기록’을 켜면 선택할 수 있어요.",
     "formats.noDelta": "측정 항목 변화 없음",

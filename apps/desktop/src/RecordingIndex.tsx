@@ -729,10 +729,7 @@ export function OtherFiles({
               </button>
             )}
             {formats.includes("hwp") && (
-              <small lang="ko">
-                본 제품은 한컴의 HWP 문서 파일(.hwp) 공개 문서를 참고하여
-                개발하였습니다.
-              </small>
+              <small>{localize("formats.hwpNotice")}</small>
             )}
             {erasing === undefined &&
               LOCAL_FORMATS.some((f) => !formats.includes(f)) && (

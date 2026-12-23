@@ -1374,6 +1374,7 @@
     "formats.eraseHint": "選んだ形式の比較履歴だけを削除します。保存履歴は残ります。",
     "formats.eraseDone": "比較履歴を削除しました。",
     "formats.choose": "形式を選択",
+    "formats.hwpNotice": "本製品は Hancom が公開した HWP 文書ファイル（.hwp）の仕様書を参考に開発しました。",
     "formats.optIn": "試験機能 · 選択した形式の内部変更をこの端末でのみ比較します。一部のバージョンに対応しています。",
     "formats.others": "他のファイルの記録をオンにすると、形式を追加できます。",
     "formats.noDelta": "測定項目の変化なし",
