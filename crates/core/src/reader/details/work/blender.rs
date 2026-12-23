@@ -5,7 +5,7 @@ use super::*;
 use std::{
     collections::BTreeSet,
     fs::File,
-    io::{Read, Seek},
+    io::{BufRead, BufReader, Read, Seek},
 };
 fn u32le(d: &[u8]) -> Option<usize> {
     Some(u32::from_le_bytes(d.get(..4)?.try_into().ok()?) as usize)
@@ -91,7 +91,14 @@ fn schema(raw: &[u8]) -> Option<Vec<Layout<'_>>> {
         let mut pos = 0usize;
         let keep = matches!(
             name,
-            "Object" | "Mesh" | "ID" | "CustomData" | "CustomDataLayer"
+            "Object"
+                | "Mesh"
+                | "ID"
+                | "CustomData"
+                | "CustomDataLayer"
+                | "Attribute"
+                | "AttributeStorage"
+                | "AttributeArray"
         );
         let n = cur.short()?;
         if n > 4096 {
@@ -133,6 +140,66 @@ fn floats(d: &[u8], n: usize) -> Option<Tag> {
     }
     Some(hash(d))
 }
+
+// Blender 5 AttributeStorage: follow only the local, dense point-domain
+// Float3 "position" array. Storage type, length and ownership must agree.
+// https://github.com/blender/blender/blob/main/source/blender/makesdna/DNA_attribute_types.h
+fn attribute_positions<'a>(
+    blocks: &[Block<'a>],
+    layouts: &[Layout<'_>],
+    storage: &[u8],
+    n: usize,
+) -> Option<&'a [u8]> {
+    let layout = layouts
+        .iter()
+        .find(|l| l.name == "AttributeStorage" && l.size == storage.len())?;
+    let by_address: BTreeMap<_, _> = blocks
+        .iter()
+        .filter(|b| b.address != 0)
+        .map(|b| (b.address, b))
+        .collect();
+    let link = |d: &[u8]| by_address.get(&ptr(d)?).copied();
+    let attributes = link(layout.field(storage, &["*dna_attributes"])?)?;
+    let item = layouts.get(attributes.dna)?;
+    if item.name != "Attribute"
+        || item.size == 0
+        || attributes.count > 1024
+        || attributes.count != u32le(layout.field(storage, &["dna_attributes_num"])?)?
+        || attributes.data.len() != item.size * attributes.count
+    {
+        return None;
+    }
+    let mut positions = None;
+    for raw in attributes.data.chunks_exact(item.size) {
+        let name = link(item.field(raw, &["*name"])?)?;
+        if name.data != b"position\0" {
+            continue;
+        }
+        if positions.is_some()
+            || item.field(raw, &["data_type"])? != 7u16.to_le_bytes()
+            || item.field(raw, &["domain"])? != [0]
+            || item.field(raw, &["storage_type"])? != [0]
+        {
+            return None;
+        }
+        let arr = link(item.field(raw, &["*data"])?)?;
+        let a = layouts.get(arr.dna)?;
+        if a.name != "AttributeArray"
+            || arr.count != 1
+            || arr.data.len() != a.size
+            || ptr(a.field(arr.data, &["size"])?)? != n as u64
+            || a.field(arr.data, &["is_single"])? != [0]
+        {
+            return None;
+        }
+        let values = link(a.field(arr.data, &["*data"])?)?;
+        if layouts.get(values.dna)?.name != "raw_data" || values.data.len() != 12 * n {
+            return None;
+        }
+        positions = Some(values.data);
+    }
+    positions
+}
 fn positions<'a>(
     blocks: &[Block<'a>],
     layouts: &[Layout<'_>],
@@ -140,6 +207,22 @@ fn positions<'a>(
     data: &[u8],
     n: usize,
 ) -> Option<&'a [u8]> {
+    // Writer scratch addresses can recur in distinct meshes. Only resolve
+    // unambiguous links within this owner's contiguous DATA records.
+    let mut addresses = BTreeSet::new();
+    if blocks
+        .iter()
+        .any(|b| b.address != 0 && !addresses.insert(b.address))
+    {
+        return None;
+    }
+    // Blender 4.5 already declares this field, but may leave it empty
+    // and still store positions in CustomData.
+    if let Some(storage) = mesh.field(data, &["attribute_storage"])
+        && let Some(values) = attribute_positions(blocks, layouts, storage, n)
+    {
+        return Some(values);
+    }
     let custom = layouts.iter().find(|l| l.name == "CustomData")?;
     let v = mesh.field(data, &["vdata", "vert_data"])?;
     let token = ptr(custom.field(v, &["*layers"])?)?;
@@ -170,45 +253,126 @@ fn positions<'a>(
     }
     None
 }
-// Called only after checking the BLENDER header, block span and ENDB.
-pub(in crate::reader::details) fn read(mut file: &File) -> Option<Measurements> {
+
+// Blender writes consecutive Zstandard frames followed by a skippable
+// seek table. Both the input handle and total decoded bytes are bounded.
+fn decode(mut file: &File) -> Option<Vec<u8>> {
+    const LIMIT: u64 = super::super::MAX_INPUT;
     file.rewind().ok()?;
-    let mut input = vec![];
-    file.take(super::super::MAX_INPUT + 1)
-        .read_to_end(&mut input)
-        .ok()?;
-    if input.len() as u64 > super::super::MAX_INPUT {
+    let mut input = BufReader::new(file.take(LIMIT + 1));
+    let mut data = Vec::new();
+    fn collect(r: impl Read, data: &mut Vec<u8>) -> Option<()> {
+        r.take(LIMIT + 1).read_to_end(data).ok()?;
+        (data.len() as u64 <= LIMIT).then_some(())
+    }
+    let prefix = input.fill_buf().ok()?;
+    if prefix.starts_with(b"\x28\xb5\x2f\xfd") {
+        let mut z = zstd::stream::read::Decoder::with_buffer(input).ok()?;
+        z.window_log_max(25).ok()?;
+        collect(z, &mut data)?;
+    } else if prefix.starts_with(b"\x1f\x8b\x08") {
+        collect(flate2::bufread::MultiGzDecoder::new(input), &mut data)?;
+    } else if prefix.starts_with(b"BLENDER") {
+        collect(input, &mut data)?;
+    } else {
         return None;
     }
-    let mut cur = Cursor(input.get(12..)?);
-    let mut layouts = None;
-    let mut blocks = vec![];
-    let mut addresses = BTreeSet::new();
-    while !cur.0.is_empty() {
-        let code = cur.take(4)?;
-        let size = u32le(cur.take(4)?)?;
-        let address = ptr(cur.take(8)?)?;
-        let dna = u32le(cur.take(4)?)?;
-        let count = u32le(cur.take(4)?)?;
-        let data = cur.take(size)?;
-        if code == b"DNA1" {
-            layouts = Some(schema(data)?);
+    Some(data)
+}
+
+// BLO_core_blend_header.hh and BLO_core_bhead.hh. Version 1 uses
+// 32-byte LargeBHead8 headers, with length after the old address.
+pub(in crate::reader::details) fn read(file: &File, parts: &mut Vec<Tag>) -> Option<Measurements> {
+    let data = decode(file)?;
+    let (header, large) = if data.starts_with(b"BLENDER-v") {
+        let version = data.get(9..12)?;
+        if !version.iter().all(u8::is_ascii_digit) || !matches!(version[0], b'3'..=b'5') {
+            return None;
         }
+        (12, false)
+    } else if data.starts_with(b"BLENDER17-01v05")
+        && data.get(15..17)?.iter().all(u8::is_ascii_digit)
+    {
+        (17, true)
+    } else {
+        return None;
+    };
+    let mut cur = Cursor(data.get(header..)?);
+    let mut dna_bytes = None;
+    let mut blocks = vec![];
+    let mut hash = Sha256::new();
+    let (mut objects, mut meshes) = (0, 0);
+    let mut owned = false;
+    loop {
         if blocks.len() >= 200000 {
             return None;
         }
-        if code == b"DATA" && address != 0 && !addresses.insert(address) {
+        let code = cur.take(4)?;
+        let first = u32le(cur.take(4)?)?;
+        let address = ptr(cur.take(8)?)?;
+        let (dna, size, count) = if large {
+            (
+                first,
+                usize::try_from(ptr(cur.take(8)?)?).ok()?,
+                usize::try_from(ptr(cur.take(8)?)?).ok()?,
+            )
+        } else {
+            (u32le(cur.take(4)?)?, first, u32le(cur.take(4)?)?)
+        };
+        let body = cur.take(size)?;
+        if !size.is_multiple_of(4) && (code != b"DATA" || dna != 0) {
             return None;
+        }
+        if code == b"ENDB" {
+            if size != 0 || !cur.0.is_empty() {
+                return None;
+            }
+            break;
+        }
+        if code == b"DNA1" && (!body.starts_with(b"SDNANAME") || dna_bytes.replace(body).is_some())
+        {
+            return None;
+        }
+        if code != b"DATA" {
+            owned = matches!(code, b"OB\0\0" | b"ME\0\0");
+            if owned {
+                if size == 0 || count != 1 {
+                    return None;
+                }
+                if code == b"OB\0\0" {
+                    objects += 1;
+                } else {
+                    meshes += 1;
+                }
+            }
+        }
+        if owned {
+            hash.update(code);
+            hash.update((size as u64).to_le_bytes());
+            hash.update(body);
         }
         blocks.push(Block {
             code,
             dna,
             count,
-            data,
+            data: body,
             address,
         });
     }
-    let layouts = layouts?;
+    let raw = dna_bytes?;
+    let mut out = Measurements::new();
+    out.count("object_blocks", objects);
+    out.count("mesh_blocks", meshes);
+    if objects + meshes > 0 {
+        parts.push(hash.finalize().into());
+        if let Some(details) = measure(raw, &blocks) {
+            details.apply(&mut out.counts, &mut out.work);
+        }
+    }
+    Some(out)
+}
+fn measure(raw: &[u8], blocks: &[Block<'_>]) -> Option<Measurements> {
+    let layouts = schema(raw)?;
     let id = layouts.iter().find(|l| l.name == "ID")?;
     let mut seen = BTreeSet::new();
     let mut out = Measurements::new();

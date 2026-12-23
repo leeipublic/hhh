@@ -1,4 +1,4 @@
-//! AC1015 only. Open Design Specification for .dwg files §§2, 20, 23.
+//! AC1015 directory and AC1018–AC1032 structured drawings. Open Design Specification for .dwg files §§2, 20, 23.
 //! Count fixed entity records, including block definitions, not instances
 //! visible in the current viewport. Compare geometry only at equal handles.
 use super::*;
@@ -280,4 +280,93 @@ pub(in crate::reader::details) fn read(mut f: &File) -> Option<Measurements> {
 }
 fn records_in_budget(m: &Measurements) -> bool {
     m.work.0.values().map(Vec::len).sum::<usize>() < 17998
+}
+
+// The DWG generation is independent of the application version. AutoCAD
+// 2018 through 2027 share AC1032. Do not try a damaged older directory as
+// a newer file. Only use bytes from the approved handle, never load xrefs.
+pub(in crate::reader::details) fn modern(mut file: &File) -> Option<bool> {
+    file.rewind().ok()?;
+    let mut header = [0; 6];
+    file.read_exact(&mut header).ok()?;
+    Some(matches!(
+        &header,
+        b"AC1018" | b"AC1021" | b"AC1024" | b"AC1027" | b"AC1032"
+    ))
+}
+
+pub(in crate::reader::details) fn read_modern(mut file: &File) -> Option<Measurements> {
+    use opendwg::{
+        Drawing,
+        object::{Entity, Object},
+    };
+    file.rewind().ok()?;
+    let mut bytes = Vec::new();
+    file.take(super::super::MAX_INPUT + 1)
+        .read_to_end(&mut bytes)
+        .ok()?;
+    if bytes.len() as u64 > super::super::MAX_INPUT {
+        return None;
+    }
+    let drawing = Drawing::from_bytes(&bytes).ok()?;
+    // Includes checksum mismatches and recovery from unreadable objects.
+    // Never compare repaired or partial drawings as if they were complete.
+    if !drawing.diagnostics().is_empty() {
+        return None;
+    }
+    let mut out = Measurements::new();
+    for (_, name) in TYPES {
+        out.count(name, 0);
+    }
+    for (id, object) in drawing.objects() {
+        let Object::Entity { entity, .. } = object else {
+            continue;
+        };
+        let index = match entity {
+            Entity::Text(_) => 0,
+            Entity::Insert(_) => 1,
+            Entity::Arc(_) => 2,
+            Entity::Circle(_) => 3,
+            Entity::Line(_) => 4,
+            Entity::Point(_) => 5,
+            Entity::MText(_) => 6,
+            Entity::LwPolyline(_) => 7,
+            _ => continue,
+        };
+        let (ty, name) = TYPES[index];
+        *out.counts.get_mut(name)? += 1;
+        if !records_in_budget(&out) {
+            continue;
+        }
+        let key = hash([id.0.to_le_bytes(), ty.to_le_bytes()].concat());
+        let circle = match entity {
+            Entity::Line(l) => {
+                // Same per-axis ordering as the AC1015 parser.
+                let [x, y, z] = l.start;
+                let [a, b, c] = l.end;
+                out.add(
+                    Kind::Line,
+                    key,
+                    coords(&[x, a, y, b, z, c].map(f64::to_bits))?,
+                );
+                continue;
+            }
+            Entity::Arc(arc) => {
+                out.add(
+                    Kind::Angle,
+                    key,
+                    coords(&[arc.start_angle.to_bits(), arc.end_angle.to_bits()])?,
+                );
+                &arc.circle
+            }
+            Entity::Circle(c) => c,
+            _ => continue,
+        };
+        if circle.radius <= 0. {
+            return None;
+        }
+        out.add(Kind::Center, key, coords(&circle.center.map(f64::to_bits))?);
+        out.add(Kind::Radius, key, coords(&[circle.radius.to_bits()])?);
+    }
+    Some(out)
 }

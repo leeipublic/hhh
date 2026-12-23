@@ -252,12 +252,19 @@ fn read(file: &File, ext: &str, key: &[u8; 32], comparing: bool) -> Result<Snaps
                 result.limit("sample_comparison_unavailable");
             }
         }
-        "ai" | "clip" | "prproj" => {
-            result.limit(creative::container(file, ext).unwrap_or("container_unavailable"))
-        }
-        "blend" | "dwg" => {
-            if geometry::read(file, ext, &mut result).is_none() {
-                result.limit("directory_unavailable");
+        "ai" | "clip" | "prproj" | "blend" | "dwg" => {
+            let directory = matches!(ext, "blend" | "dwg");
+            match experimental::capture(file, ext) {
+                Ok(mut data) if data.has_work() => {
+                    data.protect(key);
+                    result.metrics.clone_from(&data.counts);
+                    result.project = Some(data);
+                }
+                Ok(data) if directory => result.metrics = data.counts,
+                _ if directory => result.limit("directory_unavailable"),
+                _ => {
+                    result.limit(creative::container(file, ext).unwrap_or("container_unavailable"))
+                }
             }
         }
         "pptx" | "xlsx" => sheets::read(file, ext, key, &mut result)?,
@@ -279,16 +286,6 @@ fn read(file: &File, ext: &str, key: &[u8; 32], comparing: bool) -> Result<Snaps
             Err(reason) => result.limit(reason),
         },
         _ => result.limit("version_only"),
-    }
-    if matches!(ext, "ai" | "clip" | "prproj" | "blend" | "dwg")
-        && let Ok(mut data) = experimental::capture(file, ext)
-        && data.has_work()
-    {
-        data.protect(key);
-        result
-            .metrics
-            .extend(data.counts.iter().map(|(&k, &v)| (k, v)));
-        result.project = Some(data);
     }
     Ok(result)
 }

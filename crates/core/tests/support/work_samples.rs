@@ -153,3 +153,30 @@ pub fn ai(page: &str) -> Vec<u8> {
     format!("{data}{table}trailer\n<</Size 6/Root 1 0 R>>\nstartxref\n{offset}\n%%EOF\n")
         .into_bytes()
 }
+
+pub fn modern_dwg(radius: f64) -> Vec<u8> {
+    use opendwg::{
+        Drawing,
+        object::{Circle, EntityCommon, Line},
+    };
+    let mut d = Drawing::new();
+    let layer = d.layers().next().unwrap().0;
+    let model = d.model_space();
+    d.add_entity(
+        model,
+        EntityCommon::new(layer),
+        Line::new([0.; 3], [1., 2., 3.]).into(),
+    )
+    .unwrap();
+    d.add_entity(
+        model,
+        EntityCommon::new(layer),
+        Circle::new([4., 5., 0.], radius).into(),
+    )
+    .unwrap();
+    d.to_bytes().unwrap()
+}
+
+pub fn compressed_blend(x: f32) -> Vec<u8> {
+    zstd::encode_all(blend(x, 12).as_slice(), 3).unwrap()
+}

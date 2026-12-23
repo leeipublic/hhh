@@ -47,21 +47,54 @@ impl Report {
                 &["unsupported", "damaged", "limited"],
             ),
             "blend" => (
-                &["object_blocks", "mesh_blocks"],
+                &["object_blocks", "mesh_blocks", "vertices", "edges", "faces"],
                 &["directory_unavailable"],
             ),
-            "dwg" => (&["nonempty_sections"], &["directory_unavailable"]),
+            "dwg" => (
+                &[
+                    "nonempty_sections",
+                    "cad_lines",
+                    "cad_circles",
+                    "cad_arcs",
+                    "cad_points",
+                    "cad_inserts",
+                    "cad_polylines",
+                    "cad_texts",
+                    "cad_mtexts",
+                ],
+                &["directory_unavailable"],
+            ),
             "ai" => (
-                &[],
+                &[
+                    "pdf_streams",
+                    "pages",
+                    "painted_paths",
+                    "line_segments",
+                    "curve_segments",
+                    "text_runs",
+                    "fills",
+                    "strokes",
+                ],
                 &[
                     "pdf_envelope_only",
                     "postscript_envelope_only",
                     "container_unavailable",
                 ],
             ),
-            "clip" => (&[], &["clip_envelope_only", "container_unavailable"]),
+            "clip" => (
+                &["layers", "layer_rows", "external_chunks"],
+                &["clip_envelope_only", "container_unavailable"],
+            ),
             "prproj" => (
-                &[],
+                &[
+                    "video_duration_ms",
+                    "audio_duration_ms",
+                    "timeline_video",
+                    "timeline_audio",
+                    "video_elements",
+                    "audio_elements",
+                    "sequence_elements",
+                ],
                 &[
                     "project_xml_only",
                     "xml_size_limit",
@@ -95,11 +128,26 @@ impl Report {
                     })
             }
             "tscn" => self.limits.is_empty() && complete,
-            "rpp" | "dwg" | "blend" => {
+            _ => {
+                // Require a complete set from the matching reader, including
+                // the older block/section-only reports. Unknown keys fail below.
+                let measured = complete
+                    || match format {
+                        "dwg" => {
+                            (m.len() == 1 && m.contains_key("nonempty_sections"))
+                                || (!m.contains_key("nonempty_sections")
+                                    && m.len() + 1 == keys.len())
+                        }
+                        "blend" => {
+                            m.len() == 2
+                                && m.contains_key("mesh_blocks")
+                                && m.contains_key("object_blocks")
+                        }
+                        _ => false,
+                    };
                 has("format_unconfirmed")
-                    && ((extra == 0 && complete) || (extra == 1 && m.is_empty()))
+                    && ((extra == 0 && measured) || (extra == 1 && m.is_empty()))
             }
-            _ => has("format_unconfirmed") && extra == 1 && m.is_empty(),
         };
         if !consistent
             || self.format != format

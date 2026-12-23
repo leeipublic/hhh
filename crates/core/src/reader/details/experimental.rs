@@ -316,21 +316,22 @@ pub(crate) fn capture(file: &File, ext: &str) -> Result<Sample> {
             s.counts.insert("declared_items", items.into());
             s.placement = layout;
         }
-        "blend" | "dwg" => {
+        "dwg" if super::work::cad::modern(file).ok_or(BAD)? => {
+            super::work::cad::read_modern(file)
+                .ok_or("unsupported")?
+                .apply(&mut s.counts, &mut s.work);
+        }
+        "dwg" => {
             let mut snap = super::Snapshot::default();
-            super::geometry::observe(file, ext, &mut snap, &mut s.parts).ok_or("unsupported")?;
+            super::geometry::observe(file, &mut snap, &mut s.parts).ok_or("unsupported")?;
             s.counts = snap.metrics;
-            if ext == "dwg"
-                && let Some(measurements) = super::work::cad::read(file)
-            {
-                measurements.apply(&mut s.counts, &mut s.work);
-            }
-            if ext == "blend"
-                && let Some(measurements) = super::work::blender::read(file)
-            {
+            if let Some(measurements) = super::work::cad::read(file) {
                 measurements.apply(&mut s.counts, &mut s.work);
             }
         }
+        "blend" => super::work::blender::read(file, &mut s.parts)
+            .ok_or("unsupported")?
+            .apply(&mut s.counts, &mut s.work),
         _ => super::creative::observe(file, ext, &mut s.counts, &mut s.parts, &mut s.work)
             .ok_or("unsupported")?,
     }

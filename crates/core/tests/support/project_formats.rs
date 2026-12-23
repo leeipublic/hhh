@@ -279,7 +279,7 @@ mod work_samples;
 
 // Exercise the real child protocol, sealed basis, second save, reopening
 // and selective erasure. The optional public cases use a separate QA folder.
-pub(super) fn work_saves(dir: Option<&std::path::Path>) {
+pub(super) fn work_saves(dir: Option<&std::path::Path>, modern: bool) {
     use work_samples as fixtures;
     let tmp = tempfile::tempdir().unwrap();
     let root = tmp.path().canonicalize().unwrap().join("edits");
@@ -338,10 +338,23 @@ pub(super) fn work_saves(dir: Option<&std::path::Path>) {
                 "opacity_changes",
                 1,
             ),
-            (fixtures::cad(1), fixtures::cad(7), "cad_inserts", 1),
+            if modern {
+                (
+                    fixtures::modern_dwg(1.),
+                    fixtures::modern_dwg(2.),
+                    "radii_changed",
+                    1,
+                )
+            } else {
+                (fixtures::cad(1), fixtures::cad(7), "cad_inserts", 1)
+            },
             (
                 fixtures::blend(1., 5),
-                fixtures::blend(2., 10),
+                if modern {
+                    fixtures::compressed_blend(2.)
+                } else {
+                    fixtures::blend(2., 10)
+                },
                 "objects_moved",
                 1,
             ),
@@ -381,10 +394,9 @@ pub(super) fn work_saves(dir: Option<&std::path::Path>) {
         }
     }
     drop(tracker);
-    let rows = Tracker::with_key(&root, &db, &[], KEY)
-        .unwrap()
-        .rows()
-        .unwrap();
+    let mut reopened = Tracker::with_key(&root, &db, &[], KEY).unwrap();
+    reopened.reconcile().unwrap();
+    let rows = reopened.rows().unwrap();
     assert_eq!(rows.len(), 10);
     assert!(!rows.iter().any(
         |r| r.to_string().contains("PRIVATE") || r["record"].to_string().contains("optional_")
@@ -395,6 +407,21 @@ pub(super) fn work_saves(dir: Option<&std::path::Path>) {
             .filter(|r| r["record"]["observation"]["format"] == *ext)
             .collect();
         assert_eq!(pair.len(), 2);
+        let inspection = reopened
+            .inspection(&format!("draft.{ext}"), pair[1]["id"].as_i64().unwrap())
+            .unwrap();
+        let manual = inspection
+            .analyze()
+            .unwrap_or_else(|e| panic!("{ext} manual inspection: {e}"));
+        let field = match *ext {
+            "blend" => "vertices",
+            "dwg" => "cad_lines",
+            "ai" => "painted_paths",
+            "clip" => "layers",
+            "prproj" => "timeline_video",
+            _ => unreachable!(),
+        };
+        assert!(manual["metrics"][field].is_u64(), "{ext} {manual}");
         assert_eq!(pair[1]["record"]["observation"]["source"], "local_snapshot");
         assert_eq!(pair[0]["detail_v2"]["facts"]["optional_baseline"], 1);
         assert_eq!(
@@ -404,6 +431,7 @@ pub(super) fn work_saves(dir: Option<&std::path::Path>) {
             pair[1]["detail_v2"]
         );
     }
+    drop(reopened);
     query(json!({"local":{"formats":["clip","blend","dwg","prproj"]}}));
     query(json!({"eraseLocal":"ai"}));
     let rows = Tracker::with_key(&root, &db, &[], KEY)
