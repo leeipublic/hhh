@@ -64,12 +64,15 @@ fn project(
     parts: &mut Vec<Tag>,
     work: Option<&mut Work>,
 ) -> Option<&'static str> {
-    const CAP: u64 = 8 * 1024 * 1024;
+    const CAP: u64 = 32 * 1024 * 1024;
     let mut input = BufReader::new(file);
     let mut bytes = Vec::new();
     if input.fill_buf().ok()?.starts_with(b"\x1f\x8b\x08") {
         let mut gz = flate2::bufread::GzDecoder::new(&mut input);
         gz.by_ref().take(CAP + 1).read_to_end(&mut bytes).ok()?;
+        if bytes.len() as u64 > CAP {
+            return Some("xml_size_limit");
+        }
         if !input.fill_buf().ok()?.is_empty() {
             return None;
         }
@@ -178,6 +181,14 @@ pub(super) fn observe(
     match envelope {
         "clip_envelope_only" => clip_parts(file, counts, parts, work),
         "pdf_envelope_only" => pdf_parts(file, counts, parts, work),
+        "postscript_envelope_only" => {
+            let mut bytes = Vec::new();
+            file.take(16 * 1024 * 1024 + 1)
+                .read_to_end(&mut bytes)
+                .ok()?;
+            work::illustrator::artwork(&bytes)?.apply(counts, work);
+            Some(())
+        }
         _ => None,
     }
 }

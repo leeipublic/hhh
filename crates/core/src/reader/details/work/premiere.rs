@@ -20,6 +20,7 @@ struct Node {
     range_in: Option<i64>,
     range_out: Option<i64>,
     muted: Option<bool>,
+    locked: Option<bool>,
 }
 fn attr(e: &BytesStart<'_>, name: &str) -> Option<String> {
     let a = e.try_get_attribute(name).ok()??;
@@ -79,6 +80,23 @@ pub(in crate::reader::details) fn read(bytes: &[u8]) -> Option<Measurements> {
                     continue;
                 }
                 match node.ty.as_slice() {
+                    b"AudioClipTrack" | b"VideoClipTrack"
+                        if path.len() == 5 && path[2] == b"ClipTrack" && path[3] == b"Track" =>
+                    {
+                        let target = match path[4].as_slice() {
+                            b"IsMuted" => &mut node.muted,
+                            b"IsLocked" => &mut node.locked,
+                            _ => continue,
+                        };
+                        set(
+                            target,
+                            match v {
+                                "1" | "true" => true,
+                                "0" | "false" => false,
+                                _ => return None,
+                            },
+                        )?;
+                    }
                     b"AudioClipTrackItem" | b"VideoClipTrackItem"
                         if path[2] == b"ClipTrackItem" =>
                     {
@@ -132,7 +150,28 @@ pub(in crate::reader::details) fn read(bytes: &[u8]) -> Option<Measurements> {
     let mut used = BTreeSet::new();
     let mut totals = [(0u64, 0u128); 2];
     let mut matched = BTreeMap::new();
+    let mut result = Measurements::new();
+    if tracks.is_empty() || tracks.len() > 4096 {
+        return None;
+    }
+    let video_tracks = tracks.iter().filter(|t| t.ty == b"VideoClipTrack").count();
+    result.count("timeline_video_tracks", video_tracks as u64);
+    result.count(
+        "timeline_audio_tracks",
+        (tracks.len() - video_tracks) as u64,
+    );
     for track in tracks {
+        if let Some(uid) = track.uid {
+            let key = hash([track.ty.as_slice(), &uid].concat());
+            for (kind, value) in [
+                (Kind::TrackMute, track.muted),
+                (Kind::TrackLock, track.locked),
+            ] {
+                if let Some(v) = value {
+                    result.add(kind, key, hash([u8::from(v)]));
+                }
+            }
+        }
         let video = track.ty == b"VideoClipTrack";
         let (item_kind, clip_kind): (&[u8], &[u8]) = if video {
             (b"VideoClipTrackItem", b"VideoClip")
@@ -177,10 +216,21 @@ pub(in crate::reader::details) fn read(bytes: &[u8]) -> Option<Measurements> {
                 .or_insert(Some((start, duration, item, clip, track.uid)));
         }
     }
-    if used.is_empty() {
+    if objects.iter().any(|(id, o)| {
+        matches!(
+            o.ty.as_slice(),
+            b"VideoClipTrackItem" | b"AudioClipTrackItem"
+        ) && !used.contains(id)
+    }) {
         return None;
     }
-    let mut result = Measurements::new();
+    // Never infer removals from unresolved or ambiguous clip references.
+    if used.len() == matched.len() && matched.values().all(Option::is_some) {
+        result
+            .work
+            .0
+            .insert(Kind::Clip, matched.keys().map(|&k| (k, k)).collect());
+    }
     for (key, (start, duration, item, clip, track)) in
         matched.into_iter().filter_map(|(k, v)| Some((k, v?)))
     {
@@ -211,6 +261,9 @@ pub(in crate::reader::details) fn read(bytes: &[u8]) -> Option<Measurements> {
     ]) {
         result.count(items, count);
         result.count(time, u64::try_from((ticks + 127008000) / 254016000).ok()?);
+    }
+    if result.work.0.values().map(Vec::len).sum::<usize>() > 18000 {
+        result.work.0.remove(&Kind::Clip);
     }
     Some(result)
 }

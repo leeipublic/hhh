@@ -1,6 +1,6 @@
-//! PDF-compatible AI only. ISO 32000-1 §§7.5, 7.7, 8.5, 9.4.
-//! Follow the active page tree of one classic xref revision. Ignore private
-//! Illustrator streams, XObject internals, unreferenced objects and previews.
+//! Illustrator page and editing streams. ISO 32000-1 §§7.5, 7.7, 8.5, 9.4.
+//! Follow the active tree of one classic xref revision. Never execute PostScript,
+//! resolve external assets or follow unreferenced preview objects.
 use super::*;
 use std::{collections::BTreeSet, io::Read};
 type Dict<'a> = BTreeMap<&'a [u8], &'a [u8]>;
@@ -244,7 +244,6 @@ fn stream(mut obj: Tokens<'_>, output: &mut Vec<u8>, max: usize) -> Option<()> {
         }
         _ => return None,
     }
-    output.push(b' ');
     Some(())
 }
 const METRICS: [&str; 6] = [
@@ -262,7 +261,28 @@ pub(in crate::reader::details) fn read(bytes: &[u8]) -> Option<Measurements> {
         return None;
     }
     let tree = Tokens(catalog.get(b"Pages".as_slice())?).reference()?;
-    let expected = number(dictionary(&objects, tree)?.get(b"Count".as_slice())?)?;
+    let mut page = page_features(&objects, tree);
+    if let Some(native) = editing_data(&objects, tree) {
+        if let Some(features) = &mut page {
+            let pairs = features
+                .work
+                .0
+                .values()
+                .chain(native.work.0.values())
+                .map(Vec::len)
+                .sum::<usize>();
+            if pairs <= 18000 {
+                features.counts.extend(native.counts);
+                features.work.0.extend(native.work.0);
+            }
+        } else {
+            return Some(native);
+        }
+    }
+    page
+}
+fn page_features(objects: &Objects<'_>, tree: usize) -> Option<Measurements> {
+    let expected = number(dictionary(objects, tree)?.get(b"Count".as_slice())?)?;
     let mut visited = BTreeSet::new();
     let mut stack = vec![(tree, None)];
     let mut out = Measurements::new();
@@ -278,7 +298,7 @@ pub(in crate::reader::details) fn read(bytes: &[u8]) -> Option<Measurements> {
         if !visited.insert(id) || visited.len() > 2048 {
             return None;
         }
-        let d = dictionary(&objects, id)?;
+        let d = dictionary(objects, id)?;
         if let Some(p) = parent
             && Tokens(d.get(b"Parent".as_slice())?).reference()? != p
         {
@@ -297,6 +317,7 @@ pub(in crate::reader::details) fn read(bytes: &[u8]) -> Option<Measurements> {
                         return None;
                     }
                     stream(*objects.get(&k)?, &mut page, budget)?;
+                    page.push(b' ');
                 }
                 budget = budget.checked_sub(page.len())?;
                 operations(&page, pages, &mut out)?;
@@ -460,4 +481,197 @@ fn operations(bytes: &[u8], page: u32, out: &mut Measurements) -> Option<()> {
         args.clear();
     }
     (stack.is_empty() && !active && !text && args.is_empty()).then_some(())
+}
+
+// Only the Illustrator dictionary linked from the first actual page may
+// supply editing data. Public AI12 samples split one zlib stream across
+// sequential unfiltered PDF objects, often after an initial metadata block.
+fn editing_data(objects: &Objects<'_>, mut id: usize) -> Option<Measurements> {
+    const MAX: usize = 16 * 1024 * 1024;
+    let mut seen = BTreeSet::new();
+    let mut parent = None;
+    let piece = loop {
+        if seen.len() >= 64 || !seen.insert(id) {
+            return None;
+        }
+        let d = dictionary(objects, id)?;
+        if let Some(p) = parent
+            && Tokens(d.get(b"Parent".as_slice())?).reference()? != p
+        {
+            return None;
+        }
+        match *d.get(b"Type".as_slice())? {
+            b"/Pages" => {
+                parent = Some(id);
+                id = *refs(d.get(b"Kids".as_slice())?)?.first()?;
+            }
+            b"/Page" => break Tokens(d.get(b"PieceInfo".as_slice())?).dict()?,
+            _ => return None,
+        }
+    };
+    let ai = dictionary(
+        objects,
+        Tokens(piece.get(b"Illustrator".as_slice())?).reference()?,
+    )?;
+    let private = dictionary(objects, Tokens(ai.get(b"Private".as_slice())?).reference()?)?;
+    let n = number(private.get(b"NumBlock".as_slice())?)?;
+    if !(1..=256).contains(&n) {
+        return None;
+    }
+    let mut packed = Vec::new();
+    let mut second = 0;
+    for i in 1..=n {
+        let name = format!("AIPrivateData{i}");
+        let k = Tokens(private.get(name.as_bytes())?).reference()?;
+        if !seen.insert(k) {
+            return None;
+        }
+        stream(*objects.get(&k)?, &mut packed, MAX)?;
+        if i == 1 {
+            second = packed.len();
+        }
+    }
+    let marker = b"%AI12_CompressedData";
+    let z = packed
+        .strip_prefix(marker)
+        .or_else(|| packed[second..].strip_prefix(marker))?;
+    let mut plain = Vec::new();
+    let mut decoder = flate2::bufread::ZlibDecoder::new(z);
+    decoder
+        .by_ref()
+        .take((MAX + 1) as u64)
+        .read_to_end(&mut plain)
+        .ok()?;
+    if decoder.total_in() != z.len() as u64 {
+        return None;
+    }
+    artwork(&plain)
+}
+
+// Adobe Illustrator File Format 7, layer comments and path construction.
+// Count explicit, line-oriented subpaths, never infer the number of visible
+// objects or evaluate a procedure. Ignore setup, page trailer and comments.
+pub(in crate::reader::details) fn artwork(bytes: &[u8]) -> Option<Measurements> {
+    if bytes.len() > 16 * 1024 * 1024
+        || !bytes.starts_with(b"%!PS-Adobe-")
+        || !bytes.trim_ascii_end().ends_with(b"%%EOF")
+    {
+        return None;
+    }
+    let mut lines = bytes
+        .split(|&v| matches!(v, b'\n' | b'\r'))
+        .map(<[u8]>::trim_ascii)
+        .filter(|l| !l.is_empty());
+    lines.find(|&l| l == b"%%EndSetup")?;
+    let mut out = Measurements::new();
+    let mut depth = 0;
+    let mut layers = 0;
+    let mut paths = 0;
+    let mut path: Option<Sha256> = None;
+    let finish = |path: &mut Option<Sha256>, out: &mut Measurements| {
+        if let Some(d) = path.take() {
+            let key = d.finalize().into();
+            out.add(Kind::AiSubpath, key, key);
+        }
+    };
+    while let Some(line) = lines.next() {
+        match line {
+            b"%%PageTrailer" | b"%%Trailer" if depth == 0 && layers > 0 => {
+                out.count("ai_layers", layers);
+                out.count("ai_subpaths", paths);
+                out.work.0.entry(Kind::AiSubpath).or_default();
+                return Some(out);
+            }
+            b"%AI5_BeginLayer" => {
+                finish(&mut path, &mut out);
+                if depth >= 64 || layers + paths >= 18000 {
+                    return None;
+                }
+                let props = lines.next()?.strip_suffix(b" Lb")?;
+                let mut values = props
+                    .split(u8::is_ascii_whitespace)
+                    .filter(|v| !v.is_empty());
+                if !values.by_ref().all(|x| {
+                    std::str::from_utf8(x)
+                        .ok()
+                        .and_then(|v| v.parse::<i64>().ok())
+                        .is_some()
+                }) {
+                    return None;
+                }
+                let mut name = Tokens(lines.next()?);
+                let label = name.token(0)?;
+                if !label.starts_with(b"(") {
+                    return None;
+                }
+                name.expect(b"Ln")?;
+                if !name.0.trim_ascii().is_empty() {
+                    return None;
+                }
+                let key = hash(label);
+                out.add(Kind::AiLayerName, key, key);
+                layers += 1;
+                depth += 1;
+            }
+            b"LB" if depth > 0 => {
+                if !matches!(lines.next()?, b"%AI5_EndLayer--" | b"%AI5_EndLayer") {
+                    return None;
+                }
+                finish(&mut path, &mut out);
+                depth -= 1;
+            }
+            _ if line.starts_with(b"%%Begin")
+                || line.starts_with(b"%AI5_EndLayer")
+                || line.contains(&0) =>
+            {
+                return None;
+            }
+            _ if line.starts_with(b"%") => continue,
+            _ if depth == 0 => return None,
+            _ => {
+                let mut tokens = Tokens(line);
+                let mut coords = Vec::new();
+                let op = loop {
+                    let token = tokens.token(0)?;
+                    tokens.skip();
+                    if tokens.0.is_empty() {
+                        break token;
+                    }
+                    if coords.len() <= 6 {
+                        coords.push(token);
+                    }
+                };
+                let expected = match op {
+                    b"m" | b"l" | b"L" => 2,
+                    b"v" | b"V" | b"y" | b"Y" => 4,
+                    b"c" | b"C" => 6,
+                    _ => {
+                        finish(&mut path, &mut out);
+                        continue;
+                    }
+                };
+                if coords.len() != expected
+                    || !coords.iter().all(|v| {
+                        v.len() <= 64
+                            && std::str::from_utf8(v)
+                                .ok()
+                                .and_then(|n| n.parse::<f64>().ok())
+                                .is_some_and(f64::is_finite)
+                    })
+                {
+                    return None;
+                }
+                if op == b"m" {
+                    if paths + layers >= 18000 {
+                        return None;
+                    }
+                    finish(&mut path, &mut out);
+                    paths += 1;
+                    path = Some(Sha256::new());
+                }
+                path.as_mut()?.update(operation(&coords, op));
+            }
+        }
+    }
+    None
 }

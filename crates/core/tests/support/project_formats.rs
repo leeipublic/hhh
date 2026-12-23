@@ -291,38 +291,73 @@ pub(super) fn work_saves(dir: Option<&std::path::Path>, modern: bool) {
     query(json!({"local":{"formats":formats}}));
     let cases = if let Some(folder) = dir {
         let read = |name: &str| fs::read(folder.join(name)).unwrap();
-        [
-            (
-                read("sample01.ai"),
-                read("sample02.ai"),
-                "painted_paths",
-                -10,
-            ),
-            (
-                read("empty.clip"),
-                read("editedempty.clip"),
-                "opacity_changes",
-                1,
-            ),
-            (
-                read("sample_2000.dwg"),
-                read("radiussample_2000.dwg"),
-                "radii_changed",
-                1,
-            ),
-            (
-                read("moved.blend"),
-                read("vertex.blend"),
-                "vertex_positions_changed",
-                1,
-            ),
-            (
-                read("super.prproj"),
-                read("editedsuper.prproj"),
-                "clips_moved",
-                1,
-            ),
-        ]
+        if modern {
+            [
+                (
+                    read("nativesample01.ai"),
+                    read("nativesample02.ai"),
+                    "ai_subpaths",
+                    -17,
+                ),
+                (
+                    read("empty.clip"),
+                    read("swapped.clip"),
+                    "layer_reorders",
+                    1,
+                ),
+                (
+                    read("sample_2018.dwg"),
+                    read("radius.dwg"),
+                    "radii_changed",
+                    1,
+                ),
+                (
+                    read("b5-point.blend"),
+                    read("b5-multi.blend"),
+                    "vertices",
+                    40401,
+                ),
+                (
+                    read("super.prproj"),
+                    read("tracksuper.prproj"),
+                    "track_locks",
+                    1,
+                ),
+            ]
+        } else {
+            [
+                (
+                    read("sample01.ai"),
+                    read("sample02.ai"),
+                    "painted_paths",
+                    -10,
+                ),
+                (
+                    read("empty.clip"),
+                    read("editedempty.clip"),
+                    "opacity_changes",
+                    1,
+                ),
+                (
+                    read("sample_2000.dwg"),
+                    read("radiussample_2000.dwg"),
+                    "radii_changed",
+                    1,
+                ),
+                (
+                    read("moved.blend"),
+                    read("vertex.blend"),
+                    "vertex_positions_changed",
+                    1,
+                ),
+                (
+                    read("super.prproj"),
+                    read("editedsuper.prproj"),
+                    "clips_moved",
+                    1,
+                ),
+            ]
+        }
     } else {
         let second = 254_016_000_000;
         [
@@ -332,12 +367,21 @@ pub(super) fn work_saves(dir: Option<&std::path::Path>, modern: bool) {
                 "curve_segments",
                 1,
             ),
-            (
-                fixtures::clip(256, 1, "PRIVATE"),
-                fixtures::clip(128, 1, "PRIVATE"),
-                "opacity_changes",
-                1,
-            ),
+            if modern {
+                (
+                    fixtures::ordered_clip(&[3, 4]),
+                    fixtures::ordered_clip(&[4, 3]),
+                    "layer_reorders",
+                    1,
+                )
+            } else {
+                (
+                    fixtures::clip(256, 1, "PRIVATE"),
+                    fixtures::clip(128, 1, "PRIVATE"),
+                    "opacity_changes",
+                    1,
+                )
+            },
             if modern {
                 (
                     fixtures::modern_dwg(1.),
@@ -416,6 +460,7 @@ pub(super) fn work_saves(dir: Option<&std::path::Path>, modern: bool) {
         let field = match *ext {
             "blend" => "vertices",
             "dwg" => "cad_lines",
+            "ai" if modern && dir.is_some() => "ai_subpaths",
             "ai" => "painted_paths",
             "clip" => "layers",
             "prproj" => "timeline_video",

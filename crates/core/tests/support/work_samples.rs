@@ -4,6 +4,12 @@ pub fn premiere(id: u32, start: i64, duration: i64) -> Vec<u8> {
 }
 
 pub fn clip(alpha: i64, visible: i64, name: &str) -> Vec<u8> {
+    clip_db(alpha, visible, name, &[3])
+}
+pub fn ordered_clip(order: &[i64]) -> Vec<u8> {
+    clip_db(256, 1, "PRIVATE", order)
+}
+fn clip_db(alpha: i64, visible: i64, name: &str, order: &[i64]) -> Vec<u8> {
     let mut db = rusqlite::Connection::open_in_memory().unwrap();
     db.execute_batch("CREATE TABLE Canvas(CanvasRootFolder INTEGER);INSERT INTO Canvas VALUES(2);CREATE TABLE Layer(MainId INTEGER, LayerUuid TEXT,LayerName TEXT,LayerOpacity INTEGER, LayerVisibility INTEGER,LayerComposite INTEGER,LayerOffsetX INTEGER, LayerOffsetY INTEGER,LayerFirstChildIndex INTEGER, LayerNextIndex INTEGER,LayerFolder INTEGER);INSERT INTO Layer VALUES(2,'10000000-0000-0000-0000-000000000000','root',256,1,0,0,0,3,0,1);").unwrap();
     db.execute(
@@ -11,6 +17,25 @@ pub fn clip(alpha: i64, visible: i64, name: &str) -> Vec<u8> {
         rusqlite::params![name, alpha, visible],
     )
     .unwrap();
+    db.execute(
+        "UPDATE Layer SET LayerFirstChildIndex=? WHERE MainId=2",
+        [order[0]],
+    )
+    .unwrap();
+    for (i, &id) in order.iter().enumerate() {
+        if id != 3 {
+            db.execute(
+                "INSERT INTO Layer VALUES(?1,?2,'other',256,1,0,0,0,0,0,0)",
+                rusqlite::params![id, format!("{id}000000000-0000-0000-0000-0000000000")],
+            )
+            .unwrap();
+        }
+        db.execute(
+            "UPDATE Layer SET LayerNextIndex=?1 WHERE MainId=?2",
+            [order.get(i + 1).copied().unwrap_or(0), id],
+        )
+        .unwrap();
+    }
     let bytes = db.serialize(rusqlite::MAIN_DB).unwrap();
     let mut out = b"CSFCHUNK".to_vec();
     for n in [112 + bytes.len() as u64, 24] {

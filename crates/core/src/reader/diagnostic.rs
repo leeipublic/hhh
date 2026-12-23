@@ -66,6 +66,8 @@ impl Report {
             ),
             "ai" => (
                 &[
+                    "ai_layers",
+                    "ai_subpaths",
                     "pdf_streams",
                     "pages",
                     "painted_paths",
@@ -91,6 +93,8 @@ impl Report {
                     "audio_duration_ms",
                     "timeline_video",
                     "timeline_audio",
+                    "timeline_video_tracks",
+                    "timeline_audio_tracks",
                     "video_elements",
                     "audio_elements",
                     "sequence_elements",
@@ -133,6 +137,16 @@ impl Report {
                 // the older block/section-only reports. Unknown keys fail below.
                 let measured = complete
                     || match format {
+                        "ai" => {
+                            let layers =
+                                m.contains_key("ai_layers") && m.contains_key("ai_subpaths");
+                            (layers
+                                && (m.len() == 2
+                                    || (m.len() == 3 && m.contains_key("pdf_streams"))))
+                                || (!m.contains_key("ai_layers")
+                                    && !m.contains_key("ai_subpaths")
+                                    && m.len() == 8)
+                        }
                         "dwg" => {
                             (m.len() == 1 && m.contains_key("nonempty_sections"))
                                 || (!m.contains_key("nonempty_sections")

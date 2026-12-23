@@ -29,6 +29,8 @@ enum Kind {
     Line,
     Angle,
     Path,
+    AiLayerName,
+    AiSubpath,
     Text,
     Layer,
     Name,
@@ -43,6 +45,9 @@ enum Kind {
     Range,
     Track,
     Muted,
+    TrackMute,
+    TrackLock,
+    Clip,
 }
 fn hash(bytes: impl AsRef<[u8]>) -> Tag {
     Sha256::digest(bytes).into()
@@ -98,7 +103,10 @@ impl Work {
             let Some(after) = next.0.get(kind) else {
                 continue;
             };
-            if matches!(kind, Kind::Path | Kind::Text) {
+            if matches!(
+                kind,
+                Kind::Path | Kind::Text | Kind::AiLayerName | Kind::AiSubpath
+            ) {
                 // Match identical commands as a multiset. Reordering or inserting
                 // one path must not turn every following path into an edit.
                 let mut pool = BTreeMap::<Tag, usize>::new();
@@ -115,10 +123,11 @@ impl Work {
                     }
                 }
                 out.insert(
-                    if *kind == Kind::Path {
-                        "path_differences"
-                    } else {
-                        "text_runs_different"
+                    match kind {
+                        Kind::AiLayerName => "ai_layer_name_differences",
+                        Kind::AiSubpath => "ai_subpath_differences",
+                        Kind::Path => "path_differences",
+                        _ => "text_runs_different",
                     },
                     (rows.len().max(after.len()) - matched) as i64,
                 );
@@ -149,13 +158,40 @@ impl Work {
                 Kind::Line => "endpoints_changed",
                 Kind::Angle => "arc_angles_changed",
                 Kind::Path => "path_paint_changes",
-                Kind::Text => continue,
+                Kind::Text | Kind::AiLayerName | Kind::AiSubpath => continue,
                 Kind::Name => "layers_renamed",
                 Kind::Opacity => "opacity_changes",
                 Kind::Visible => "visibility_changes",
                 Kind::BlendMode => "blend_mode_changes",
                 Kind::Offset => "layers_moved",
-                Kind::Parent => "parents_changed",
+                Kind::Parent => {
+                    // CLIP parent rows follow tree traversal order. Compare
+                    // only surviving siblings, not insertions or reparenting.
+                    let groups = |items: &[(Tag, Tag)], other: &BTreeMap<Tag, Tag>| {
+                        let mut g = BTreeMap::<Tag, Vec<Tag>>::new();
+                        for &(id, parent) in items {
+                            if other.get(&id) == Some(&parent) {
+                                g.entry(parent).or_default().push(id);
+                            }
+                        }
+                        g
+                    };
+                    let first = groups(rows, &new);
+                    let last = groups(after, &old);
+                    let moves = first
+                        .iter()
+                        .map(|(p, ids)| super::alignment(ids, &last[p]).moves as i64)
+                        .sum();
+                    out.insert("layer_reorders", moves);
+                    "parents_changed"
+                }
+                Kind::TrackMute => "track_mutes",
+                Kind::TrackLock => "track_locks",
+                Kind::Clip => {
+                    out.insert("clips_added", (new.len() - common) as i64);
+                    out.insert("clips_removed", (old.len() - common) as i64);
+                    continue;
+                }
                 Kind::Render => "rendered_layers_changed",
                 Kind::Start => "clips_moved",
                 Kind::Length => "clip_lengths_changed",

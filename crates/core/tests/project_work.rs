@@ -158,3 +158,138 @@ fn large_blend_headers_support_compressed_files_and_checked_sizes() {
     d[33..41].fill(255);
     assert!(compare("blend", &old, &d)["metrics"]["object_blocks"].is_null());
 }
+
+#[test]
+fn illustrator_postscript_reads_only_declared_layer_paths() {
+    let artwork = |name: &str, x: i32| {
+        format!(
+            "%!PS-Adobe-3.0\r%%EndComments\r1 2 m\r%%EndSetup\r%AI5_BeginLayer\r1 1 1 1 0 0 -1 0 0 0 Lb\r({name}) Ln\r0 0 m\r{x} 1 L\rS\rLB\r%AI5_EndLayer--\r%%PageTrailer\r%%Trailer\r%%EOF\r"
+        )
+    };
+    let a = artwork("PRIVATE", 1);
+    let b = artwork("changed", 2);
+    let diff = compare("ai", a.as_bytes(), b.as_bytes());
+    assert_eq!(diff["metrics"]["ai_layers"], 1, "{diff}");
+    assert_eq!(diff["metrics"]["ai_subpaths"], 1);
+    assert_eq!(diff["changes"]["ai_subpath_differences"], 1);
+    assert_eq!(diff["changes"]["ai_layer_name_differences"], 1);
+    for broken in [
+        b.replace("%%EndSetup", ""),
+        b.replace("%AI5_EndLayer--", ""),
+        b.replace("0 0 m", "%%BeginBinary: 67"),
+    ] {
+        assert!(compare("ai", a.as_bytes(), broken.as_bytes())["metrics"]["ai_layers"].is_null());
+    }
+}
+
+#[test]
+fn clip_sibling_order_excludes_insertions() {
+    let a = ordered_clip(&[3, 4, 5]);
+    let moved = compare("clip", &a, &ordered_clip(&[5, 3, 4]));
+    assert_eq!(moved["changes"]["layer_reorders"], 1, "{moved}");
+    assert_eq!(moved["changes"]["parents_changed"], 0);
+    assert_eq!(
+        compare("clip", &a, &ordered_clip(&[6, 3, 4, 5]))["changes"]["layer_reorders"],
+        0
+    );
+}
+
+#[test]
+fn premiere_tracks_compare_resolved_settings_with_stable_identity() {
+    let timeline = |muted: bool, locked: bool| {
+        String::from_utf8(premiere(8,0,254016000000)).unwrap().replace("<ClipItems>",&format!("<ClipTrack><Track><IsMuted>{muted}</IsMuted><IsLocked>{locked}</IsLocked></Track></ClipTrack><ClipItems>"))
+    };
+    let a = timeline(false, false);
+    let b = timeline(true, true);
+    let d = compare("prproj", a.as_bytes(), b.as_bytes());
+    assert_eq!(d["metrics"]["timeline_video_tracks"], 1, "{d}");
+    assert_eq!(d["changes"]["track_mutes"], 1);
+    assert_eq!(d["changes"]["track_locks"], 1);
+    assert_eq!(d["changes"]["enable_changes"], 0);
+    // A dangling top-level track item is not proof the clip was deleted.
+    let missing = a.replace("<TrackItem ObjectRef=\"8\"/>", "");
+    assert!(
+        compare("prproj", a.as_bytes(), missing.as_bytes())["changes"]["clips_removed"].is_null()
+    );
+    let replaced = b.replace("11111111-", "22222222-");
+    let d = compare("prproj", a.as_bytes(), replaced.as_bytes());
+    assert_eq!(d["changes"]["clips_added"], 1);
+    assert_eq!(d["changes"]["clips_removed"], 1);
+    assert!(
+        compare(
+            "prproj",
+            a.as_bytes(),
+            b.replace("ObjectUID=\"track\"", "").as_bytes()
+        )["changes"]["track_mutes"]
+            .is_null()
+    );
+}
+
+#[test]
+fn larger_premiere_xml_preserves_timeline_and_checks_total_inflated_size() {
+    use std::io::Write;
+    let p = premiere(8, 0, 254016000000);
+    let compress = |mb: usize| {
+        let mut z = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+        z.write_all(&p).unwrap();
+        for _ in 0..mb {
+            z.write_all(&vec![b' '; 1024 * 1024]).unwrap();
+        }
+        z.finish().unwrap()
+    };
+    assert_eq!(
+        compare("prproj", &p, &compress(9))["metrics"]["timeline_video"],
+        1
+    );
+    assert!(compare("prproj", &p, &compress(33))["metrics"]["timeline_video"].is_null());
+}
+
+#[test]
+fn ai_editing_data_uses_active_page_links_and_complete_compression() {
+    use std::io::Write;
+    let mut z = flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::fast());
+    z.write_all(b"%!PS-Adobe-3.0\n%%EndSetup\n%AI5_BeginLayer\n1 1 1 1 0 0 -1 0 0 0 Lb\n(PRIVATE) Ln\n1 2 m\n2 4 L\nS\nLB\n%AI5_EndLayer--\n%%PageTrailer\n%%Trailer\n%%EOF\n").unwrap();
+    let data = [b"%AI12_CompressedData".as_slice(), &z.finish().unwrap()].concat();
+    let doc = |data: &[u8], link: usize| {
+        let mut b = b"%PDF-1.5\n".to_vec();
+        let mut x = "xref\n0 8\n0000000000 65535 f \n".to_owned();
+        let bodies = [
+            b"<</Type/Catalog/Pages 2 0 R>>".to_vec(),
+            b"<</Type/Pages/Kids[3 0 R]/Count 1>>".to_vec(),
+            format!(
+                "<</Contents 4 0 R/Type/Page/Parent 2 0 R/PieceInfo<</Illustrator {link} 0 R>>>>"
+            )
+            .into_bytes(),
+            b"<</Length 3>>stream\nq Q\nendstream".to_vec(),
+            b"<</Private 6 0 R>>".to_vec(),
+            b"<</NumBlock 1/AIPrivateData1 7 0 R>>".to_vec(),
+            [
+                format!("<</Length {}>>stream\n", data.len()).as_bytes(),
+                data,
+                b"\nendstream",
+            ]
+            .concat(),
+        ];
+        for (i, v) in bodies.into_iter().enumerate() {
+            x += &format!("{:010} 00000 n \n", b.len());
+            b.extend(format!("{} 0 obj\n", i + 1).bytes());
+            b.extend(v);
+            b.extend(b"\nendobj\n");
+        }
+        b.extend(
+            format!(
+                "{x}trailer\n<</Size 8/Root 1 0 R>>\nstartxref\n{}\n%%EOF\n",
+                b.len()
+            )
+            .bytes(),
+        );
+        b
+    };
+    let a = doc(&data, 5);
+    assert_eq!(compare("ai", &a, &a)["metrics"]["ai_layers"], 1);
+    for bad in [doc(&data, 4), doc(&data[..data.len() - 2], 5)] {
+        let m = compare("ai", &a, &bad);
+        assert!(m["metrics"]["ai_layers"].is_null());
+        assert_eq!(m["metrics"]["painted_paths"], 0);
+    }
+}

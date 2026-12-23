@@ -157,6 +157,8 @@ fn measurements<'de, D: serde::Deserializer<'de>>(
         "nonempty_sections",
         "layer_rows",
         "external_chunks",
+        "ai_layers",
+        "ai_subpaths",
         "painted_paths",
         "line_segments",
         "curve_segments",
@@ -171,6 +173,8 @@ fn measurements<'de, D: serde::Deserializer<'de>>(
         "audio_duration_ms",
         "timeline_video",
         "timeline_audio",
+        "timeline_video_tracks",
+        "timeline_audio_tracks",
     ];
     BTreeMap::<String, u64>::deserialize(d)?
         .into_iter()
@@ -190,7 +194,12 @@ impl Sample {
         self.counts.keys().any(|name| {
             matches!(
                 *name,
-                "layers" | "timeline_video" | "vertices" | "cad_lines" | "painted_paths"
+                "layers"
+                    | "timeline_video"
+                    | "vertices"
+                    | "cad_lines"
+                    | "painted_paths"
+                    | "ai_layers"
             )
         })
     }
