@@ -137,3 +137,67 @@ fn blender_uses_typed_fields_and_ignores_addresses() {
     );
     assert!(compare("blend", &old, &blend(f32::NAN, 8))["changes"]["objects_moved"].is_null());
 }
+
+// Minimal AC1015 directory + one checksummed object-map entry. Corruption of
+// either the table or object must suppress the drawing counts.
+fn cad(code: u8) -> Vec<u8> {
+    fn crc(bytes: &[u8]) -> u16 {
+        let mut c = 0xc0c1u16;
+        for b in bytes {
+            c ^= u16::from(*b);
+            for _ in 0..8 {
+                c = (c >> 1) ^ if c & 1 == 1 { 0xa001 } else { 0 }
+            }
+        }
+        c
+    }
+    let mut b = vec![0u8; 180];
+    b[..6].copy_from_slice(b"AC1015");
+    b[21] = 6;
+    for i in 0..6 {
+        b[25 + i * 9] = i as u8;
+    }
+    for (i, (p, n)) in [(100, 4), (104, 4), (167, 13)].into_iter().enumerate() {
+        b[26 + 9 * i] = p;
+        b[30 + 9 * i] = n;
+    }
+    let h = crc(&b[..79]);
+    b[79..81].copy_from_slice(&h.to_le_bytes());
+    b[81..97].copy_from_slice(&[
+        0x95, 0xa0, 0x4e, 0x28, 0x99, 0x82, 0x1a, 0xe5, 0x5e, 0x41, 0xe0, 0x5f, 0x9d, 0x3a, 0x4d, 0,
+    ]);
+    let mut bits = format!("01{code:08b}");
+    for byte in 80u32.to_le_bytes() {
+        bits += &format!("{byte:08b}");
+    }
+    bits += "0000000100000001";
+    bits += &"0".repeat(80 - bits.len());
+    b[130] = 10;
+    for (i, v) in bits.bytes().enumerate() {
+        b[132 + i / 8] |= (v - b'0') << (7 - i % 8);
+    }
+    let h = crc(&b[130..142]);
+    b[142..144].copy_from_slice(&h.to_le_bytes());
+    b[167..172].copy_from_slice(&[0, 5, 1, 130, 1]);
+    let h = crc(&b[167..172]);
+    b[172..174].copy_from_slice(&h.to_be_bytes());
+    b[174..178].copy_from_slice(&[0, 2, 1, 208]);
+    b.truncate(178);
+    b[48] = 11;
+    let h = crc(&b[..79]);
+    b[79..81].copy_from_slice(&h.to_le_bytes());
+    b
+}
+#[test]
+fn cad_counts_validated_records_only() {
+    let a = cad(1);
+    let mut b = cad(7);
+    let r = compare("dwg", &a, &b);
+    assert_eq!(r["changes"]["cad_texts"], -1, "{r}");
+    assert_eq!(r["changes"]["cad_inserts"], 1);
+    for i in [137, 171, 176] {
+        b[i] ^= 1;
+        assert!(compare("dwg", &a, &b)["metrics"]["cad_texts"].is_null());
+        b[i] ^= 1;
+    }
+}

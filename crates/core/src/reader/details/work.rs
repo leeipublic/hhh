@@ -4,6 +4,7 @@ use super::{BTreeMap, Tag};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 pub(super) mod blender;
+pub(super) mod cad;
 pub(super) mod clip;
 pub(super) mod premiere;
 
@@ -22,6 +23,10 @@ enum Kind {
     Scale,
     Positions,
     Vertex,
+    Center,
+    Radius,
+    Line,
+    Angle,
     Layer,
     Name,
     Opacity,
@@ -108,6 +113,10 @@ impl Work {
                 Kind::Scale => "objects_scaled",
                 Kind::Positions => "mesh_positions_changed",
                 Kind::Vertex => "vertex_positions_changed",
+                Kind::Center => "centers_changed",
+                Kind::Radius => "radii_changed",
+                Kind::Line => "endpoints_changed",
+                Kind::Angle => "arc_angles_changed",
                 Kind::Name => "layers_renamed",
                 Kind::Opacity => "opacity_changes",
                 Kind::Visible => "visibility_changes",

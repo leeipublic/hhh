@@ -146,6 +146,14 @@ fn measurements<'de, D: serde::Deserializer<'de>>(
         "faces",
         "mesh_blocks",
         "object_blocks",
+        "cad_texts",
+        "cad_inserts",
+        "cad_arcs",
+        "cad_circles",
+        "cad_lines",
+        "cad_points",
+        "cad_mtexts",
+        "cad_polylines",
         "nonempty_sections",
         "layer_rows",
         "external_chunks",
@@ -306,6 +314,11 @@ pub(crate) fn capture(file: &File, ext: &str) -> Result<Sample> {
             let mut snap = super::Snapshot::default();
             super::geometry::observe(file, ext, &mut snap, &mut s.parts).ok_or("unsupported")?;
             s.counts = snap.metrics;
+            if ext == "dwg"
+                && let Some(measurements) = super::work::cad::read(file)
+            {
+                measurements.apply(&mut s.counts, &mut s.work);
+            }
             if ext == "blend"
                 && let Some(measurements) = super::work::blender::read(file)
             {
