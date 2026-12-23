@@ -6,6 +6,7 @@
 // "guard" tests downsampling and a hidden session observer without capture.
 // "four N" runs four 1080p tracks, "4k N" runs two UHD tracks for N seconds.
 // "4k-layered N" compares DWM layered backing with ordinary GDI paint.
+// "coverage 3" tests refusal and per-track stop. It never counts as a UHD run.
 // No screenshots, video files or desktop contents are exported.
 #include "capture.cpp"
 #include <cstdio>
@@ -41,8 +42,8 @@ int guardChecks() {
     Uncovered spanning({-720, 0, 640, 900}), hole({-720, 0, 640, 900});
     RECT left{-1920, 0, 0, 1080};
     if (!spanning.region || !spanning.subtract(left) || !spanning.subtract({0, 0, 3840, 2160}) ||
-        spanning.remains() || !hole.region || !hole.subtract(left) ||
-        !hole.subtract({0, 140, 3840, 2300}) || !hole.remains()) return 25;
+        !spanning.empty() || !hole.region || !hole.subtract(left) ||
+        !hole.subtract({0, 140, 3840, 2300}) || hole.empty()) return 25;
     printf("Display coverage: negative origin, spanning displays and desktop gap OK\n");
     // Simulate missed suspend/lock by delivering only a resume/unlock.
     // No OS state is changed and no capture item is created.
@@ -82,7 +83,7 @@ int guardChecks() {
     return 0;
 }
 int seconds = 0;
-bool stills = false, four = false, uhd = false, layered = false;
+bool stills = false, four = false, uhd = false, layered = false, coverage = false;
 constexpr wchar_t testClass[] = L"hhh.native.capture.synthetic";
 LRESULT CALLBACK draw(HWND h, UINT msg, WPARAM w, LPARAM l) {
     switch (msg) {
@@ -120,8 +121,12 @@ int windows() {
     for (int i=-1; i<(four ? 4 : 2); ++i) {
         int id = i<0 ? 3 : 1+i%2;
         bool large = seconds && i>=0;
+        // Fit a full-size synthetic window exactly on a matching primary
+        // display. Keep the distinct, overlapping small lifecycle fixtures.
+        int x = large ? 0 : 40+(id==1?0:id==2?430:200);
+        int y = large ? 0 : 70;
         auto h = CreateWindowExW(large && layered ? WS_EX_LAYERED : 0, testClass,
-            i<0 ? L"Cover" : titles[i], WS_POPUP, 40+(id==1?0:id==2?430:200), 70,
+            i<0 ? L"Cover" : titles[i], WS_POPUP, x, y,
             large ? (uhd ? 3840 : 1920) : 640, large ? (uhd ? 2160 : 1080) : 360,
             nullptr, nullptr, cls.hInstance, nullptr);
         if (!h) return 2;
@@ -140,6 +145,8 @@ struct Stats {
     int id;
     std::atomic_int thumbs{}, samples{}, bad{}, stops{}, releases{}, resizes{}, gaps{};
     int hw = -1;
+    int startStatus = Failed;
+    int64_t startCode = 0, stopCode = 0;
     uint64_t maskErrors{}, forbiddenBlue{}, blackInside{}, blackOutside{}, other{};
     std::array<bool,160*90> outside{};
     void locate(HWND h) {
@@ -191,7 +198,7 @@ struct Stats {
                     size_t x = (i/4)%160, y = i/640;
                     if (x > 43 && x < 117 && y > 25 && y < 65) {
                         if (pixels[i] || pixels[i+1] || pixels[i+2]) { ++s.maskErrors; ++s.bad; }
-                    } else if (y > 15 && y < 80 && (x<30 || x>130)) {
+                    } else if (y > 15 && (x<30 || x>130 || y>=80)) {
                         if (!(pixels[i] || pixels[i+s.id] || pixels[i+3-s.id] < 250)) continue;
                         ++s.bad;
                         if (!pixels[i] && !pixels[i+1] && !pixels[i+2]) {
@@ -222,7 +229,7 @@ struct Stats {
             },
             [](void *ctx,uint32_t k,int64_t,int64_t code) {
                 auto &s = *static_cast<Stats *>(ctx);
-                if (k == Stopped) { ++s.stops; printf("end %d %lld\n",s.id,code); }
+                if (k == Stopped) { s.stopCode = code; ++s.stops; printf("end %d %lld\n",s.id,code); }
                 if (k == Stale) ++s.replaced;
                 if (k == Resize) ++s.resizes;
                 if (k == SignalLost) ++s.gaps;
@@ -296,12 +303,46 @@ Handle start(HWND h, DWORD pid, Stats &s) {
     int64_t code = 0;
     auto result = hhh_media_start(token, &config,&callbacks,&status,&code);
     printf("start %d status=%d code=%lld\n",s.id,status,code);
+    s.startStatus = status;
+    s.startCode = code;
     if (result) {
         auto reused = hhh_media_start(token,&config,&callbacks,&status,&code);
         if (reused || status != Expired) ++s.bad;
         if (reused) hhh_media_stop(reused);
     }
     return {result, hhh_media_stop};
+}
+// Only manipulate this test's own synthetic child. Keep the other track
+// recording while the first leaves the desktop and returns without consent.
+int coverageChecks(Child &child, HWND first, HWND second) {
+    DWORD pid = child.info.dwProcessId;
+    int bottom = GetSystemMetrics(SM_YVIRTUALSCREEN) + GetSystemMetrics(SM_CYVIRTUALSCREEN);
+    auto position = [&](int top, int w, int h) {
+        if (child.find(L"One") != first ||
+            !SetWindowPos(first, nullptr, 0, top, w, h, SWP_NOZORDER|SWP_NOACTIVATE)) return false;
+        return SUCCEEDED(DwmFlush());
+    };
+    if (!position(bottom-180, 3840, 2160) || fullyDisplayed(first)) return 26;
+    Stats denied(1);
+    if (start(first, pid, denied) || denied.startStatus != Refused || denied.startCode != TargetGone ||
+        denied.thumbs || denied.samples || denied.bytes) return 27;
+    if (!position(0, 1920, 1080) || !fullyDisplayed(first)) return 28;
+    Stats red(1), green(2);
+    auto a = start(first, pid, red), b = start(second, pid, green);
+    if (!a || !b) return 29;
+    Sleep(2000);
+    if (!position(bottom-180, 1920, 1080)) return 30;
+    for (int i=0; i<40 && !red.releases; ++i) Sleep(50);
+    if (red.releases != 1 || red.stops != 1 || red.stopCode != TargetGone) return 31;
+    auto stopped = red.samples.load(), live = green.samples.load();
+    if (!position(0, 1920, 1080)) return 32;
+    Sleep(1000);
+    a.reset();
+    b.reset();
+    if (red.samples != stopped || green.samples <= live || green.stops || green.gaps ||
+        !red.ok() || !green.ok()) return 33;
+    printf("Off-screen UHD refused before any pixels, moved track stopped without automatic restart, peer continued\n");
+    return 0;
 }
 uint64_t cpu() {
     FILETIME created{}, exited{}, kernel{}, user{};
@@ -347,7 +388,8 @@ int wmain(int argc, wchar_t **argv) try {
         four = !wcscmp(mode, L"four");
         layered = !wcscmp(mode, L"4k-layered");
         uhd = layered || !wcscmp(mode, L"4k");
-        if (!stills && !four && !uhd && wcscmp(mode, L"normal")) return 9;
+        coverage = !wcscmp(mode, L"coverage");
+        if (!stills && !four && !uhd && !coverage && wcscmp(mode, L"normal")) return 9;
         if (childMode) return windows();
     } else if (argc != 1) return 9;
     printf("support %d unlocked %d\n",hhh_media_supported(),unlocked());
@@ -369,6 +411,7 @@ int wmain(int argc, wchar_t **argv) try {
     for (int i=0; i<40 && !child.find(L"Cover"); ++i) Sleep(50);
     auto first=child.find(L"One"), second=child.find(L"Two"), cover=child.find(L"Cover");
     if (!first || !second || !cover) return 4;
+    if (coverage) return coverageChecks(child, first, second);
     Stats red{1}, green{2};
     auto a = start(first,child.info.dwProcessId,red);
     if (!a) return 5;

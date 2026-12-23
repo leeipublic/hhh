@@ -1277,7 +1277,7 @@
     "errorText.paused": "已暫停",
     "errorText.minimizedOrNoSignal": "視窗已最小化或冇訊號",
     "errorText.permissionWithdrawn": "權限已撤銷",
-    "errorText.windowClosedOrUnknown": "視窗已關閉或未知",
+    "errorText.windowClosedOrUnknown": "視窗已關閉，或者無法錄低成個視窗",
     "errorText.outOfStorage": "停止儲存",
     "errorText.encoderError": "編碼器錯誤",
     "errorText.damagedNotRecovered": "損壞, 未恢复",

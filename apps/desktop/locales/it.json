@@ -1283,7 +1283,7 @@
     "errorText.paused": "In pausa",
     "errorText.minimizedOrNoSignal": "Finestra ridotta a icona o segnale assente",
     "errorText.permissionWithdrawn": "Autorizzazione revocata",
-    "errorText.windowClosedOrUnknown": "Finestra chiusa o sconosciuta",
+    "errorText.windowClosedOrUnknown": "Finestra chiusa o impossibile da registrare per intero",
     "errorText.outOfStorage": "Fuori stoccaggio",
     "errorText.encoderError": "Errore del codificatore",
     "errorText.damagedNotRecovered": "Danneggiato, non recuperato",

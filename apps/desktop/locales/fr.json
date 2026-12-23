@@ -1285,7 +1285,7 @@
     "errorText.paused": "En pause",
     "errorText.minimizedOrNoSignal": "Fenêtre réduite ou absence de signal",
     "errorText.permissionWithdrawn": "Autorisation retirée",
-    "errorText.windowClosedOrUnknown": "Fenêtre fermée ou inconnue",
+    "errorText.windowClosedOrUnknown": "Fenêtre fermée ou impossible à enregistrer en entier",
     "errorText.outOfStorage": "Déstockage",
     "errorText.encoderError": "Erreur d'encodeur",
     "errorText.damagedNotRecovered": "Endommagement, non récupéré",

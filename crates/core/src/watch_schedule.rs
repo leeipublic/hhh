@@ -119,6 +119,10 @@ mod tests {
             received: None,
             #[cfg(windows)]
             move_from: None,
+            #[cfg(windows)]
+            replace: None,
+            #[cfg(windows)]
+            admission: None,
             #[cfg(debug_assertions)]
             progress: Default::default(),
             #[cfg(any(windows, target_os = "macos"))]
@@ -255,6 +259,26 @@ mod tests {
         notice(&mut t, &file, boundary);
         assert_eq!(t.pending.jobs[&file].received, Some(first));
         assert_eq!(t.save_stage(&file, boundary), SaveStage::Waiting);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_backlog_cannot_date_a_rewrite_from_the_first_notification() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (mut t, file) = tracked(&tmp);
+        // Both notifications predate the first metadata lookup. Both opens
+        // therefore see B, even though the earlier notice was for A.
+        let first = Instant::now() - Duration::from_millis(200);
+        let rewrite = first + Duration::from_millis(100);
+        fs::write(
+            &file,
+            b"[gd_scene format=3]\n[node name=\"B\" type=\"Node\"]\n",
+        )
+        .unwrap();
+        notice(&mut t, &file, first);
+        let seq = notice(&mut t, &file, rewrite);
+        let job = &t.pending.jobs[&file];
+        assert_eq!((job.received, job.intent), (Some(rewrite), Some(seq)));
     }
 
     #[test]

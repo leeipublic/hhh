@@ -1285,7 +1285,7 @@
     "errorText.paused": "En pausa",
     "errorText.minimizedOrNoSignal": "Ventana minimizada o sin señal",
     "errorText.permissionWithdrawn": "Permiso revocado",
-    "errorText.windowClosedOrUnknown": "Ventana cerrada o desconocida",
+    "errorText.windowClosedOrUnknown": "La ventana se cerró o no se puede grabar por completo",
     "errorText.outOfStorage": "Fuera de almacenamiento",
     "errorText.encoderError": "Error del codificador",
     "errorText.damagedNotRecovered": "Daños, no recuperados",

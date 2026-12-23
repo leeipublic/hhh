@@ -1285,7 +1285,7 @@
     "errorText.paused": "Paused",
     "errorText.minimizedOrNoSignal": "Minimized or no signal",
     "errorText.permissionWithdrawn": "Permission withdrawn",
-    "errorText.windowClosedOrUnknown": "Window closed or unknown",
+    "errorText.windowClosedOrUnknown": "Window closed or not fully available",
     "errorText.outOfStorage": "Out of storage",
     "errorText.encoderError": "Encoder error",
     "errorText.damagedNotRecovered": "Damaged, not recovered",

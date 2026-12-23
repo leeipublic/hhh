@@ -1277,7 +1277,7 @@
     "errorText.paused": "已暂停",
     "errorText.minimizedOrNoSignal": "窗口已最小化或无信号",
     "errorText.permissionWithdrawn": "权限已撤销",
-    "errorText.windowClosedOrUnknown": "窗口关闭或未知",
+    "errorText.windowClosedOrUnknown": "窗口已关闭或无法录制整个窗口",
     "errorText.outOfStorage": "库存已用完",
     "errorText.encoderError": "编码器错误",
     "errorText.damagedNotRecovered": "损坏,未追回",

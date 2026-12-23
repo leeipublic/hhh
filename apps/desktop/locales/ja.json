@@ -1277,7 +1277,7 @@
     "errorText.paused": "一時停止中",
     "errorText.minimizedOrNoSignal": "最小化中または信号なし",
     "errorText.permissionWithdrawn": "許可が取り消されました",
-    "errorText.windowClosedOrUnknown": "窓の閉鎖か未知の",
+    "errorText.windowClosedOrUnknown": "ウィンドウが閉じられたか、ウィンドウ全体を録画できません",
     "errorText.outOfStorage": "貯蔵の外",
     "errorText.encoderError": "エンコーダエラー",
     "errorText.damagedNotRecovered": "ダメージを受けず、回復しない",

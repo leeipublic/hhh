@@ -33,6 +33,9 @@ mod folder_resume_tests;
 #[cfg(target_os = "macos")]
 #[path = "native_pairs.rs"]
 mod native_pairs;
+#[cfg(windows)]
+#[path = "windows_replace.rs"]
+mod windows_replace;
 type Result<T> = std::result::Result<T, &'static str>;
 const QUIET: Duration = Duration::from_millis(750);
 // Only a live, small package with a verified index can use the early sample.
@@ -139,6 +142,10 @@ struct Job {
     sample: Option<crate::scope::Stamp>,
     #[cfg(windows)]
     move_from: Option<(PathBuf, crate::scope::Stamp)>,
+    #[cfg(windows)]
+    replace: Option<windows_replace::Proof>,
+    #[cfg(windows)]
+    admission: Option<crate::scope::Stamp>,
     #[cfg(debug_assertions)]
     progress: timing::Progress,
     #[cfg(any(windows, target_os = "macos"))]
@@ -284,6 +291,8 @@ pub struct Tracker {
     // None marks a removal. Only a verified current snapshot can seed a periodic skip.
     #[cfg(windows)]
     rename_from: Option<(Instant, PathBuf, crate::scope::Stamp, bool)>,
+    #[cfg(windows)]
+    save_chain: Option<windows_replace::Chain>,
     #[cfg(windows)]
     parents: BTreeMap<PathBuf, String>,
     present: BTreeMap<PathBuf, Option<crate::scope::Stamp>>,
@@ -530,6 +539,8 @@ impl Tracker {
             pending: schedule::Pending::default(),
             #[cfg(windows)]
             rename_from: None,
+            #[cfg(windows)]
+            save_chain: None,
             #[cfg(windows)]
             parents: BTreeMap::new(),
             present: BTreeMap::new(),
@@ -871,6 +882,14 @@ impl Tracker {
         };
         #[cfg(windows)]
         let mut move_from = None;
+        // Windows can deliver another save before the first stability
+        // sample. Capture metadata only, never the file's contents here.
+        #[cfg(windows)]
+        let admission = if source == Source::Live && received.is_some() {
+            self.scope.open(&path).ok()
+        } else {
+            None
+        };
         if let Some(old) = self.pending.remove(&path) {
             #[cfg(windows)]
             if matches!(
@@ -912,7 +931,20 @@ impl Tracker {
             // sampled they are one generation dated by the earliest. A notice
             // after sampling is a rewrite: an unseen version's instant never
             // passes to the one that replaces it.
-            if old.first.is_none()
+            // A queued Windows notice may have been delivered before we
+            // sampled the previous one. Matching stamps then describe only
+            // the newest write, not what the older notice referred to.
+            #[cfg(windows)]
+            let same_generation = received.is_some_and(|at| old.queued <= at)
+                && old
+                    .admission
+                    .as_ref()
+                    .zip(admission.as_ref())
+                    .is_some_and(|(before, now)| before.matches(now));
+            #[cfg(not(windows))]
+            let same_generation = true;
+            if same_generation
+                && old.first.is_none()
                 && old.worker.is_none()
                 && old.retry == 0
                 && let (Some(earlier), Some(now)) = (prior_notice, received)
@@ -940,6 +972,10 @@ impl Tracker {
             Job {
                 #[cfg(windows)]
                 move_from,
+                #[cfg(windows)]
+                replace: None,
+                #[cfg(windows)]
+                admission: admission.map(|file| file.into_stamp()),
                 received: received.filter(|_| source == Source::Live),
                 #[cfg(debug_assertions)]
                 progress: timing::Progress {
@@ -1159,6 +1195,8 @@ impl Tracker {
                 *gaps += u64::from(hint.gap);
             }
         }
+        #[cfg(windows)]
+        let mut replacement = self.replacement_event(received, &event);
         // Windows emits From/To within a directory, Remove/Create across
         // directories. Consume a source
         // exactly once, even if the next notification is outside our scope.
@@ -1272,6 +1310,12 @@ impl Tracker {
                         Some(seq),
                         Some((received, event.kind)),
                     );
+                    #[cfg(windows)]
+                    if let Some(proof) = replacement.take()
+                        && let Some(job) = self.pending.jobs.get_mut(&path)
+                    {
+                        job.replace = Some(proof);
+                    }
                     #[cfg(windows)]
                     if let Some((_, old, stamp, _)) = pair.take()
                         && crate::registry::format(&old) == crate::registry::format(&path)
@@ -1522,6 +1566,7 @@ impl Tracker {
             {
                 self.parents.clear();
                 self.rename_from = None;
+                self.save_chain = None;
             }
             self.present.clear();
             self.recover()?;
@@ -1955,6 +2000,15 @@ impl Tracker {
             return Ok(());
         }
         let deleted = self.present.get(path).is_some_and(Option::is_none);
+        #[cfg(windows)]
+        let replacement = replacement
+            || (job.source == Source::Live
+                && job.replace.as_ref().is_some_and(|proof| {
+                    destination
+                        .as_ref()
+                        .is_some_and(|h| h.identity == proof.old())
+                        && proof.valid(self, path, &opened)
+                }));
         // On Windows a replacement can be reported without a paired rename.
         // Rebind only the live, same-path, byte-identical head, never a missing
         // slot, an offline import, or a different file's earlier history.
@@ -2075,6 +2129,15 @@ impl Tracker {
                     .as_deref()
                     != Some(path))
         {
+            return Err("unstable");
+        }
+        #[cfg(windows)]
+        if write.previous.is_some()
+            && let Some(proof) = &job.replace
+            && !proof.valid(self, path, &opened)
+        {
+            // A failed proof cannot authorize this write or its retry.
+            job.replace = None;
             return Err("unstable");
         }
         if let Some((name, proof)) = &write.moved

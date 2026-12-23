@@ -1277,7 +1277,7 @@
     "errorText.paused": "일시정지",
     "errorText.minimizedOrNoSignal": "창이 최소화됐거나 신호가 끊김",
     "errorText.permissionWithdrawn": "권한 철회",
-    "errorText.windowClosedOrUnknown": "창이 닫혔거나 확인할 수 없음",
+    "errorText.windowClosedOrUnknown": "창이 닫혔거나 창 전체를 녹화할 수 없음",
     "errorText.outOfStorage": "저장 공간 부족",
     "errorText.encoderError": "인코더 오류",
     "errorText.damagedNotRecovered": "손상되어 복구하지 못함",
