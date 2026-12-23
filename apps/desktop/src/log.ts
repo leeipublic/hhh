@@ -341,7 +341,13 @@ export function analysisLimit(limits: readonly string[] = []) {
             : "")
   );
 }
-export function summary({ correction, record: { observation: o } }: Row) {
+export function summary(row: Row) {
+  return summaryDetail(row);
+}
+export function summaryDetail(
+  { correction, record: { observation: o } }: Row,
+  badge?: "initial" | "modified",
+) {
   const warning = analysisLimit(o.limits);
   if (correction)
     return [
@@ -354,7 +360,9 @@ export function summary({ correction, record: { observation: o } }: Row) {
       .filter(Boolean)
       .join(" · ");
   if (warning)
-    return (o.state === "changed" ? localize("log.fileChanged") : "") + warning;
+    return o.state === "changed" && badge !== "modified"
+      ? localize("log.fileChanged") + warning
+      : warning;
   if (o.format === "xlsx") {
     const delta = o.changes?.worksheets_net_change;
     const count = o.metrics?.worksheets;
@@ -447,6 +455,11 @@ export function summary({ correction, record: { observation: o } }: Row) {
       );
   }
   if (o.format && o.format !== "docx" && o.format !== "hwpx") {
+    if (
+      (o.state === "baseline" && badge === "initial") ||
+      (o.state === "changed" && badge === "modified")
+    )
+      return "";
     return o.state === "baseline"
       ? localize("log.firstSave")
       : o.state === "changed"
@@ -461,15 +474,19 @@ export function summary({ correction, record: { observation: o } }: Row) {
     minus && minus > 0 ? t("changes.removed", { count: minus }) : "",
   ].filter(Boolean);
   if (parts.length) return localize("affix.body") + parts.join(" · ");
-  if (o.state === "standalone" || o.state === "baseline")
-    return (
-      (o.state === "standalone"
+  if (o.state === "standalone" || o.state === "baseline") {
+    const state =
+      o.state === "standalone"
         ? localize("log.savedVersion")
-        : localize("log.firstSave")) +
-      (o.metrics?.characters != null
-        ? localize("log.text") + o.metrics.characters + localize("log.chars")
-        : "")
-    );
+        : badge === "initial"
+          ? ""
+          : localize("log.firstSave");
+    const detail =
+      o.metrics?.characters == null
+        ? ""
+        : t("log.textCount", { shown: String(o.metrics.characters) });
+    return [state, detail].filter(Boolean).join(" · ");
+  }
   return localize("log.versionChanged");
 }
 // The native state is a complete JSON snapshot. Reuse the previous array when

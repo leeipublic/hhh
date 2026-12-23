@@ -1436,8 +1436,6 @@
     "log.fileChanged2": "文件已更改",
     "log.savedVersion": "已保存版本",
     "log.textUnchanged": "案文不变",
-    "log.text": " 文本 ",
-    "log.chars": " 字符",
     "log.versionChanged": "版本已更改",
     "workSummary.changedSheets": "已修改工作表",
     "workSummary.cellValuesChanged": "单元格值已更改",
@@ -1562,6 +1560,7 @@
     },
     "counts.files": {
       "other": "{count} 个文件"
-    }
+    },
+    "log.textCount": "正文 {shown} 个字符"
   }
 }

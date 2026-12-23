@@ -1436,8 +1436,6 @@
     "log.fileChanged2": "파일 변경",
     "log.savedVersion": "저장본",
     "log.textUnchanged": "본문 변화 없음",
-    "log.text": " · 본문 ",
-    "log.chars": "자",
     "log.versionChanged": "저장본 변경",
     "workSummary.changedSheets": "변경된 시트",
     "workSummary.cellValuesChanged": "셀 값 변경",
@@ -1562,6 +1560,7 @@
     },
     "counts.files": {
       "other": "{count}개"
-    }
+    },
+    "log.textCount": "본문 {shown}자"
   }
 }

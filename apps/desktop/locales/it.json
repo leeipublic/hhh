@@ -1442,8 +1442,6 @@
     "log.fileChanged2": "File cambiato",
     "log.savedVersion": "Versione salvata",
     "log.textUnchanged": "Testo invariato",
-    "log.text": " · Testo ",
-    "log.chars": " caratteri",
     "log.versionChanged": "Versione modificata",
     "workSummary.changedSheets": "Fogli modificati",
     "workSummary.cellValuesChanged": "Valori delle celle modificati",
@@ -1579,6 +1577,7 @@
     "counts.files": {
       "one": "{count} file",
       "other": "{count} file"
-    }
+    },
+    "log.textCount": "Testo: {shown} caratteri"
   }
 }

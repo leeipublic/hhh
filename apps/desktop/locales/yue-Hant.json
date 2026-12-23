@@ -1436,8 +1436,6 @@
     "log.fileChanged2": "檔案已變更",
     "log.savedVersion": "已儲存版本",
     "log.textUnchanged": "文字未變",
-    "log.text": " · 文字 ",
-    "log.chars": " 字元",
     "log.versionChanged": "版本已變更",
     "workSummary.changedSheets": "已變更的工作表",
     "workSummary.cellValuesChanged": "儲存格值已變更",
@@ -1562,6 +1560,7 @@
     },
     "counts.files": {
       "other": "{count} 個檔案"
-    }
+    },
+    "log.textCount": "內文 {shown} 個字元"
   }
 }

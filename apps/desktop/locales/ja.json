@@ -1436,8 +1436,6 @@
     "log.fileChanged2": "変更されたファイル",
     "log.savedVersion": "保存バージョン",
     "log.textUnchanged": "テキスト変更なし",
-    "log.text": " ・テキスト ",
-    "log.chars": " チャイルド",
     "log.versionChanged": "バージョン変更",
     "workSummary.changedSheets": "シート変更",
     "workSummary.cellValuesChanged": "セルの値が変更される",
@@ -1562,6 +1560,7 @@
     },
     "counts.files": {
       "other": "ファイル{count}件"
-    }
+    },
+    "log.textCount": "本文 {shown}文字"
   }
 }

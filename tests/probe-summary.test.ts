@@ -1,5 +1,5 @@
 import { expect, test } from "vitest";
-import { summary } from "../apps/desktop/src/log.js";
+import { summary, summaryDetail } from "../apps/desktop/src/log.js";
 
 // A file whose format is only detected, damaged or beyond the analysis limit
 // is labelled as such, and no count from it is shown as a measured change.
@@ -36,5 +36,42 @@ test("a manual link keeps the warning, and warned rows show no count", () => {
     expect(summary(row)).toContain(label);
     expect(summary({ ...row, correction: "linked" })).toContain(label);
     expect(summary(row)).not.toContain("12");
+  }
+});
+
+test("a work log badge replaces the state but never hides the detail", async () => {
+  const { language, selectLanguage } =
+    await import("../apps/desktop/src/i18n.js");
+  const { locales } = await import("../apps/desktop/src/catalogRuntime.js");
+  const saved = language();
+  try {
+    for (const tag of locales) {
+      selectLanguage(tag);
+      expect(summaryDetail(scene("baseline", []), "initial"), tag).toBe("");
+      expect(summaryDetail(scene("changed", []), "modified"), tag).toBe("");
+      expect(
+        summaryDetail(scene("changed", ["format_unconfirmed"]), "modified"),
+        tag,
+      ).toBe(summary(scene("baseline", ["format_unconfirmed"])));
+      const record = scene("baseline", [], "docx");
+      const row = {
+        ...record,
+        record: {
+          observation: {
+            ...record.record.observation,
+            metrics: { characters: 42 },
+          },
+        },
+      };
+      const detail = summaryDetail(row, "initial");
+      expect(detail, tag).toContain("42");
+      expect(summary(row), tag).toBe(
+        summary(scene("baseline", [])) + " · " + detail,
+      );
+      if (tag === "ko") expect(detail).toBe("본문 42자");
+      if (tag === "en") expect(detail).toBe("Text 42 chars");
+    }
+  } finally {
+    selectLanguage(saved);
   }
 });

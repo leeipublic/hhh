@@ -10,6 +10,7 @@ import {
   currentPath,
   liveVersion,
   summary,
+  summaryDetail,
   clean,
   type Row,
   type Project,
@@ -846,11 +847,14 @@ function Entries({
     const warning = analysisWarning(r.observation.limits);
     const detail = reference
       ? localize("workLog.movedNoNewSave")
-      : group.status === "initial"
-        ? summary(row).replace(/^(?:첫 저장본|First save)( · )?/, "")
-        : changed
-          ? summary(row).replace(/^(?:파일 변경|File changed)( · )?/, "")
-          : summary(row);
+      : summaryDetail(
+          row,
+          group.status === "initial"
+            ? "initial"
+            : changed
+              ? "modified"
+              : undefined,
+        );
     const label = reference
       ? ""
       : historical
