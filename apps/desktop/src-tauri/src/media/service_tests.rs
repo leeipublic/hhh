@@ -1365,6 +1365,15 @@ fn stopping_during_signal_loss_seals_the_trailing_gap() {
 
 #[test]
 fn a_slightly_early_still_after_a_timer_flush_keeps_the_whole_next_segment() {
+    check_still_rotation(true);
+}
+
+#[test]
+fn smart_rotation_uses_the_next_keyframe_without_a_black_interval() {
+    check_still_rotation(false);
+}
+
+fn check_still_rotation(timer: bool) {
     let rig = rig();
     let epoch = rig.svc.link().unwrap().epoch(PROJECT);
     let token = rig.pick(SESSION);
@@ -1392,7 +1401,8 @@ fn a_slightly_early_still_after_a_timer_flush_keeps_the_whole_next_segment() {
         .svc
         .call(|m| Ok(m.runs[PROJECT].clock.now_us()))
         .unwrap();
-    std::thread::sleep(Duration::from_millis(270));
+    let spacing = if timer { 249_500 } else { 500_000 };
+    std::thread::sleep(Duration::from_millis(if timer { 270 } else { 530 }));
     rig.svc
         .call(move |m| {
             m.event(Event::Segment {
@@ -1415,9 +1425,15 @@ fn a_slightly_early_still_after_a_timer_flush_keeps_the_whole_next_segment() {
                 },
             };
             m.event(frame(first));
-            m.flush(PROJECT, 0, None);
-            m.event(frame(first + 249_500));
-            m.event(frame(first + 499_500));
+            if timer {
+                m.flush(PROJECT, 0, None);
+            } else {
+                // An active window produces another keyframe just before the timer.
+                let writer = &mut m.runs.get_mut(PROJECT).unwrap().tracks[0];
+                writer.buffer.as_mut().unwrap().opened -= Duration::from_secs(9);
+            }
+            m.event(frame(first + spacing));
+            m.event(frame(first + spacing + 250_000));
             m.flush(PROJECT, 0, None);
             let id = m.runs[PROJECT].tracks[0].id;
             let store = m.existing(PROJECT)?;
@@ -1430,7 +1446,10 @@ fn a_slightly_early_still_after_a_timer_flush_keeps_the_whole_next_segment() {
             )?;
             assert_eq!(segments.len(), 2, "gaps: {:?}", store.gaps_for_track(id)?);
             assert!(segments[0].span.end <= segments[1].span.start);
-            assert_eq!(segments[1].span.start, first + 249_500);
+            assert_eq!(segments[1].span.start, first + spacing);
+            if !timer {
+                assert_eq!(segments[0].span.end, segments[1].span.start);
+            }
             assert_eq!(
                 store
                     .read_samples(segments[1].id, segments[1].span)?
