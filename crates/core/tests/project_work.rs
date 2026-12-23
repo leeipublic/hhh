@@ -201,3 +201,46 @@ fn cad_counts_validated_records_only() {
         b[i] ^= 1;
     }
 }
+
+fn ai(page: &str) -> Vec<u8> {
+    let mut data = String::from("%PDF-1.5\n");
+    let mut table = "xref\n0 6\n0000000000 65535 f \n".to_owned();
+    for (i, body) in [
+        "<</Type/Catalog/Pages 2 0 R>>".to_owned(),
+        "<</Type/Pages/Kids[3 0 R]/Count 1>>".to_owned(),
+        "<</Contents 4 0 R/Type/Page/Parent 2 0 R/Thumb 5 0 R>>".to_owned(),
+        format!("<</Length {}>>stream\n{page}\nendstream", page.len()),
+        "<</Length 12>>stream\n0 0 1 2 re f\nendstream".to_owned(),
+    ]
+    .iter()
+    .enumerate()
+    {
+        table += &format!("{:010} 00000 n \n", data.len());
+        data += &format!("{} 0 obj\n{body}\nendobj\n", i + 1);
+    }
+    let offset = data.len();
+    format!("{data}{table}trailer\n<</Size 6/Root 1 0 R>>\nstartxref\n{offset}\n%%EOF\n")
+        .into_bytes()
+}
+#[test]
+fn ai_counts_only_painted_page_content() {
+    let a = ai("q 0 0 9 9 re W n 1 0 0 rg 0 0 m 1 1 l S Q BT (PRIVATE 0 0 5 4 re f) Tj ET");
+    let b = ai("q 0 1 0 rg 0 0 m 5 4 l S 0 0 m 1 2 3 4 5 6 c f Q BT (PRIVATE changed) Tj ET");
+    let r = compare("ai", &a, &b);
+    assert_eq!(r["metrics"]["painted_paths"], 2, "{r}");
+    assert_eq!(r["changes"]["painted_paths"], 1);
+    assert_eq!(r["changes"]["curve_segments"], 1);
+    assert_eq!(r["changes"]["text_runs"], 0);
+    assert_eq!(r["changes"]["text_runs_different"], 1);
+    assert_eq!(r["changes"]["path_differences"], 2);
+    assert_eq!(compare("ai", &a, &a)["changes"]["path_differences"], 0);
+    for invalid in [
+        "q 0 0 m f",
+        "1 0 l S",
+        "BT (bad) Tj",
+        "0 0 m 2 c f",
+        "BI ID 0 0 m f EI",
+    ] {
+        assert!(compare("ai", &a, &ai(invalid))["metrics"]["painted_paths"].is_null());
+    }
+}

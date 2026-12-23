@@ -6,6 +6,7 @@ use sha2::{Digest, Sha256};
 pub(super) mod blender;
 pub(super) mod cad;
 pub(super) mod clip;
+pub(super) mod illustrator;
 pub(super) mod premiere;
 
 type Counts = BTreeMap<&'static str, u64>;
@@ -27,6 +28,8 @@ enum Kind {
     Radius,
     Line,
     Angle,
+    Path,
+    Text,
     Layer,
     Name,
     Opacity,
@@ -92,6 +95,31 @@ impl Work {
             let Some(after) = next.0.get(kind) else {
                 continue;
             };
+            if matches!(kind, Kind::Path | Kind::Text) {
+                // Match identical commands as a multiset. Reordering or inserting
+                // one path must not turn every following path into an edit.
+                let mut pool = BTreeMap::<Tag, usize>::new();
+                for &(id, _) in rows {
+                    *pool.entry(id).or_default() += 1;
+                }
+                let mut matched = 0;
+                for &(id, _) in after {
+                    if let Some(n) = pool.get_mut(&id)
+                        && *n > 0
+                    {
+                        *n -= 1;
+                        matched += 1;
+                    }
+                }
+                out.insert(
+                    if *kind == Kind::Path {
+                        "path_differences"
+                    } else {
+                        "text_runs_different"
+                    },
+                    (rows.len().max(after.len()) - matched) as i64,
+                );
+            }
             let old: BTreeMap<_, _> = rows.iter().copied().collect();
             let new: BTreeMap<_, _> = after.iter().copied().collect();
             if old.len() != rows.len() || new.len() != after.len() {
@@ -117,6 +145,8 @@ impl Work {
                 Kind::Radius => "radii_changed",
                 Kind::Line => "endpoints_changed",
                 Kind::Angle => "arc_angles_changed",
+                Kind::Path => "path_paint_changes",
+                Kind::Text => continue,
                 Kind::Name => "layers_renamed",
                 Kind::Opacity => "opacity_changes",
                 Kind::Visible => "visibility_changes",

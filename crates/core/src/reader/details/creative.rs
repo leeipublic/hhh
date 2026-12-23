@@ -177,7 +177,7 @@ pub(super) fn observe(
     file.rewind().ok()?;
     match envelope {
         "clip_envelope_only" => clip_parts(file, counts, parts, work),
-        "pdf_envelope_only" => pdf_parts(file, counts, parts),
+        "pdf_envelope_only" => pdf_parts(file, counts, parts, work),
         _ => None,
     }
 }
@@ -259,7 +259,12 @@ fn clip_parts(
 
 // PDF 32000-1 §7.3.8. Only plain direct /Length declarations. No filter
 // evaluation, object resolution, encrypted stream interpretation or rendering.
-fn pdf_parts(mut file: &File, counts: &mut Counts, parts: &mut Vec<Tag>) -> Option<()> {
+fn pdf_parts(
+    mut file: &File,
+    counts: &mut Counts,
+    parts: &mut Vec<Tag>,
+    work: &mut Work,
+) -> Option<()> {
     let mut bytes = Vec::new();
     file.by_ref()
         .take(super::MAX_INPUT + 1)
@@ -317,6 +322,9 @@ fn pdf_parts(mut file: &File, counts: &mut Counts, parts: &mut Vec<Tag>) -> Opti
     }
     if count == 0 || data.windows(8).any(|w| w == b"/Encrypt") {
         return None;
+    }
+    if let Some(features) = work::illustrator::read(&bytes) {
+        features.apply(counts, work);
     }
     counts.insert("pdf_streams", count);
     parts.push(hash.finalize().into());
