@@ -158,8 +158,12 @@ struct Panel {
         }();
         DWORD pid = 0;
         if (!GetWindowThreadProcessId(parent, &pid) || pid != GetCurrentProcessId()) return false;
-        return atom && CreateWindowExW(WS_EX_NOACTIVATE, MAKEINTRESOURCEW(atom), L"", WS_CHILD,
-                                      0, 0, 0, 0, parent, nullptr, GetModuleHandleW(nullptr), this);
+        // Give the GDI player its own opaque composition surface. A plain child
+        // can paint successfully behind WebView2's accelerated content.
+        if (!atom || !CreateWindowExW(WS_EX_NOACTIVATE | WS_EX_LAYERED, MAKEINTRESOURCEW(atom),
+                                      L"", WS_CHILD, 0, 0, 0, 0, parent, nullptr,
+                                      GetModuleHandleW(nullptr), this)) return false;
+        return SetLayeredWindowAttributes(window, 0, 255, LWA_ALPHA) != FALSE;
     }
 
     void place(const std::array<double, 8> &b) {
