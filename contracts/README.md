@@ -6,3 +6,5 @@
 - `node contracts/generate.mjs --check`로 생성 결과를, `node --test scripts/qa/*.test.mjs`로 고정 지문과 앱의 오프라인 경계를 검사합니다.
 
 `work-session/1`은 저장 기록과 비교 기준을 최대 1,024개까지 허용합니다. 전체 64 KiB 제한은 그대로입니다. 32개까지 허용하던 [이전 스키마](archive/work-session-32.schema.json)와 [검증 도구](archive/workSession-32.ts.txt)는 원본 지문과 함께 보관합니다. 이전 검증 도구는 확장된 범위의 자료를 읽을 수 없습니다.
+
+[프로젝트 작업 기록서](project-report.schema.json)의 `project-report/1`은 로컬 PDF 첨부 전용입니다. 세션·저장·장면 번호는 이 문서 안에서만 유효합니다. [저장 없는 예제](../fixtures/project-report/small.json)는 단일 저장 기록과 독립적으로 검증합니다.

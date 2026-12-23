@@ -1,0 +1,629 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "type": "object",
+  "properties": {
+    "schema": {
+      "const": "project-report/1"
+    },
+    "reportId": {
+      "type": "string",
+      "pattern": "^[A-Za-z0-9_-]{22}$"
+    },
+    "appVersion": {
+      "type": "string",
+      "maxLength": 160
+    },
+    "layoutVersion": {
+      "type": "string",
+      "maxLength": 160
+    },
+    "locale": {
+      "type": "string",
+      "maxLength": 160
+    },
+    "timeZone": {
+      "type": "string",
+      "maxLength": 160
+    },
+    "cutoffMs": {
+      "type": "integer",
+      "minimum": 0
+    },
+    "issuedMs": {
+      "type": "integer",
+      "minimum": 0
+    },
+    "projectLabel": {
+      "type": "string",
+      "maxLength": 160
+    },
+    "creatorLabel": {
+      "type": [
+        "string",
+        "null"
+      ],
+      "maxLength": 160
+    },
+    "scope": {
+      "enum": [
+        "limited",
+        "full"
+      ]
+    },
+    "disclosures": {
+      "type": "object",
+      "properties": {
+        "includeImages": {
+          "type": "boolean"
+        },
+        "includeApps": {
+          "type": "boolean"
+        },
+        "showAppNames": {
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "includeImages",
+        "includeApps",
+        "showAppNames"
+      ],
+      "additionalProperties": false
+    },
+    "totals": {
+      "type": "object",
+      "properties": {
+        "sessions": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "events": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "files": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "scenes": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "images": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "apps": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "recordings": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "exceptions": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "workMs": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "excluded": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "pauseMs": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "gapMs": {
+          "type": "integer",
+          "minimum": 0
+        }
+      },
+      "required": [
+        "sessions",
+        "events",
+        "files",
+        "scenes",
+        "images",
+        "apps",
+        "recordings",
+        "exceptions",
+        "workMs",
+        "excluded",
+        "pauseMs",
+        "gapMs"
+      ],
+      "additionalProperties": false
+    },
+    "sessions": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "properties": {
+          "id": {
+            "type": "string",
+            "maxLength": 160
+          },
+          "startMs": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "endMs": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "endState": {
+            "type": "string",
+            "maxLength": 160
+          }
+        },
+        "required": [
+          "id",
+          "startMs",
+          "endMs",
+          "endState"
+        ],
+        "additionalProperties": false
+      }
+    },
+    "intervals": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "properties": {
+          "sessionId": {
+            "type": "string",
+            "maxLength": 160
+          },
+          "startMs": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "endMs": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "kind": {
+            "enum": [
+              "running",
+              "manual",
+              "auto",
+              "gap"
+            ]
+          }
+        },
+        "required": [
+          "sessionId",
+          "startMs",
+          "endMs",
+          "kind"
+        ],
+        "additionalProperties": false
+      }
+    },
+    "files": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "properties": {
+          "id": {
+            "type": "string",
+            "maxLength": 160
+          },
+          "alias": {
+            "type": "string",
+            "maxLength": 160
+          },
+          "format": {
+            "type": "string",
+            "maxLength": 160
+          }
+        },
+        "required": [
+          "id",
+          "alias",
+          "format"
+        ],
+        "additionalProperties": false
+      }
+    },
+    "events": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "properties": {
+          "id": {
+            "type": "string",
+            "maxLength": 160
+          },
+          "fileId": {
+            "type": "string",
+            "maxLength": 160
+          },
+          "sessionId": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "maxLength": 160
+          },
+          "sequence": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "previousId": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "maxLength": 160
+          },
+          "observedMs": {
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "source": {
+            "enum": [
+              "local_snapshot",
+              "rescan",
+              "historical_import"
+            ]
+          },
+          "correction": {
+            "type": "boolean"
+          },
+          "measurements": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "properties": {
+                "key": {
+                  "type": "string",
+                  "maxLength": 160
+                },
+                "unit": {
+                  "type": "string",
+                  "maxLength": 160
+                },
+                "value": {
+                  "type": [
+                    "integer",
+                    "null"
+                  ]
+                },
+                "delta": {
+                  "type": [
+                    "integer",
+                    "null"
+                  ]
+                },
+                "basisEventId": {
+                  "type": [
+                    "string",
+                    "null"
+                  ],
+                  "maxLength": 160
+                },
+                "reason": {
+                  "type": [
+                    "string",
+                    "null"
+                  ],
+                  "maxLength": 160
+                }
+              },
+              "required": [
+                "key",
+                "unit",
+                "value",
+                "delta",
+                "basisEventId",
+                "reason"
+              ],
+              "additionalProperties": false
+            }
+          },
+          "limits": {
+            "type": "array",
+            "items": {
+              "type": "string",
+              "maxLength": 160
+            }
+          },
+          "sceneIds": {
+            "type": "array",
+            "items": {
+              "type": "string",
+              "maxLength": 160
+            }
+          }
+        },
+        "required": [
+          "id",
+          "fileId",
+          "sessionId",
+          "sequence",
+          "previousId",
+          "observedMs",
+          "source",
+          "correction",
+          "measurements",
+          "limits",
+          "sceneIds"
+        ],
+        "additionalProperties": false
+      }
+    },
+    "apps": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "properties": {
+          "id": {
+            "type": "string",
+            "maxLength": 160
+          },
+          "label": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "maxLength": 160
+          },
+          "labelMode": {
+            "type": "string",
+            "maxLength": 160
+          }
+        },
+        "required": [
+          "id",
+          "label",
+          "labelMode"
+        ],
+        "additionalProperties": false
+      }
+    },
+    "appIntervals": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "properties": {
+          "sessionId": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "maxLength": 160
+          },
+          "captureId": {
+            "type": "string",
+            "maxLength": 160
+          },
+          "appId": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "maxLength": 160
+          },
+          "kind": {
+            "enum": [
+              "running",
+              "foreground",
+              "gap"
+            ]
+          },
+          "startMs": {
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "endMs": {
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "reason": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "maxLength": 160
+          }
+        },
+        "required": [
+          "sessionId",
+          "captureId",
+          "appId",
+          "kind",
+          "startMs",
+          "endMs",
+          "reason"
+        ],
+        "additionalProperties": false
+      }
+    },
+    "recordings": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "properties": {
+          "id": {
+            "type": "string",
+            "maxLength": 160
+          },
+          "sessionId": {
+            "type": "string",
+            "maxLength": 160
+          },
+          "durationUs": {
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "gaps": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "properties": {
+                "startUs": {
+                  "type": "integer",
+                  "minimum": 0
+                },
+                "endUs": {
+                  "type": "integer",
+                  "minimum": 0
+                }
+              },
+              "required": [
+                "startUs",
+                "endUs"
+              ],
+              "additionalProperties": false
+            }
+          },
+          "links": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "properties": {
+                "eventId": {
+                  "type": "string",
+                  "maxLength": 160
+                },
+                "offsetUs": {
+                  "type": [
+                    "integer",
+                    "null"
+                  ]
+                },
+                "kind": {
+                  "type": "string",
+                  "maxLength": 160
+                }
+              },
+              "required": [
+                "eventId",
+                "offsetUs",
+                "kind"
+              ],
+              "additionalProperties": false
+            }
+          }
+        },
+        "required": [
+          "id",
+          "sessionId",
+          "durationUs",
+          "gaps",
+          "links"
+        ],
+        "additionalProperties": false
+      }
+    },
+    "scenes": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "properties": {
+          "id": {
+            "type": "string",
+            "maxLength": 160
+          },
+          "eventId": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "maxLength": 160
+          },
+          "source": {
+            "type": "string",
+            "maxLength": 160
+          },
+          "capturedMs": {
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "imageStatus": {
+            "enum": [
+              "included",
+              "hidden"
+            ]
+          }
+        },
+        "required": [
+          "id",
+          "eventId",
+          "source",
+          "capturedMs",
+          "imageStatus"
+        ],
+        "additionalProperties": false
+      }
+    },
+    "exceptions": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "properties": {
+          "kind": {
+            "type": "string",
+            "maxLength": 160
+          },
+          "count": {
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "reason": {
+            "type": "string",
+            "maxLength": 160
+          }
+        },
+        "required": [
+          "kind",
+          "count",
+          "reason"
+        ],
+        "additionalProperties": false
+      }
+    }
+  },
+  "required": [
+    "schema",
+    "reportId",
+    "appVersion",
+    "layoutVersion",
+    "locale",
+    "timeZone",
+    "cutoffMs",
+    "issuedMs",
+    "projectLabel",
+    "creatorLabel",
+    "scope",
+    "disclosures",
+    "totals",
+    "sessions",
+    "intervals",
+    "files",
+    "events",
+    "apps",
+    "appIntervals",
+    "recordings",
+    "scenes",
+    "exceptions"
+  ],
+  "additionalProperties": false
+}

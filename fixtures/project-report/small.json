@@ -1,0 +1,55 @@
+{
+  "schema": "project-report/1",
+  "reportId": "AAAAAAAAAAAAAAAAAAAAAA",
+  "appVersion": "1",
+  "layoutVersion": "1",
+  "locale": "en",
+  "timeZone": "+00:00",
+  "cutoffMs": 5000,
+  "issuedMs": 5000,
+  "projectLabel": "Sample",
+  "creatorLabel": null,
+  "scope": "full",
+  "disclosures": {
+    "includeImages": false,
+    "includeApps": false,
+    "showAppNames": false
+  },
+  "totals": {
+    "sessions": 1,
+    "events": 0,
+    "files": 0,
+    "scenes": 0,
+    "images": 0,
+    "apps": 0,
+    "recordings": 0,
+    "exceptions": 0,
+    "workMs": 4000,
+    "excluded": 0,
+    "pauseMs": 0,
+    "gapMs": 0
+  },
+  "sessions": [
+    {
+      "id": "S01",
+      "startMs": 1000,
+      "endMs": 5000,
+      "endState": "ended"
+    }
+  ],
+  "intervals": [
+    {
+      "sessionId": "S01",
+      "startMs": 1000,
+      "endMs": 5000,
+      "kind": "running"
+    }
+  ],
+  "files": [],
+  "events": [],
+  "apps": [],
+  "appIntervals": [],
+  "recordings": [],
+  "scenes": [],
+  "exceptions": []
+}

@@ -20,6 +20,7 @@ pub mod psd;
 mod raster;
 pub mod reader;
 pub mod registry;
+pub mod report;
 pub mod scope;
 pub mod store;
 mod svg;
