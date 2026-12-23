@@ -212,3 +212,9 @@ The hhh source code in this repository is licensed under the [Apache License 2.0
 Use `hhh inspect /absolute/folder draft.hwp --before earlier.hwp` for an explicit comparison of two files inside the selected folder. The experimental readers are separate from automatic tracking and exported records. They cover a subset of plain HWP 5 body text, CMC page references, Aseprite frames and cels, OpenRaster images and local Sketch pages. Compare the results with the authoring application before relying on them.
 
 본 제품은 한컴의 HWP 문서 파일(.hwp) 공개 문서를 참고하여 개발하였습니다.
+
+### Adding a desktop display language
+
+Copy `apps/desktop/locales/en.json` to a new file such as `apps/desktop/locales/de.json`. Set `tag` to `de`, `name` to `Deutsch`, `dir` to `ltr` and `formatLocale` to `de-DE`. Translate every message, keeping parameter names and the plural form `other`. When you add a key, update every installed file. The language menu is generated from valid files.
+
+Run `pnpm locales:check`, `pnpm locales:build` and `node scripts/locales/acceptance.mjs`. If a key, parameter or tag fails validation, fix the JSON source and regenerate. Run `pnpm -r build` and rebuild the native app before checking the language picker, restart and tray menu. Generated files are build output.
