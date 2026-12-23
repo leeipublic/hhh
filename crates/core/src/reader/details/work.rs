@@ -3,6 +3,7 @@
 use super::{BTreeMap, Tag};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
+pub(super) mod blender;
 pub(super) mod clip;
 pub(super) mod premiere;
 
@@ -16,6 +17,11 @@ pub(super) struct Measurements {
 pub(super) struct Work(BTreeMap<Kind, Vec<(Tag, Tag)>>);
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Ord, PartialOrd, Serialize, Deserialize)]
 enum Kind {
+    Location,
+    Rotation,
+    Scale,
+    Positions,
+    Vertex,
     Layer,
     Name,
     Opacity,
@@ -97,6 +103,11 @@ impl Work {
                     out.insert("layers_removed", (old.len() - common) as i64);
                     continue;
                 }
+                Kind::Location => "objects_moved",
+                Kind::Rotation => "objects_rotated",
+                Kind::Scale => "objects_scaled",
+                Kind::Positions => "mesh_positions_changed",
+                Kind::Vertex => "vertex_positions_changed",
                 Kind::Name => "layers_renamed",
                 Kind::Opacity => "opacity_changes",
                 Kind::Visible => "visibility_changes",

@@ -74,3 +74,66 @@ fn layer_identity_visibility_and_opacity() {
     );
     assert!(compare("clip", &old, &clip(257, 1, "bad"))["changes"]["opacity_changes"].is_null());
 }
+fn blend(x: f32, addr: u64) -> Vec<u8> {
+    let mut dna = b"SDNANAME".to_vec();
+    let names = [
+        "*lib", "name[66]", "id", "loc[3]", "size[3]", "rotmode", "rot[3]",
+    ];
+    for (i, items) in [
+        names.as_slice(),
+        &["void", "char", "short", "float", "ID", "Object"],
+    ]
+    .iter()
+    .enumerate()
+    {
+        if i > 0 {
+            dna.extend(b"TYPE");
+        }
+        dna.extend((items.len() as u32).to_le_bytes());
+        for name in *items {
+            dna.extend(name.as_bytes());
+            dna.push(0);
+        }
+        while dna.len() % 4 != 0 {
+            dna.push(0);
+        }
+    }
+    dna.extend(b"TLEN");
+    for n in [0u16, 1, 2, 4, 74, 112] {
+        dna.extend(n.to_le_bytes());
+    }
+    dna.extend(b"STRC");
+    dna.extend(2u32.to_le_bytes());
+    for n in [4u16, 2, 0, 0, 1, 1, 5, 5, 4, 2, 3, 3, 3, 4, 2, 5, 3, 6] {
+        dna.extend(n.to_le_bytes());
+    }
+    let mut obj = vec![0u8; 112];
+    obj[8..17].copy_from_slice(b"OBPRIVATE");
+    obj[74..78].copy_from_slice(&x.to_le_bytes());
+    obj[98] = 1;
+    let mut bytes = b"BLENDER-v405".to_vec();
+    for (code, sdna, body) in [
+        (b"OB\0\0", 1u32, obj),
+        (b"DNA1", 0, dna),
+        (b"ENDB", 0, vec![]),
+    ] {
+        bytes.extend(code);
+        bytes.extend((body.len() as u32).to_le_bytes());
+        bytes.extend(addr.to_le_bytes());
+        bytes.extend(sdna.to_le_bytes());
+        bytes.extend(u32::from(!body.is_empty()).to_le_bytes());
+        bytes.extend(body)
+    }
+    bytes
+}
+#[test]
+fn blender_uses_typed_fields_and_ignores_addresses() {
+    let old = blend(0., 5);
+    let d = compare("blend", &old, &blend(1., 8));
+    assert_eq!(d["changes"]["objects_moved"], 1, "{d}");
+    assert_eq!(
+        compare("blend", &old, &blend(0., 8))["changes"]["objects_moved"],
+        0
+    );
+    assert!(compare("blend", &old, &blend(f32::NAN, 8))["changes"]["objects_moved"].is_null());
+}

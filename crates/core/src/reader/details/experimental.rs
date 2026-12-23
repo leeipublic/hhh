@@ -141,6 +141,9 @@ fn measurements<'de, D: serde::Deserializer<'de>>(
         "page_links",
         "declared_tracks",
         "declared_items",
+        "vertices",
+        "edges",
+        "faces",
         "mesh_blocks",
         "object_blocks",
         "nonempty_sections",
@@ -303,6 +306,11 @@ pub(crate) fn capture(file: &File, ext: &str) -> Result<Sample> {
             let mut snap = super::Snapshot::default();
             super::geometry::observe(file, ext, &mut snap, &mut s.parts).ok_or("unsupported")?;
             s.counts = snap.metrics;
+            if ext == "blend"
+                && let Some(measurements) = super::work::blender::read(file)
+            {
+                measurements.apply(&mut s.counts, &mut s.work);
+            }
         }
         _ => super::creative::observe(file, ext, &mut s.counts, &mut s.parts, &mut s.work)
             .ok_or("unsupported")?,
