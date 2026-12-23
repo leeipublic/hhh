@@ -66,7 +66,10 @@ fn blend(file: &File, length: u64, out: &mut Snapshot, parts: Option<&mut Vec<Ta
         input.read_exact(&mut block).ok()?;
         let size = word(&block[4..8])?;
         offset += 24 + u64::from(size);
-        if offset > length || size % 4 != 0 {
+        // Blender 4.5 writes raw DATA at its declared byte length, without padding.
+        if offset > length
+            || (size % 4 != 0 && (&block[..4] != b"DATA" || word(&block[16..20])? != 0))
+        {
             return None;
         }
         let mut skip = i64::from(size);

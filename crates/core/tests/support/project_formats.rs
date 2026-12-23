@@ -130,7 +130,15 @@ pub(super) fn run() {
             )
             .unwrap();
         }
-        tracker.reconcile().unwrap();
+        if step == 0 {
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+            while tracker.rows().unwrap().len() < 18 {
+                tracker.tick(std::time::Duration::from_millis(50)).unwrap();
+                assert!(std::time::Instant::now() < deadline);
+            }
+        } else {
+            tracker.reconcile().unwrap();
+        }
         let rows = tracker.rows().unwrap();
         assert_eq!(rows.len(), 6 * if step == 1 { 2 } else { 3 });
         assert!(!serde_json::to_string(&rows).unwrap().contains("PRIVATE"));
@@ -143,6 +151,7 @@ pub(super) fn run() {
             let facts = &last["detail_v2"]["facts"];
             assert_eq!(facts["optional_baseline"], step, "{last}");
             if step == 0 {
+                assert_eq!(last["record"]["observation"]["source"], "local_snapshot");
                 let delta = if matches!(*ext, "clip" | "prproj") {
                     -1
                 } else {
@@ -168,4 +177,96 @@ pub(super) fn run() {
         rows.iter()
             .any(|r| r.to_string().contains("optional_items_moved"))
     );
+    drop(tracker);
+    query(json!({"local":{"formats":["clip","ai"]}}));
+    let mut tracker = start();
+    fs::write(root.join("sample.clip"), clip(3)).unwrap();
+    fs::write(
+        root.join("sample.ai"),
+        b"%PDF-1.7\n<< /Length 500 >>\nstream\nBAD\nendstream\nendobj\n%%EOF",
+    )
+    .unwrap();
+    tracker.reconcile().unwrap();
+    let rows = tracker.rows().unwrap();
+    assert_eq!(rows.len(), 20);
+    for row in &rows[18..] {
+        let facts = &row["detail_v2"]["facts"];
+        if row["relative"] == "sample.ai" {
+            assert_eq!(facts["optional_unavailable"], 1);
+        } else {
+            assert_eq!(facts["optional_baseline"], 1);
+        }
+    }
+    tracker.reconcile().unwrap();
+    assert_eq!(tracker.rows().unwrap().len(), 20);
+}
+
+// Optional real-world fixture run. Paths refer only to a dedicated QA folder.
+// Keep external test files outside both editions.
+pub(super) fn native_samples(dir: &std::path::Path) {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().canonicalize().unwrap().join("native");
+    fs::create_dir(&root).unwrap();
+    let db = tmp.path().join("history");
+    let scope = Scope::new(&root, &[]).unwrap();
+    let query = |q| catalog::report(&db, &scope, KEY, serde_json::from_value(q).unwrap()).unwrap();
+    query(
+        json!({"policy":{"enabled":true,"skip":true},"local":{"formats":["aseprite","dwg","blend"]}}),
+    );
+    let mut tracker =
+        Tracker::start_selected_using(&root, &db, &[], &scope.root_identity().unwrap(), |_| {
+            Ok(KEY)
+        })
+        .unwrap();
+    tracker.bind_session("qa").unwrap();
+    let ready = std::time::Instant::now() + std::time::Duration::from_secs(20);
+    while tracker
+        .inventory()
+        .is_none_or(|v| v["scanning"] == true || v["pending"] == true)
+    {
+        tracker.tick(std::time::Duration::from_millis(25)).unwrap();
+        assert!(std::time::Instant::now() < ready);
+    }
+    for (i, (ase, dwg)) in [
+        ("point2frames", "sample_2000"),
+        ("point4frames", "example_2000"),
+        ("point2frames", "sample_2000"),
+    ]
+    .iter()
+    .enumerate()
+    {
+        let name = format!("box{}", i + 1);
+        for (ext, base) in [("blend", name.as_str()), ("dwg", *dwg), ("aseprite", *ase)] {
+            let bytes = fs::read(dir.join(format!("{base}.{ext}"))).unwrap();
+            fs::write(root.join(format!("draft.{ext}")), bytes).unwrap();
+        }
+        let until = std::time::Instant::now() + std::time::Duration::from_secs(25);
+        loop {
+            tracker.tick(std::time::Duration::from_millis(50)).unwrap();
+            let rows = tracker.rows().unwrap();
+            let catalog = query(json!({}));
+            if rows.len() == 2 * (i + 1) && catalog["rows"].as_array().unwrap().len() == i + 1 {
+                for r in rows.iter().rev().take(2) {
+                    let facts = &r["detail_v2"]["facts"];
+                    assert_eq!(r["record"]["observation"]["source"], "local_snapshot");
+                    assert_eq!(facts["optional_baseline"], i64::from(i == 0), "{r}");
+                    if r["relative"] == "draft.blend" {
+                        assert_eq!(facts["optional_object_blocks"], 1);
+                        assert_eq!(facts["optional_mesh_blocks"], 1);
+                    } else if i > 0 {
+                        assert!(facts["optional_sections_changed"].as_i64().unwrap() > 0);
+                    }
+                    println!("{} {:?}", r["relative"], facts);
+                }
+                let detail = &catalog["rows"][0]["local"];
+                assert_eq!(detail["metrics"]["frames"], if i == 1 { 4 } else { 2 });
+                if i > 0 {
+                    assert_eq!(detail["changes"]["frames"], if i == 1 { 2 } else { -2 });
+                }
+                println!("ASE {detail}");
+                break;
+            }
+            assert!(std::time::Instant::now() < until, "{rows:?} {catalog}");
+        }
+    }
 }

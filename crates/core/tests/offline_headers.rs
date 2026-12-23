@@ -19,6 +19,8 @@ fn scan(path: &str, data: &[u8]) -> Value {
 fn blend_directory_requires_dna_and_complete_blocks() {
     let mut bytes = b"BLENDER-v403".to_vec();
     for (code, data) in [
+        // Blender 4.5.3 writes unpadded raw data, including single bytes.
+        (b"DATA", b"X".as_slice()),
         (b"OB\0\0", b"PRIVATE!".as_slice()),
         (b"DNA1", b"SDNANAME"),
         (b"ENDB", b""),

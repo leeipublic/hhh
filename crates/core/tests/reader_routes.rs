@@ -154,6 +154,9 @@ fn main() -> ExitCode {
     }
     reader_contract::isolation();
     project_formats::run();
+    if let Some(dir) = std::env::var_os("HHH_QA_PROJECT_SAMPLES") {
+        project_formats::native_samples(std::path::Path::new(&dir));
+    }
     #[cfg(any(windows, target_os = "macos"))]
     optional_samples::automatic();
     if let Some(dir) = std::env::var_os("HHH_QA_FAULT_SAMPLES") {

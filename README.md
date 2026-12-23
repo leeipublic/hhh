@@ -121,7 +121,7 @@ hhh Offline uses your operating system’s credential store to manage the encryp
 
 ## Supported file formats
 
-The [format registry](crates/core/src/registry.rs) lists 13 extensions. Seven have [measurement rules](contracts/formats.json). For the other six, the folder watcher tracks versions.
+The [format registry](crates/core/src/registry.rs) lists 13 extensions. Seven have [measurement rules](contracts/formats.json). The other six keep version history by default. You can turn on private comparisons for each one.
 
 | Working files | What the folder watcher compares |
 | --- | --- |
@@ -129,7 +129,7 @@ The [format registry](crates/core/src/registry.rs) lists 13 extensions. Seven ha
 | PSD, KRA | Layer counts in supported 8-bit PSD files and composite images in KRA files |
 | XLSX, PPTX | Worksheet and slide counts, including hidden sheets and slides |
 | TSCN | Directly declared nodes. Referenced scenes are never opened. |
-| AI, CLIP, DWG, BLEND, PRPROJ, RPP | File versions only. A changed fingerprint alone says nothing about edits inside the file. |
+| AI, CLIP, DWG, BLEND, PRPROJ, RPP | Versions by default. Optional local comparisons cover PDF stream data, layer rows, drawing sections, object and mesh blocks, project XML and declared items respectively. |
 
 ## Track saves from the command line
 
@@ -209,7 +209,9 @@ The hhh source code in this repository is licensed under the [Apache License 2.0
 
 ### Experimental local file comparisons
 
-Use `hhh inspect /absolute/folder draft.hwp --before earlier.hwp` for an explicit comparison of two files inside the selected folder. The experimental readers are separate from automatic tracking and exported records. They cover a subset of plain HWP 5 body text, CMC page references, Aseprite frames and cels, OpenRaster images and local Sketch pages. Compare the results with the authoring application before relying on them.
+Use `hhh inspect /absolute/folder draft.hwp --before earlier.hwp` for an explicit comparison of two files inside the selected folder. In the desktop app, open the folder’s change history and choose **Closer comparison on this device**. Pause recording first. Enable tracking for other files to add CMC, ASE, ASEPRITE, ORA, HWP, GD, TRES or SKETCH. Their comparisons appear in the other-file history. TXT, MD, PNG and SVG remain available. The six project formats above have separate choices and keep results on the original save row.
+
+Turning off a format clears its comparison basis. To remove prior comparisons, expand the list, choose **Delete comparisons**, select the disabled format and confirm. File history stays. These measurements are local and excluded from exports. Support is experimental and depends on the file version and save options. A changed container can include metadata or compression differences. Compare the results with the authoring application before relying on them.
 
 본 제품은 한컴의 HWP 문서 파일(.hwp) 공개 문서를 참고하여 개발하였습니다.
 
