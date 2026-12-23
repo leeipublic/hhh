@@ -188,3 +188,22 @@ test("a new save does not move an open group, and Escape returns to that group",
   await expect(group).toBeFocused();
   await expect(group).toHaveAttribute("aria-expanded", "false");
 });
+
+test("live history follows a new save when the reader is at the end", async ({
+  page,
+}) => {
+  const rows = Array.from({ length: 40 }, (_, i) => ({
+    ...save(i + 1),
+    relative: `file${i + 1}.docx`,
+  }));
+  const { log, exportOf } = await open(page, rows);
+  await expect(exportOf(40)).toBeInViewport();
+  rows.push({ ...save(41), relative: "file41.docx" });
+  await expect(exportOf(41)).toBeInViewport();
+  await expect(log).toBeVisible();
+  expect(
+    await log.evaluate(
+      (el) => el.scrollHeight - el.clientHeight - el.scrollTop,
+    ),
+  ).toBeLessThanOrEqual(1);
+});

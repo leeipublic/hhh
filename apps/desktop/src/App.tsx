@@ -47,6 +47,7 @@ import {
   useText,
   useWorkArea,
   type AppPlace,
+  type WorkView,
 } from "./slots";
 import s from "./work.module.css";
 import "./recordTheme.css";
@@ -443,7 +444,7 @@ export function App({ snapshot }: { snapshot?: Snapshot }) {
   );
   const renderLog = current
     ? (page?: "all" | "stats") => {
-        const shown = { project: current, path, past };
+        const shown: WorkView = { project: current, path, past };
         const log = slots.workView?.(flow.view, shown) ?? shown;
         return (
           <WorkLog
@@ -457,8 +458,13 @@ export function App({ snapshot }: { snapshot?: Snapshot }) {
             inspection={
               !offline && data.inspection === true && current.tracking
             }
-            key={JSON.stringify([current.id, path, past])}
-            past={log.past}
+            key={JSON.stringify([
+              current.id,
+              log.path,
+              log.past,
+              log.reviewKey,
+            ])}
+            {...log}
             positions={positions}
             jumpTo={selection?.jumpTo}
             navigate={(path, past, anchor) => {
@@ -473,8 +479,6 @@ export function App({ snapshot }: { snapshot?: Snapshot }) {
                 },
               }));
             }}
-            project={log.project}
-            path={log.path}
             save={(rowId) => act("export_record", { id: current.id, rowId })}
           />
         );

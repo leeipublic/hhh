@@ -47,7 +47,13 @@ export type RailEndPlace = AppPlace & {
   openSettings: (privacy?: boolean) => void;
 };
 /** The rows the work log shows, after any change by `workView`. */
-export type WorkView = { project: Project; path: string; past: boolean };
+export type WorkView = {
+  project: Project;
+  path: string;
+  past: boolean;
+  /** A static review starts at the top and remembers its own reading position. */
+  reviewKey?: string;
+};
 
 export type JournalPlace = {
   panel: Panel;

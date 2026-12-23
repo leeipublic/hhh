@@ -13,7 +13,6 @@ import {
   summaryDetail,
   clean,
   type Row,
-  type Project,
 } from "./log";
 import {
   localDetailText,
@@ -27,7 +26,7 @@ import { Pending } from "./Pending";
 import { EditImport, EditLive } from "./Import";
 import { inspect, Inspection } from "./Inspection";
 import { Icon } from "./Icons";
-import { useWorkLogParts, type WorkLogParts } from "./slots";
+import { useWorkLogParts, type WorkLogParts, type WorkView } from "./slots";
 import s from "./work.module.css";
 import {
   ActivityOverview,
@@ -88,16 +87,13 @@ function firstVisible(el: HTMLElement) {
   const id = row?.getAttribute("data-row");
   return id ? { id, offset: row.getBoundingClientRect().top - top } : undefined;
 }
-type LogProps = {
+type LogProps = WorkView & {
   page?: "all" | "stats";
   album?: LocalAlbum;
   jumpTo?: number;
   experimentalSuggestions?: boolean;
   inspection: boolean;
   positions: ScrollPositions;
-  project: Project;
-  path: string;
-  past: boolean;
   save: (id: number) => void;
   navigate: (path: string, past: boolean, anchor: number) => void;
 };
@@ -505,6 +501,7 @@ function PeriodLog(props: ScopedLog) {
 }
 
 function Entries({
+  reviewKey,
   jumpTo,
   album,
   experimentalSuggestions,
@@ -555,10 +552,19 @@ function Entries({
       analyze(undefined);
   }, [analysis, inspection, byId]);
   const scroller = useRef<HTMLDivElement>(null);
-  const follow = useRef(!pinned);
+  const review = reviewKey !== undefined;
+  const follow = useRef(!review && !pinned);
+  const jumpToEnd = useRef(false);
   const anchor = useRef<Anchor | undefined>(undefined);
   const [unseen, setUnseen] = useState(0);
-  const key = JSON.stringify([project.id, path, past, scope, filter]);
+  const key = JSON.stringify([
+    project.id,
+    path,
+    past,
+    scope,
+    filter,
+    reviewKey,
+  ]);
   const [expanded, setExpanded] = useState(
     () => positions.get(key)?.expanded ?? new Set<number>(),
   );
@@ -595,7 +601,7 @@ function Entries({
   const [start, setStart] = useState(
     () =>
       positions.get(key)?.start ??
-      (pinned ? 0 : Math.max(0, entries.length - pageSize)),
+      (review || pinned ? 0 : Math.max(0, entries.length - pageSize)),
   );
   const [pages, setPages] = useState(
     () => positions.get(key)?.pages ?? new Map<number, number>(),
@@ -662,12 +668,17 @@ function Entries({
     }
     if (saved) {
       el.scrollTop = saved.top;
-      follow.current = saved.follow;
+      follow.current = !review && saved.follow;
       read.current = saved.read;
       anchor.current = saved.anchor;
     }
     return () => {
-      if ((follow.current || pinned) && !open.current.size && !bookmark.current)
+      if (
+        !review &&
+        (follow.current || pinned) &&
+        !open.current.size &&
+        !bookmark.current
+      )
         positions.delete(key);
       else
         positions.set(key, {
@@ -678,7 +689,7 @@ function Entries({
           expanded: open.current,
           follow: follow.current,
           read: read.current,
-          anchor: anchor.current,
+          anchor: review ? firstVisible(el) : anchor.current,
         });
     };
   }, [positions, key]);
@@ -695,7 +706,10 @@ function Entries({
     }
     const el = scroller.current;
     if (el) el.scrollTop = el.scrollHeight;
-    follow.current = true;
+    // An explicit jump may change pages. Scroll once after that commit
+    // without opting a review into future tail updates.
+    jumpToEnd.current = review && last < entries.length;
+    follow.current = !review;
     read.current = new Set(rows.map((row) => row.id));
     setUnseen(0);
   };
@@ -711,7 +725,8 @@ function Entries({
           el.getBoundingClientRect().top -
           saved.offset;
     }
-    setUnseen(rows.filter((row) => !read.current.has(row.id)).length);
+    if (!review)
+      setUnseen(rows.filter((row) => !read.current.has(row.id)).length);
   }, [rows]);
   // The active action can move to another group after an edit or a late
   // comparison. Resolve its observation ID in the new projection.
@@ -788,8 +803,10 @@ function Entries({
     else locate(id, mark.action);
   }, [project.rows, inspection]);
   useLayoutEffect(() => {
-    if (follow.current && scroller.current)
+    if ((follow.current || jumpToEnd.current) && scroller.current) {
+      jumpToEnd.current = false;
       scroller.current.scrollTop = scroller.current.scrollHeight;
+    }
   }, [first, pages]);
   function remember(target: HTMLElement) {
     const element = target.closest<HTMLElement>(
@@ -1154,6 +1171,7 @@ function Entries({
               ? pages.get(tail.ids[0])
               : undefined;
           follow.current =
+            !review &&
             last === entries.length &&
             !(
               tail &&
@@ -1206,7 +1224,7 @@ function Entries({
           const position = atPath(byId.get(id)!, path, past)!;
           const isOpen = expanded.has(id);
           const latest = Math.max(0, group.ids.length - pageSize);
-          const from = Math.min(pages.get(id) ?? latest, latest);
+          const from = Math.min(pages.get(id) ?? (review ? 0 : latest), latest);
           const to = Math.min(group.ids.length, from + pageSize);
           const time = (id: number) => {
             const r = byId.get(id)!.record;
