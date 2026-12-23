@@ -368,21 +368,10 @@ fn read_pdf(path: &Path) -> Result<Vec<u8>> {
     }
     Ok(data)
 }
+#[cfg(hhh_online)] #[rustfmt::skip] #[path = "../online/report_qr.rs"] mod online_ext;
 #[cfg(hhh_online)]
-pub(crate) fn qr(app: &AppHandle, text: &str) -> Result<String> {
-    let dir = private_dir()?;
-    let image = worker::run(
-        &worker::executable(app)?,
-        dir.path(),
-        "qr",
-        json!({"text":text}).to_string().into_bytes(),
-        &AtomicBool::new(false),
-    )?;
-    Ok(format!(
-        "data:image/png;base64,{}",
-        image["image"].as_str().ok_or(FAILED)?
-    ))
-}
+pub use online_ext::qr;
+
 pub(crate) fn verify_selected(app: &AppHandle, expected: Option<String>) -> Result<Option<Value>> {
     let expected = reference(expected)?;
     let Some(selected) = app

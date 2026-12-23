@@ -425,6 +425,8 @@ test("online extension points are absent here and pinned in shared sources", () 
     "src/lib.rs: return online::around_erase(&app, &project, &session_id, erase_session);",
     "src/lib.rs: return online::handler(local_commands());",
     "src/lib.rs: use online::service_key;",
+    "src/report/mod.rs: mod online_ext = src/online/report_qr.rs",
+    "src/report/mod.rs: pub use online_ext::qr;",
     "src/runtime.rs: mod online_ext = src/online/runtime.rs",
   ]);
   assert.equal(defaults, 9);
@@ -459,6 +461,8 @@ test("interface slots stay empty here and their loader stays out of this build",
       "RailEnd",
       "TimelapseAction",
       "ProjectNav",
+      "ReportRecovery",
+      "ReportActions",
       "workView",
       "albumViews",
       "preferencePages",
