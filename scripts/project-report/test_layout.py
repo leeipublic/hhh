@@ -249,11 +249,23 @@ class CalendarAndCoverageTest(unittest.TestCase):
         ]
         table = rows(r, "0" * 64)
         self.assertIn("2025-03-09 UTC", table["scenes"][0])
-        self.assertTrue(any(d[1] == 82800000 for d in table["days"]))
-        self.assertTrue(any("2600 us" in d[0] for d in table["overview"]))
+        self.assertTrue(any(d[1] == "23:00:00" for d in table["days"]))
+        self.assertTrue(any("00:00:00.002600" in d[0] for d in table["overview"]))
 
     def test_local_qr(self):
         from worker import run
 
         result = run("qr", {"text": "https://example.org/" + "A"*22})
         self.assertTrue(result["image"].startswith("iVBOR"))
+
+
+class SubmissionTimeTest(unittest.TestCase):
+    def test_elapsed_time_preserves_subseconds_and_long_hours(self):
+        from sections import elapsed
+        self.assertEqual(elapsed(None), "?")
+        self.assertEqual(elapsed(0), "00:00:00")
+        self.assertEqual(elapsed(3300000), "00:55:00")
+        self.assertEqual(elapsed(90000001), "25:00:00.001")
+        self.assertEqual(elapsed(4500000000, 1000000), "01:15:00")
+        self.assertEqual(elapsed(2600, 1000000), "00:00:00.002600")
+        self.assertEqual(elapsed(-1, 1000000), "-00:00:00.000001")

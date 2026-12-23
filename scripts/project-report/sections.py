@@ -41,13 +41,13 @@ GUIDE = {
 }
 # The public field codes are retained beside translated section names.
 COLUMNS = {
-    "days": ((150, 156, 109, 110), "Date|Running (ms)|E|C", "날짜|실행 (ms)|저장|장면"),
+    "days": ((150, 156, 109, 110), "Date|Running|E|C", "날짜|실행|저장|장면"),
     "sessions": (
         (58, 124, 124, 117, 102),
-        "ID|Start|End|State|Running (ms)",
-        "번호|시작|종료|종료 상태|실행 (ms)",
+        "ID|Start|End|State|Running",
+        "번호|시작|종료|종료 상태|실행",
     ),
-    "intervals": ((58, 124, 124, 117, 102), "S|Start|End|Kind|ms", "세션|시작|종료|구분|ms"),
+    "intervals": ((58, 124, 124, 117, 102), "S|Start|End|Kind|Duration", "세션|시작|종료|구분|길이"),
     "files": (
         (56, 129, 75, 56, 209),
         "ID|Alias|Format|E|First / last",
@@ -59,7 +59,7 @@ COLUMNS = {
         "번호|관측|파일·세션 / 순번 / 이전|출처 / 정정|수치 / 증감 / 기준|장면",
     ),
     "scenes": ((58, 80, 128, 155, 104), "ID|E|Captured|Source|Image", "번호|저장|시각|출처|이미지"),
-    "apps": ((60, 175, 120, 170), "ID|Label|Mode|Foreground (ms)", "번호|표시명|구분|전면 (ms)"),
+    "apps": ((60, 175, 120, 170), "ID|Label|Mode|Foreground", "번호|표시명|구분|전면"),
     "appIntervals": (
         (113, 105, 105, 87, 115),
         "S / Capture / A|Start|End|Kind|Reason",
@@ -67,8 +67,8 @@ COLUMNS = {
     ),
     "recordings": (
         (54, 53, 92, 134, 192),
-        "ID|S|Duration (us) / start|Gaps (us)|E / offset (us) / kind",
-        "번호|세션|길이 (us) / 시작|공백 (us)|저장 / 위치 (us) / 구분",
+        "ID|S|Duration / start|Gaps|E / offset / kind",
+        "번호|세션|길이 / 시작|공백|저장 / 위치 / 구분",
     ),
     "exceptions": ((175, 75, 275), "Kind|Count|Reason", "구분|건수|사유"),
 }
@@ -80,6 +80,18 @@ def display(value):
     if isinstance(value, bool):
         return "Y" if value else "N"
     return str(value)
+
+
+def elapsed(value, scale=1000):
+    """Show the exact duration, including the original subsecond precision."""
+    if value is None:
+        return "?"
+    whole, fraction = divmod(abs(value), scale)
+    hours, remainder = divmod(whole, 3600)
+    minutes, seconds = divmod(remainder, 60)
+    sign = "-" if value < 0 else ""
+    suffix = f".{fraction:0{len(str(scale)) - 1}d}" if fraction else ""
+    return f"{sign}{hours:02}:{minutes:02}:{seconds:02}{suffix}"
 
 
 def rows(report, digest):
@@ -135,6 +147,9 @@ def rows(report, digest):
             "unavailable": "미수집",
             "corrected": "정정",
             "records": "기록",
+            "alias": "가명",
+            "coverage": "수집 범위",
+            "sync": "동기화",
             "app_captures": "앱 기록",
         }
         if korean
@@ -156,9 +171,7 @@ def rows(report, digest):
     def entries(key):
         def value(k, v):
             if k.endswith("Ms"):
-                h, rem = divmod(v, 3600000)
-                m, rem = divmod(rem, 60000)
-                return f"{h:02}:{m:02}:{rem // 1000:02}" + (f".{rem % 1000:03}" if rem % 1000 else "")
+                return elapsed(v)
             if korean and isinstance(v, bool):
                 return "예" if v else "아니요"
             return display(v)
@@ -181,7 +194,7 @@ def rows(report, digest):
     days = defaultdict(lambda: [0, 0, 0])
     for i in report["intervals"]:
         a, b = i["startMs"], i["endMs"]
-        table["intervals"].append((i["sessionId"], stamp(a), stamp(b), word(i["kind"]), b - a))
+        table["intervals"].append((i["sessionId"], stamp(a), stamp(b), word(i["kind"]), elapsed(b - a)))
         if i["kind"] == "running":
             work[i["sessionId"]] += b - a
             while a < b:
@@ -194,7 +207,7 @@ def rows(report, digest):
                 a = stop
     for s in report["sessions"]:
         table["sessions"].append(
-            (s["id"], stamp(s["startMs"]), stamp(s["endMs"]), word(s["endState"]), work[s["id"]])
+            (s["id"], stamp(s["startMs"]), stamp(s["endMs"]), word(s["endState"]), elapsed(work[s["id"]]))
         )
     for event in report["events"]:
         index[event["fileId"]].append(event["id"])
@@ -239,11 +252,11 @@ def rows(report, digest):
     for day, totals in sorted(days.items()):
         if previous and (day - previous).days > 1:
             table["days"].append(
-                (f"{previous + timedelta(days=1)} - {day - timedelta(days=1)}", 0, 0, 0)
+                (f"{previous + timedelta(days=1)} - {day - timedelta(days=1)}", elapsed(0), 0, 0)
             )
         if utc_days:
             totals[2] = "?" if not totals[2] else str(totals[2]) + "+"
-        table["days"].append((day, *totals))
+        table["days"].append((day, elapsed(totals[0]), *totals[1:]))
         previous = day
     for day, number in sorted(utc_days.items()):
         table["days"].append((day + " UTC", "-", "-", number))
@@ -257,7 +270,7 @@ def rows(report, digest):
         refs = " / ".join(map(display, (a["sessionId"], a["captureId"], a["appId"])))
         table["appIntervals"].append((refs, stamp(start), stamp(end), word(a["kind"]), a["reason"]))
     for app in report["apps"]:
-        table["apps"].append((app["id"], app["label"], word(app["labelMode"]), foreground[app["id"]]))
+        table["apps"].append((app["id"], app["label"] or app["id"], word(app["labelMode"]), elapsed(foreground[app["id"]])))
     coverage = []
     for r in report["recordings"]:
         start, duration = r.get("startedUs"), r["durationUs"]
@@ -269,10 +282,10 @@ def rows(report, digest):
                 cursor = max(cursor, gap["endUs"])
             if cursor < duration:
                 coverage.append((start + cursor,start + duration))
-        gaps = [f"{g['startUs']} - {g['endUs']}" for g in r["gaps"]]
-        links = [" / ".join(map(display, (i["eventId"], i["offsetUs"], i["kind"]))) for i in r["links"]]
+        gaps = [f"{elapsed(g['startUs'], 1000000)} - {elapsed(g['endUs'], 1000000)}" for g in r["gaps"]]
+        links = [" / ".join(map(display, (i["eventId"], elapsed(i["offsetUs"], 1000000), word(i["kind"])))) for i in r["links"]]
         table["recordings"].append(
-            (r["id"], r["sessionId"], display(r["durationUs"]) + (" / " + stamp(start // 1000) if start is not None else ""), "\n".join(gaps), "\n".join(links))
+            (r["id"], r["sessionId"], elapsed(duration, 1000000) + (" / " + stamp(start // 1000) if start is not None else ""), "\n".join(gaps), "\n".join(links))
         )
     for e in report["exceptions"]:
         table["exceptions"].append((word(e["kind"]), e["count"], word(e["reason"])))
@@ -305,7 +318,7 @@ def rows(report, digest):
             end = max(end,b)
         known = all(r.get("startedUs") is not None and r["durationUs"] is not None for r in report["recordings"])
         heading = "중복과 공백을 뺀 녹화 시간" if korean else "Recorded time excluding gaps and overlaps"
-        table["overview"].append((f"{heading}    {total if known else '?'} us",))
+        table["overview"].append((f"{heading}    {elapsed(total if known else None, 1000000)}",))
     if sources:
         table["overview"].append(("     ".join(f"{word(k)} {v}" for k, v in sources.items()),))
     if table.get("exceptions"):
