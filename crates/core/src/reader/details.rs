@@ -17,6 +17,7 @@ use std::{
 mod candidates;
 mod creative;
 pub(crate) mod experimental;
+mod work;
 pub use candidates::suggest;
 mod geometry;
 pub(crate) mod layers;
@@ -40,6 +41,7 @@ const MAX_INPUT: u64 = 128 * 1024 * 1024;
 
 #[derive(Default)]
 struct Snapshot {
+    project: Option<experimental::Sample>,
     scene: Option<crate::tscn::Declarations>,
     placement: Option<music::Placement>,
     office: Option<sheets::Contents>,
@@ -151,6 +153,9 @@ pub fn inspect(scope: &Scope, current: &Path, previous: Option<&Path>) -> Result
             if let Some(&m) = then.metrics.get(field) {
                 changes.insert(field, n as i64 - m as i64);
             }
+        }
+        if let (Some(a), Some(b)) = (&then.project, &now.project) {
+            changes.extend(a.compare(b, ext));
         }
         if let (Some(a), Some(b)) = (&then.paragraphs, &now.paragraphs) {
             if let Some(found) = paragraphs::align(a, b) {
@@ -274,6 +279,16 @@ fn read(file: &File, ext: &str, key: &[u8; 32], comparing: bool) -> Result<Snaps
             Err(reason) => result.limit(reason),
         },
         _ => result.limit("version_only"),
+    }
+    if matches!(ext, "ai" | "clip" | "prproj" | "blend" | "dwg")
+        && let Ok(mut data) = experimental::capture(file, ext)
+        && data.has_work()
+    {
+        data.protect(key);
+        result
+            .metrics
+            .extend(data.counts.iter().map(|(&k, &v)| (k, v)));
+        result.project = Some(data);
     }
     Ok(result)
 }

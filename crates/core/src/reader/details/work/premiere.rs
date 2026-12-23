@@ -1,0 +1,216 @@
+//! Premiere timeline graph observed in public prproj files. ObjectID is
+//! local to one serialization. Only a unique, resolved ClipID can match saves.
+//! https://github.com/storytold/craft-libs/blob/main/crates/prproj/docs/prproj-format.md
+use super::*;
+use quick_xml::{
+    Reader,
+    events::{BytesStart, Event},
+};
+use std::collections::BTreeSet;
+#[derive(Default)]
+struct Node {
+    ty: Vec<u8>,
+    id: Option<u64>,
+    uid: Option<Tag>,
+    link: Option<u64>,
+    members: Vec<u64>,
+    start: Option<u64>,
+    end: Option<u64>,
+    clip: Option<Tag>,
+    range_in: Option<i64>,
+    range_out: Option<i64>,
+    muted: Option<bool>,
+}
+fn attr(e: &BytesStart<'_>, name: &str) -> Option<String> {
+    let a = e.try_get_attribute(name).ok()??;
+    if a.value.len() > 128 {
+        return None;
+    }
+    Some(a.value.into_owned())
+}
+fn set<T>(v: &mut Option<T>, x: T) -> Option<()> {
+    v.replace(x).is_none().then_some(())
+}
+pub(in crate::reader::details) fn read(bytes: &[u8]) -> Option<Measurements> {
+    let mut xml = Reader::from_reader(bytes);
+    xml.config_mut().expand_empty_elements = true;
+    let mut path: Vec<Vec<u8>> = vec![];
+    let mut node = Node::default();
+    let mut objects = BTreeMap::new();
+    let mut tracks = Vec::new();
+    // The parent parser already checked depth, root, attributes and size.
+    loop {
+        match xml.read_event().ok()? {
+            Event::Start(e) => {
+                let tag = e.name();
+                let name = tag.as_ref().as_bytes();
+                if name.len() > 256 {
+                    return None;
+                }
+                if path.len() == 1 {
+                    node = Node {
+                        ty: name.to_vec(),
+                        id: attr(&e, "ObjectID").and_then(|v| v.parse().ok()),
+                        uid: attr(&e, "ObjectUID").map(hash),
+                        ..Default::default()
+                    };
+                } else if path.len() >= 2 {
+                    let link = || attr(&e, "ObjectRef")?.parse::<u64>().ok();
+                    match (node.ty.as_slice(), name) {
+                        (b"VideoClipTrack" | b"AudioClipTrack", b"TrackItem")
+                            if path.ends_with(&[b"ClipItems".to_vec(), b"TrackItems".to_vec()]) =>
+                        {
+                            node.members.push(link()?)
+                        }
+                        (b"VideoClipTrackItem" | b"AudioClipTrackItem", b"SubClip")
+                            if path.len() == 3 && path[2] == b"ClipTrackItem" =>
+                        {
+                            set(&mut node.link, link()?)?
+                        }
+                        (b"SubClip", b"Clip") if path.len() == 2 => set(&mut node.link, link()?)?,
+                        _ => (),
+                    }
+                }
+                path.push(name.to_vec());
+            }
+            Event::Text(t) if path.len() >= 4 => {
+                let v = t.as_ref().trim();
+                if v.is_empty() {
+                    continue;
+                }
+                match node.ty.as_slice() {
+                    b"AudioClipTrackItem" | b"VideoClipTrackItem"
+                        if path[2] == b"ClipTrackItem" =>
+                    {
+                        if path.len() == 5 && path[3] == b"TrackItem" {
+                            match path[4].as_slice() {
+                                b"Start" => set(&mut node.start, v.parse().ok()?)?,
+                                b"End" => set(&mut node.end, v.parse().ok()?)?,
+                                _ => (),
+                            }
+                        } else if path.len() == 4 && path[3] == b"IsMuted" {
+                            set(
+                                &mut node.muted,
+                                match v {
+                                    "1" | "true" => true,
+                                    "0" | "false" => false,
+                                    _ => return None,
+                                },
+                            )?;
+                        }
+                    }
+                    b"VideoClip" | b"AudioClip" if path.len() == 4 && path[2] == b"Clip" => {
+                        match path[3].as_slice() {
+                            b"ClipID" => node.clip = uuid(v),
+                            b"InPoint" => set(&mut node.range_in, v.parse().ok()?)?,
+                            b"OutPoint" => set(&mut node.range_out, v.parse().ok()?)?,
+                            _ => (),
+                        }
+                    }
+                    _ => (),
+                }
+            }
+            Event::End(_) => {
+                path.pop()?;
+                if path.len() == 1 {
+                    if tracks.len() + objects.len() > 30000 {
+                        return None;
+                    }
+                    if matches!(node.ty.as_slice(), b"VideoClipTrack" | b"AudioClipTrack") {
+                        tracks.push(std::mem::take(&mut node));
+                    } else if let Some(id) = node.id
+                        && objects.insert(id, std::mem::take(&mut node)).is_some()
+                    {
+                        return None;
+                    }
+                }
+            }
+            Event::Eof => break,
+            _ => (),
+        }
+    }
+    let mut used = BTreeSet::new();
+    let mut totals = [(0u64, 0u128); 2];
+    let mut matched = BTreeMap::new();
+    for track in tracks {
+        let video = track.ty == b"VideoClipTrack";
+        let (item_kind, clip_kind): (&[u8], &[u8]) = if video {
+            (b"VideoClipTrackItem", b"VideoClip")
+        } else {
+            (b"AudioClipTrackItem", b"AudioClip")
+        };
+        for id in track.members {
+            if !used.insert(id) || used.len() > 3500 {
+                return None;
+            }
+            let item = objects.get(&id)?;
+            if item.ty != item_kind {
+                return None;
+            }
+            let start = item.start?;
+            let duration = item.end?.checked_sub(start)?;
+            if duration == 0 {
+                return None;
+            }
+            let total = &mut totals[usize::from(video)];
+            total.0 += 1;
+            total.1 += u128::from(duration);
+            let Some(sub) = item
+                .link
+                .and_then(|k| objects.get(&k))
+                .filter(|s| s.ty == b"SubClip")
+            else {
+                continue;
+            };
+            let Some(clip) = sub
+                .link
+                .and_then(|k| objects.get(&k))
+                .filter(|c| c.ty == clip_kind)
+            else {
+                continue;
+            };
+            let Some(key) = clip.clip else { continue };
+            let k = hash([clip_kind, key.as_slice()].concat());
+            matched
+                .entry(k)
+                .and_modify(|e| *e = None)
+                .or_insert(Some((start, duration, item, clip, track.uid)));
+        }
+    }
+    if used.is_empty() {
+        return None;
+    }
+    let mut result = Measurements::new();
+    for (key, (start, duration, item, clip, track)) in
+        matched.into_iter().filter_map(|(k, v)| Some((k, v?)))
+    {
+        result.add(Kind::Start, key, hash(start.to_le_bytes()));
+        result.add(Kind::Length, key, hash(duration.to_le_bytes()));
+        result.add(
+            Kind::Muted,
+            key,
+            hash([u8::from(item.muted.unwrap_or(false))]),
+        );
+        if let Some(uid) = track {
+            result.add(Kind::Track, key, uid);
+        }
+        if let (Some(a), Some(b)) = (clip.range_in, clip.range_out)
+            && a >= 0
+            && b > a
+        {
+            result.add(
+                Kind::Range,
+                key,
+                hash([a.to_le_bytes(), b.to_le_bytes()].concat()),
+            );
+        }
+    }
+    for ((count, ticks), (items, time)) in totals.into_iter().zip([
+        ("timeline_audio", "audio_duration_ms"),
+        ("timeline_video", "video_duration_ms"),
+    ]) {
+        result.count(items, count);
+        result.count(time, u64::try_from((ticks + 127008000) / 254016000).ok()?);
+    }
+    Some(result)
+}

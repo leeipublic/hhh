@@ -1,6 +1,6 @@
-//! Conservative container diagnostics. These formats lack verified native
-//! saves here. No host attribution, artwork metrics, payload extraction,
-//! scripting, media access or embedded database queries.
+//! Structured comparisons are optional. Keep the container fallback when a
+//! file uses an unfamiliar layout. Never resolve external resources.
+use super::work::{self, Work};
 use super::{BTreeMap, Tag};
 use sha2::{Digest, Sha256};
 type Counts = BTreeMap<&'static str, u64>;
@@ -34,7 +34,7 @@ pub(super) fn container(mut file: &File, ext: &str) -> Option<&'static str> {
             }
         }
         "clip" => clip(file, len),
-        "prproj" => project(file, &mut Counts::new(), &mut Vec::new()),
+        "prproj" => project(file, &mut Counts::new(), &mut Vec::new(), None),
         _ => None,
     }
 }
@@ -58,7 +58,12 @@ fn clip(mut file: &File, len: u64) -> Option<&'static str> {
     (footer == *b"CHNKFoot\0\0\0\0\0\0\0\0").then_some("clip_envelope_only")
 }
 
-fn project(file: &File, counts: &mut Counts, parts: &mut Vec<Tag>) -> Option<&'static str> {
+fn project(
+    file: &File,
+    counts: &mut Counts,
+    parts: &mut Vec<Tag>,
+    work: Option<&mut Work>,
+) -> Option<&'static str> {
     const CAP: u64 = 8 * 1024 * 1024;
     let mut input = BufReader::new(file);
     let mut bytes = Vec::new();
@@ -84,6 +89,8 @@ fn project(file: &File, counts: &mut Counts, parts: &mut Vec<Tag>) -> Option<&'s
     xml.config_mut().expand_empty_elements = true;
     let mut root = false;
     let mut project = false;
+    let mut reference = None;
+    let mut definition = None;
     let mut depth = 0u32;
     loop {
         match xml.read_event().ok()? {
@@ -94,10 +101,20 @@ fn project(file: &File, counts: &mut Counts, parts: &mut Vec<Tag>) -> Option<&'s
                     }
                     root = true;
                 } else if depth == 1 && e.name().as_ref() == "Project" {
-                    if project {
-                        return None;
+                    let id = |name: &str| -> Option<Option<u64>> {
+                        match e.try_get_attribute(name).ok()? {
+                            Some(a) => Some(Some(a.value.parse().ok()?)),
+                            None => Some(None),
+                        }
+                    };
+                    match (id("ObjectRef")?, id("ObjectID")?) {
+                        (Some(n), None) if reference.is_none() => reference = Some(n),
+                        (None, value) if !project => {
+                            definition = value;
+                            project = true;
+                        }
+                        _ => return None,
                     }
-                    project = true;
                 }
                 if depth >= 128 || e.len() > 65536 {
                     return None;
@@ -111,7 +128,9 @@ fn project(file: &File, counts: &mut Counts, parts: &mut Vec<Tag>) -> Option<&'s
                     "AudioClipTrackItem" => Some("audio_elements"),
                     _ => None,
                 };
-                if let Some(kind) = kind {
+                if depth == 1
+                    && let Some(kind) = kind
+                {
                     *counts.get_mut(kind)? += 1
                 }
                 depth += 1;
@@ -121,7 +140,21 @@ fn project(file: &File, counts: &mut Counts, parts: &mut Vec<Tag>) -> Option<&'s
             Event::Decl(_) if root => return None,
             Event::Text(t) if depth == 0 && !t.trim().is_empty() => return None,
             Event::CData(_) | Event::GeneralRef(_) if depth == 0 => return None,
-            Event::Eof => return (root && project && depth == 0).then_some("project_xml_only"),
+            Event::Eof => {
+                if !root
+                    || !project
+                    || depth != 0
+                    || (reference.is_some() && definition != reference)
+                {
+                    return None;
+                }
+                if let Some(out) = work
+                    && let Some(features) = work::premiere::read(&bytes)
+                {
+                    features.apply(counts, out);
+                }
+                return Some("project_xml_only");
+            }
             _ => (),
         }
     }
@@ -134,15 +167,16 @@ pub(super) fn observe(
     ext: &str,
     counts: &mut Counts,
     parts: &mut Vec<Tag>,
+    work: &mut Work,
 ) -> Option<()> {
     file.rewind().ok()?;
     if ext == "prproj" {
-        return (project(file, counts, parts)? == "project_xml_only").then_some(());
+        return (project(file, counts, parts, Some(work))? == "project_xml_only").then_some(());
     }
     let envelope = container(file, ext)?;
     file.rewind().ok()?;
     match envelope {
-        "clip_envelope_only" => clip_parts(file, counts, parts),
+        "clip_envelope_only" => clip_parts(file, counts, parts, work),
         "pdf_envelope_only" => pdf_parts(file, counts, parts),
         _ => None,
     }
@@ -150,7 +184,12 @@ pub(super) fn observe(
 
 // Observed, not a vendor contract. Validate every size and the SQL offset.
 // https://github.com/Aodaruma/clipfile-rs/blob/main/docs/format-analysis.md
-fn clip_parts(mut file: &File, counts: &mut Counts, parts: &mut Vec<Tag>) -> Option<()> {
+fn clip_parts(
+    mut file: &File,
+    counts: &mut Counts,
+    parts: &mut Vec<Tag>,
+    work: &mut Work,
+) -> Option<()> {
     fn number(file: &mut &File) -> Option<u64> {
         let mut buf = [0; 8];
         file.read_exact(&mut buf).ok()?;
@@ -193,6 +232,9 @@ fn clip_parts(mut file: &File, counts: &mut Counts, parts: &mut Vec<Tag>) -> Opt
                 .ok()?;
             if !(1..=100000).contains(&n) {
                 return None;
+            }
+            if let Some(features) = work::clip::read(&db, file, sql) {
+                features.apply(counts, work);
             }
             counts.insert("layer_rows", n as u64);
             counts.insert("external_chunks", i);

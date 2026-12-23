@@ -19,7 +19,7 @@ pub(super) fn format(path: &Path) -> Option<&'static str> {
 #[serde(deny_unknown_fields)]
 pub(crate) struct Sample {
     #[serde(deserialize_with = "measurements")]
-    counts: BTreeMap<&'static str, u64>,
+    pub(super) counts: BTreeMap<&'static str, u64>,
     paragraphs: Option<super::paragraphs::Paragraphs>,
     drawing: Option<drawings::Drawing>,
     source: Option<godot::Source>,
@@ -28,6 +28,8 @@ pub(crate) struct Sample {
     placement: Option<super::music::Placement>,
     #[serde(default)]
     parts: Vec<Tag>,
+    #[serde(default)]
+    work: super::work::Work,
 }
 fn read(file: &File, ext: &str, key: &Tag) -> Result<Sample> {
     let mut sample = Sample::default();
@@ -148,6 +150,10 @@ fn measurements<'de, D: serde::Deserializer<'de>>(
         "sequence_elements",
         "video_elements",
         "audio_elements",
+        "video_duration_ms",
+        "audio_duration_ms",
+        "timeline_video",
+        "timeline_audio",
     ];
     BTreeMap::<String, u64>::deserialize(d)?
         .into_iter()
@@ -163,6 +169,14 @@ fn measurements<'de, D: serde::Deserializer<'de>>(
 }
 
 impl Sample {
+    pub(super) fn has_work(&self) -> bool {
+        self.counts.keys().any(|name| {
+            matches!(
+                *name,
+                "layers" | "timeline_video" | "vertices" | "cad_lines" | "painted_paths"
+            )
+        })
+    }
     pub(crate) fn protect(&mut self, key: &Tag) {
         use hmac::{Hmac, KeyInit, Mac};
         let mut prefix = Hmac::<sha2::Sha256>::new_from_slice(key).expect("fixed key");
@@ -172,6 +186,7 @@ impl Sample {
             mac.update(&raw);
             mac.finalize().into_bytes().into()
         };
+        self.work.protect(protect);
         for part in &mut self.parts {
             *part = protect(*part)
         }
@@ -217,6 +232,7 @@ impl Sample {
         if let (Some(a), Some(b)) = (&self.placement, &new.placement) {
             a.compare(b, &mut changes);
         }
+        self.work.compare(&new.work, &mut changes);
         if !self.parts.is_empty() && !new.parts.is_empty() {
             let changed = i64::from(self.parts != new.parts);
             match ext {
@@ -288,9 +304,8 @@ pub(crate) fn capture(file: &File, ext: &str) -> Result<Sample> {
             super::geometry::observe(file, ext, &mut snap, &mut s.parts).ok_or("unsupported")?;
             s.counts = snap.metrics;
         }
-        _ => {
-            super::creative::observe(file, ext, &mut s.counts, &mut s.parts).ok_or("unsupported")?
-        }
+        _ => super::creative::observe(file, ext, &mut s.counts, &mut s.parts, &mut s.work)
+            .ok_or("unsupported")?,
     }
     Ok(s)
 }
