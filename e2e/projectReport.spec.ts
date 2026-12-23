@@ -134,6 +134,9 @@ test("full project from filtered Explore, cancellation, stale preview, issue and
         includeApps: false,
         showAppNames: false,
         timeZone: expect.any(String),
+        zoneName: await page.evaluate(
+          () => Intl.DateTimeFormat().resolvedOptions().timeZone,
+        ),
       },
     },
   ]);
