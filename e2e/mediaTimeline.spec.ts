@@ -560,6 +560,44 @@ test.describe("window capture in English", () => {
   });
 });
 
+test("an automatic timelapse becomes available on the open timeline without rebuilding", async ({
+  page,
+  host,
+}) => {
+  await host();
+  await mediaHost(page, { built: true, available: true, forget: true });
+  await page.goto("/");
+  await openSession(page);
+  // The recording worker, not the build button, queued this render.
+  await page.evaluate(() => {
+    const m = Reflect.get(window, "__media");
+    m.stall = true;
+    m.jobs.push({
+      job: "automatic",
+      state: "rendering",
+      layout: "split",
+      progress: 0.5,
+      track: "t1",
+    });
+  });
+  await page.getByRole("button", { name: /작업 타임라인/ }).click();
+  const panel = page.locator(".workTimeline");
+  await panel.locator(".mediaTools > summary").first().click();
+  const lapse = panel.getByRole("region", { name: "타임랩스" });
+  await expect(lapse.locator(".renders")).toContainText("만드는 중");
+  await page.evaluate(() => {
+    const m = Reflect.get(window, "__media");
+    m.jobs[0].state = "ready";
+    m.jobs[0].progress = 1;
+    m.last = m.jobs[0];
+  });
+  await expect(lapse.locator(".renders")).toContainText("준비됨");
+  await expect(button(page, "MP4로 내보내기…")).toBeVisible();
+  expect(
+    await page.evaluate(() => Reflect.get(window, "__media").build),
+  ).toBeUndefined();
+});
+
 test("the work timeline links saves and windows and builds a timelapse", async ({
   page,
   host,
