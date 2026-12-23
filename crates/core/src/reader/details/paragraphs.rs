@@ -139,7 +139,7 @@ pub(super) fn read(
     Ok(())
 }
 
-#[derive(Clone, serde::Serialize, serde::Deserialize)]
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 #[serde(transparent)]
 pub(crate) struct Paragraphs(
     pub(super) Vec<(Tag, Vec<Tag>)>,

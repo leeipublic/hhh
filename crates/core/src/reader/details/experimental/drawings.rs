@@ -7,6 +7,7 @@ use std::{
     time::{Duration, Instant},
 };
 type Items = BTreeMap<Tag, Item>;
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 struct Item {
     position: Tag,
     parent: Tag,
@@ -15,13 +16,28 @@ struct Item {
     pixels: Option<Tag>,
     hidden: bool,
 }
-#[derive(Default)]
+#[derive(Default, Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub(super) struct Drawing {
+    #[serde(with = "super::pairs")]
     items: Items,
     merged: Option<Tag>,
     ora: bool,
 }
 impl Drawing {
+    pub(super) fn protect(&mut self, f: impl Fn(Tag) -> Tag + Copy) {
+        self.merged = self.merged.map(f);
+        self.items = std::mem::take(&mut self.items)
+            .into_iter()
+            .map(|(id, mut i)| {
+                i.position = f(i.position);
+                i.parent = f(i.parent);
+                i.size = i.size.map(f);
+                i.style = i.style.map(f);
+                i.pixels = i.pixels.map(f);
+                (f(id), i)
+            })
+            .collect();
+    }
     pub fn compare(&self, b: &Self, out: &mut BTreeMap<&'static str, i64>) {
         if self.ora
             && let (Some(old), Some(new)) = (self.merged, b.merged)

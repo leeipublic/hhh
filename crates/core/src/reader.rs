@@ -245,7 +245,9 @@ pub fn start() -> Option<ExitCode> {
     let mode = args.next();
     let inspect = mode.as_deref() == Some(std::ffi::OsStr::new("--hhh-inspect"));
     let scene = mode.as_deref() == Some(std::ffi::OsStr::new("--hhh-scene"));
-    if !inspect && !scene && mode.as_deref() != Some(std::ffi::OsStr::new("--hhh-reader")) {
+    let local = mode.as_deref() == Some(std::ffi::OsStr::new("--hhh-local-reader"));
+    if !local && !inspect && !scene && mode.as_deref() != Some(std::ffi::OsStr::new("--hhh-reader"))
+    {
         HOST.get_or_init(|| ());
         return None;
     }
@@ -254,7 +256,10 @@ pub fn start() -> Option<ExitCode> {
         (Some(name), Ok(file))
             if args.next().is_none() && file.metadata().is_ok_and(|m| m.is_file()) =>
         {
-            if scene {
+            if local {
+                details::experimental::capture(&file, name)
+                    .and_then(|s| serde_json::to_value(s).map_err(|_| "invalid"))
+            } else if scene {
                 if name != "tscn" {
                     Err("unsupported")
                 } else {
@@ -380,6 +385,23 @@ fn validate(expected: ChildReader, basis: Basis) -> Result<Basis> {
     Ok(basis)
 }
 
+pub(crate) fn optional_sample(
+    format: &str,
+    file: &File,
+    stop: &AtomicBool,
+) -> Result<details::experimental::Sample> {
+    if HOST.get().is_none() {
+        return details::experimental::capture(file, format);
+    }
+    supervise_output(
+        spawn(
+            "--hhh-local-reader",
+            format,
+            file.try_clone().map_err(|_| "unavailable")?,
+        )?,
+        stop,
+    )
+}
 fn run_child(format: &str, file: File, stop: &std::sync::atomic::AtomicBool) -> Result<Basis> {
     use std::sync::atomic::Ordering;
     if stop.load(Ordering::Acquire) {

@@ -75,8 +75,16 @@ pub fn reader_route(format: &str) -> Option<ReaderRoute> {
 /// Experimental local-only formats. They stay "other files" for discovery,
 /// records, exports and publication. A project opts in per format before any
 /// of them is read beyond the other-file fingerprint.
-const LOCAL: &[&str] = &["txt", "md", "png", "svg"];
+const LOCAL: &[&str] = &[
+    "txt", "md", "png", "svg", "cmc", "ase", "aseprite", "ora", "sketch", "hwp", "gd", "tres",
+];
 
+pub(crate) fn structured(ext: &str) -> bool {
+    matches!(
+        ext,
+        "cmc" | "ase" | "aseprite" | "ora" | "sketch" | "hwp" | "gd" | "tres"
+    )
+}
 pub fn local_formats() -> &'static [&'static str] {
     LOCAL
 }
@@ -84,6 +92,17 @@ pub fn local_formats() -> &'static [&'static str] {
 /// Extension selection only, like [`format`]. Never true for a supported format.
 pub fn local_format(path: &Path) -> Option<&'static str> {
     let extension = path.extension()?.to_str()?;
+    if ["gd", "tres"]
+        .iter()
+        .any(|ext| extension.eq_ignore_ascii_case(ext))
+        && path.components().any(|c| {
+            [".godot", "addons", ".import"]
+                .iter()
+                .any(|name| c.as_os_str().eq_ignore_ascii_case(name))
+        })
+    {
+        return None;
+    }
     LOCAL
         .iter()
         .find(|name| name.eq_ignore_ascii_case(extension))

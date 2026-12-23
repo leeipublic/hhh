@@ -283,18 +283,37 @@ pub struct Query {
     pub kind: Option<String>,
     /// Replace the per-project choice of local formats.
     pub local: Option<LocalPolicy>,
+    /// Erase one disabled format's private details without deleting its events.
+    #[serde(rename = "eraseLocal")]
+    pub erase_local: Option<String>,
     /// Count local-format candidates per folder from the inventory.
     #[serde(rename = "localCandidates")]
     pub local_candidates: Option<bool>,
 }
 impl Query {
     pub fn writes(&self) -> bool {
-        self.policy.is_some() || self.local.is_some() || self.reset == Some(true)
+        self.erase_local.is_some()
+            || self.policy.is_some()
+            || self.local.is_some()
+            || self.reset == Some(true)
     }
 }
 pub fn report(path: &Path, scope: &Scope, key: [u8; 32], q: Query) -> Result<Value> {
     let db = connection(&path.with_extension("activity-index"))?;
-    if q.writes() {
+    if let Some(ext) = q.erase_local.as_deref() {
+        if q.local.is_some()
+            || q.policy.is_some()
+            || q.reset == Some(true)
+            || !crate::registry::local_formats().contains(&ext)
+            || get::<LocalPolicy>(&db, &key, "local")?
+                .unwrap_or_default()
+                .known()
+                .contains(&ext)
+        {
+            return Err("invalid");
+        }
+        local_formats::erase(&db, &key, ext)?;
+    } else if q.writes() {
         let cache = path.with_extension("inventory");
         // Policy keys partition the cache. Only an explicit reset discards it.
         if q.reset == Some(true) && cache.try_exists().map_err(|_| "index")? {
@@ -594,8 +613,17 @@ impl Catalog {
     ) -> Result<Entry> {
         let mut fingerprint = None;
         let mut detail = None;
+        let wanted = local.and_then(|l| Some((l, l.wants(Path::new(&file.relative))?)));
+        let complex = wanted.is_some_and(|(_, f)| crate::registry::structured(f));
         if hash
-            && file.size <= if live { 16 * 1024 * 1024 } else { 1024 * 1024 }
+            && file.size
+                <= if complex {
+                    128 * 1024 * 1024
+                } else if live {
+                    16 * 1024 * 1024
+                } else {
+                    1024 * 1024
+                }
             && (live
                 || budget
                     .try_update(
@@ -605,7 +633,7 @@ impl Catalog {
                     )
                     .is_ok())
         {
-            let _permit = if file.size >= crate::watch::hashing::THRESHOLD {
+            let permit = if file.size >= crate::watch::hashing::THRESHOLD {
                 match crate::watch::hashing::Permit::reserve(true) {
                     Ok(p) => Some(p),
                     Err(_) => {
@@ -619,9 +647,9 @@ impl Catalog {
             };
             let mut sha = Sha256::new();
             // Opted-in local formats are analysed from the same bytes.
-            let wanted = local.and_then(|l| Some((l, l.wants(path)?)));
+
             let mut kept = wanted
-                .filter(|_| file.size <= crate::local::MAX_BYTES)
+                .filter(|_| !complex && file.size <= crate::local::MAX_BYTES)
                 .map(|_| Vec::with_capacity(file.size as usize));
             if file.size != 0 || directory.is_none() {
                 let mut input = (&mut file.file).take(file.size + 1);
@@ -642,6 +670,30 @@ impl Catalog {
                     return Err("locked");
                 }
             }
+            let digest: [u8; 32] = sha.finalize().into();
+            if let Some((local, format)) = wanted.filter(|_| complex) {
+                detail = Some((|| {
+                    let _slot = permit
+                        .is_none()
+                        .then(crate::reader::Slot::reserve)
+                        .transpose()?;
+                    let mut sample = crate::reader::optional_sample(
+                        format,
+                        &file.file,
+                        &std::sync::atomic::AtomicBool::new(false),
+                    )?;
+                    sample.protect(&local.key);
+                    let mut basis = crate::local::Basis::new(format);
+                    basis.content = digest;
+                    basis.sample = Some(Box::new(sample));
+                    Ok(basis)
+                })());
+                if detail.as_ref().is_some_and(Result::is_ok)
+                    && crate::reader::details::fingerprint(&file.file)? != (digest, file.size)
+                {
+                    return Err("locked");
+                }
+            }
             match directory.as_deref_mut() {
                 #[cfg(windows)]
                 Some(_) => file.confirm_sample(path)?,
@@ -657,8 +709,8 @@ impl Catalog {
                     }
                 }
             }
-            fingerprint = Some(sha.finalize().into());
-            if let Some((l, format)) = wanted {
+            fingerprint = Some(digest);
+            if let Some((l, format)) = wanted.filter(|_| !complex) {
                 detail = Some(match kept {
                     Some(bytes) => crate::local::analyze(format, &bytes, &l.key),
                     None => Err("limited"),
@@ -863,9 +915,16 @@ impl Catalog {
                     return Err("cancelled");
                 }
                 // The shared budget only decreases within this pass.
-                let limit = budget
-                    .load(std::sync::atomic::Ordering::Relaxed)
-                    .min(1024 * 1024);
+                let limit = budget.load(std::sync::atomic::Ordering::Relaxed).min(
+                    if local
+                        .and_then(|l| l.wants(path))
+                        .is_some_and(crate::registry::structured)
+                    {
+                        128 * 1024 * 1024
+                    } else {
+                        1024 * 1024
+                    },
+                );
                 rows.push(
                     directory
                         .open_sample(scope, path, Some(limit))
@@ -885,7 +944,13 @@ impl Catalog {
             }
             Ok(rows)
         };
-        if paths.len() < 128 {
+        if paths.len() < 128
+            || local.is_some_and(|l| {
+                paths
+                    .iter()
+                    .any(|p| l.wants(p).is_some_and(crate::registry::structured))
+            })
+        {
             return sample(paths);
         }
         let permits: Vec<_> = HELPERS.iter().filter_map(|s| s.try_lock().ok()).collect();

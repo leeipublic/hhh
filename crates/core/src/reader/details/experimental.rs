@@ -1,5 +1,4 @@
-//! Only for explicitly selected inputs in the deadline-supervised diagnostic.
-//! No registry entry, automatic opening, publication or persistence.
+//! Explicit inspection and private, opted-in comparisons. No public observation.
 use super::{
     BAD, BTreeMap, Component, File, LIMIT, Path, Result, Scope, Tag, Value, fingerprint, json, tag,
 };
@@ -16,8 +15,10 @@ pub(super) fn format(path: &Path) -> Option<&'static str> {
     .into_iter()
     .find(|candidate| ext.eq_ignore_ascii_case(candidate))
 }
-#[derive(Default)]
-struct Sample {
+#[derive(Default, Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct Sample {
+    #[serde(deserialize_with = "measurements")]
     counts: BTreeMap<&'static str, u64>,
     paragraphs: Option<super::paragraphs::Paragraphs>,
     drawing: Option<drawings::Drawing>,
@@ -75,30 +76,7 @@ pub(super) fn inspect(
     }
     if let Some(p) = previous {
         let (before, old, then) = load(p)?;
-        let mut changes = BTreeMap::new();
-        for (&field, &n) in &now.counts {
-            if let Some(&m) = then.counts.get(field) {
-                changes.insert(field, n as i64 - m as i64);
-            }
-        }
-        if let (Some(a), Some(b)) = (&then.source, &now.source) {
-            a.compare(b, ext, &mut changes);
-        }
-        if let (Some(a), Some(b)) = (&then.pages, &now.pages)
-            && a.iter().copied().collect::<BTreeMap<_, _>>()
-                == b.iter().copied().collect::<BTreeMap<_, _>>()
-        {
-            changes.insert("page_moves", super::alignment(a, b).moves as i64);
-        }
-        if let (Some(a), Some(b)) = (&then.drawing, &now.drawing) {
-            a.compare(b, &mut changes);
-        }
-        if let (Some(a), Some(b)) = (&then.paragraphs, &now.paragraphs)
-            && let Some(delta) = super::paragraphs::align(a, b)
-        {
-            changes.insert("paragraph_moves", delta.moves as i64);
-            changes.insert("paragraph_edits", delta.edits as i64);
-        }
+        let changes = then.compare(&now, ext);
         report["changes"] = json!(changes);
         report["bytes_changed"] = json!(old != digest);
         if old != fingerprint(&before.file)? || !before.unchanged(&open(p)?) {
@@ -109,4 +87,135 @@ pub(super) fn inspect(
         return Err("unstable");
     }
     Ok(report)
+}
+
+// Map keys are binary tags. Do not convert them into names or paths.
+mod pairs {
+    use super::{BTreeMap, Tag};
+    use serde::{Deserialize, Deserializer, Serialize, Serializer};
+    pub fn serialize<T: Serialize, S: Serializer>(
+        m: &BTreeMap<Tag, T>,
+        s: S,
+    ) -> std::result::Result<S::Ok, S::Error> {
+        m.iter().collect::<Vec<_>>().serialize(s)
+    }
+    pub fn deserialize<'de, T: Deserialize<'de>, D: Deserializer<'de>>(
+        d: D,
+    ) -> std::result::Result<BTreeMap<Tag, T>, D::Error> {
+        let entries = Vec::<(Tag, T)>::deserialize(d)?;
+        let n = entries.len();
+        let map: BTreeMap<_, _> = entries.into_iter().collect();
+        if map.len() != n {
+            return Err(serde::de::Error::custom("duplicate key"));
+        }
+        Ok(map)
+    }
+}
+
+fn measurements<'de, D: serde::Deserializer<'de>>(
+    d: D,
+) -> std::result::Result<BTreeMap<&'static str, u64>, D::Error> {
+    use serde::Deserialize;
+    const NAMES: &[&str] = &[
+        "frames",
+        "playback_ms",
+        "layers",
+        "image_cels",
+        "linked_cels",
+        "tags",
+        "palette_entries",
+        "groups",
+        "objects",
+        "pages",
+        "characters",
+        "sections",
+        "functions",
+        "resources",
+        "properties",
+        "page_links",
+    ];
+    BTreeMap::<String, u64>::deserialize(d)?
+        .into_iter()
+        .map(|(k, v)| {
+            NAMES
+                .iter()
+                .copied()
+                .find(|n| *n == k && v <= i64::MAX as u64)
+                .map(|n| (n, v))
+                .ok_or_else(|| serde::de::Error::custom("invalid metric"))
+        })
+        .collect()
+}
+
+impl Sample {
+    pub(crate) fn protect(&mut self, key: &Tag) {
+        use hmac::{Hmac, KeyInit, Mac};
+        let mut prefix = Hmac::<sha2::Sha256>::new_from_slice(key).expect("fixed key");
+        prefix.update(b"hhh:optional:1");
+        let protect = |raw: Tag| -> Tag {
+            let mut mac = prefix.clone();
+            mac.update(&raw);
+            mac.finalize().into_bytes().into()
+        };
+        if let Some(a) = &mut self.drawing {
+            a.protect(protect)
+        }
+        if let Some(a) = &mut self.source {
+            a.protect(protect)
+        }
+        if let Some(a) = &mut self.paragraphs {
+            for (id, tags) in &mut a.0 {
+                *id = protect(*id);
+                for t in tags {
+                    *t = protect(*t)
+                }
+            }
+        }
+        if let Some(a) = &mut self.pages {
+            for (id, t) in a {
+                let mut raw = [0; 32];
+                raw[..8].copy_from_slice(&id.to_le_bytes());
+                *id = i64::from_le_bytes(protect(raw)[..8].try_into().unwrap());
+                *t = protect(*t)
+            }
+        }
+    }
+    pub(crate) fn metrics(&self) -> Value {
+        json!(self.counts)
+    }
+    pub(crate) fn compare(&self, new: &Self, ext: &str) -> BTreeMap<&'static str, i64> {
+        let mut changes = BTreeMap::new();
+        for (&field, &n) in &new.counts {
+            if let Some(&m) = self.counts.get(field) {
+                changes.insert(field, n as i64 - m as i64);
+            }
+        }
+        if let (Some(a), Some(b)) = (&self.source, &new.source) {
+            a.compare(b, ext, &mut changes);
+        }
+        if let (Some(a), Some(b)) = (&self.pages, &new.pages)
+            && a.iter().copied().collect::<BTreeMap<_, _>>()
+                == b.iter().copied().collect::<BTreeMap<_, _>>()
+        {
+            changes.insert("page_moves", super::alignment(a, b).moves as i64);
+        }
+        if let (Some(a), Some(b)) = (&self.drawing, &new.drawing) {
+            a.compare(b, &mut changes);
+        }
+        if let (Some(a), Some(b)) = (&self.paragraphs, &new.paragraphs)
+            && let Some(delta) = super::paragraphs::align(a, b)
+        {
+            changes.insert("paragraph_moves", delta.moves as i64);
+            changes.insert("paragraph_edits", delta.edits as i64);
+        }
+
+        changes
+    }
+}
+
+pub(crate) fn capture(file: &File, ext: &str) -> Result<Sample> {
+    if file.metadata().map_err(|_| BAD)?.len() > super::MAX_INPUT {
+        return Err(LIMIT);
+    }
+    read(file, ext, &[0; 32])
 }

@@ -193,6 +193,32 @@ pub(crate) fn prune(db: &Connection, project: &[u8; 32], enabled: &[&str]) -> Re
     Ok(())
 }
 
+pub(super) fn erase(db: &Connection, key: &[u8; 32], ext: &str) -> Result<()> {
+    let tx = db.unchecked_transaction().map_err(storage)?;
+    {
+        let mut select = tx
+            .prepare("SELECT id,v FROM changes ORDER BY id")
+            .map_err(storage)?;
+        let mut update = tx
+            .prepare("UPDATE changes SET v=? WHERE id=?")
+            .map_err(storage)?;
+        let mut rows = select.query([]).map_err(storage)?;
+        while let Some(row) = rows.next().map_err(storage)? {
+            let id: i64 = row.get(0).map_err(storage)?;
+            let tag = id.to_le_bytes();
+            let mut data: Value =
+                super::decode(key, &tag, &row.get::<_, Vec<u8>>(1).map_err(storage)?)?;
+            if data["local"]["format"] == ext {
+                data.as_object_mut().ok_or("invalid")?.remove("local");
+                update
+                    .execute(params![super::encode(key, &tag, &data)?, id])
+                    .map_err(storage)?;
+            }
+        }
+    }
+    tx.commit().map_err(storage)
+}
+
 /// Detail for one ledger event. `previous` must come from [`previous`] for
 /// the version this event replaces.
 pub(crate) fn detail(format: &str, result: &Result<Basis>, previous: Option<Basis>) -> Value {

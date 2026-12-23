@@ -16,7 +16,7 @@ use std::{
 
 mod candidates;
 mod creative;
-mod experimental;
+pub(crate) mod experimental;
 pub use candidates::suggest;
 mod geometry;
 pub(crate) mod layers;
@@ -59,7 +59,7 @@ impl Snapshot {
     }
 }
 
-fn fingerprint(mut file: &File) -> Result<([u8; 32], u64)> {
+pub(crate) fn fingerprint(mut file: &File) -> Result<([u8; 32], u64)> {
     if file.metadata().map_err(|_| BAD)?.len() > MAX_INPUT {
         return Err(LIMIT);
     }

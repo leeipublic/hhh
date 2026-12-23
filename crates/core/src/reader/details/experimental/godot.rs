@@ -2,12 +2,22 @@
 use super::*;
 use std::io::{Read, Seek};
 
-#[derive(Default)]
+#[derive(Default, Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub(super) struct Source {
+    #[serde(with = "super::pairs")]
     values: BTreeMap<Tag, Tag>,
+    #[serde(with = "super::pairs")]
     signatures: BTreeMap<Tag, Tag>,
 }
 impl Source {
+    pub(super) fn protect(&mut self, f: impl Fn(Tag) -> Tag) {
+        for map in [&mut self.values, &mut self.signatures] {
+            *map = std::mem::take(map)
+                .into_iter()
+                .map(|(k, v)| (f(k), f(v)))
+                .collect();
+        }
+    }
     fn add(&mut self, key: &Tag, name: &str, value: &str) -> Result<()> {
         if name.is_empty()
             || self.values.len() >= 32768

@@ -1,6 +1,7 @@
 //! Local-only detail for opted-in "other" formats (.txt, .md, .png, .svg).
 //! A basis holds counts and keyed, truncated digests: no text, pixels, names
 //! or paths. Results never enter a 1.0 record, an export or a publication.
+use crate::reader::details::experimental::Sample;
 use hmac::{Hmac, KeyInit, Mac};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -19,6 +20,7 @@ pub(crate) const LIMIT: Duration = Duration::from_secs(5);
 /// One analysed version. `lists` hold keyed 64-bit digests and offsets.
 #[derive(Debug, Default, Clone, PartialEq)]
 pub(crate) struct Basis {
+    pub sample: Option<Box<Sample>>,
     pub format: String,
     /// SHA-256 of the exact bytes, to pair a basis with a catalog entry.
     pub content: [u8; 32],
@@ -28,6 +30,8 @@ pub(crate) struct Basis {
 
 #[derive(Serialize, Deserialize)]
 struct Header {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    sample: Option<Box<Sample>>,
     format: String,
     content: [u8; 32],
     values: BTreeMap<String, i64>,
@@ -112,6 +116,7 @@ impl Basis {
     /// token per grapheme without a text encoding of every digest.
     pub(crate) fn encode(&self) -> Result<Vec<u8>> {
         let header = Header {
+            sample: self.sample.clone(),
             format: self.format.clone(),
             content: self.content,
             values: self.values.iter().map(|(k, v)| ((*k).into(), *v)).collect(),
@@ -143,6 +148,7 @@ impl Basis {
         let (head, mut rest) = rest.split_at_checked(u32::from_le_bytes(*size) as usize)?;
         let header: Header = serde_json::from_slice(head).ok()?;
         let mut basis = Self {
+            sample: header.sample,
             format: header.format,
             content: header.content,
             values: header
@@ -169,7 +175,9 @@ impl Basis {
     }
     /// Counts shown for a baseline. Never digests.
     pub(crate) fn metrics(&self) -> Value {
-        json!(self.values)
+        self.sample
+            .as_ref()
+            .map_or_else(|| json!(self.values), |s| s.metrics())
     }
 }
 
@@ -224,6 +232,11 @@ pub(crate) fn analyze(format: &str, bytes: &[u8], key: &[u8; 32]) -> Result<Basi
 /// Changes from `old` to `new`. Formats must match; the caller has already
 /// paired `old` with the previous version of the same path.
 pub(crate) fn compare(old: &Basis, new: &Basis) -> Value {
+    if let (Some(a), Some(b)) = (&old.sample, &new.sample)
+        && old.format == new.format
+    {
+        return json!(a.compare(b, &new.format));
+    }
     let deadline = Instant::now() + LIMIT;
     let mut changes = match new.format.as_str() {
         _ if old.format != new.format => return json!({}),
