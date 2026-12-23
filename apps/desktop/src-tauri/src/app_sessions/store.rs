@@ -81,6 +81,35 @@ CREATE TABLE IF NOT EXISTS preferences(key TEXT PRIMARY KEY,ciphertext BLOB NOT 
             )
             .map_err(|_| "damaged")
     }
+    pub(crate) fn report_log(&self, project: &str) -> Result<Vec<serde_json::Value>> {
+        let key = format!("report.v1.{project}");
+        let data: Option<Vec<u8>> = self
+            .conn
+            .query_row(
+                "SELECT ciphertext FROM preferences WHERE key=?",
+                [&key],
+                |r| r.get(0),
+            )
+            .optional()
+            .map_err(db)?;
+        match data {
+            Some(blob) => {
+                serde_json::from_slice(&self.decrypt(&key, &blob)?).map_err(|_| "report_storage")
+            }
+            None => Ok(vec![]),
+        }
+    }
+    pub(crate) fn save_report_log(&self, project: &str, log: &[serde_json::Value]) -> Result<()> {
+        let key = format!("report.v1.{project}");
+        let blob = self.encrypt(
+            &key,
+            &serde_json::to_vec(log).map_err(|_| "report_storage")?,
+        )?;
+        self.conn
+            .execute("REPLACE INTO preferences VALUES (?,?)", params![key, blob])
+            .map_err(db)?;
+        Ok(())
+    }
     pub(crate) fn save_work(&self, key: &str, value: &impl Serialize) -> Result<()> {
         let key = format!("work.v1.{key}");
         let data = self.encrypt(&key, &serde_json::to_vec(value).map_err(|_| "journal")?)?;

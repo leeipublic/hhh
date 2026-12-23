@@ -148,6 +148,8 @@ export type Slots = {
   }>;
   /** In the project tabs, after Explore. */
   ProjectNav?: FC<{ panel: Panel }>;
+  /** After issuance or in local report history. */
+  ReportActions?: FC<{ projectId: string; reportId: string }>;
   /** Changes the rows the work log shows for a view. */
   workView?: (view: View, log: WorkView) => WorkView;
   /** Added screens that keep the scene album in view. */

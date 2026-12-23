@@ -2,7 +2,7 @@
 use super::{consent::Consent, store::Record};
 use crate::Result;
 use serde_json::{Value, json};
-pub(super) fn safe_name(name: &str, id: u32) -> String {
+pub(crate) fn safe_name(name: &str, id: u32) -> String {
     display_name(name, id, crate::shell::language())
 }
 

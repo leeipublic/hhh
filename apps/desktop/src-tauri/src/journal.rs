@@ -71,10 +71,10 @@ impl Default for Settings {
     }
 }
 #[derive(Serialize, Deserialize, Clone)]
-struct Part {
-    at: u64,
-    to: u64,
-    kind: Phase,
+pub(crate) struct Part {
+    pub(crate) at: u64,
+    pub(crate) to: u64,
+    pub(crate) kind: Phase,
 }
 #[derive(Serialize, Deserialize, Clone)]
 pub struct Session {
@@ -82,7 +82,7 @@ pub struct Session {
     pub project: String,
     pub title: String,
     pub state: Phase,
-    parts: Vec<Part>,
+    pub(crate) parts: Vec<Part>,
     pub rows: Vec<i64>,
     pub captures: Vec<String>,
     pub apps: bool,

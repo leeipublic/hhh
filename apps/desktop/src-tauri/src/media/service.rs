@@ -1651,6 +1651,63 @@ impl Media {
             .unwrap_or_else(|| MediaStatus::off(project.to_owned()))
     }
 
+    /// Only expose track-relative times and document-local references.
+    pub(crate) fn report_tracks(
+        &mut self,
+        project: &str,
+        db: &Path,
+        sessions: Vec<(String, String)>,
+        events: std::collections::BTreeMap<i64, usize>,
+    ) -> Result<Vec<serde_json::Value>> {
+        use serde_json::json;
+        if self.runs.contains_key(project) {
+            return Err("report_busy");
+        }
+        let Some(store) = self.store(project, Some(db), false)? else {
+            return Ok(vec![]);
+        };
+        let mut result = Vec::new();
+        for (work, session) in sessions {
+            let markers = store.markers_for(&work)?;
+            let links = store.links_for(&work)?;
+            for track in store.tracks_for_work(&work)? {
+                let start = track.start_us;
+                let end = track.end_us;
+                let gaps:Vec<_>=store.gaps_for_track(track.id)?.into_iter().map(|g|json!({"startUs":g.span.start.saturating_sub(start),"endUs":g.span.end.saturating_sub(start)})).collect();
+                let mut matches = vec![];
+                for m in &markers {
+                    let Some(event) = events.get(&m.row) else {
+                        continue;
+                    };
+                    let basis = links
+                        .iter()
+                        .find(|l| l.marker == m.id && l.track == track.id)
+                        .map(|l| l.basis);
+                    let offset = m
+                        .observed_us
+                        .filter(|&v| {
+                            m.run == Some(track.run)
+                                && v >= start
+                                && end.is_some_and(|e| v < e)
+                                && m.source == MarkerSource::LocalSnapshot
+                        })
+                        .map(|v| v - start);
+                    let kind = match basis {
+                        Some(LinkBasis::Confirmed) => "confirmed",
+                        Some(LinkBasis::Rejected) => "rejected",
+                        None if offset.is_some() => "candidate",
+                        None => continue,
+                    };
+                    matches.push(
+                        json!({"eventId":format!("E{:04}",event+1),"offsetUs":offset,"kind":kind}),
+                    );
+                }
+                result.push(json!({"id":format!("V{:02}",result.len()+1),"sessionId":session,"durationUs":end.and_then(|e|e.checked_sub(start)),"gaps":gaps,"links":matches}));
+            }
+        }
+        Ok(result)
+    }
+
     // ---- the timeline ----
 
     /// Run IDs of a work session; empty when it has no media.

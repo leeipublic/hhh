@@ -21,6 +21,7 @@ mod journal;
 mod macos;
 mod media;
 mod native_icons;
+mod report;
 mod running;
 mod shell;
 mod story;
@@ -615,6 +616,14 @@ fn local_commands() -> impl Fn(tauri::ipc::Invoke) -> bool + Send + Sync + 'stat
         work_history,
         set_autostart,
         export_record,
+        report::report_prepare,
+        report::report_status,
+        report::report_preview,
+        report::report_issue,
+        report::report_cancel,
+        report::report_history,
+        report::report_forget,
+        report::report_verify,
         import_history,
         media::commands::media_support,
         media::commands::media_status,
@@ -738,6 +747,7 @@ pub fn run() {
             let media = media::service::launch(&directory)?;
             let link = media.link();
             app.manage(media);
+            app.manage(report::Jobs::default());
             app.manage(Host::launch(directory.clone(), link)?);
             #[cfg(hhh_online)]
             online::setup(app, &directory)?;

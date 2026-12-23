@@ -33,6 +33,7 @@ app="$target/release/bundle/macos/hhh Offline.app"
 exe="$app/Contents/MacOS/$(/usr/bin/plutil -extract CFBundleExecutable raw "$app/Contents/Info.plist")"
 [[ $(/usr/bin/lipo -archs "$exe") == arm64 ]] ||
   fail "Expected an Apple Silicon executable. Check the Rust toolchain's default host."
+bash scripts/project-report/install-mac.sh "$app" -
 /usr/bin/codesign --force --sign - "$app"
 /usr/bin/codesign --verify --strict "$app"
 echo "App recording trial for macOS $HHH_MAC_OS_BUILD: $app"

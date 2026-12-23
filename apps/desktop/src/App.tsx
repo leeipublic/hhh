@@ -5,6 +5,7 @@ import { fileIssues, indexGuidance, message, messages } from "./errorText";
 import { useAppLanguage, Language } from "./Language";
 import { ProjectNav, usePanel } from "./ProjectPanel";
 import { SessionControl, JournalView, elapsed } from "./Journal";
+import { VerifyReport } from "./VerifyReport";
 import { Preferences } from "./Preferences";
 
 import { useEffect, useLayoutEffect, useRef, useState } from "react";
@@ -666,6 +667,7 @@ export function App({ snapshot }: { snapshot?: Snapshot }) {
                   unsupported={unavailableReason(recording)}
                   offline={stale}
                 />
+                {(current || !area.shown) && <VerifyReport />}
                 {RailEnd ? (
                   <RailEnd {...place} openSettings={openSettings} />
                 ) : (
@@ -1120,6 +1122,7 @@ export function App({ snapshot }: { snapshot?: Snapshot }) {
                         {localize("app.chooseFolder")}
                       </button>
                       {importButton}
+                      <VerifyReport />
                     </div>
                   </section>
                 )}

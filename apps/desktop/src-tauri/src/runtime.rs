@@ -1090,6 +1090,37 @@ impl Projects {
         project.check_folder_using(|_| Ok(key))?;
         Store::open(&project.db, &project.root, key)
     }
+    pub(crate) fn report_check(&self, id: &str, destination: Option<&Path>) -> Result<()> {
+        let p = self
+            .items
+            .iter()
+            .find(|p| p.view.id == id)
+            .ok_or("report_invalid")?;
+        if self.journal.error || p.view.error.is_some() {
+            return Err("report_storage");
+        }
+        if self.journal.active.contains_key(id)
+            || p.view.tracking
+            || p.importing.batch.is_some()
+            || p.view.pending > 0
+            || p.index.request.is_some()
+            || self.splitting.is_some()
+            || p.index.status().is_some_and(|s| {
+                matches!(s["state"].as_str(), Some("failed" | "queued" | "indexing"))
+            })
+        {
+            return Err("report_busy");
+        }
+        if let Some(path) = destination {
+            let parts = root_parts(path).map_err(|_| "report_storage")?;
+            for other in &self.items {
+                if parts.starts_with(&root_parts(&other.root).map_err(|_| "report_storage")?) {
+                    return Err("report_storage");
+                }
+            }
+        }
+        Ok(())
+    }
     pub(crate) fn history_database(&self, id: &str) -> Result<PathBuf> {
         self.items
             .iter()

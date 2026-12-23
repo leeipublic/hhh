@@ -21,6 +21,7 @@ import {
 } from "./log";
 import { rowTime } from "./workSummary";
 import { importResult } from "./Import";
+import { ProjectReport } from "./ProjectReport";
 import { WorkTimeline } from "./WorkTimeline";
 import {
   indexFailureHint,
@@ -1689,6 +1690,7 @@ export function JournalView({
             </button>
           ))}
         </div>
+        <ProjectReport projectId={p.id} recording={!!active || p.tracking} />
         {screen === "sessions" && !active && importButton}
         {screen === "files" && (
           <button

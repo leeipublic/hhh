@@ -8,6 +8,13 @@ CREATE TABLE IF NOT EXISTS scene_settings(id INTEGER PRIMARY KEY, value BLOB NOT
 CREATE TABLE IF NOT EXISTS scene_images(tag BLOB PRIMARY KEY, image BLOB NOT NULL) STRICT;
 CREATE TABLE IF NOT EXISTS scenes(id INTEGER PRIMARY KEY, version INTEGER REFERENCES versions(id), tag BLOB REFERENCES scene_images(tag), body BLOB NOT NULL) STRICT;";
 
+pub struct ReportHistory {
+    pub rows: Vec<Value>,
+    pub scenes: Vec<(Scene, Option<Vec<u8>>)>,
+    pub excluded: usize,
+    pub warning: bool,
+}
+
 #[derive(Serialize)]
 pub struct Album {
     pub enabled: bool,
@@ -310,10 +317,54 @@ impl Store {
         }
         Ok(image)
     }
+    /// Read exactly the visible history and the associated album in one
+    /// SQLite snapshot. Never return a corrected version's original picture.
+    pub fn report_history(&self, include_images: bool) -> Result<ReportHistory> {
+        let tx = self.db.unchecked_transaction().map_err(storage)?;
+        let rows = self.rows()?;
+        let count: usize = tx
+            .query_row("SELECT COUNT(*) FROM versions", [], |r| {
+                r.get::<_, i64>(0).map(|n| n as usize)
+            })
+            .map_err(storage)?;
+        let excluded = count.checked_sub(rows.len()).ok_or("integrity")?;
+        let visible: std::collections::BTreeSet<_> = rows
+            .iter()
+            .filter(|r| r["correction"].is_null())
+            .filter_map(|r| r["id"].as_i64())
+            .collect();
+        self.verify_scenes()?;
+        let album = self.scenes()?;
+        let mut scenes = Vec::new();
+        let mut budget = 260 * 1024 * 1024_usize;
+        for item in album.items {
+            if item.version.is_some_and(|id| !visible.contains(&id)) {
+                continue;
+            }
+            let image = if include_images {
+                let bytes = self.visible_picture(item.id)?;
+                budget = budget.checked_sub(bytes.len()).ok_or("report_limit")?;
+                Some(bytes)
+            } else {
+                None
+            };
+            scenes.push((item, image));
+        }
+        tx.commit().map_err(storage)?;
+        Ok(ReportHistory {
+            rows,
+            scenes,
+            excluded,
+            warning: album.warning.is_some(),
+        })
+    }
     pub fn picture(&self, id: i64) -> Result<Vec<u8>> {
         if !self.scenes()?.items.iter().any(|s| s.id == id) {
             return Err("missing");
         }
+        self.visible_picture(id)
+    }
+    fn visible_picture(&self, id: i64) -> Result<Vec<u8>> {
         let blob: Vec<u8> = self
             .db
             .query_row("SELECT body FROM scenes WHERE id=?", [id], |r| r.get(0))
