@@ -41,3 +41,15 @@ test("startup failures and anonymous app labels use the installed catalog", () =
     expect(messages["native.editionMismatch"], tag).toContain("{name}");
   }
 });
+
+test("the app recording disclosure names the actual choices and distinguishes revocation from deletion", () => {
+  for (const tag of locales) {
+    const m = catalog[tag].messages;
+    const help =
+      m["recordingSettings.appRecordsIncludeRuntimeAndEstimatedInteraction"];
+    expect(help, tag).toContain(m["recordingChoice.askEveryTime"]);
+    expect(help, tag).toContain(m["recordingChoice.neverRecordApps"]);
+    expect(m["runningApps.revokePermissionsForAllAppsIncludingClosed"], tag)
+      .not.toEqual(m["runningApps.revokeAllPermissionsAndPermanentlyDeleteAll"]);
+  }
+});
