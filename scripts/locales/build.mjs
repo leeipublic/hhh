@@ -38,7 +38,7 @@ function signature(value, where) {
     // A counter or particle can be absent in another language.
     typeof value === "string" &&
       (value.trim() ||
-        (value === "" && /(?:^| )affix\.[a-zA-Z]+$/.test(where))),
+        (value === "" && /(?:^| )(?:local\.)?affix\.[a-zA-Z]+$/.test(where))),
     where,
     "empty or invalid message",
   );
@@ -196,7 +196,14 @@ export function buildCatalog(root, out, extensionRoot, extensionOut) {
         continue;
       }
       const other = extra.get(tag);
-      // The edition name is the one common message supplied by the extension.
+      // Local screens need their edition-specific text even when the extension
+      // is not loaded. Only the edition name can replace an existing message.
+      for (const key of Object.keys(other.messages)) {
+        if (!key.startsWith("local.")) continue;
+        check(!Object.hasOwn(pack.messages, key), tag, "duplicate key " + key);
+        pack.messages[key] = other.messages[key];
+        delete other.messages[key];
+      }
       if (Object.hasOwn(other.messages, "edition.name")) {
         check(
           typeof other.messages["edition.name"] === "string" &&

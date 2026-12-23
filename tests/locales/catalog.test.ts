@@ -105,6 +105,7 @@ test("only a matching pair can activate a language when an edition has extra cop
  for(const dir of [common,extra])mkdirSync(dir);
  function put(dir,tag,name=tag){
    const data={version:1,dir:'ltr',name,tag,formatLocale:tag,messages:{"edition.name":dir===common?"Shared":"Extension",[dir===common?"home.title":"other.title"]:tag}};
+   if(dir===extra)data.messages["local.panel.title"]=tag+" local";
    writeFileSync(join(dir,tag+".json"),JSON.stringify(data));
  }
  for(const dir of [common,extra])for(const tag of ["ko","en"])put(dir,tag);
@@ -117,6 +118,14 @@ test("only a matching pair can activate a language when an edition has extra cop
  for(const file of [out,ext])assert.match(readFileSync(file,'utf8'),/"ja"/);
  assert.match(readFileSync(out,'utf8'),/Extension/);
  assert.doesNotMatch(readFileSync(out,'utf8'),/other.title/);
+ assert.match(readFileSync(out,'utf8'),/"local.panel.title": "ja local"/);
+ assert.doesNotMatch(readFileSync(ext,'utf8'),/local.panel.title/);
+ for(const tag of ["ko","en","ja"]){
+   const file=join(common,tag+".json"), data=JSON.parse(readFileSync(file));
+   data.messages["local.panel.title"]="conflict";
+   writeFileSync(file,JSON.stringify(data));
+ }
+ assert.throws(()=>buildCatalog(common,out,extra,ext),/local.panel.title/);
  `,
         root,
       ],

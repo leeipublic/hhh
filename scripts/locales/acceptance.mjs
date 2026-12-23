@@ -86,10 +86,13 @@ try {
       pathToFileURL(join(tmp, "expanded", "extra.ts"))
     );
     assert.deepEqual(extensionOutput.locales, locales);
-    assert.deepEqual(
-      extensionOutput.catalog[tag].messages,
-      trial(extra, tag).messages,
-    );
+    const expected = trial(extra, tag).messages;
+    for (const key of Object.keys(expected)) {
+      if (!key.startsWith("local.")) continue;
+      src.messages[key] = expected[key];
+      delete expected[key];
+    }
+    assert.deepEqual(extensionOutput.catalog[tag].messages, expected);
     src.messages["edition.name"] =
       extensionOutput.catalog[tag].messages["edition.name"];
   }
