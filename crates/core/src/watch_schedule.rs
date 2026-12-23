@@ -333,8 +333,17 @@ mod tests {
         assert_eq!(t.observe(&file, &mut job), Err("checking"));
         let deadline = Instant::now() + Duration::from_secs(10);
         for _ in 0..2 {
-            assert_eq!(t.observe(&file, &mut job), Err("reader_busy"));
-            while !job.worker.as_ref().unwrap().ready() {
+            // Other parallel tests can occupy both process-wide reader slots.
+            // A busy result can mean admission is pending as well as work in flight.
+            let worker = loop {
+                assert_eq!(t.observe(&file, &mut job), Err("reader_busy"));
+                if let Some(worker) = job.worker.as_ref() {
+                    break worker;
+                }
+                assert!(Instant::now() < deadline);
+                std::thread::yield_now();
+            };
+            while !worker.ready() {
                 assert!(Instant::now() < deadline);
                 std::thread::yield_now();
             }
