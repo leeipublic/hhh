@@ -64,31 +64,50 @@ fn project(
     parts: &mut Vec<Tag>,
     work: Option<&mut Work>,
 ) -> Option<&'static str> {
-    const CAP: u64 = 32 * 1024 * 1024;
-    let mut input = BufReader::new(file);
-    let mut bytes = Vec::new();
-    if input.fill_buf().ok()?.starts_with(b"\x1f\x8b\x08") {
-        let mut gz = flate2::bufread::GzDecoder::new(&mut input);
-        gz.by_ref().take(CAP + 1).read_to_end(&mut bytes).ok()?;
-        if bytes.len() as u64 > CAP {
-            return Some("xml_size_limit");
-        }
-        if !input.fill_buf().ok()?.is_empty() {
+    // No full XML copy. Verify the gzip footer and reject trailing input.
+    let mut input = BufReader::new(file.take(super::input_limit("prproj") + 1));
+    let mut digest = Sha256::new();
+    let result = if input.fill_buf().ok()?.starts_with(b"\x1f\x8b\x08") {
+        let gz = flate2::bufread::GzDecoder::new(&mut input);
+        let result = xml_events(gz, counts, work, &mut digest)?;
+        if result == "project_xml_only" && !input.fill_buf().ok()?.is_empty() {
             return None;
         }
+        result
     } else {
-        input.take(CAP + 1).read_to_end(&mut bytes).ok()?;
+        xml_events(input, counts, work, &mut digest)?
+    };
+    if result == "project_xml_only" {
+        parts.push(digest.finalize().into());
     }
-    if bytes.len() as u64 > CAP {
-        return Some("xml_size_limit");
+    Some(result)
+}
+
+struct Hashing<'a, R>(R, &'a mut Sha256);
+impl<R: Read> Read for Hashing<'_, R> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        let Self(input, digest) = self;
+        let n = input.read(buf)?;
+        digest.update(&buf[..n]);
+        Ok(n)
     }
-    parts.push(Sha256::digest(&bytes).into());
+}
+fn xml_events(
+    input: impl Read,
+    counts: &mut Counts,
+    work: Option<&mut Work>,
+    hash: &mut Sha256,
+) -> Option<&'static str> {
+    const EVENT: u64 = 32 << 20;
+    let mut input = Hashing(input, hash).take(super::input_limit("prproj") + 1);
+    let mut timeline = work.as_ref().map(|_| work::premiere::Timeline::default());
+    let mut buf = Vec::new();
     counts.extend([
         ("sequence_elements", 0),
         ("video_elements", 0),
         ("audio_elements", 0),
     ]);
-    let mut xml = Reader::from_str(std::str::from_utf8(&bytes).ok()?);
+    let mut xml = Reader::from_reader(BufReader::with_capacity(65536, &mut input).take(EVENT + 1));
     xml.config_mut().expand_empty_elements = true;
     let mut root = false;
     let mut project = false;
@@ -96,7 +115,17 @@ fn project(
     let mut definition = None;
     let mut depth = 0u32;
     loop {
-        match xml.read_event().ok()? {
+        buf.clear();
+        xml.get_mut().set_limit(EVENT + 1);
+        let event = xml.read_event_into(&mut buf);
+        if xml.get_ref().limit() == 0 || xml.get_ref().get_ref().get_ref().limit() == 0 {
+            return Some("xml_size_limit");
+        }
+        let event = event.ok()?;
+        if timeline.as_mut().is_some_and(|t| t.event(&event).is_none()) {
+            timeline = None;
+        }
+        match event {
             Event::Start(e) => {
                 if depth == 0 {
                     if root || e.name().as_ref() != "PremiereData" {
@@ -152,7 +181,7 @@ fn project(
                     return None;
                 }
                 if let Some(out) = work
-                    && let Some(features) = work::premiere::read(&bytes)
+                    && let Some(features) = timeline.and_then(work::premiere::Timeline::finish)
                 {
                     features.apply(counts, out);
                 }
@@ -271,30 +300,49 @@ fn clip_parts(
 // PDF 32000-1 §7.3.8. Only plain direct /Length declarations. No filter
 // evaluation, object resolution, encrypted stream interpretation or rendering.
 fn pdf_parts(
-    mut file: &File,
+    file: &File,
     counts: &mut Counts,
     parts: &mut Vec<Tag>,
     work: &mut Work,
 ) -> Option<()> {
+    // Keep dictionaries, page commands and small bodies. Skip heavy image
+    // payloads while hashing every byte. The index still uses source offsets.
+    const KEEP: usize = 128 << 20;
+    let mut input = BufReader::with_capacity(65536, file.take(super::input_limit("ai") + 1));
     let mut bytes = Vec::new();
-    file.by_ref()
-        .take(super::MAX_INPUT + 1)
-        .read_to_end(&mut bytes)
-        .ok()?;
-    if bytes.len() as u64 > super::MAX_INPUT {
-        return None;
-    }
-    let mut data = bytes.as_slice();
+    let mut gaps = BTreeMap::new();
+    let mut removed = 0;
     let mut count = 0;
     let mut hash = Sha256::new();
-    while let Some(pos) = data.windows(6).position(|w| w == b"stream") {
-        if count >= 10000 {
-            return None;
-        }
-        let prefix = &data[..pos];
+    let mut scratch = [0; 65536];
+    loop {
+        let begin = bytes.len();
+        let found = loop {
+            let n = (&mut input)
+                .take((KEEP + 1 - bytes.len()) as u64)
+                .read_until(b'm', &mut bytes)
+                .ok()?;
+            if bytes.len() > KEEP {
+                return None;
+            }
+            if n == 0 {
+                break false;
+            }
+            if bytes[begin..].ends_with(b"stream") {
+                break true;
+            }
+        };
+        let prefix = &bytes[begin..];
         if prefix.windows(8).any(|w| w == b"/Encrypt") {
             return None;
         }
+        if !found {
+            break;
+        }
+        if count >= 10000 {
+            return None;
+        }
+        let prefix = prefix.strip_suffix(b"stream")?;
         let dict = prefix.trim_ascii_end().strip_suffix(b">>")?;
         let start = dict.windows(2).rposition(|w| w == b"<<")?;
         let dict = &dict[start + 2..];
@@ -317,24 +365,61 @@ fn pdf_parts(
         {
             return None;
         }
-        data = &data[pos + 6..];
-        data = data
-            .strip_prefix(b"\r\n")
-            .or_else(|| data.strip_prefix(b"\n"))?;
-        let (body, tail) = data.split_at_checked(len)?;
-        data = tail
-            .trim_ascii_start()
-            .strip_prefix(b"endstream")?
-            .trim_ascii_start()
-            .strip_prefix(b"endobj")?;
+        let skip = len > 16 << 20 || dict.windows(8).any(|w| w == b"/Subtype");
+        let mut ch = [0];
+        input.read_exact(&mut ch).ok()?;
+        if ch[0] == b'\r' {
+            bytes.push(ch[0]);
+            input.read_exact(&mut ch).ok()?;
+        }
+        if ch[0] != b'\n' {
+            return None;
+        }
+        bytes.push(ch[0]);
+        if len as u64 > super::input_limit("ai") || bytes.len() > KEEP {
+            return None;
+        }
+        let skip = skip || len > KEEP - bytes.len();
+        if skip && len != 0 {
+            let start = bytes.len() + removed;
+            removed += len;
+            gaps.insert(start, (start + len, removed));
+        }
         hash.update((len as u64).to_be_bytes());
-        hash.update(body);
+        let mut remaining = len;
+        while remaining > 0 {
+            let n = remaining.min(scratch.len());
+            input.read_exact(&mut scratch[..n]).ok()?;
+            hash.update(&scratch[..n]);
+            if !skip {
+                bytes.extend_from_slice(&scratch[..n]);
+            }
+            remaining -= n;
+        }
+        for keyword in [b"endstream".as_slice(), b"endobj"] {
+            loop {
+                input.read_exact(&mut ch).ok()?;
+                if bytes.len() >= KEEP {
+                    return None;
+                }
+                bytes.push(ch[0]);
+                if !ch[0].is_ascii_whitespace() {
+                    break;
+                }
+            }
+            let n = keyword.len() - 1;
+            input.read_exact(&mut scratch[..n]).ok()?;
+            if ch[0] != keyword[0] || scratch[..n] != keyword[1..] || n > KEEP - bytes.len() {
+                return None;
+            }
+            bytes.extend_from_slice(&scratch[..n]);
+        }
         count += 1;
     }
-    if count == 0 || data.windows(8).any(|w| w == b"/Encrypt") {
+    if count == 0 || input.get_ref().limit() == 0 {
         return None;
     }
-    if let Some(features) = work::illustrator::read(&bytes) {
+    if let Some(features) = work::illustrator::read(&bytes, &gaps) {
         features.apply(counts, work);
     }
     counts.insert("pdf_streams", count);

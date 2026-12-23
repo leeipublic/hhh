@@ -336,3 +336,69 @@ fn native_large_mesh_pairs_when_available() {
         }
     }
 }
+
+#[test]
+fn many_bounded_xml_events_can_exceed_old_project_limit() {
+    use std::io::Write;
+    let p = premiere(8, 0, 254016000000);
+    let mut gzip = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+    let end = p.len() - b"</PremiereData>".len();
+    gzip.write_all(&p[..end]).unwrap();
+    let comment = format!("<!--{}-->", "x".repeat(1 << 20));
+    for _ in 0..34 {
+        gzip.write_all(comment.as_bytes()).unwrap();
+    }
+    gzip.write_all(&p[end..]).unwrap();
+    let mut bytes = gzip.finish().unwrap();
+    let d = compare("prproj", &p, &bytes);
+    assert_eq!(d["metrics"]["timeline_video"], 1, "{d}");
+    assert_eq!(d["changes"]["clips_moved"], 0);
+    bytes.pop();
+    assert!(compare("prproj", &p, &bytes)["metrics"]["timeline_video"].is_null());
+}
+
+#[test]
+fn additional_large_containers_when_available() {
+    let Some(dir) = std::env::var_os("HHH_QA_LARGE_SAMPLES") else {
+        return;
+    };
+    let scope = Scope::new(std::path::Path::new(&dir), &[]).unwrap();
+    for (ext, key) in [
+        ("clip", "layer_reorders"),
+        ("ai", "painted_paths"),
+        ("prproj", "track_locks"),
+        ("dwg", "radii_changed"),
+    ] {
+        let old = format!("qaa.{ext}");
+        let new = format!("qab.{ext}");
+        let r = inspect(&scope, new.as_ref(), Some(old.as_ref())).unwrap();
+        assert_eq!(r["changes"][key], 1, "{r}");
+    }
+}
+
+#[test]
+fn skipped_pdf_image_keeps_xref_offsets_but_is_never_page_content() {
+    let pdf = |target| {
+        let mut data = String::from("%PDF-1.5\n");
+        let mut index = String::from("xref\n0 6\n0000000000 65535 f \n");
+        for (i, object) in [
+            "<</Type/Catalog/Pages 2 0 R>>".to_owned(),
+            "<</Type/Pages/Kids[3 0 R]/Count 1>>".to_owned(),
+            format!("<</Contents {target} 0 R/Type/Page/Parent 2 0 R>>"),
+            "<</Length 12/Subtype/Image>>stream\r\n0 0 1 2 re f\r\nendstream".to_owned(),
+            "<</Length 12>>stream\n0 0 1 2 re f\nendstream".to_owned(),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            index += &format!("{:010} 00000 n \n", data.len());
+            data += &format!("{} 0 obj\n{object}\nendobj\n", i + 1);
+        }
+        let x = data.len();
+        format!("{data}{index}trailer\n<</Size 6/Root 1 0 R>>\nstartxref\n{x}\n%%EOF\n")
+            .into_bytes()
+    };
+    let ok = pdf(5);
+    assert_eq!(compare("ai", &ok, &ok)["metrics"]["painted_paths"], 1);
+    assert!(compare("ai", &ok, &pdf(4))["metrics"]["painted_paths"].is_null());
+}

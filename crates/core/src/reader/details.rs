@@ -40,10 +40,14 @@ const LIMIT: &str = "limited";
 const MAX_INPUT: u64 = 128 * 1024 * 1024;
 
 const BLEND_LIMIT: u64 = 2 << 30;
-// Only opt in readers whose large payloads can be consumed in bounded chunks.
+// Raw input is separate from decoded and retained data. The DWG library
+// needs one contiguous slice, so give drawings a smaller ceiling.
 pub(crate) fn input_limit(ext: &str) -> u64 {
     match ext {
         "blend" => BLEND_LIMIT,
+        "clip" | "ai" => 2 << 30,
+        "dwg" => 256 << 20,
+        "prproj" => 512 << 20,
         _ => MAX_INPUT,
     }
 }

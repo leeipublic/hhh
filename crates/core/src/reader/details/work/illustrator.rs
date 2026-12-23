@@ -149,7 +149,13 @@ fn refs(value: &[u8]) -> Option<Vec<usize>> {
     Some(ids)
 }
 type Objects<'a> = BTreeMap<usize, Tokens<'a>>;
-fn index(bytes: &[u8]) -> Option<(Objects<'_>, usize)> {
+type Gaps = BTreeMap<usize, (usize, usize)>;
+fn index<'a>(bytes: &'a [u8], gaps: &Gaps) -> Option<(Objects<'a>, usize)> {
+    let offset = |pos: usize| match gaps.range(..=pos).next_back() {
+        None => Some(pos),
+        Some((_, &(end, removed))) if pos >= end => pos.checked_sub(removed),
+        _ => None,
+    };
     let last = bytes
         .trim_ascii_end()
         .strip_suffix(b"%%EOF")?
@@ -157,7 +163,10 @@ fn index(bytes: &[u8]) -> Option<(Objects<'_>, usize)> {
     let prefix = last.len().saturating_sub(64);
     let k = prefix + last[prefix..].windows(9).rposition(|x| x == b"startxref")?;
     let off = number(last[k + 9..].trim_ascii())?;
-    let mut x = Tokens(last.get(off..k)?);
+    if gaps.range(off..).next().is_some() {
+        return None;
+    }
+    let mut x = Tokens(last.get(offset(off)?..k)?);
     x.expect(b"xref")?;
     x.expect(b"0")?;
     let size = x.num()?;
@@ -192,13 +201,16 @@ fn index(bytes: &[u8]) -> Option<(Objects<'_>, usize)> {
     let mut objects = Objects::new();
     let mut end = off;
     for (start, i) in offsets.into_iter().rev() {
-        let mut obj = Tokens(bytes.get(start..end)?);
+        let mut obj = Tokens(bytes.get(offset(start)?..offset(end)?)?);
         if obj.num()? != i {
             return None;
         }
         obj.expect(b"0")?;
         obj.expect(b"obj")?;
-        objects.insert(i, obj);
+        // Never interpret a shortened object or follow a link into a gap.
+        if gaps.range(start..end).next().is_none() {
+            objects.insert(i, obj);
+        }
         end = start;
     }
     Some((objects, root))
@@ -254,8 +266,8 @@ const METRICS: [&str; 6] = [
     "fills",
     "strokes",
 ];
-pub(in crate::reader::details) fn read(bytes: &[u8]) -> Option<Measurements> {
-    let (objects, root) = index(bytes)?;
+pub(in crate::reader::details) fn read(bytes: &[u8], gaps: &Gaps) -> Option<Measurements> {
+    let (objects, root) = index(bytes, gaps)?;
     let catalog = dictionary(&objects, root)?;
     if *catalog.get(b"Type".as_slice())? != b"/Catalog" {
         return None;

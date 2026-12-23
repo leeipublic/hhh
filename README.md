@@ -136,7 +136,9 @@ The [format registry](crates/core/src/registry.rs) lists 13 extensions. Seven ha
 | PRPROJ | Optional track settings, clip counts, placement, lengths and source ranges |
 | RPP | Optional track and item counts, placement and lengths |
 
-The last six formats keep versions by default. Optional comparisons use the saved file alone. They cannot reconstruct individual gestures or time spent editing. Large, damaged or unfamiliar files may have only partial details. BLEND decoding is limited to 128 MiB and Premiere XML to 32 MiB after decompression.
+The last six formats keep versions by default. Optional comparisons use the saved file alone. They cannot reconstruct individual gestures or time spent editing. Large, damaged or unfamiliar files may have only partial details. Optional detail input limits are 2 GiB for BLEND, CLIP and PDF-compatible AI, 512 MiB for PRPROJ and 256 MiB for DWG. Decoded BLEND and Premiere XML have the same respective limits, with up to 32 MiB per XML event. CLIP can compare up to 512 MiB of decoded base tiles. The time and memory budgets for individual structures still apply.
+
+For BLEND, matching meshes use up to 240,000 comparison slots per save. Each slot describes one vertex when all positions fit. Larger arrays use consecutive groups of vertices. A change to several vertices in a group counts once for that group. Comparisons require the same mesh name, topology counts and grouping in both saves. The first comparison with an older recording may show only mesh-level changes.
 
 ## Track saves from the command line
 

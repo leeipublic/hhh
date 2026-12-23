@@ -130,7 +130,7 @@ fn renders(
     let mut p = 80;
     // Bound decoding even for multi-layer canvases. Keep structural data
     // when only a subset of layer renders fits.
-    let mut budget = 64 * 1024 * 1024;
+    let mut budget = 512 * 1024 * 1024;
     let mut result = Vec::new();
     // The enclosing reader already checked the entire chunk chain.
     while p < sql {
@@ -144,19 +144,18 @@ fn renders(
             return None;
         }
         if let Some(id) = wanted.get(&header[24..64]) {
-            if n > 32 * 1024 * 1024 || header[64..72] != (n - 56).to_be_bytes() {
+            if header[64..72] != (n - 56).to_be_bytes() {
                 return None;
             }
-            let mut data = vec![0; n as usize - 56];
-            file.read_exact(&mut data).ok()?;
-            if let Some(t) = tiles(&data, &mut budget) {
+            let data = std::io::BufReader::new(file.take(n - 56));
+            if let Some(t) = tiles(data, &mut budget) {
                 result.push((*id, t));
             }
         }
     }
     Some(result)
 }
-fn tiles(mut d: &[u8], budget: &mut usize) -> Option<Tag> {
+fn tiles(mut d: impl Read, budget: &mut usize) -> Option<Tag> {
     let word = |d: &[u8]| Some(u32::from_be_bytes(d.get(..4)?.try_into().ok()?) as usize);
     let start: Vec<u8> = "BlockDataBeginChunk"
         .encode_utf16()
@@ -168,13 +167,23 @@ fn tiles(mut d: &[u8], budget: &mut usize) -> Option<Tag> {
         .collect();
     let mut digest = Sha256::new();
     let mut index = 0;
-    while word(d.get(4..)?)? == 19 {
-        let (block, tail) = d.split_at_checked(word(d)?)?;
-        if block.len() < 104
-            || block[8..46] != start
-            || !block.ends_with(&end)
-            || word(&block[46..])? != index
-        {
+    let mut block = Vec::new();
+    let mut plain = Vec::new();
+    loop {
+        let mut head = [0; 8];
+        d.read_exact(&mut head).ok()?;
+        if word(&head[4..])? != 19 {
+            return (index > 0 && word(&head)? == 11).then(|| digest.finalize().into());
+        }
+        let len = word(&head)?;
+        // One tile expands to at most 320 KiB. Reject implausible inputs
+        // before allocation, independently of the layer's total size.
+        if !(104..=1024 * 1024).contains(&len) {
+            return None;
+        }
+        block.resize(len, 0);
+        d.read_exact(&mut block[8..]).ok()?;
+        if block[8..46] != start || !block.ends_with(&end) || word(&block[46..])? != index {
             return None;
         }
         index += 1;
@@ -194,7 +203,7 @@ fn tiles(mut d: &[u8], budget: &mut usize) -> Option<Tag> {
                 }
                 *budget = budget.checked_sub(size)?;
                 let mut z = flate2::bufread::ZlibDecoder::new(&block[74..74 + n]);
-                let mut plain = Vec::with_capacity(size);
+                plain.clear();
                 z.by_ref()
                     .take(size as u64 + 1)
                     .read_to_end(&mut plain)
@@ -202,13 +211,11 @@ fn tiles(mut d: &[u8], budget: &mut usize) -> Option<Tag> {
                 if plain.len() != size || z.total_in() != n as u64 {
                     return None;
                 }
-                digest.update(plain);
+                digest.update(&plain);
             }
             _ => return None,
         }
-        d = tail;
     }
-    (index > 0 && word(d)? == 11).then(|| digest.finalize().into())
 }
 
 #[cfg(test)]
@@ -255,17 +262,17 @@ mod tests {
     fn rendered_layer_requires_complete_pixels_and_ignores_recompression() {
         let first = tile(1, Compression::fast(), false);
         let mut budget = 3 * 65536;
-        let before = tiles(&first, &mut budget).unwrap();
+        let before = tiles(first.as_slice(), &mut budget).unwrap();
         assert_eq!(
-            tiles(&tile(1, Compression::none(), false), &mut budget),
+            tiles(tile(1, Compression::none(), false).as_slice(), &mut budget),
             Some(before)
         );
         assert_ne!(
-            tiles(&tile(2, Compression::fast(), false), &mut budget).unwrap(),
+            tiles(tile(2, Compression::fast(), false).as_slice(), &mut budget).unwrap(),
             before
         );
         assert_eq!(budget, 0);
-        assert!(tiles(&first, &mut budget).is_none());
-        assert!(tiles(&tile(1, Compression::fast(), true), &mut 65536).is_none());
+        assert!(tiles(first.as_slice(), &mut budget).is_none());
+        assert!(tiles(tile(1, Compression::fast(), true).as_slice(), &mut 65536).is_none());
     }
 }

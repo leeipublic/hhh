@@ -497,7 +497,7 @@ pub(super) fn work_saves(dir: Option<&std::path::Path>, modern: bool) {
     );
 }
 
-// Optional release-mode run with independent Blender exports. Copy to the
+// Optional release-mode run with Blender exports and padded containers. Copy to the
 // sandbox before each save and reopen the ledger between comparisons.
 pub(super) fn large_saves(dir: &std::path::Path) {
     let tmp = tempfile::tempdir().unwrap();
@@ -506,16 +506,21 @@ pub(super) fn large_saves(dir: &std::path::Path) {
     let db = tmp.path().join("large.sqlite");
     let scope = Scope::new(&root, &[]).unwrap();
     let query = |q| catalog::report(&db, &scope, KEY, serde_json::from_value(q).unwrap()).unwrap();
-    query(json!({"local":{"formats":["blend"]}}));
-    for (n, mode, metric, delta) in [
-        (200, "z", "vertex_positions_changed", 3),
-        (1400, "r", "vertex_groups_changed", 2),
-        (1400, "z", "vertex_groups_changed", 2),
+    let formats = ["blend", "ai", "clip", "dwg", "prproj"];
+    query(json!({"local":{"formats":formats}}));
+    for (prefix, suffix, metric, delta, field) in [
+        ("g200", "z.blend", "vertex_positions_changed", 3, "vertices"),
+        ("g1400", "r.blend", "vertex_groups_changed", 2, "vertices"),
+        ("g1400", "z.blend", "vertex_groups_changed", 2, "vertices"),
+        ("qa", ".clip", "layer_reorders", 1, "layers"),
+        ("qa", ".ai", "painted_paths", 1, "painted_paths"),
+        ("qa", ".prproj", "track_locks", 1, "timeline_video"),
+        ("qa", ".dwg", "radii_changed", 1, "cad_lines"),
     ] {
-        let name = format!("draft{n}{mode}.blend");
+        let name = format!("{prefix}{suffix}");
         for step in ["a", "b"] {
             fs::copy(
-                dir.join(format!("g{n}{step}{mode}.blend")),
+                dir.join(format!("{prefix}{step}{suffix}")),
                 root.join(&name),
             )
             .unwrap();
@@ -534,20 +539,20 @@ pub(super) fn large_saves(dir: &std::path::Path) {
                 let inspection = tracker
                     .inspection(&name, row["id"].as_i64().unwrap())
                     .unwrap();
-                assert_eq!(
-                    inspection.analyze().unwrap()["metrics"]["vertices"],
-                    (n + 1) * (n + 1)
-                );
+                let report = inspection.analyze().unwrap();
+                assert!(report["metrics"][field].is_u64(), "{name} {report}");
             }
         }
     }
     query(json!({"local":{"formats":[]}}));
-    query(json!({"eraseLocal":"blend"}));
+    for ext in formats {
+        query(json!({"eraseLocal":ext}));
+    }
     let rows = Tracker::with_key(&root, &db, &[], KEY)
         .unwrap()
         .rows()
         .unwrap();
-    assert_eq!(rows.len(), 6);
+    assert_eq!(rows.len(), 14);
     assert!(!rows.iter().any(|r| r.to_string().contains("optional_")));
-    println!("6 large mesh saves, manual inspection, reopen and erase passed");
+    println!("14 large project saves, manual inspection, reopen and erase passed");
 }

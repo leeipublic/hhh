@@ -5,11 +5,10 @@ use super::*;
 use std::{
     collections::BTreeSet,
     fs::File,
-    io::{Read, Seek},
+    io::{BufReader, Read, Seek, SeekFrom},
 };
 
-fn crc(bytes: &[u8]) -> u16 {
-    let mut c = 0xc0c1u16;
+fn crc(mut c: u16, bytes: &[u8]) -> u16 {
     for b in bytes {
         c ^= u16::from(*b);
         for _ in 0..8 {
@@ -174,34 +173,54 @@ const TYPES: [(u64, &str); 8] = [
     (44, "cad_mtexts"),
     (77, "cad_polylines"),
 ];
-pub(in crate::reader::details) fn read(mut f: &File) -> Option<Measurements> {
-    f.rewind().ok()?;
-    let mut data = Vec::new();
-    f.take(super::super::MAX_INPUT + 1)
-        .read_to_end(&mut data)
-        .ok()?;
-    if data.len() as u64 > super::super::MAX_INPUT {
+// OpenDWG requires a contiguous slice. Allocate once, reject truncated or
+// growing files, and avoid geometric Vec capacity growth near the cap.
+fn contents(mut f: &File) -> Option<Vec<u8>> {
+    let n = f.metadata().ok()?.len();
+    if n > super::super::input_limit("dwg") {
         return None;
     }
+    let mut data = Vec::new();
+    data.try_reserve_exact(n as usize).ok()?;
+    data.resize(n as usize, 0);
+    f.rewind().ok()?;
+    f.read_exact(&mut data).ok()?;
+    (f.read(&mut [0]).ok()? == 0).then_some(data)
+}
+pub(in crate::reader::details) fn read(mut f: &File) -> Option<Measurements> {
+    // AC1015 provides an object map. Check one page at a time, then
+    // process records in offset order without loading gaps or previews.
+    f.rewind().ok()?;
+    let mut data = [0; 97];
+    f.read_exact(&mut data).ok()?;
     let word = |i| Some(u32::from_le_bytes(data.get(i..i + 4)?.try_into().ok()?) as usize);
     let start = word(35)? + word(39)?;
     let end = word(44)?;
     if start >= end || start < 97 {
         return None;
     }
-    let mut map = data.get(end..end + word(48)?)?;
+    let map_len = word(48)? as u64;
+    if end as u64 + map_len > f.metadata().ok()?.len() {
+        return None;
+    }
+    f.seek(SeekFrom::Start(end as u64)).ok()?;
+    let mut reader = BufReader::with_capacity(65536, f);
+    let mut input = (&mut reader).take(map_len);
+    let mut map = [0; 2042];
     let mut records = BTreeMap::new();
     let mut handles = BTreeSet::new();
     loop {
-        let length = u16::from_be_bytes(map.get(..2)?.try_into().ok()?) as usize;
+        input.read_exact(&mut map[..2]).ok()?;
+        let length = u16::from_be_bytes(map[..2].try_into().ok()?) as usize;
         // LibreDWG decode.c allows up to 2040. Its example_2000 uses 2033.
-        if !(2..=2040).contains(&length)
-            || map.get(length..length + 2)? != crc(&map[..length]).to_be_bytes()
-        {
+        if !(2..=2040).contains(&length) {
+            return None;
+        }
+        input.read_exact(&mut map[2..length + 2]).ok()?;
+        if map[length..length + 2] != crc(0xc0c1, &map[..length]).to_be_bytes() {
             return None;
         }
         let mut pairs = &map[2..length];
-        map = &map[length + 2..];
         if pairs.is_empty() {
             break;
         }
@@ -222,7 +241,7 @@ pub(in crate::reader::details) fn read(mut f: &File) -> Option<Measurements> {
             }
         }
     }
-    if !map.is_empty() || records.is_empty() {
+    if input.limit() != 0 || records.is_empty() {
         return None;
     }
     let mut result = Measurements::new();
@@ -230,14 +249,22 @@ pub(in crate::reader::details) fn read(mut f: &File) -> Option<Measurements> {
         result.count(kind, 0);
     }
     let mut previous = start;
+    reader.seek(SeekFrom::Start(start as u64)).ok()?;
+    let mut body = Vec::new();
+    let mut buf = [0; 32768];
     for (pos, id) in records {
         if pos < previous {
             return None;
         }
+        reader.seek_relative((pos - previous) as i64).ok()?;
         let mut prefix = pos;
+        let mut checksum = 0xc0c1;
         let mut size = 0usize;
         for shift in [0, 15] {
-            let w = u16::from_le_bytes(data.get(prefix..prefix + 2)?.try_into().ok()?) as usize;
+            let mut word = [0; 2];
+            reader.read_exact(&mut word).ok()?;
+            checksum = crc(checksum, &word);
+            let w = u16::from_le_bytes(word) as usize;
             prefix += 2;
             size |= (w & 32767) << shift;
             if w & 32768 == 0 {
@@ -249,29 +276,44 @@ pub(in crate::reader::details) fn read(mut f: &File) -> Option<Measurements> {
         }
         let stop = prefix + size;
         previous = stop + 2;
-        if previous > end || data.get(stop..previous)? != crc(&data[pos..stop]).to_le_bytes() {
+        if previous > end {
+            return None;
+        }
+        body.resize(size.min(1 << 20), 0);
+        reader.read_exact(&mut body).ok()?;
+        checksum = crc(checksum, &body);
+        let mut left = size - body.len();
+        while left > 0 {
+            let n = left.min(buf.len());
+            reader.read_exact(&mut buf[..n]).ok()?;
+            checksum = crc(checksum, &buf[..n]);
+            left -= n;
+        }
+        let mut check = [0; 2];
+        reader.read_exact(&mut check).ok()?;
+        if check != checksum.to_le_bytes() {
             return None;
         }
         let mut bits = Bits {
-            raw: &data[prefix..stop],
+            raw: &body,
             at: 0,
-            limit: size * 8,
+            limit: body.len() * 8,
         };
         let ty = bits.short()?;
         let Some(&(_, kind)) = TYPES.iter().find(|(t, _)| *t == ty) else {
             continue;
         };
         let limit = bits.little(4)? as usize;
-        if limit > bits.limit {
+        if limit > size * 8 {
             return None;
         }
-        bits.limit = limit;
+        bits.limit = limit.min(body.len() * 8);
         let bytes = bits.read(8)? as usize;
         if bytes == 0 || bits.read(bytes * 8)? != id {
             return None;
         }
         *result.counts.get_mut(kind)? += 1;
-        if matches!(ty, 17..=19) && records_in_budget(&result) {
+        if limit == bits.limit && matches!(ty, 17..=19) && records_in_budget(&result) {
             let key = hash([id.to_le_bytes(), ty.to_le_bytes()].concat());
             bits.geometry(ty, key, &mut result);
         }
@@ -295,20 +337,12 @@ pub(in crate::reader::details) fn modern(mut file: &File) -> Option<bool> {
     ))
 }
 
-pub(in crate::reader::details) fn read_modern(mut file: &File) -> Option<Measurements> {
+pub(in crate::reader::details) fn read_modern(file: &File) -> Option<Measurements> {
     use opendwg::{
         Drawing,
         object::{Entity, Object},
     };
-    file.rewind().ok()?;
-    let mut bytes = Vec::new();
-    file.take(super::super::MAX_INPUT + 1)
-        .read_to_end(&mut bytes)
-        .ok()?;
-    if bytes.len() as u64 > super::super::MAX_INPUT {
-        return None;
-    }
-    let drawing = Drawing::from_bytes(&bytes).ok()?;
+    let drawing = Drawing::from_bytes(&contents(file)?).ok()?;
     // Includes checksum mismatches and recovery from unreadable objects.
     // Never compare repaired or partial drawings as if they were complete.
     if !drawing.diagnostics().is_empty() {
