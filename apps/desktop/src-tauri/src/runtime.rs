@@ -1291,32 +1291,34 @@ impl Host {
         thread::Builder::new()
             .name("hhh-tracking".into())
             .spawn(move || {
-                let mut projects = Projects {
-                    media: crate::media::hub::Hub::linked(media),
-                    ..Projects::default()
-                };
-                if std::fs::create_dir_all(&directory).is_err() {
-                    projects.journal.error = true;
-                }
-                projects.restore(&directory);
-                projects
-                    .sessions
-                    .init(directory.with_file_name("app-sessions.sqlite"));
-                projects.journal.supported = cfg!(any(target_os = "macos", windows));
-                projects.load_journal();
-                for p in &mut projects.items {
-                    if p.view.tracking {
-                        let _ = p.pause();
+                hhh_core::watch::run_observer(|| {
+                    let mut projects = Projects {
+                        media: crate::media::hub::Hub::linked(media),
+                        ..Projects::default()
+                    };
+                    if std::fs::create_dir_all(&directory).is_err() {
+                        projects.journal.error = true;
                     }
-                }
-                loop {
-                    match rx.recv_timeout(projects.delay()) {
-                        Ok(action) => action(&mut projects),
-                        Err(RecvTimeoutError::Timeout) => (),
-                        Err(RecvTimeoutError::Disconnected) => break,
+                    projects.restore(&directory);
+                    projects
+                        .sessions
+                        .init(directory.with_file_name("app-sessions.sqlite"));
+                    projects.journal.supported = cfg!(any(target_os = "macos", windows));
+                    projects.load_journal();
+                    for p in &mut projects.items {
+                        if p.view.tracking {
+                            let _ = p.pause();
+                        }
                     }
-                    projects.service_round();
-                }
+                    loop {
+                        match rx.recv_timeout(projects.delay()) {
+                            Ok(action) => action(&mut projects),
+                            Err(RecvTimeoutError::Timeout) => (),
+                            Err(RecvTimeoutError::Disconnected) => break,
+                        }
+                        projects.service_round();
+                    }
+                })
             })?;
         Ok(Self(tx))
     }

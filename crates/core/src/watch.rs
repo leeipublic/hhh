@@ -37,6 +37,82 @@ mod native_pairs;
 #[path = "windows_replace.rs"]
 mod windows_replace;
 type Result<T> = std::result::Result<T, &'static str>;
+// In a below-normal host (base 6), match ordinary Windows scheduling (8)
+// for the dedicated observer and its two bounded analysis passes. Never
+// reprioritize the process, an explicitly tuned thread, or unrelated imports.
+#[cfg(windows)]
+mod dispatch {
+    use std::{cell::Cell, os::windows::io::AsRawHandle, thread::JoinHandle};
+    use windows_sys::Win32::System::Threading::{
+        BELOW_NORMAL_PRIORITY_CLASS, GetCurrentProcess, GetCurrentThread, GetPriorityClass,
+        GetThreadPriority, SetThreadPriority, THREAD_PRIORITY_HIGHEST, THREAD_PRIORITY_NORMAL,
+    };
+
+    thread_local! {
+        static ADJUSTED: Cell<bool> = const { Cell::new(false) };
+    }
+
+    struct Restore;
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            ADJUSTED.set(false);
+            // SAFETY: this guard stays on the calling thread, even on unwind.
+            unsafe {
+                SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_NORMAL);
+            }
+        }
+    }
+
+    pub(super) fn run<T>(work: impl FnOnce() -> T) -> T {
+        // SAFETY: pseudo handles are used only by the calling thread.
+        let adjusted = unsafe {
+            GetPriorityClass(GetCurrentProcess()) == BELOW_NORMAL_PRIORITY_CLASS
+                && GetThreadPriority(GetCurrentThread()) == THREAD_PRIORITY_NORMAL
+                && SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST) != 0
+        };
+        let _restore = adjusted.then(|| {
+            ADJUSTED.set(true);
+            Restore
+        });
+        work()
+    }
+
+    pub(super) fn align<T>(worker: &JoinHandle<T>) {
+        if ADJUSTED.get() {
+            // SAFETY: this is a new dedicated analysis thread. Its handle is
+            // still owned here. Adjust before waiting for its first timeslice.
+            unsafe {
+                if GetPriorityClass(GetCurrentProcess()) == BELOW_NORMAL_PRIORITY_CLASS {
+                    SetThreadPriority(worker.as_raw_handle(), THREAD_PRIORITY_HIGHEST);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn observer_restores_the_callers_priority() {
+        // SAFETY: only query the current thread.
+        let priority = || unsafe { GetThreadPriority(GetCurrentThread()) };
+        let before = priority();
+        run(|| {
+            let observing = priority();
+            run(|| assert_eq!(priority(), observing));
+            assert_eq!(priority(), observing);
+        });
+        assert_eq!(priority(), before);
+        assert!(!ADJUSTED.get());
+    }
+}
+
+/// Run a dedicated desktop file observation loop. This does not change the
+/// caller's process class or the stability and verification deadlines.
+pub fn run_observer<T>(work: impl FnOnce() -> T) -> T {
+    #[cfg(windows)]
+    return dispatch::run(work);
+    #[cfg(not(windows))]
+    work()
+}
+
 const QUIET: Duration = Duration::from_millis(750);
 // Only a live, small package with a verified index can use the early sample.
 // Even then, always reopen after VERIFY and keep both digest checks.
