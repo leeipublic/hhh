@@ -210,3 +210,62 @@ fn tiles(mut d: &[u8], budget: &mut usize) -> Option<Tag> {
     }
     (index > 0 && word(d)? == 11).then(|| digest.finalize().into())
 }
+
+#[cfg(test)]
+mod tests {
+    use super::tiles;
+    use flate2::{Compression, write::ZlibEncoder};
+    use std::io::Write;
+
+    fn tile(pixel: u8, compression: Compression, truncate: bool) -> Vec<u8> {
+        let mut z = ZlibEncoder::new(Vec::new(), compression);
+        let mut pixels = vec![0; 65536];
+        pixels[0] = pixel;
+        z.write_all(&pixels).unwrap();
+        let mut encoded = z.finish().unwrap();
+        if truncate {
+            encoded.pop();
+        }
+        let n = encoded.len() as u32;
+        let mut data = (112 + n).to_be_bytes().to_vec();
+        data.extend(19u32.to_be_bytes());
+        data.extend(
+            "BlockDataBeginChunk"
+                .encode_utf16()
+                .flat_map(u16::to_be_bytes),
+        );
+        data.extend(
+            [0, 65536, 256, 256, 1, n + 4]
+                .into_iter()
+                .flat_map(u32::to_be_bytes),
+        );
+        data.extend(n.to_le_bytes());
+        data.extend(encoded);
+        data.extend(17u32.to_be_bytes());
+        data.extend(
+            "BlockDataEndChunk"
+                .encode_utf16()
+                .flat_map(u16::to_be_bytes),
+        );
+        data.extend(11u32.to_be_bytes());
+        data.extend(0u32.to_be_bytes());
+        data
+    }
+    #[test]
+    fn rendered_layer_requires_complete_pixels_and_ignores_recompression() {
+        let first = tile(1, Compression::fast(), false);
+        let mut budget = 3 * 65536;
+        let before = tiles(&first, &mut budget).unwrap();
+        assert_eq!(
+            tiles(&tile(1, Compression::none(), false), &mut budget),
+            Some(before)
+        );
+        assert_ne!(
+            tiles(&tile(2, Compression::fast(), false), &mut budget).unwrap(),
+            before
+        );
+        assert_eq!(budget, 0);
+        assert!(tiles(&first, &mut budget).is_none());
+        assert!(tiles(&tile(1, Compression::fast(), true), &mut 65536).is_none());
+    }
+}

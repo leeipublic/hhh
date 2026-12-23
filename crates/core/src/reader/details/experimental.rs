@@ -28,7 +28,7 @@ pub(crate) struct Sample {
     placement: Option<super::music::Placement>,
     #[serde(default)]
     parts: Vec<Tag>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "super::work::Work::is_empty")]
     work: super::work::Work,
 }
 fn read(file: &File, ext: &str, key: &Tag) -> Result<Sample> {
@@ -335,4 +335,14 @@ pub(crate) fn capture(file: &File, ext: &str) -> Result<Sample> {
             .ok_or("unsupported")?,
     }
     Ok(s)
+}
+
+#[test]
+fn legacy_sample_round_trips_without_project_fields() {
+    let previous = json!({
+        "counts": {"frames": 2}, "paragraphs": null, "drawing": null, "source": null,
+        "pages": null, "placement": null, "parts": []
+    });
+    let sample: Sample = serde_json::from_value(previous.clone()).unwrap();
+    assert_eq!(json!(sample), previous);
 }

@@ -273,3 +273,153 @@ pub(super) fn native_samples(dir: &std::path::Path) {
         }
     }
 }
+
+#[path = "work_samples.rs"]
+mod work_samples;
+
+// Exercise the real child protocol, sealed basis, second save, reopening
+// and selective erasure. The optional public cases use a separate QA folder.
+pub(super) fn work_saves(dir: Option<&std::path::Path>) {
+    use work_samples as fixtures;
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().canonicalize().unwrap().join("edits");
+    fs::create_dir(&root).unwrap();
+    let db = tmp.path().join("edits.sqlite");
+    let scope = Scope::new(&root, &[]).unwrap();
+    let query = |q| catalog::report(&db, &scope, KEY, serde_json::from_value(q).unwrap()).unwrap();
+    let formats = ["ai", "clip", "dwg", "blend", "prproj"];
+    query(json!({"local":{"formats":formats}}));
+    let cases = if let Some(folder) = dir {
+        let read = |name: &str| fs::read(folder.join(name)).unwrap();
+        [
+            (
+                read("sample01.ai"),
+                read("sample02.ai"),
+                "painted_paths",
+                -10,
+            ),
+            (
+                read("empty.clip"),
+                read("editedempty.clip"),
+                "opacity_changes",
+                1,
+            ),
+            (
+                read("sample_2000.dwg"),
+                read("radiussample_2000.dwg"),
+                "radii_changed",
+                1,
+            ),
+            (
+                read("moved.blend"),
+                read("vertex.blend"),
+                "vertex_positions_changed",
+                1,
+            ),
+            (
+                read("super.prproj"),
+                read("editedsuper.prproj"),
+                "clips_moved",
+                1,
+            ),
+        ]
+    } else {
+        let second = 254_016_000_000;
+        [
+            (
+                fixtures::ai("0 0 m 1 1 l S"),
+                fixtures::ai("0 0 m 1 2 3 4 5 6 c S"),
+                "curve_segments",
+                1,
+            ),
+            (
+                fixtures::clip(256, 1, "PRIVATE"),
+                fixtures::clip(128, 1, "PRIVATE"),
+                "opacity_changes",
+                1,
+            ),
+            (fixtures::cad(1), fixtures::cad(7), "cad_inserts", 1),
+            (
+                fixtures::blend(1., 5),
+                fixtures::blend(2., 10),
+                "objects_moved",
+                1,
+            ),
+            (
+                fixtures::premiere(8, 0, second),
+                fixtures::premiere(12, second, second),
+                "clips_moved",
+                1,
+            ),
+        ]
+    };
+    let mut tracker =
+        Tracker::start_selected_using(&root, &db, &[], &scope.root_identity().unwrap(), |_| {
+            Ok(KEY)
+        })
+        .unwrap();
+    tracker.bind_session("qa").unwrap();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+    while tracker
+        .inventory()
+        .is_none_or(|v| v["scanning"] == true || v["pending"] == true)
+    {
+        tracker.tick(std::time::Duration::from_millis(25)).unwrap();
+        assert!(std::time::Instant::now() < deadline);
+    }
+    for pass in 0..2 {
+        for (ext, (old, new, _, _)) in formats.iter().zip(&cases) {
+            fs::write(
+                root.join(format!("draft.{ext}")),
+                if pass == 0 { old } else { new },
+            )
+            .unwrap();
+        }
+        while tracker.rows().unwrap().len() < 5 * (pass + 1) {
+            tracker.tick(std::time::Duration::from_millis(50)).unwrap();
+            assert!(std::time::Instant::now() < deadline);
+        }
+    }
+    drop(tracker);
+    let rows = Tracker::with_key(&root, &db, &[], KEY)
+        .unwrap()
+        .rows()
+        .unwrap();
+    assert_eq!(rows.len(), 10);
+    assert!(!rows.iter().any(
+        |r| r.to_string().contains("PRIVATE") || r["record"].to_string().contains("optional_")
+    ));
+    for (ext, (_, _, metric, delta)) in formats.iter().zip(&cases) {
+        let pair: Vec<_> = rows
+            .iter()
+            .filter(|r| r["record"]["observation"]["format"] == *ext)
+            .collect();
+        assert_eq!(pair.len(), 2);
+        assert_eq!(pair[1]["record"]["observation"]["source"], "local_snapshot");
+        assert_eq!(pair[0]["detail_v2"]["facts"]["optional_baseline"], 1);
+        assert_eq!(
+            pair[1]["detail_v2"]["facts"][format!("optional_{metric}")],
+            *delta,
+            "{ext}: {:?}",
+            pair[1]["detail_v2"]
+        );
+    }
+    query(json!({"local":{"formats":["clip","blend","dwg","prproj"]}}));
+    query(json!({"eraseLocal":"ai"}));
+    let rows = Tracker::with_key(&root, &db, &[], KEY)
+        .unwrap()
+        .rows()
+        .unwrap();
+    assert_eq!(rows.len(), 10);
+    for row in rows {
+        let ext = row["record"]["observation"]["format"].as_str().unwrap();
+        assert_eq!(
+            row["detail_v2"]["facts"][format!("optional_format_{ext}")].is_null(),
+            ext == "ai"
+        );
+    }
+    println!(
+        "10 live project saves with private comparisons, reopen and erase passed (external QA folder: {})",
+        dir.is_some()
+    );
+}

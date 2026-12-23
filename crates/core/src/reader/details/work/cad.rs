@@ -117,7 +117,12 @@ impl Bits<'_> {
         if ty == 19 {
             let xy = self.read(1)? == 1;
             let mut ends = [0; 6];
-            for pair in ends.chunks_exact_mut(2).take(if xy { 2 } else { 3 }) {
+            for pair in ends
+                .as_chunks_mut::<2>()
+                .0
+                .iter_mut()
+                .take(if xy { 2 } else { 3 })
+            {
                 pair[0] = self.little(8)?;
                 pair[1] = self.defaulted(pair[0])?;
             }

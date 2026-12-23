@@ -124,8 +124,10 @@ struct Block<'a> {
 }
 fn floats(d: &[u8], n: usize) -> Option<Tag> {
     if d.len() != n * 4
-        || d.chunks_exact(4)
-            .any(|v| !f32::from_le_bytes(v.try_into().unwrap()).is_finite())
+        || d.as_chunks::<4>()
+            .0
+            .iter()
+            .any(|v| !f32::from_le_bytes(*v).is_finite())
     {
         return None;
     }
@@ -290,7 +292,7 @@ pub(in crate::reader::details) fn read(mut file: &File) -> Option<Measurements> 
                 out.add(Kind::Positions, mesh_key, floats(data, n * 3)?);
                 if n <= available {
                     available -= n;
-                    for (idx, vertex) in data.chunks_exact(12).enumerate() {
+                    for (idx, vertex) in data.as_chunks::<12>().0.iter().enumerate() {
                         out.add(
                             Kind::Vertex,
                             hash([mesh_key.as_slice(), &(idx as u64).to_le_bytes()].concat()),

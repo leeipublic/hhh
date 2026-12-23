@@ -154,6 +154,10 @@ fn main() -> ExitCode {
     }
     reader_contract::isolation();
     project_formats::run();
+    project_formats::work_saves(None);
+    if let Some(dir) = std::env::var_os("HHH_QA_EDIT_SAMPLES") {
+        project_formats::work_saves(Some(std::path::Path::new(&dir)));
+    }
     if let Some(dir) = std::env::var_os("HHH_QA_PROJECT_SAMPLES") {
         project_formats::native_samples(std::path::Path::new(&dir));
     }

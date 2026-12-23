@@ -84,6 +84,9 @@ impl Measurements {
     }
 }
 impl Work {
+    pub(super) fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
     pub(super) fn protect(&mut self, f: impl Fn(Tag) -> Tag) {
         for (id, value) in self.0.values_mut().flatten() {
             *id = f(*id);
