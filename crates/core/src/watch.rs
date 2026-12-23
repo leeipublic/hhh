@@ -89,6 +89,87 @@ mod dispatch {
         }
     }
 
+    // notify owns a separate Windows completion thread. Aligning the tracker
+    // alone cannot help if the first notice is delivered after the next save.
+    // Prime that private thread before attaching the project. Never write a
+    // probe into the selected tree or send it through the event queue.
+    pub(super) fn watcher(
+        handler: impl notify::EventHandler,
+        config: notify::Config,
+    ) -> notify::Result<notify::RecommendedWatcher> {
+        use notify::Watcher;
+        if !ADJUSTED.get() {
+            return notify::RecommendedWatcher::new(handler, config);
+        }
+        primed(handler, config)
+    }
+
+    fn primed(
+        mut handler: impl notify::EventHandler,
+        config: notify::Config,
+    ) -> notify::Result<notify::RecommendedWatcher> {
+        use notify::{RecommendedWatcher, RecursiveMode, Watcher};
+        use std::sync::{
+            Arc,
+            atomic::{AtomicBool, Ordering},
+            mpsc,
+        };
+        let Ok(dir) = tempfile::tempdir() else {
+            return RecommendedWatcher::new(handler, config);
+        };
+        let (ready, rx) = mpsc::sync_channel(1);
+        let warming = Arc::new(AtomicBool::new(true));
+        let initial = Arc::clone(&warming);
+        let mut watcher = RecommendedWatcher::new(
+            move |event| {
+                if initial.load(Ordering::Acquire) {
+                    // SAFETY: only this watcher's own Windows callback thread.
+                    // Its lifetime ends with the watcher. Leave manually tuned
+                    // threads and other process classes alone.
+                    unsafe {
+                        if GetPriorityClass(GetCurrentProcess()) == BELOW_NORMAL_PRIORITY_CLASS
+                            && GetThreadPriority(GetCurrentThread()) == THREAD_PRIORITY_NORMAL
+                        {
+                            SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST);
+                        }
+                    }
+                    let _ = ready.try_send(());
+                    return;
+                }
+                handler.handle_event(event);
+            },
+            config,
+        )?;
+        if watcher
+            .watch(dir.path(), RecursiveMode::NonRecursive)
+            .is_ok()
+        {
+            if std::fs::File::create_new(dir.path().join("ready")).is_ok() {
+                let _ = rx.recv_timeout(std::time::Duration::from_secs(2));
+            }
+            // Synchronous detach. Never reuse a watcher with an extra scope.
+            watcher.unwatch(dir.path())?;
+        }
+        warming.store(false, Ordering::Release);
+        Ok(watcher)
+    }
+
+    #[test]
+    fn priming_forwards_only_project_events_including_the_first_save() {
+        use notify::{RecursiveMode, Watcher};
+        use std::{sync::mpsc, time::Duration};
+        let project = tempfile::tempdir().unwrap();
+        let root = project.path().canonicalize().unwrap();
+        let (tx, rx) = mpsc::channel();
+        let mut watcher = primed(tx, notify::Config::default()).unwrap();
+        assert!(rx.try_recv().is_err());
+        watcher.watch(&root, RecursiveMode::Recursive).unwrap();
+        let first = root.join("first.docx");
+        std::fs::write(&first, b"first").unwrap();
+        let event = rx.recv_timeout(Duration::from_secs(5)).unwrap().unwrap();
+        assert_eq!(event.paths, vec![first]);
+    }
+
     #[test]
     fn observer_restores_the_callers_priority() {
         // SAFETY: only query the current thread.
@@ -562,7 +643,11 @@ impl Tracker {
         let stats = Arc::new(CallbackStats::default());
         #[cfg(debug_assertions)]
         let counts = stats.clone();
-        let mut watcher = RecommendedWatcher::new(
+        #[cfg(windows)]
+        let make_watcher = dispatch::watcher;
+        #[cfg(not(windows))]
+        let make_watcher = RecommendedWatcher::new;
+        let mut watcher = make_watcher(
             move |event: notify::Result<Event>| {
                 let received = Instant::now();
                 enqueue(&tx, &flag, received, event);
