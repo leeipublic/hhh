@@ -12,25 +12,25 @@
       "other": "匯入 {count} 個檔案"
     },
     "changes.added": {
-      "other": "新增{count}個字元"
+      "other": "新增 {count} 個字元"
     },
     "changes.removed": {
-      "other": "已刪除 {count} 個字元"
+      "other": "刪除 {count} 個字元"
     },
     "journal.latest": {
-      "other": "最新的 {count} 節省"
+      "other": "最近 {count} 次儲存"
     },
     "journal.files": {
       "other": "{count} 個檔案"
     },
     "journal.characters": {
-      "other": "{count} 字元"
+      "other": "{count} 個字元"
     },
     "journal.sessions": {
-      "other": "{count}次"
+      "other": "{count} 個工作時段"
     },
     "journal.minutes": {
-      "other": "{count}分"
+      "other": "{count} 分鐘"
     },
     "activityOverview.deviceActivity": "裝置活動",
     "activityOverview.dateRange": "日期範圍",
@@ -868,7 +868,7 @@
     "sessionApps.foregroundAppSequence": "前景應用程式序列",
     "sessionApps.foregroundPeriodsByApp": "依應用程式預覽期",
     "sessionApps.noForegroundTimeDetected": "冇預測到前景。",
-    "sessionApps.hatching": "刺痛 □",
+    "sessionApps.hatching": "斜線 ·",
     "sessionApps.unknownPeriods": "未知期數 ",
     "sessionApps.inFront": "在前面",
     "sessionApps.foreground": "前景",
@@ -904,11 +904,11 @@
     "sessionApps.checkingApps": "正在檢查應用程式...",
     "sessionApps.loadEarlierRecords": "載入先前的紀錄",
     "timelapse.perWindow": "每個視窗",
-    "timelapse.split": "拆分",
+    "timelapse.split": "分割",
     "timelapse.activeWindow": "作用中的視窗",
-    "timelapse.queued": "已排程",
+    "timelapse.queued": "排緊隊",
     "timelapse.choosingScenes": "選擇的場景",
-    "timelapse.rendering": "調整中",
+    "timelapse.rendering": "渲染緊",
     "timelapse.checking": "檢查中",
     "timelapse.ready": "已就緒",
     "timelapse.failed": "失敗",
@@ -931,7 +931,7 @@
     "timelapse.unmask": "解密",
     "timelapse.leftOut": "略出",
     "timelapse.restore": "還原",
-    "timelapse.pinned": "刺入",
+    "timelapse.pinned": "已釘選",
     "timelapse.unpin": "取消",
     "timelapse.expectedLengthAbout": "預期長度 ",
     "timelapse.theFootageIsShortSoTheResult": " · 片段很短, 因此結果比選擇的短。場景唔會重複。",
@@ -1000,7 +1000,7 @@
     "windowCapture.connectingConnecting": "連接{connecting}",
     "windowCapture.pausedCountpaused": "已暫停 {countpaused}",
     "windowCapture.excludedAreasMasks": "排除區域 {masks}",
-    "windowCapture.gapsCountgapcountfailed": "空白{countgapcountfailed}",
+    "windowCapture.gapsCountgapcountfailed": "中斷 {countgapcountfailed} 次",
     "windowCapture.spaceLeft": "剩餘空間 ",
     "windowCapture.over80OfRecordingStorageIsUsed": "超过 80% 的紀錄儲存。只能用於影像停止。檔案紀錄繼續。",
     "windowCapture.someScenesAreSkippedBecauseTheDevice": "有些畫面被跳過, 因為裝置正忙碌。請試著錄入少或小的視窗。檔案錄入繼續。",
@@ -1522,46 +1522,46 @@
     "affix.startDivider": "·",
     "affix.recorded": "",
     "journal.skippedAnalysis": {
-      "other": "在分析中跳過 {shown} 個檔案。儲存再次啟動新檢查。"
+      "other": "分析時略過咗 {shown} 個檔案。再儲存就會重新檢查。"
     },
     "affix.days": "",
     "affix.hour": ":",
     "affix.start": " · ",
     "affix.itemDivider": " · ",
     "recordingIndex.untracked": {
-      "other": "未能追蹤 {shown} 個檔案的字節變更。請檢查鎖或硬連結。繼續檢查剩下的檔案。"
+      "other": "未能追蹤 {shown} 個檔案嘅位元組變化。請檢查檔案鎖或硬連結。其餘檔案會繼續檢查。"
     },
     "affix.images": "",
     "affix.atLeast": "+",
     "timelapse.gaps": {
-      "other": "{names}有紀錄空間呢啲範圍被漏掉了"
+      "other": "{names} 嘅錄影有中斷，會略過呢啲時段。"
     },
     "timelapse.recordingCount": {
-      "other": "{shown} 視窗錄音"
+      "other": "{shown} 段視窗錄影"
     },
     "timelapse.renderCount": {
-      "other": "{shown} 度過"
+      "other": "{shown} 段縮時影片"
     },
     "timelapse.eraseLocal": "{tracks} 和 {renders} ({size}) 將從此裝置中刪除。這未能取消。匯出 MP4 個檔案留在應用程式之外。",
     "windowCapture.recordingWindows": {
-      "other": "正在錄制{shown}個視窗"
+      "other": "錄緊 {shown} 個視窗"
     },
     "affix.perHour": " 每小時",
     "errorText.noFiles": {
-      "other": "未能開啟 {shown} 個支援的檔案。"
+      "other": "開唔到 {shown} 個支援嘅檔案。"
     },
     "errorText.someFiles": {
-      "other": "未能開啟 {shown} 個支援的檔案。其他的檔案仍被錄入。"
+      "other": "開唔到 {shown} 個支援嘅檔案。其餘檔案會繼續記錄。"
     },
     "affix.body": "",
     "workSummary.regionsChanged": {
-      "other": "{all} 個區域中的{n} 變更"
+      "other": "共 {all} 個區域，改動咗 {n} 個"
     },
     "workSummary.sheetAddresses": {
-      "other": "按儲存格位址排 {n} 頁"
+      "other": "按儲存格位置比較 {n} 張工作表"
     },
     "counts.files": {
-      "other": "{count} 份文件"
+      "other": "{count} 個檔案"
     }
   }
 }

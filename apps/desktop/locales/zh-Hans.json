@@ -12,25 +12,25 @@
       "other": "导入 {count} 个文件"
     },
     "changes.added": {
-      "other": "添加{count}个字符"
+      "other": "新增 {count} 个字符"
     },
     "changes.removed": {
-      "other": "删除{count}个字符"
+      "other": "删除 {count} 个字符"
     },
     "journal.latest": {
-      "other": "最新的{count}个节选"
+      "other": "最近 {count} 次保存"
     },
     "journal.files": {
       "other": "{count} 个文件"
     },
     "journal.characters": {
-      "other": "{count}个字符"
+      "other": "{count} 个字符"
     },
     "journal.sessions": {
-      "other": "{count}届会议"
+      "other": "{count} 个工作时段"
     },
     "journal.minutes": {
-      "other": "{count}分钟"
+      "other": "{count} 分钟"
     },
     "activityOverview.deviceActivity": "设备活动",
     "activityOverview.dateRange": "日期范围",
@@ -868,7 +868,7 @@
     "sessionApps.foregroundAppSequence": "前景应用程序序列",
     "sessionApps.foregroundPeriodsByApp": "应用的前景期",
     "sessionApps.noForegroundTimeDetected": "没有检测到前景时间。",
-    "sessionApps.hatching": "恨恨恨",
+    "sessionApps.hatching": "斜线 ·",
     "sessionApps.unknownPeriods": "未知时期 ",
     "sessionApps.inFront": "在前面的门前",
     "sessionApps.foreground": "前景",
@@ -908,7 +908,7 @@
     "timelapse.activeWindow": "活动窗口",
     "timelapse.queued": "已排队",
     "timelapse.choosingScenes": "选择场景",
-    "timelapse.rendering": "调试",
+    "timelapse.rendering": "正在渲染",
     "timelapse.checking": "正在检查",
     "timelapse.ready": "准备",
     "timelapse.failed": "失败",
@@ -931,7 +931,7 @@
     "timelapse.unmask": "解码",
     "timelapse.leftOut": "丢弃",
     "timelapse.restore": "恢复",
-    "timelapse.pinned": "粘贴",
+    "timelapse.pinned": "已固定",
     "timelapse.unpin": "取消",
     "timelapse.expectedLengthAbout": "预期长度 ",
     "timelapse.theFootageIsShortSoTheResult": " 片段很短,结果比所选的短,没有重复。",
@@ -1000,7 +1000,7 @@
     "windowCapture.connectingConnecting": "连接{connecting}",
     "windowCapture.pausedCountpaused": "暂停{countpaused}次",
     "windowCapture.excludedAreasMasks": "不包括的地区 {masks}",
-    "windowCapture.gapsCountgapcountfailed": "差距{countgapcountfailed}",
+    "windowCapture.gapsCountgapcountfailed": "中断 {countgapcountfailed} 次",
     "windowCapture.spaceLeft": "空格左侧 ",
     "windowCapture.over80OfRecordingStorageIsUsed": "超过80%的录音存储被使用。仅限视频停止; 文件记录继续。",
     "windowCapture.someScenesAreSkippedBecauseTheDevice": "有些场景因设备繁忙而被跳过。尝试记录更少或较小的窗口。文件记录继续。",
@@ -1028,7 +1028,7 @@
     "windowCapture.spaceLeft2": "左侧空间 ",
     "windowCapture.timelapse": "延时摄影",
     "windowCapture.makeAutomaticallyAfterStopping": "停止后自动生成",
-    "windowCapture.secondsS": "{seconds} 小时",
+    "windowCapture.secondsS": "{seconds} 秒",
     "windowCapture.length": "长度",
     "windowCapture.sS": "{s} 小时",
     "windowCapture.connectingToTheWindowRecordingStatusAppears": "正在连接到窗口。记录状态出现在第一个框架之后。",
@@ -1522,46 +1522,46 @@
     "affix.startDivider": "·",
     "affix.recorded": "",
     "journal.skippedAnalysis": {
-      "other": "分析时跳过{shown}份文件。保存再次触发新的检查。"
+      "other": "分析时跳过了 {shown} 个文件。再次保存后会重新检查。"
     },
     "affix.days": "",
     "affix.hour": ":",
     "affix.start": " · ",
     "affix.itemDivider": " · ",
     "recordingIndex.untracked": {
-      "other": "无法跟踪{shown}份文件中的字节更改。检查锁定或硬链接。其余文件的检查还在继续。"
+      "other": "无法跟踪 {shown} 个文件的字节变化。请检查文件锁或硬链接。其他文件仍会继续检查。"
     },
     "affix.images": "",
     "affix.atLeast": "+",
     "timelapse.gaps": {
-      "other": "{names}个有记录缺口,这些范围被排除在外。"
+      "other": "{names} 的录制存在中断。将跳过这些时段。"
     },
     "timelapse.recordingCount": {
-      "other": "{shown}个窗口录音"
+      "other": "{shown} 段窗口录制"
     },
     "timelapse.renderCount": {
-      "other": "{shown} 个时差"
+      "other": "{shown} 段延时视频"
     },
     "timelapse.eraseLocal": "从此设备中删除 {tracks} 和 {renders} ({size})。无法撤消。导出 MP4 文件时不在此应用程序之列。",
     "windowCapture.recordingWindows": {
-      "other": "记录{shown}个窗口"
+      "other": "正在录制 {shown} 个窗口"
     },
     "affix.perHour": " 每小时",
     "errorText.noFiles": {
-      "other": "无法打开 {shown} 个支持文件。"
+      "other": "无法打开 {shown} 个受支持的文件。"
     },
     "errorText.someFiles": {
-      "other": "无法打开 {shown} 个支持的文件。其他文件仍然被记录。"
+      "other": "无法打开 {shown} 个受支持的文件。其他文件仍会继续记录。"
     },
     "affix.body": "",
     "workSummary.regionsChanged": {
-      "other": "{all}个区域中的{n}个改变"
+      "other": "共 {all} 个区域，其中 {n} 个已更改"
     },
     "workSummary.sheetAddresses": {
-      "other": "按单元格地址分列的{n}页"
+      "other": "按单元格地址比较 {n} 个工作表"
     },
     "counts.files": {
-      "other": "{count}份档案"
+      "other": "{count} 个文件"
     }
   }
 }

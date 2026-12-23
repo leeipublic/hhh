@@ -13,31 +13,31 @@
       "other": "Importar {count} archivos"
     },
     "changes.added": {
-      "one": "{count} caracteres añadidos",
+      "one": "{count} carácter añadido",
       "other": "{count} caracteres añadidos"
     },
     "changes.removed": {
-      "one": "{count} caracteres suprimidos",
-      "other": "{count} caracteres suprimidos"
+      "one": "{count} carácter eliminado",
+      "other": "{count} caracteres eliminados"
     },
     "journal.latest": {
-      "one": "Últimas {count} guardar",
-      "other": "Últimas {count} salvaciones"
+      "one": "Último guardado ({count})",
+      "other": "Últimos {count} guardados"
     },
     "journal.files": {
       "one": "{count} archivo",
       "other": "{count} archivos"
     },
     "journal.characters": {
-      "one": "{count} char",
+      "one": "{count} carácter",
       "other": "{count} caracteres"
     },
     "journal.sessions": {
-      "one": "{count}o período de sesiones",
+      "one": "{count} sesión",
       "other": "{count} sesiones"
     },
     "journal.minutes": {
-      "one": "{count} minutos",
+      "one": "{count} minuto",
       "other": "{count} minutos"
     },
     "activityOverview.deviceActivity": "Actividad del dispositivo",
@@ -259,7 +259,7 @@
     "import.alreadyImportedAndSkipped": " Ya importado y omitido ",
     "import.viewSupportedFormats": "Ver formatos compatibles",
     "import.supportedFileFormats": "Formatos de archivo compatibles",
-    "import.artPSDKRAAICLIP": "Art · PSD, KRA, AI, CLIP",
+    "import.artPSDKRAAICLIP": "Arte · PSD, KRA, AI, CLIP",
     "import.documentsHWPXDOCXXLSXPPTX": "Documentos · HWPX, DOCX, XLSX, PPTX",
     "import.designAnd3DDWGBLEND": "Diseño y 3D · DWG, BLEND",
     "import.videoAudioAndGamesPRPROJRPPTSCN": "Video, audio y juegos · PRPROJ, RPP, TSCN",
@@ -350,7 +350,7 @@
     "import.intermediateVersion": "Versión intermedia",
     "import.chooseImportedRecordToLink": "Elija el registro importado al enlace",
     "import.record3": "Registrar",
-    "import.record4": "→ Record",
+    "import.record4": "→ Registro",
     "import.saveBothLinks": "Guardar ambos enlaces",
     "import.earlierVersion2": "Versión anterior",
     "import.chooseAnEarlierVersionOfThisWork": "Elija una versión anterior de este trabajo",
@@ -395,7 +395,7 @@
     "inspection.layers": "Capas",
     "inspection.width": "Ancho",
     "inspection.height": "Alto",
-    "inspection.editorTotal": "Editor total",
+    "inspection.editorTotal": "Total del editor",
     "inspection.s": "s",
     "inspection.nodes": "Nodos",
     "inspection.instances": "Casos",
@@ -876,7 +876,7 @@
     "sessionApps.foregroundAppSequence": "Secuencia de aplicación de primer plano",
     "sessionApps.foregroundPeriodsByApp": "Períodos previos por aplicación",
     "sessionApps.noForegroundTimeDetected": "No se ha detectado ningún tiempo de primer plano.",
-    "sessionApps.hatching": "Sombreado ·",
+    "sessionApps.hatching": "Rayado ·",
     "sessionApps.unknownPeriods": "Períodos desconocidos ",
     "sessionApps.inFront": "Delante.",
     "sessionApps.foreground": "Preámbulo",
@@ -916,7 +916,7 @@
     "timelapse.activeWindow": "Ventana activa",
     "timelapse.queued": "En cola",
     "timelapse.choosingScenes": "Escoger escenas",
-    "timelapse.rendering": "Rendering",
+    "timelapse.rendering": "Procesando",
     "timelapse.checking": "Comprobación",
     "timelapse.ready": "Listos",
     "timelapse.failed": "Error",
@@ -939,7 +939,7 @@
     "timelapse.unmask": "Desenmascarar",
     "timelapse.leftOut": "Fuera.",
     "timelapse.restore": "Restaurar",
-    "timelapse.pinned": "Pinned",
+    "timelapse.pinned": "Fijado",
     "timelapse.unpin": "Despin",
     "timelapse.expectedLengthAbout": "Longitud prevista ",
     "timelapse.theFootageIsShortSoTheResult": " · La grabación es corta, por lo que el resultado es más corto de lo elegido. Las escenas no se repiten.",
@@ -1008,7 +1008,7 @@
     "windowCapture.connectingConnecting": "Conectando {connecting}",
     "windowCapture.pausedCountpaused": "Pausa {countpaused}",
     "windowCapture.excludedAreasMasks": "Zonas excluidas {masks}",
-    "windowCapture.gapsCountgapcountfailed": "Gaps {countgapcountfailed}",
+    "windowCapture.gapsCountgapcountfailed": "Interrupciones: {countgapcountfailed}",
     "windowCapture.spaceLeft": "Espacio restante ",
     "windowCapture.over80OfRecordingStorageIsUsed": "Se utiliza más del 80% del almacenamiento de grabación. En el límite sólo se detiene el vídeo; la grabación de archivos continúa.",
     "windowCapture.someScenesAreSkippedBecauseTheDevice": "Algunas escenas se saltan porque el dispositivo está ocupado. Intente grabar menos o más pequeñas ventanas. La grabación de archivos continúa.",
@@ -1059,7 +1059,7 @@
     "workLog.includeEarlierRecords": "Incluir registros anteriores",
     "workLog.onlySavesInThisFolder": "Sólo guarda en esta carpeta",
     "workLog.unknownDate": "Fecha desconocida",
-    "workLog.rescan": "Rescan · ",
+    "workLog.rescan": "Volver a analizar · ",
     "workLog.pastWork": "Trabajos anteriores · ",
     "workLog.movedPathNoNewSave": "Ruta movida · No hay nuevo guardar",
     "workLog.dailyChanges": " cambios diarios",
@@ -1434,7 +1434,7 @@
     "log.hr": " h",
     "log.min": " min",
     "log.s": "s",
-    "log.editorTotal": "Editor total ",
+    "log.editorTotal": "Total del editor ",
     "log.item0S": "0 s",
     "log.layerCountUnchanged": "Conteo de capas sin cambios",
     "log.layers": "Capas ",
@@ -1530,49 +1530,49 @@
     "affix.startDivider": "·",
     "affix.recorded": "",
     "journal.skippedAnalysis": {
-      "one": "Omitir el archivo {shown} durante el análisis. Guardar de nuevo desencadena un nuevo cheque.",
-      "other": "Se saltaron {shown} archivos durante el análisis. Guardar de nuevo desencadena un nuevo cheque."
+      "one": "El análisis omitió {shown} archivo. Vuelve a guardarlo para comprobarlo.",
+      "other": "El análisis omitió {shown} archivos. Vuelve a guardarlos para comprobarlos."
     },
     "affix.days": "",
     "affix.hour": ":",
     "affix.start": " · ",
     "affix.itemDivider": " · ",
     "recordingIndex.untracked": {
-      "one": "No se pudo rastrear los cambios de bytes en el archivo {shown}. Compruebe si hay bloqueos o enlaces duros. La comprobación continúa para los archivos restantes.",
-      "other": "No se pudo rastrear los cambios de bytes en los archivos {shown}. Compruebe si hay bloqueos o enlaces duros. La comprobación continúa para los archivos restantes."
+      "one": "No se pudieron seguir los cambios de bytes en {shown} archivo. Comprueba los bloqueos o enlaces físicos. Los demás se siguen comprobando.",
+      "other": "No se pudieron seguir los cambios de bytes en {shown} archivos. Comprueba los bloqueos o enlaces físicos. Los demás se siguen comprobando."
     },
     "affix.images": "",
     "affix.atLeast": "+",
     "timelapse.gaps": {
-      "one": "{names} tiene huecos de grabación, esos rangos se han dejado fuera.",
-      "other": "El {names} tiene huecos de registro, y esos rangos quedan fuera."
+      "one": "Hay interrupciones en la grabación de {names}. Se omitirán esos intervalos.",
+      "other": "Hay interrupciones en la grabación de {names}. Se omitirán esos intervalos."
     },
     "timelapse.recordingCount": {
-      "one": "Grabación de ventanas {shown}",
+      "one": "{shown} grabación de ventana",
       "other": "{shown} grabaciones de ventanas"
     },
     "timelapse.renderCount": {
-      "one": "timelapse {shown}",
-      "other": "{shown} timelaps"
+      "one": "{shown} vídeo acelerado",
+      "other": "{shown} vídeos acelerados"
     },
     "timelapse.eraseLocal": "{tracks} y {renders} ({size}) se eliminarán de este dispositivo. Esto no se puede deshacer. Los archivos exportados MP4 permanecen fuera de la aplicación.",
     "windowCapture.recordingWindows": {
-      "one": "Grabación de la ventana {shown}",
-      "other": "Grabación de {shown} ventanas"
+      "one": "Grabando {shown} ventana",
+      "other": "Grabando {shown} ventanas"
     },
     "affix.perHour": " por hora",
     "errorText.noFiles": {
-      "one": "No se pudo abrir el archivo {shown} soportado.",
+      "one": "No se pudo abrir {shown} archivo compatible.",
       "other": "No se pudieron abrir {shown} archivos compatibles."
     },
     "errorText.someFiles": {
-      "one": "No se pudo abrir el archivo compatible con {shown}. Otros archivos todavía se registran.",
-      "other": "No se pudieron abrir los archivos compatibles con {shown}. Otros archivos todavía se registran."
+      "one": "No se pudo abrir {shown} archivo compatible. Los demás se siguen registrando.",
+      "other": "No se pudieron abrir {shown} archivos compatibles. Los demás se siguen registrando."
     },
     "affix.body": "",
     "workSummary.regionsChanged": {
       "one": "{n} de {all} regiones modificadas",
-      "other": "{n} de las {all} regiones modificadas"
+      "other": "{n} de {all} regiones modificadas"
     },
     "workSummary.sheetAddresses": {
       "one": "{n} hoja por dirección de celda",

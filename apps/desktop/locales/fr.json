@@ -21,23 +21,23 @@
       "other": "{count} caractères supprimés"
     },
     "journal.latest": {
-      "one": "Derniers {count} arrêts",
-      "other": "Les derniers {count} arrêts"
+      "one": "Dernière sauvegarde ({count})",
+      "other": "{count} dernières sauvegardes"
     },
     "journal.files": {
       "one": "{count} fichier",
       "other": "{count} fichiers"
     },
     "journal.characters": {
-      "one": "{count} char",
-      "other": "{count} charniers"
+      "one": "{count} caractère",
+      "other": "{count} caractères"
     },
     "journal.sessions": {
-      "one": "{count}e session",
+      "one": "{count} session",
       "other": "{count} sessions"
     },
     "journal.minutes": {
-      "one": "{count} minutes",
+      "one": "{count} minute",
       "other": "{count} minutes"
     },
     "activityOverview.deviceActivity": "Activité de l’appareil",
@@ -876,7 +876,7 @@
     "sessionApps.foregroundAppSequence": "Séquence de l'application de premier plan",
     "sessionApps.foregroundPeriodsByApp": "Périodes d'avant-plan par application",
     "sessionApps.noForegroundTimeDetected": "Pas de temps d'avant-garde détecté.",
-    "sessionApps.hatching": "Éclosion",
+    "sessionApps.hatching": "Hachures ·",
     "sessionApps.unknownPeriods": "Périodes inconnues ",
     "sessionApps.inFront": "Devant",
     "sessionApps.foreground": "Avant-propos",
@@ -912,11 +912,11 @@
     "sessionApps.checkingApps": "Vérification des applications...",
     "sessionApps.loadEarlierRecords": "Charger les enregistrements antérieurs",
     "timelapse.perWindow": "Par fenêtre",
-    "timelapse.split": "Séparation",
+    "timelapse.split": "Scinder",
     "timelapse.activeWindow": "Fenêtre active",
-    "timelapse.queued": "Demande en réponse",
+    "timelapse.queued": "En attente",
     "timelapse.choosingScenes": "Choisir des scènes",
-    "timelapse.rendering": "Rendus",
+    "timelapse.rendering": "Rendu en cours",
     "timelapse.checking": "Vérification",
     "timelapse.ready": "Prêt",
     "timelapse.failed": "Échec",
@@ -939,7 +939,7 @@
     "timelapse.unmask": "Démasque",
     "timelapse.leftOut": "À l'extérieur",
     "timelapse.restore": "Rétablir",
-    "timelapse.pinned": "Pinnés",
+    "timelapse.pinned": "Épinglé",
     "timelapse.unpin": "Débrancher",
     "timelapse.expectedLengthAbout": "Durée prévue ",
     "timelapse.theFootageIsShortSoTheResult": " · La séquence est courte, donc le résultat est plus court que choisi. Les scènes ne sont pas répétées.",
@@ -1008,7 +1008,7 @@
     "windowCapture.connectingConnecting": "Connexion {connecting}",
     "windowCapture.pausedCountpaused": "Pause {countpaused}",
     "windowCapture.excludedAreasMasks": "Zones exclues {masks}",
-    "windowCapture.gapsCountgapcountfailed": "Lacunes {countgapcountfailed}",
+    "windowCapture.gapsCountgapcountfailed": "Interruptions : {countgapcountfailed}",
     "windowCapture.spaceLeft": "Espace gauche ",
     "windowCapture.over80OfRecordingStorageIsUsed": "Plus de 80 % du stockage d'enregistrement est utilisé. À la limite, seuls les enregistrements vidéo s'arrêtent; l'enregistrement de fichiers se poursuit.",
     "windowCapture.someScenesAreSkippedBecauseTheDevice": "Certaines scènes sont ignorées parce que l'appareil est occupé. Essayez d'enregistrer moins ou plus petites fenêtres. L'enregistrement de fichiers continue.",
@@ -1530,56 +1530,56 @@
     "affix.startDivider": "·",
     "affix.recorded": "",
     "journal.skippedAnalysis": {
-      "one": "Sauté le fichier {shown} pendant l'analyse. L'enregistrement déclenche une nouvelle vérification.",
-      "other": "Sauté {shown} fichiers pendant l'analyse. L'enregistrement déclenche une nouvelle vérification."
+      "one": "{shown} fichier ignoré lors de l’analyse. Enregistrez-le à nouveau pour relancer la vérification.",
+      "other": "{shown} fichiers ignorés lors de l’analyse. Enregistrez-les à nouveau pour relancer la vérification."
     },
     "affix.days": "",
     "affix.hour": ":",
     "affix.start": " · ",
     "affix.itemDivider": " · ",
     "recordingIndex.untracked": {
-      "one": "Impossible de suivre les changements d'octet dans le fichier {shown}. Vérifiez les verrous ou les liens durs. La vérification se poursuit pour les fichiers restants.",
-      "other": "Impossible de suivre les changements d'octet dans {shown} fichiers. Vérifiez les verrous ou les liens durs. La vérification se poursuit pour les fichiers restants."
+      "one": "Impossible de suivre les variations d’octets de {shown} fichier. Vérifiez les verrous et les liens physiques. Le contrôle des autres fichiers continue.",
+      "other": "Impossible de suivre les variations d’octets de {shown} fichiers. Vérifiez les verrous et les liens physiques. Le contrôle des autres fichiers continue."
     },
     "affix.images": "",
     "affix.atLeast": "+",
     "timelapse.gaps": {
-      "one": "{names} a des lacunes d'enregistrement. Ces plages sont laissées de côté.",
-      "other": "{names} ont des lacunes d'enregistrement. Ces plages sont laissées de côté."
+      "one": "L’enregistrement de {names} comporte des interruptions. Ces intervalles seront exclus.",
+      "other": "L’enregistrement de {names} comporte des interruptions. Ces intervalles seront exclus."
     },
     "timelapse.recordingCount": {
       "one": "{shown} enregistrement de fenêtre",
       "other": "{shown} enregistrements de fenêtres"
     },
     "timelapse.renderCount": {
-      "one": "{shown} timelapse",
-      "other": "{shown} timelapses"
+      "one": "{shown} vidéo accélérée",
+      "other": "{shown} vidéos accélérées"
     },
     "timelapse.eraseLocal": "{tracks} et {renders} ({size}) seront supprimés de cet appareil. Ceci ne peut pas être annulé. Exporté MP4 fichiers restent en dehors de l'application.",
     "windowCapture.recordingWindows": {
-      "one": "Enregistrement de la fenêtre {shown}",
+      "one": "Enregistrement de {shown} fenêtre",
       "other": "Enregistrement de {shown} fenêtres"
     },
     "affix.perHour": " par heure",
     "errorText.noFiles": {
-      "one": "Impossible d'ouvrir {shown} fichier supporté.",
-      "other": "Impossible d'ouvrir {shown} fichiers pris en charge."
+      "one": "Impossible d’ouvrir {shown} fichier pris en charge.",
+      "other": "Impossible d’ouvrir {shown} fichiers pris en charge."
     },
     "errorText.someFiles": {
-      "one": "Impossible d'ouvrir le fichier {shown} pris en charge. D'autres fichiers sont toujours enregistrés.",
-      "other": "Impossible d'ouvrir {shown} fichiers pris en charge. D'autres fichiers sont encore enregistrés."
+      "one": "Impossible d’ouvrir {shown} fichier pris en charge. Les autres restent suivis.",
+      "other": "Impossible d’ouvrir {shown} fichiers pris en charge. Les autres restent suivis."
     },
     "affix.body": "",
     "workSummary.regionsChanged": {
-      "one": "{n} de {all} régions ont changé",
-      "other": "{n} des {all} régions ont changé"
+      "one": "{n} zone modifiée sur {all}",
+      "other": "{n} zones modifiées sur {all}"
     },
     "workSummary.sheetAddresses": {
-      "one": "{n} feuille par adresse cellulaire",
-      "other": "{n} feuilles par adresse cellulaire"
+      "one": "{n} feuille par adresse de cellule",
+      "other": "{n} feuilles par adresse de cellule"
     },
     "counts.files": {
-      "one": "{count} dossier",
+      "one": "{count} fichier",
       "other": "{count} fichiers"
     }
   }

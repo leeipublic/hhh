@@ -16,18 +16,18 @@
       "other": "{count} caratteri aggiunti"
     },
     "changes.removed": {
-      "one": "{count} carattere soppresso",
+      "one": "{count} carattere eliminato",
       "other": "{count} caratteri eliminati"
     },
     "journal.latest": {
-      "one": "L'ultimo salvataggio {count}",
-      "other": "Ultimi {count} salva"
+      "one": "Ultimo salvataggio ({count})",
+      "other": "Ultimi {count} salvataggi"
     },
     "journal.files": {
       "other": "{count} file"
     },
     "journal.characters": {
-      "one": "{count} char",
+      "one": "{count} carattere",
       "other": "{count} caratteri"
     },
     "journal.sessions": {
@@ -35,7 +35,7 @@
       "other": "{count} sessioni"
     },
     "journal.minutes": {
-      "one": "{count} minuti",
+      "one": "{count} minuto",
       "other": "{count} minuti"
     },
     "activityOverview.deviceActivity": "Attività del dispositivo",
@@ -75,7 +75,7 @@
     "activityOverview.activity": "Attività",
     "activityOverview.entirePeriod": "Periodo intero",
     "activityOverview.compareLocalVersions": "Confronta le versioni locali",
-    "activityOverview.metric": "Metric",
+    "activityOverview.metric": "Metrica",
     "activityOverview.before": "Prima",
     "activityOverview.after": "Dopo",
     "activityOverview.comparePictures": "Confronta le immagini",
@@ -548,7 +548,7 @@
     "journal.pastWork": "Lavori precedenti",
     "journal.noLinkedSession": "Nessuna sessione collegata",
     "journal.loadEarlierRecords": "Carica le registrazioni precedenti",
-    "journal.break2": " · Break ",
+    "journal.break2": " · Pausa ",
     "journal.totalRuntimeByApp": "Durata totale per app",
     "journal.totalsCompletedRecordsByAppNameRuntime": "Totale dei record completati per nome app. Runtime può sovrapporsi tra le applicazioni.",
     "journal.deletedOrUnreadableIntervalsAreExcluded": "Sono esclusi gli intervalli eliminati o illeggibili.",
@@ -874,7 +874,7 @@
     "sessionApps.foregroundAppSequence": "Sequenza app di primo piano",
     "sessionApps.foregroundPeriodsByApp": "Periodi di primo piano per app",
     "sessionApps.noForegroundTimeDetected": "Nessun tempo di primo piano rilevato.",
-    "sessionApps.hatching": "Hatching ·",
+    "sessionApps.hatching": "Tratteggio ·",
     "sessionApps.unknownPeriods": "Periodi sconosciuti ",
     "sessionApps.inFront": "Davanti",
     "sessionApps.foreground": "Primo piano",
@@ -912,9 +912,9 @@
     "timelapse.perWindow": "Per finestra",
     "timelapse.split": "Dividi",
     "timelapse.activeWindow": "Finestra attiva",
-    "timelapse.queued": "Queeed",
+    "timelapse.queued": "In coda",
     "timelapse.choosingScenes": "Scegliere le scene",
-    "timelapse.rendering": "Rendering",
+    "timelapse.rendering": "Elaborazione in corso",
     "timelapse.checking": "Controllo",
     "timelapse.ready": "Pronto",
     "timelapse.failed": "Operazione non riuscita",
@@ -937,7 +937,7 @@
     "timelapse.unmask": "Smaschera",
     "timelapse.leftOut": "Ritirata",
     "timelapse.restore": "Ripristina",
-    "timelapse.pinned": "Pinned",
+    "timelapse.pinned": "In evidenza",
     "timelapse.unpin": "Rimuovi",
     "timelapse.expectedLengthAbout": "Lunghezza prevista circa ",
     "timelapse.theFootageIsShortSoTheResult": " · Il filmato è corto, quindi il risultato è più breve di quello scelto. Le scene non vengono ripetute.",
@@ -1006,7 +1006,7 @@
     "windowCapture.connectingConnecting": "Collegamento {connecting}",
     "windowCapture.pausedCountpaused": "In pausa {countpaused}",
     "windowCapture.excludedAreasMasks": "Zone escluse {masks}",
-    "windowCapture.gapsCountgapcountfailed": "Gaps {countgapcountfailed}",
+    "windowCapture.gapsCountgapcountfailed": "Interruzioni: {countgapcountfailed}",
     "windowCapture.spaceLeft": "Spazio sinistro ",
     "windowCapture.over80OfRecordingStorageIsUsed": "Viene utilizzato oltre l'80% della memoria di registrazione. Al limite solo i video si fermano; la registrazione dei file continua.",
     "windowCapture.someScenesAreSkippedBecauseTheDevice": "Alcune scene vengono saltate perché il dispositivo è occupato. Prova a registrare finestre meno o più piccole. La registrazione dei file continua.",
@@ -1044,7 +1044,7 @@
     "workLog.saves": "Salvataggi",
     "workLog.edited": "Modificato",
     "workLog.converted": "Convertito",
-    "workLog.copied": "Copied",
+    "workLog.copied": "Copiato",
     "workLog.cropped": "Ritagliato",
     "workLog.filtered": "Filtrato",
     "workLog.formatted": "Formattato",
@@ -1528,56 +1528,56 @@
     "affix.startDivider": "·",
     "affix.recorded": "",
     "journal.skippedAnalysis": {
-      "one": "Ha saltato {shown} file durante l'analisi. Salvare di nuovo innesca un nuovo controllo.",
-      "other": "Ha saltato i file {shown} durante l'analisi. Salvataggio di nuovo innesca un nuovo controllo."
+      "one": "L’analisi ha saltato {shown} file. Salva di nuovo per ripetere il controllo.",
+      "other": "L’analisi ha saltato {shown} file. Salva di nuovo per ripetere il controllo."
     },
     "affix.days": "",
     "affix.hour": ":",
     "affix.start": " · ",
     "affix.itemDivider": " · ",
     "recordingIndex.untracked": {
-      "one": "Impossibile tracciare le modifiche del byte nel file {shown}. Controllare le serrature o i collegamenti rigidi. Il controllo continua per i file rimanenti.",
-      "other": "Impossibile tenere traccia delle modifiche del byte nei file {shown}. Controllare le serrature o i collegamenti rigidi. Il controllo continua per i file rimanenti."
+      "one": "Impossibile rilevare le variazioni di byte in {shown} file. Verifica blocchi o collegamenti fisici. Il controllo degli altri file continua.",
+      "other": "Impossibile rilevare le variazioni di byte in {shown} file. Verifica blocchi o collegamenti fisici. Il controllo degli altri file continua."
     },
     "affix.images": "",
     "affix.atLeast": "+",
     "timelapse.gaps": {
-      "one": "Il {names} ha dei vuoti di registrazione, questi intervalli sono esclusi.",
-      "other": "{names} hanno lacune di registrazione, questi intervalli sono esclusi."
+      "one": "La registrazione di {names} presenta interruzioni. Questi intervalli saranno esclusi.",
+      "other": "La registrazione di {names} presenta interruzioni. Questi intervalli saranno esclusi."
     },
     "timelapse.recordingCount": {
-      "one": "Registrazione delle finestre {shown}",
-      "other": "{shown} registrazioni delle finestre"
+      "one": "{shown} registrazione di finestra",
+      "other": "{shown} registrazioni di finestre"
     },
     "timelapse.renderCount": {
-      "one": "{shown} timelapse",
-      "other": "{shown} timelapses"
+      "one": "{shown} video in time-lapse",
+      "other": "{shown} video in time-lapse"
     },
     "timelapse.eraseLocal": "{tracks} e {renders} ({size}) saranno eliminati da questo dispositivo. Questo può essere annullato. Esportato MP4 file rimanere al di fuori dell'applicazione.",
     "windowCapture.recordingWindows": {
-      "one": "Registrazione della finestra {shown}",
+      "one": "Registrazione di {shown} finestra",
       "other": "Registrazione di {shown} finestre"
     },
     "affix.perHour": " all’ora",
     "errorText.noFiles": {
-      "one": "Impossibile aprire il file {shown}.",
-      "other": "Impossibile aprire i file supportati da {shown}."
+      "one": "Impossibile aprire {shown} file supportato.",
+      "other": "Impossibile aprire {shown} file supportati."
     },
     "errorText.someFiles": {
-      "one": "Impossibile aprire il file {shown}. Altri file sono ancora registrati.",
-      "other": "Impossibile aprire i file supportati da {shown}. Altri file sono ancora registrati."
+      "one": "Impossibile aprire {shown} file supportato. La registrazione degli altri file continua.",
+      "other": "Impossibile aprire {shown} file supportati. La registrazione degli altri file continua."
     },
     "affix.body": "",
     "workSummary.regionsChanged": {
-      "one": "{n} su {all} regione modificata",
-      "other": "{n} su {all} regioni modificate"
+      "one": "{n} area modificata su {all}",
+      "other": "{n} aree modificate su {all}"
     },
     "workSummary.sheetAddresses": {
-      "one": "Foglio {n} per indirizzo della cella",
-      "other": "{n} fogli per indirizzo della cella"
+      "one": "{n} foglio per indirizzo di cella",
+      "other": "{n} fogli per indirizzo di cella"
     },
     "counts.files": {
-      "one": "File {count}",
+      "one": "{count} file",
       "other": "{count} file"
     }
   }
