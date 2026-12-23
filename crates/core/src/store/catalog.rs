@@ -10,7 +10,10 @@ use sha2::{Digest, Sha256};
 use std::{
     io::Read,
     path::{Path, PathBuf},
-    sync::Mutex,
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
+    },
 };
 
 #[path = "local_formats.rs"]
@@ -169,6 +172,8 @@ impl Creation {
 
 pub(crate) struct Catalog {
     pub quiet: bool,
+    pub cancel: Arc<AtomicBool>,
+    selection: u64,
     db: Connection,
     key: [u8; 32],
     scope_id: [u8; 32],
@@ -311,12 +316,22 @@ fn choices(db: &Connection, key: &[u8; 32]) -> Result<LocalPolicy> {
     Ok(policy)
 }
 
+fn selection(db: &Connection, key: &[u8; 32]) -> Result<u64> {
+    Ok(get(db, key, "selection")?.unwrap_or_default())
+}
+
 pub(crate) fn optional_versions(path: &Path, key: &[u8; 32]) -> Result<Vec<&'static str>> {
     let path = path.with_extension("activity-index");
     if !path.try_exists().map_err(|_| "index")? {
         return Ok(Vec::new());
     }
-    let db = connection(&path)?;
+    let db = Connection::open_with_flags(
+        resolved(&path)?,
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NOFOLLOW,
+    )
+    .map_err(storage)?;
+    db.execute_batch("PRAGMA trusted_schema=OFF")
+        .map_err(storage)?;
     Ok(choices(&db, key)?
         .known()
         .into_iter()
@@ -324,7 +339,7 @@ pub(crate) fn optional_versions(path: &Path, key: &[u8; 32]) -> Result<Vec<&'sta
         .collect())
 }
 pub fn report(path: &Path, scope: &Scope, key: [u8; 32], q: Query) -> Result<Value> {
-    let db = connection(&path.with_extension("activity-index"))?;
+    let mut db = connection(&path.with_extension("activity-index"))?;
     if let Some(ext) = q.erase_local.as_deref() {
         if q.local.is_some()
             || q.policy.is_some()
@@ -351,12 +366,19 @@ pub fn report(path: &Path, scope: &Scope, key: [u8; 32], q: Query) -> Result<Val
         }
         db.execute("DELETE FROM config WHERE k IN ('summary','warm')", [])
             .map_err(storage)?;
+        // Serialize changes with readers. A reader observing the new version
+        // ledger revision must never receive the old activity selection.
+        let tx = db
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Exclusive)
+            .map_err(storage)?;
+        let next = selection(&tx, &key)?.checked_add(1).ok_or("limited")?;
+        put(&tx, &key, "selection", &next)?;
         if let Some(p) = q.policy {
-            put(&db, &key, "policy", &p)?;
+            put(&tx, &key, "policy", &p)?;
         }
         if let Some(l) = &q.local {
             let selected = l.known();
-            let revoked: Vec<_> = choices(&db, &key)?
+            let revoked: Vec<_> = choices(&tx, &key)?
                 .known()
                 .into_iter()
                 .filter(|f| crate::registry::version_only(f) && !selected.contains(f))
@@ -369,10 +391,11 @@ pub fn report(path: &Path, scope: &Scope, key: [u8; 32], q: Query) -> Result<Val
                 .iter()
                 .map(|f| f.to_string())
                 .partition(|f| matches!(f.as_str(), "txt" | "md" | "png" | "svg"));
-            let tx = db.unchecked_transaction().map_err(storage)?;
             put(&tx, &key, "local", &LocalPolicy { formats: basic })?;
             put(&tx, &key, "more-formats", &LocalPolicy { formats: extra })?;
-            tx.commit().map_err(storage)?;
+        }
+        tx.commit().map_err(storage)?;
+        if let Some(l) = &q.local {
             // Turning a format off deletes its stored bases at once.
             let inventory = resolved(path)?.with_extension("inventory");
             if inventory.try_exists().map_err(|_| "index")? {
@@ -518,6 +541,7 @@ impl Catalog {
             .map_err(|_| "index")?;
         }
         let db = connection(&path.with_extension("activity-index"))?;
+        let selection = selection(&db, &key)?;
         let policy = get::<Policy>(&db, &key, "policy")?.unwrap_or_default();
         let scope_id = scope_key(scope, &key, &policy)?;
         db.execute(
@@ -547,6 +571,8 @@ impl Catalog {
             db,
             generation,
             quiet: false,
+            selection,
+            cancel: Arc::default(),
             warm: Vec::new(),
             key,
             scope_id,
@@ -654,6 +680,7 @@ impl Catalog {
         hash: bool,
         mut directory: Option<&mut crate::scope::PageDirectory>,
         local: Option<&Local>,
+        cancel: &AtomicBool,
     ) -> Result<Entry> {
         let mut fingerprint = None;
         let mut detail = None;
@@ -682,7 +709,7 @@ impl Catalog {
                     Ok(p) => Some(p),
                     Err(_) => {
                         return Self::entry(
-                            budget, scope, path, file, live, false, directory, local,
+                            budget, scope, path, file, live, false, directory, local, cancel,
                         );
                     }
                 }
@@ -700,6 +727,9 @@ impl Catalog {
                 let mut bytes = [0u8; 64 * 1024];
                 let mut n = 0;
                 loop {
+                    if cancel.load(Ordering::Acquire) {
+                        return Err("cancelled");
+                    }
                     let got = input.read(&mut bytes).map_err(|_| "locked")?;
                     if got == 0 {
                         break;
@@ -721,11 +751,7 @@ impl Catalog {
                         .is_none()
                         .then(crate::reader::Slot::reserve)
                         .transpose()?;
-                    let mut sample = crate::reader::optional_sample(
-                        format,
-                        &file.file,
-                        &std::sync::atomic::AtomicBool::new(false),
-                    )?;
+                    let mut sample = crate::reader::optional_sample(format, &file.file, cancel)?;
                     sample.protect(&local.key);
                     let mut basis = crate::local::Basis::new(format);
                     basis.content = digest;
@@ -837,12 +863,24 @@ impl Catalog {
             recording && other,
             None,
             self.local.as_ref(),
+            &self.cancel,
         )?;
         self.save(&k, &e)
     }
     pub fn transaction<T>(&mut self, f: impl FnOnce(&mut Self) -> Result<T>) -> Result<T> {
         self.db.execute_batch("BEGIN IMMEDIATE").map_err(storage)?;
-        let result = f(self);
+        let result = (|| {
+            if self.cancel.load(Ordering::Acquire)
+                || (self.local.is_some() && self.selection != selection(&self.db, &self.key)?)
+            {
+                return Err("cancelled");
+            }
+            let value = f(self)?;
+            if self.cancel.load(Ordering::Acquire) {
+                return Err("cancelled");
+            }
+            Ok(value)
+        })();
         self.db
             .execute_batch(if result.is_ok() { "COMMIT" } else { "ROLLBACK" })
             .map_err(storage)?;
@@ -904,6 +942,7 @@ impl Catalog {
             true,
             None,
             self.local.as_ref(),
+            &self.cancel,
         )
     }
     // A create notification may be delivered after enumeration, or refer
@@ -934,6 +973,7 @@ impl Catalog {
             true,
             None,
             self.local.as_ref(),
+            &self.cancel,
         );
         (sample, creation)
     }
@@ -982,6 +1022,7 @@ impl Catalog {
                                 true,
                                 Some(&mut directory),
                                 local,
+                                cancel,
                             )
                         }),
                 );
@@ -1138,6 +1179,7 @@ impl Catalog {
             action != Action::Detailed,
             None,
             self.local.as_ref(),
+            &self.cancel,
         )?;
         scope.verified_selection()?;
         if !live || action == Action::Detailed {
@@ -1947,6 +1989,7 @@ fn restart_preserves_unknown_content_without_retaining_a_stale_digest() {
             hashed,
             None,
             None,
+            &cat.cancel,
         )
         .unwrap();
         cat.transaction(|c| c.save_sample(&scope, &p, entry))

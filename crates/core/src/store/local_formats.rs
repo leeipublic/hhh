@@ -411,6 +411,23 @@ mod tests {
     }
 
     #[test]
+    fn recheck_cannot_restore_revoked_measurements() {
+        let p = Project::new(&["txt"]);
+        let path = p.scope.root().join("a.txt");
+        std::fs::write(&path, b"a").unwrap();
+        let mut cat = p.open();
+        std::fs::write(&path, b"abc").unwrap();
+        let stop = cat.cancel.clone();
+        stop.store(true, std::sync::atomic::Ordering::Release);
+        assert_eq!(cat.recheck(&p.scope, &path), Err("cancelled"));
+        assert_eq!(p.stored(), 1);
+        stop.store(false, std::sync::atomic::Ordering::Release);
+        p.choose(&[]);
+        assert_eq!(cat.recheck(&p.scope, &path), Err("cancelled"));
+        assert_eq!(p.stored(), 0);
+        assert!(p.rows().is_empty());
+    }
+    #[test]
     fn opt_in_baseline_compare_switch_off_and_back_without_double_counting() {
         let p = Project::new(&[]);
         // Never on by default, for new or existing projects.

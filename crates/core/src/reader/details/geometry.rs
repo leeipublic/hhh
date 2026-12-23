@@ -60,6 +60,7 @@ fn blend(file: &File, length: u64, out: &mut Snapshot, parts: Option<&mut Vec<Ta
     }
     let mut offset = 12u64;
     let mut dna = false;
+    let mut object_or_mesh = false;
     let (mut objects, mut meshes) = (0, 0);
     for _ in 0..200000 {
         let mut block = [0; 24];
@@ -99,6 +100,13 @@ fn blend(file: &File, length: u64, out: &mut Snapshot, parts: Option<&mut Vec<Ta
                 dna = true;
                 skip -= 8;
             }
+            // Direct data (e.g. mesh arrays) follows its owning ID until the
+            // next non-DATA block. Never dereference an embedded address.
+            b"DATA" if object_or_mesh && parts.is_some() => {
+                hash.update(b"DATA");
+                hash_bytes(&mut input, u64::from(size), &mut hash)?;
+                skip = 0;
+            }
             code @ (b"OB\0\0" | b"ME\0\0") => {
                 if size == 0 || word(&block[20..24])? != 1 {
                     return None;
@@ -115,6 +123,9 @@ fn blend(file: &File, length: u64, out: &mut Snapshot, parts: Option<&mut Vec<Ta
                 }
             }
             _ => (),
+        }
+        if &block[..4] != b"DATA" {
+            object_or_mesh = matches!(&block[..4], b"OB\0\0" | b"ME\0\0");
         }
         input.seek_relative(skip).ok()?;
     }

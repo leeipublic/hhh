@@ -728,8 +728,13 @@ export function OtherFiles({
                   : localize("recordingIndex.showAll")}
               </button>
             )}
-            {showAll &&
-              erasing === undefined &&
+            {formats.includes("hwp") && (
+              <small lang="ko">
+                본 제품은 한컴의 HWP 문서 파일(.hwp) 공개 문서를 참고하여
+                개발하였습니다.
+              </small>
+            )}
+            {erasing === undefined &&
               LOCAL_FORMATS.some((f) => !formats.includes(f)) && (
                 <button
                   type="button"

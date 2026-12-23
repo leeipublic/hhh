@@ -163,6 +163,9 @@ test("independent recording, failure retry, selection and local byte report", as
   await expect(choices.getByLabel(".gd · 0")).toBeDisabled();
   await button("일시정지").click();
   await expect(choices.getByLabel(".gd · 0")).toBeEnabled();
+  await choices.getByLabel(".hwp · 0").check();
+  await expect(choices).toContainText("한컴의 HWP 문서 파일");
+  await choices.getByLabel(".hwp · 0").uncheck();
   await choices.getByLabel(".gd · 0").check();
   await expect(choices.getByLabel(".gd · 0")).toBeChecked();
   await choices.getByLabel(".clip · 0").check();
@@ -184,6 +187,9 @@ test("independent recording, failure retry, selection and local byte report", as
   await expect(choices.getByLabel(".png · 0")).not.toBeChecked();
   await choices.getByRole("button", { name: "접기" }).press("Enter");
   await expect(show).toBeFocused();
+  await expect(
+    choices.getByRole("button", { name: "비교 내역 삭제" }),
+  ).toBeVisible();
   await expect(choices.getByRole("checkbox")).toHaveCount(2);
   await page.setViewportSize({ width: 320, height: 480 });
   expect(

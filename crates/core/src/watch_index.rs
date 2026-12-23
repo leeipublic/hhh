@@ -203,6 +203,7 @@ struct Change {
 impl State {
     fn run(&mut self, scope: &Scope, path: &Path, key: [u8; 32]) -> Result<()> {
         let mut cat = Catalog::open(path, scope, key)?;
+        cat.cancel = self.cancel.clone();
         self.skip.store(cat.policy.skip, Ordering::Release);
         self.enabled.store(cat.policy.enabled, Ordering::Release);
         cat.flush_repairs(path, scope, true)?;

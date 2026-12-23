@@ -229,6 +229,35 @@ mod tests {
         }
     }
     #[test]
+    fn revocation_during_analysis_keeps_the_save_without_measurements() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut store = Store::open(&tmp.path().join("db"), tmp.path(), KEY).unwrap();
+        let epoch = store.begin_epoch().unwrap();
+        let record = json!({"observation":{"format":"clip","source":"local_snapshot"}});
+        let mut extra = detail::Extras::default();
+        extra.policy = store.detail_policy();
+        extra.optional = Some(Ok(Default::default()));
+        store.forget_optional(&["clip"], true).unwrap();
+        let save = Commit {
+            relative: "private.clip",
+            record: &record,
+            ..write(epoch, None, "clip", "A")
+        };
+        store
+            .commit_observed(save, None, None, None, Some(&extra))
+            .unwrap()
+            .unwrap();
+        let rows = store.rows().unwrap();
+        assert_eq!(rows.len(), 1);
+        assert!(rows[0].get("detail_v2").is_none());
+        let bases: i64 = store
+            .db
+            .query_row("SELECT count(*) FROM recording_basis", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(bases, 0);
+    }
+
+    #[test]
     fn optional_write_failure_never_blocks_or_partially_advances_a_save() {
         for failure in [
             "DROP TABLE recording_basis",

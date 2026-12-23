@@ -32,7 +32,8 @@ fn clip(n: usize) -> Vec<u8> {
 fn blend(n: u8) -> Vec<u8> {
     let mut bytes = b"BLENDER-v403".to_vec();
     for (code, data) in [
-        (b"OB\0\0", [n; 8].as_slice()),
+        (b"OB\0\0", [1u8; 8].as_slice()),
+        (b"DATA", [n; 8].as_slice()),
         (b"DNA1", b"SDNANAME"),
         (b"ENDB", b""),
     ] {
@@ -162,11 +163,13 @@ pub(super) fn run() {
             assert!(!last["record"].to_string().contains("optional_"));
         }
     }
+    let mut active = start();
     query(json!({"local":{"formats":["rpp"]}}));
     query(json!({"eraseLocal":"clip"}));
-    let tracker = start();
-    let rows = tracker.rows().unwrap();
-    assert_eq!(rows.len(), 18);
+    fs::write(root.join("sample.clip"), clip(4)).unwrap();
+    active.reconcile().unwrap();
+    let rows = active.rows().unwrap();
+    assert_eq!(rows.len(), 19);
     for row in rows
         .iter()
         .filter(|r| r["record"]["observation"]["format"] == "clip")
@@ -177,7 +180,7 @@ pub(super) fn run() {
         rows.iter()
             .any(|r| r.to_string().contains("optional_items_moved"))
     );
-    drop(tracker);
+    drop(active);
     query(json!({"local":{"formats":["clip","ai"]}}));
     let mut tracker = start();
     fs::write(root.join("sample.clip"), clip(3)).unwrap();
@@ -188,8 +191,8 @@ pub(super) fn run() {
     .unwrap();
     tracker.reconcile().unwrap();
     let rows = tracker.rows().unwrap();
-    assert_eq!(rows.len(), 20);
-    for row in &rows[18..] {
+    assert_eq!(rows.len(), 21);
+    for row in &rows[19..] {
         let facts = &row["detail_v2"]["facts"];
         if row["relative"] == "sample.ai" {
             assert_eq!(facts["optional_unavailable"], 1);
@@ -198,7 +201,7 @@ pub(super) fn run() {
         }
     }
     tracker.reconcile().unwrap();
-    assert_eq!(tracker.rows().unwrap().len(), 20);
+    assert_eq!(tracker.rows().unwrap().len(), 21);
 }
 
 // Optional real-world fixture run. Paths refer only to a dedicated QA folder.

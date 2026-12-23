@@ -20,6 +20,8 @@ CREATE TABLE IF NOT EXISTS recording_detail(version INTEGER PRIMARY KEY REFERENC
 pub(crate) struct Policy {
     #[serde(default)]
     scope_revision: i64,
+    #[serde(default)]
+    optional_revision: u64,
     revision: i64,
     since: i64,
     keep: bool,
@@ -44,17 +46,24 @@ fn change(db: &Connection, c: &Aes256Gcm, keep: bool, changed_scope: bool) -> Re
     let since: i64 = db
         .query_row("SELECT coalesce(max(id),0) FROM versions", [], |r| r.get(0))
         .map_err(storage)?;
-    let data = serde_json::to_vec(&Policy {
-        scope_revision: if changed_scope {
-            revision
-        } else {
-            previous.scope_revision
+    persist_policy(
+        db,
+        c,
+        &Policy {
+            optional_revision: previous.optional_revision,
+            scope_revision: if changed_scope {
+                revision
+            } else {
+                previous.scope_revision
+            },
+            revision,
+            keep,
+            since,
         },
-        revision,
-        keep,
-        since,
-    })
-    .map_err(|_| "invalid")?;
+    )
+}
+fn persist_policy(db: &Connection, c: &Aes256Gcm, policy: &Policy) -> Result<()> {
+    let data = serde_json::to_vec(policy).map_err(|_| "invalid")?;
     db.execute(
         "INSERT OR REPLACE INTO recording_policy VALUES(1,?)",
         [seal(c, b"regions:policy", &data)?],
@@ -186,6 +195,14 @@ impl Store {
             return Ok(());
         }
         let mut facts = x.facts.clone();
+        if x.optional.is_some()
+            && x.policy
+                .is_none_or(|old| old.optional_revision != p.optional_revision)
+        {
+            // A private comparison was revoked during analysis. The version
+            // itself remains valid and is committed without local measurements.
+            return Ok(());
+        }
         self.advance_detail(tx, id, input, x, &mut facts)?;
         if facts.is_empty() {
             return Ok(());
@@ -439,6 +456,9 @@ impl Store {
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(storage)?;
         let c = &self.cipher;
+        let mut p = policy(&tx, c)?;
+        p.optional_revision = p.optional_revision.checked_add(1).ok_or("limited")?;
+        persist_policy(&tx, c, &p)?;
         {
             let mut scan = tx
                 .prepare("SELECT version,payload FROM recording_basis ORDER BY version")
