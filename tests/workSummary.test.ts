@@ -1,6 +1,7 @@
 import { expect, test } from "vitest";
 import {
   localDetailText,
+  projectInspectionText,
   localFileText,
   summarize,
   type Observation,
@@ -449,7 +450,42 @@ test("project saves show measured edits without opaque container flags", () => {
   expect(
     summary("dwg", { cad_lines: 0, radii_changed: 1, sections_changed: 2 }),
   ).toBe("반지름 변경 1");
+  expect(summary("clip", { layer_reorders: 1 })).toBe("레이어 순서 변경 1");
+  expect(
+    summary("ai", { ai_layer_name_differences: 1, ai_subpath_differences: 2 }),
+  ).toBe("레이어 이름 차이 1 · 하위 경로 차이 2");
+  expect(
+    summary("prproj", {
+      timeline_video_tracks: 1,
+      track_mutes: 1,
+      track_locks: 1,
+    }),
+  ).toBe("영상 트랙 +1 · 트랙 음소거 변경 1 · 트랙 잠금 변경 1");
+  expect(summary("prproj", { clips_added: 1, clips_removed: 1 })).toBe(
+    "클립 추가 1 · 클립 삭제 1",
+  );
   expect(summary("dwg", { cad_lines: 1, cad_circles: -1 })).toBe(
     "선 +1 · 원 −1",
   );
+});
+
+test("manual project totals never claim a baseline was saved", () => {
+  expect(
+    projectInspectionText("dwg", {
+      cad_lines: 3,
+      cad_circles: 1,
+      nonempty_sections: 4,
+    }),
+  ).toBe("선 3 · 원 1");
+  expect(projectInspectionText("blend", { vertices: 8, faces: 6 })).toBe(
+    "정점 8 · 면 6",
+  );
+  expect(
+    projectInspectionText("prproj", {
+      timeline_video: 2,
+      video_duration_ms: 1250,
+    }),
+  ).toBe("영상 클립 2 · 영상 클립 길이 합 1.25초");
+  expect(projectInspectionText("psd", { layers: 4 })).toBe("");
+  expect(projectInspectionText("dwg", { nonempty_sections: 4 })).toBe("");
 });

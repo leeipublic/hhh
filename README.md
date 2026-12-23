@@ -129,7 +129,14 @@ The [format registry](crates/core/src/registry.rs) lists 13 extensions. Seven ha
 | PSD, KRA | Layer counts in supported 8-bit PSD files and composite images in KRA files |
 | XLSX, PPTX | Worksheet and slide counts, including hidden sheets and slides |
 | TSCN | Directly declared nodes. Referenced scenes are never opened. |
-| AI, CLIP, DWG, BLEND, PRPROJ, RPP | Versions by default. Optional local comparisons cover PDF stream data, layer rows, drawing sections, object and mesh blocks, project XML and declared items respectively. |
+| AI | Optional PDF page operations and supported Illustrator layer and subpath data |
+| CLIP | Optional layer order, properties and changes in decoded layer images |
+| DWG | Optional counts of eight entity types and selected coordinates, radii and angles in supported AC1015, AC1018, AC1021, AC1024, AC1027 and AC1032 drawings |
+| BLEND | Optional transforms, mesh totals and comparable vertex positions in supported 64-bit little-endian Blender 3–5 files, including Zstandard and gzip |
+| PRPROJ | Optional track settings, clip counts, placement, lengths and source ranges |
+| RPP | Optional track and item counts, placement and lengths |
+
+The last six formats keep versions by default. Optional comparisons use the saved file alone. They cannot reconstruct individual gestures or time spent editing. Large, damaged or unfamiliar files may have only partial details. BLEND decoding is limited to 128 MiB and Premiere XML to 32 MiB after decompression.
 
 ## Track saves from the command line
 

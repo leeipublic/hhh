@@ -516,7 +516,30 @@ function regionText(changed: number, total: number) {
 }
 // Only named, measured values reach the log. Totals on the first read
 // and signed count differences on later saves have distinct meanings.
-function optionalText(values: Record<string, unknown>, baseline: boolean) {
+export function projectInspectionText(
+  format: string | undefined,
+  values: Record<string, number>,
+) {
+  if (!format || !["dwg", "blend", "ai", "clip", "prproj"].includes(format))
+    return "";
+  if (
+    ![
+      "cad_lines",
+      "vertices",
+      "painted_paths",
+      "ai_layers",
+      "layers",
+      "timeline_video",
+    ].some((key) => count(values[key]))
+  )
+    return "";
+  return optionalText(values, true, false);
+}
+function optionalText(
+  values: Record<string, unknown>,
+  baseline: boolean,
+  saved = true,
+) {
   const totals: Record<string, string> = {
     page_links: localize("formats.links"),
     frames: localize("formats.frames"),
@@ -536,6 +559,8 @@ function optionalText(values: Record<string, unknown>, baseline: boolean) {
     resources: localize("formats.resources"),
     declared_tracks: localize("formats.tracks"),
     declared_items: localize("formats.items"),
+    ai_layers: localize("formats.aiLayers"),
+    ai_subpaths: localize("formats.aiSubpaths"),
     painted_paths: localize("formats.paintedPaths"),
     line_segments: localize("formats.lineSegments"),
     curve_segments: localize("formats.curveSegments"),
@@ -553,6 +578,8 @@ function optionalText(values: Record<string, unknown>, baseline: boolean) {
     vertices: localize("formats.vertices"),
     edges: localize("formats.edges"),
     faces: localize("formats.faces"),
+    timeline_video_tracks: localize("formats.timelineVideoTracks"),
+    timeline_audio_tracks: localize("formats.timelineAudioTracks"),
     timeline_video: localize("formats.timelineVideo"),
     timeline_audio: localize("formats.timelineAudio"),
     video_duration_ms: localize("formats.videoDurationMs"),
@@ -568,6 +595,13 @@ function optionalText(values: Record<string, unknown>, baseline: boolean) {
     audio_elements: localize("formats.audio"),
   };
   const edits: Record<string, string> = {
+    ai_layer_name_differences: localize("formats.aiLayerNames"),
+    ai_subpath_differences: localize("formats.aiSubpathDifferences"),
+    layer_reorders: localize("formats.layerReorders"),
+    clips_added: localize("formats.clipsAdded"),
+    clips_removed: localize("formats.clipsRemoved"),
+    track_mutes: localize("formats.trackMutes"),
+    track_locks: localize("formats.trackLocks"),
     path_differences: localize("formats.pathDifferences"),
     text_runs_different: localize("formats.textRunsDifferent"),
     path_paint_changes: localize("formats.pathPaintChanges"),
@@ -618,6 +652,7 @@ function optionalText(values: Record<string, unknown>, baseline: boolean) {
   // Prefer interpretable measurements when both saves have the same
   // structured coverage. Older rows retain their container summaries.
   const detail = [
+    "ai_layers",
     "painted_paths",
     "layers",
     "cad_lines",
@@ -696,8 +731,8 @@ function optionalText(values: Record<string, unknown>, baseline: boolean) {
     for (const [key, label] of Object.entries(flags))
       if (!skip.has(key) && values[key] === 1) parts.push(label);
   }
-  if (baseline) parts.unshift(localize("workSummary.baselineSaved"));
-  if (!parts.length && measured) return localize("formats.noDelta");
+  if (baseline && saved) parts.unshift(localize("workSummary.baselineSaved"));
+  if (saved && !parts.length && measured) return localize("formats.noDelta");
   return parts.join(" · ");
 }
 export function localDetailText(row: Row) {

@@ -1,6 +1,7 @@
 import { t as localize, locale } from "./i18n.js";
 import { useLayoutEffect, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
+import { projectInspectionText } from "./workSummary";
 import { Icon } from "./Icons";
 import { useText } from "./slots";
 import s from "./work.module.css";
@@ -146,6 +147,8 @@ export function Inspection({
       el.close();
     };
   }, [request]);
+  const project =
+    report && projectInspectionText(report.format, report.metrics);
   return (
     <dialog
       ref={ref}
@@ -179,13 +182,17 @@ export function Inspection({
               {report.bytes.toLocaleString(locale())}
               {localize("inspection.bytes")}
             </p>
-            {Object.entries(fields()).map(([key, [name, unit]]) =>
-              valid(report.metrics[key]) ? (
-                <p key={key}>
-                  {name} {report.metrics[key].toLocaleString(locale())}
-                  {unit}
-                </p>
-              ) : null,
+            {project ? (
+              <p>{project}</p>
+            ) : (
+              Object.entries(fields()).map(([key, [name, unit]]) =>
+                valid(report.metrics[key]) ? (
+                  <p key={key}>
+                    {name} {report.metrics[key].toLocaleString(locale())}
+                    {unit}
+                  </p>
+                ) : null,
+              )
             )}
           </div>
           {report.format === "tscn" && (
