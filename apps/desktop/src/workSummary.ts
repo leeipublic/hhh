@@ -726,8 +726,17 @@ function optionalText(
   if (!baseline) {
     for (const [key, label] of Object.entries(edits)) {
       const v = values[key];
-      if (!skip.has(key) && count(v) && v > 0)
-        parts.push(label + " " + v.toLocaleString(locale()));
+      if (!skip.has(key) && count(v) && v > 0) {
+        const size = values.vertex_group_size;
+        const suffix =
+          key === "vertex_groups_changed" && count(size) && size > 1
+            ? " " +
+              localize("formats.vertexGroupSize", {
+                size: size.toLocaleString(locale()),
+              })
+            : "";
+        parts.push(label + " " + v.toLocaleString(locale()) + suffix);
+      }
     }
     for (const [key, label] of Object.entries(flags))
       if (!skip.has(key) && values[key] === 1) parts.push(label);

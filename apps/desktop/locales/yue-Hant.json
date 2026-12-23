@@ -1421,6 +1421,7 @@
     "formats.objectsRotated": "物件旋轉",
     "formats.objectsScaled": "物件縮放",
     "formats.meshPositionsChanged": "座標有變嘅網格",
+    "formats.vertexGroupSize": "(每組最多 {size} 個頂點)",
     "formats.vertexGroupsChanged": "已更改嘅頂點分組",
     "formats.vertexPositionsChanged": "頂點座標改動",
     "formats.timelineVideo": "影片片段",

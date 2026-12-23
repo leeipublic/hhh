@@ -200,6 +200,7 @@ pub(super) fn observe(
     counts: &mut Counts,
     parts: &mut Vec<Tag>,
     work: &mut Work,
+    comparing: bool,
 ) -> Option<()> {
     file.rewind().ok()?;
     if ext == "prproj" {
@@ -208,7 +209,7 @@ pub(super) fn observe(
     let envelope = container(file, ext)?;
     file.rewind().ok()?;
     match envelope {
-        "clip_envelope_only" => clip_parts(file, counts, parts, work),
+        "clip_envelope_only" => clip_parts(file, counts, parts, work, comparing),
         "pdf_envelope_only" => pdf_parts(file, counts, parts, work),
         "postscript_envelope_only" => {
             let mut bytes = Vec::new();
@@ -229,6 +230,7 @@ fn clip_parts(
     counts: &mut Counts,
     parts: &mut Vec<Tag>,
     work: &mut Work,
+    comparing: bool,
 ) -> Option<()> {
     fn number(file: &mut &File) -> Option<u64> {
         let mut buf = [0; 8];
@@ -273,16 +275,25 @@ fn clip_parts(
             if !(1..=100000).contains(&n) {
                 return None;
             }
-            if let Some(features) = work::clip::read(&db, file, sql) {
+            if let Some(features) = work::clip::read(&db, file, sql, comparing) {
                 features.apply(counts, work);
             }
             counts.insert("layer_rows", n as u64);
             counts.insert("external_chunks", i);
-            parts.push(hasher.finalize().into());
+            if comparing {
+                parts.push(hasher.finalize().into());
+            }
             return Some(());
         }
         if &code != b"CHNKExta" || size == 0 || end > sql {
             return None;
+        }
+        if !comparing {
+            // Single-file inspection reports counts only. The outer
+            // fingerprint still verifies the entire approved handle.
+            file.seek(SeekFrom::Start(end)).ok()?;
+            start = end;
+            continue;
         }
         hasher.update(size.to_be_bytes());
         let mut remaining = size;

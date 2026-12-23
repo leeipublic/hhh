@@ -12,6 +12,7 @@ pub(in crate::reader::details) fn read(
     db: &Connection,
     file: &File,
     sql: u64,
+    comparing: bool,
 ) -> Option<Measurements> {
     let root: i64 = db
         .query_row("SELECT CanvasRootFolder FROM Canvas", [], |r| r.get(0))
@@ -94,7 +95,7 @@ pub(in crate::reader::details) fn read(
     }
     out.work.0.entry(Kind::Layer).or_default();
     out.count("layers", (tree.len() - 1) as u64);
-    if let Some(render) = renders(db, file, sql, &leaves) {
+    if comparing && let Some(render) = renders(db, file, sql, &leaves) {
         for (id, value) in render {
             out.add(Kind::Render, id, value);
         }
@@ -169,6 +170,7 @@ fn tiles(mut d: impl Read, budget: &mut usize) -> Option<Tag> {
     let mut index = 0;
     let mut block = Vec::new();
     let mut plain = Vec::new();
+    let mut z = flate2::Decompress::new(true);
     loop {
         let mut head = [0; 8];
         d.read_exact(&mut head).ok()?;
@@ -202,16 +204,22 @@ fn tiles(mut d: impl Read, budget: &mut usize) -> Option<Tag> {
                     return None;
                 }
                 *budget = budget.checked_sub(size)?;
-                let mut z = flate2::bufread::ZlibDecoder::new(&block[74..74 + n]);
-                plain.clear();
-                z.by_ref()
-                    .take(size as u64 + 1)
-                    .read_to_end(&mut plain)
+                z.reset(true);
+                plain.resize(size + 1, 0);
+                let status = z
+                    .decompress(
+                        &block[74..74 + n],
+                        &mut plain,
+                        flate2::FlushDecompress::Finish,
+                    )
                     .ok()?;
-                if plain.len() != size || z.total_in() != n as u64 {
+                if status != flate2::Status::StreamEnd
+                    || z.total_out() != size as u64
+                    || z.total_in() != n as u64
+                {
                     return None;
                 }
-                digest.update(&plain);
+                digest.update(&plain[..size]);
             }
             _ => return None,
         }
@@ -257,6 +265,20 @@ mod tests {
         data.extend(11u32.to_be_bytes());
         data.extend(0u32.to_be_bytes());
         data
+    }
+    #[test]
+    fn streaming_tiles_check_each_frame_and_bound_the_whole_layer() {
+        let mut first = tile(1, Compression::fast(), false);
+        first.truncate(first.len() - 8);
+        let mut second = tile(2, Compression::fast(), false);
+        second[46..50].copy_from_slice(&1u32.to_be_bytes());
+        first.extend(second);
+        let mut budget = 2 * 65536;
+        assert!(tiles(first.as_slice(), &mut budget).is_some());
+        assert_eq!(budget, 0);
+        assert!(tiles(first.as_slice(), &mut 65536).is_none());
+        first[..4].copy_from_slice(&u32::MAX.to_be_bytes());
+        assert!(tiles(first.as_slice(), &mut 65536).is_none());
     }
     #[test]
     fn rendered_layer_requires_complete_pixels_and_ignores_recompression() {

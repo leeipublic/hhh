@@ -318,7 +318,7 @@ fn native_large_mesh_pairs_when_available() {
         return;
     };
     let scope = Scope::new(std::path::Path::new(&dir), &[]).unwrap();
-    for n in [88, 200, 1100, 1400] {
+    for n in [88, 200, 1100, 1400, 2100] {
         for mode in ["r", "z"] {
             let old = format!("g{n}a{mode}.blend");
             let new = format!("g{n}b{mode}.blend");
@@ -331,6 +331,15 @@ fn native_large_mesh_pairs_when_available() {
                 assert!(c["vertex_groups_changed"].is_null());
             } else {
                 assert_eq!(c["vertex_groups_changed"], 2, "{r}");
+                assert_eq!(
+                    c["vertex_group_size"],
+                    match n {
+                        1100 => 8,
+                        1400 => 16,
+                        _ => 32,
+                    },
+                    "{r}"
+                );
                 assert!(c["vertex_positions_changed"].is_null());
             }
         }

@@ -1429,6 +1429,7 @@
     "formats.objectsRotated": "Objets pivotés",
     "formats.objectsScaled": "Objets redimensionnés",
     "formats.meshPositionsChanged": "Maillages aux coordonnées modifiées",
+    "formats.vertexGroupSize": "(jusqu’à {size} sommets par groupe)",
     "formats.vertexGroupsChanged": "Groupes de sommets modifiés",
     "formats.vertexPositionsChanged": "Coordonnées de sommets modifiées",
     "formats.timelineVideo": "Clips vidéo",

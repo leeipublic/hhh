@@ -580,6 +580,7 @@ pub(in crate::reader::details) fn compare(before: &[Points], after: &[Points], o
             let name = if p.stride == 1 {
                 "vertex_positions_changed"
             } else {
+                out.insert("vertex_group_size", p.stride as i64);
                 "vertex_groups_changed"
             };
             *out.entry(name).or_default() += p

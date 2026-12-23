@@ -352,8 +352,15 @@ pub(super) fn sample(file: &File, ext: &str, comparing: bool) -> Result<Sample> 
                 .ok_or("unsupported")?
                 .apply(&mut s.counts, &mut s.work)
         }
-        _ => super::creative::observe(file, ext, &mut s.counts, &mut s.parts, &mut s.work)
-            .ok_or("unsupported")?,
+        _ => super::creative::observe(
+            file,
+            ext,
+            &mut s.counts,
+            &mut s.parts,
+            &mut s.work,
+            comparing,
+        )
+        .ok_or("unsupported")?,
     }
     Ok(s)
 }

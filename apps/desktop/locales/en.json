@@ -1429,6 +1429,7 @@
     "formats.objectsRotated": "Objects rotated",
     "formats.objectsScaled": "Objects scaled",
     "formats.meshPositionsChanged": "Meshes with changed coordinates",
+    "formats.vertexGroupSize": "(up to {size} vertices each)",
     "formats.vertexGroupsChanged": "Vertex groups changed",
     "formats.vertexPositionsChanged": "Vertex coordinates changed",
     "formats.timelineVideo": "Video clips",
