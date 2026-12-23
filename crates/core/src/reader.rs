@@ -245,7 +245,7 @@ pub fn start() -> Option<ExitCode> {
     let mode = args.next();
     let inspect = mode.as_deref() == Some(std::ffi::OsStr::new("--hhh-inspect"));
     let scene = mode.as_deref() == Some(std::ffi::OsStr::new("--hhh-scene"));
-    let local = mode.as_deref() == Some(std::ffi::OsStr::new("--hhh-local-reader"));
+    let local = mode.as_deref() == Some(std::ffi::OsStr::new("--hhh-format-reader"));
     if !local && !inspect && !scene && mode.as_deref() != Some(std::ffi::OsStr::new("--hhh-reader"))
     {
         HOST.get_or_init(|| ());
@@ -395,7 +395,7 @@ pub(crate) fn optional_sample(
     }
     supervise_output(
         spawn(
-            "--hhh-local-reader",
+            "--hhh-format-reader",
             format,
             file.try_clone().map_err(|_| "unavailable")?,
         )?,
