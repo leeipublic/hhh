@@ -1,5 +1,6 @@
 //! Device-only measurements. No original pixels, paths or document text.
 use super::*;
+use crate::reader::details::experimental::Sample;
 use crate::reader::details::{
     paragraphs::{Paragraphs, align},
     tiles,
@@ -73,6 +74,7 @@ pub(super) fn invalidate(db: &Connection, c: &Aes256Gcm) -> Result<()> {
 
 #[derive(Default)]
 pub(crate) struct Extras {
+    pub optional: Option<Result<Box<Sample>>>,
     pub layers: Option<Vec<crate::reader::details::layers::Item>>,
     pub paragraphs: Option<Paragraphs>,
     pub prior_text: Option<crate::text::Tokens>,
@@ -279,6 +281,8 @@ struct Mark {
 }
 #[derive(Default, Serialize, Deserialize)]
 struct Trail {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    optional: Option<(String, Box<Sample>)>,
     layers: Option<Vec<crate::reader::details::layers::Item>>,
     paragraphs: Option<Paragraphs>,
     // Separate optional field keeps the old paragraph digest list readable.
@@ -365,6 +369,33 @@ impl Store {
         trail.paragraphs = x.paragraphs.clone();
         trail.paragraph_spans = trail.paragraphs.as_mut().and_then(|p| p.1.take());
         let observation = &input.record["observation"];
+        let before = trail.optional.take();
+        if let Some(sample) = &x.optional
+            && let Some(ext) = observation["format"]
+                .as_str()
+                .filter(|f| crate::registry::version_only(f))
+        {
+            facts.insert(format!("optional_format_{ext}"), 1);
+            match sample {
+                Ok(s) => {
+                    let previous = before.filter(|(f, _)| f == ext);
+                    facts.insert("optional_baseline".into(), i64::from(previous.is_none()));
+                    if let Some((_, old)) = previous {
+                        for (name, delta) in old.compare(s, ext) {
+                            facts.insert(format!("optional_{name}"), delta);
+                        }
+                    } else {
+                        for (name, n) in s.totals() {
+                            facts.insert(format!("optional_{name}"), n);
+                        }
+                    }
+                    trail.optional = Some((ext.to_owned(), s.clone()));
+                }
+                Err(_) => {
+                    facts.insert("optional_unavailable".into(), 1);
+                }
+            }
+        }
         if observation["source"] != "local_snapshot" {
             trail.marks.clear();
         }
@@ -396,5 +427,67 @@ impl Store {
         tx.execute("INSERT INTO recording_basis VALUES(?,?)", params![id, blob])
             .map_err(storage)?;
         Ok(())
+    }
+}
+
+impl Store {
+    /// Stopping clears comparison inputs. Erasure additionally removes just the
+    /// requested numeric measurements, keeping file versions and other facts.
+    pub(super) fn forget_optional(&mut self, formats: &[&str], erase: bool) -> Result<()> {
+        let tx = self
+            .db
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(storage)?;
+        let c = &self.cipher;
+        {
+            let mut scan = tx
+                .prepare("SELECT version,payload FROM recording_basis ORDER BY version")
+                .map_err(storage)?;
+            let mut rows = scan.query([]).map_err(storage)?;
+            while let Some(r) = rows.next().map_err(storage)? {
+                let id: i64 = r.get(0).map_err(storage)?;
+                let tag = format!("trail:2:{id}");
+                let mut trail: Trail = read(c, &tag, &r.get::<_, Vec<u8>>(1).map_err(storage)?)?;
+                if trail
+                    .optional
+                    .as_ref()
+                    .is_some_and(|(f, _)| formats.contains(&f.as_str()))
+                {
+                    trail.optional = None;
+                    tx.execute(
+                        "UPDATE recording_basis SET payload=? WHERE version=?",
+                        params![encode(c, &tag, &trail)?, id],
+                    )
+                    .map_err(storage)?;
+                }
+            }
+        }
+        if erase {
+            let mut scan=tx.prepare("SELECT d.version,v.previous,d.payload FROM recording_detail d JOIN versions v ON d.version=v.id WHERE d.rule=2 ORDER BY d.version").map_err(storage)?;
+            let mut rows = scan.query([]).map_err(storage)?;
+            while let Some(r) = rows.next().map_err(storage)? {
+                let id: i64 = r.get(0).map_err(storage)?;
+                let tag = aad(id, r.get(1).map_err(storage)?);
+                let mut facts: BTreeMap<String, i64> =
+                    read(c, &tag, &r.get::<_, Vec<u8>>(2).map_err(storage)?)?;
+                if formats
+                    .iter()
+                    .any(|f| facts.contains_key(&format!("optional_format_{f}")))
+                {
+                    facts.retain(|k, _| !k.starts_with("optional_"));
+                    if facts.is_empty() {
+                        tx.execute("DELETE FROM recording_detail WHERE version=?", [id])
+                            .map_err(storage)?;
+                    } else {
+                        tx.execute(
+                            "UPDATE recording_detail SET payload=? WHERE version=?",
+                            params![encode(c, &tag, &facts)?, id],
+                        )
+                        .map_err(storage)?;
+                    }
+                }
+            }
+        }
+        tx.commit().map_err(storage)
     }
 }

@@ -6,7 +6,7 @@ mod aseprite;
 mod drawings;
 mod godot;
 mod hwp;
-mod pages;
+pub(super) mod pages;
 pub(super) fn format(path: &Path) -> Option<&'static str> {
     let ext = path.extension()?.to_str()?;
     [
@@ -24,6 +24,10 @@ pub(crate) struct Sample {
     drawing: Option<drawings::Drawing>,
     source: Option<godot::Source>,
     pages: Option<Vec<(i64, Tag)>>,
+    #[serde(default)]
+    placement: Option<super::music::Placement>,
+    #[serde(default)]
+    parts: Vec<Tag>,
 }
 fn read(file: &File, ext: &str, key: &Tag) -> Result<Sample> {
     let mut sample = Sample::default();
@@ -90,7 +94,7 @@ pub(super) fn inspect(
 }
 
 // Map keys are binary tags. Do not convert them into names or paths.
-mod pairs {
+pub(super) mod pairs {
     use super::{BTreeMap, Tag};
     use serde::{Deserialize, Deserializer, Serialize, Serializer};
     pub fn serialize<T: Serialize, S: Serializer>(
@@ -133,6 +137,17 @@ fn measurements<'de, D: serde::Deserializer<'de>>(
         "resources",
         "properties",
         "page_links",
+        "declared_tracks",
+        "declared_items",
+        "mesh_blocks",
+        "object_blocks",
+        "nonempty_sections",
+        "layer_rows",
+        "external_chunks",
+        "pdf_streams",
+        "sequence_elements",
+        "video_elements",
+        "audio_elements",
     ];
     BTreeMap::<String, u64>::deserialize(d)?
         .into_iter()
@@ -157,6 +172,12 @@ impl Sample {
             mac.update(&raw);
             mac.finalize().into_bytes().into()
         };
+        for part in &mut self.parts {
+            *part = protect(*part)
+        }
+        if let Some(layout) = &mut self.placement {
+            layout.protect(protect)
+        }
         if let Some(a) = &mut self.drawing {
             a.protect(protect)
         }
@@ -180,6 +201,9 @@ impl Sample {
             }
         }
     }
+    pub(crate) fn totals(&self) -> impl Iterator<Item = (&'static str, i64)> + '_ {
+        self.counts.iter().map(|(&k, &n)| (k, n as i64))
+    }
     pub(crate) fn metrics(&self) -> Value {
         json!(self.counts)
     }
@@ -188,6 +212,37 @@ impl Sample {
         for (&field, &n) in &new.counts {
             if let Some(&m) = self.counts.get(field) {
                 changes.insert(field, n as i64 - m as i64);
+            }
+        }
+        if let (Some(a), Some(b)) = (&self.placement, &new.placement) {
+            a.compare(b, &mut changes);
+        }
+        if !self.parts.is_empty() && !new.parts.is_empty() {
+            let changed = i64::from(self.parts != new.parts);
+            match ext {
+                "dwg" => {
+                    changes.insert(
+                        "sections_changed",
+                        self.parts
+                            .iter()
+                            .zip(&new.parts)
+                            .filter(|(a, b)| a != b)
+                            .count() as i64,
+                    );
+                }
+                "clip" => {
+                    changes.insert("external_data_changed", changed);
+                }
+                "blend" => {
+                    changes.insert("block_data_changed", changed);
+                }
+                "ai" => {
+                    changes.insert("stream_data_changed", changed);
+                }
+                "prproj" => {
+                    changes.insert("project_xml_changed", changed);
+                }
+                _ => (),
             }
         }
         if let (Some(a), Some(b)) = (&self.source, &new.source) {
@@ -217,5 +272,25 @@ pub(crate) fn capture(file: &File, ext: &str) -> Result<Sample> {
     if file.metadata().map_err(|_| BAD)?.len() > super::MAX_INPUT {
         return Err(LIMIT);
     }
-    read(file, ext, &[0; 32])
+    if !crate::registry::version_only(ext) {
+        return read(file, ext, &[0; 32]);
+    }
+    let mut s = Sample::default();
+    match ext {
+        "rpp" => {
+            let (tracks, items, layout) = super::music::read(file, &[0; 32])?;
+            s.counts.insert("declared_tracks", tracks.into());
+            s.counts.insert("declared_items", items.into());
+            s.placement = layout;
+        }
+        "blend" | "dwg" => {
+            let mut snap = super::Snapshot::default();
+            super::geometry::observe(file, ext, &mut snap, &mut s.parts).ok_or("unsupported")?;
+            s.counts = snap.metrics;
+        }
+        _ => {
+            super::creative::observe(file, ext, &mut s.counts, &mut s.parts).ok_or("unsupported")?
+        }
+    }
+    Ok(s)
 }

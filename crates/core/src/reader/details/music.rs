@@ -9,12 +9,22 @@ struct Item {
     position: Option<f64>,
     length: Option<f64>,
 }
-#[derive(Default)]
+#[derive(Default, Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 pub(super) struct Placement {
     timing: Vec<super::Tag>,
+    #[serde(with = "super::experimental::pairs")]
     values: BTreeMap<super::Tag, (f64, f64)>,
 }
 impl Placement {
+    pub(super) fn protect(&mut self, f: impl Fn(super::Tag) -> super::Tag) {
+        for t in &mut self.timing {
+            *t = f(*t)
+        }
+        self.values = std::mem::take(&mut self.values)
+            .into_iter()
+            .map(|(k, v)| (f(k), v))
+            .collect();
+    }
     pub fn compare(&self, new: &Self, out: &mut BTreeMap<&'static str, i64>) {
         if self.timing != new.timing
             || self.values.is_empty()

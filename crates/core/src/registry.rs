@@ -50,6 +50,9 @@ const SUPPORTED: &[FormatRule] = &[
     rule("rpp", ReaderRoute::VersionOnly),
 ];
 
+pub(crate) fn version_only(ext: &str) -> bool {
+    reader_route(ext) == Some(ReaderRoute::VersionOnly)
+}
 pub fn supported_formats() -> &'static [FormatRule] {
     SUPPORTED
 }

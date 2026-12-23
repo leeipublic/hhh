@@ -22,6 +22,12 @@ impl LocalPolicy {
         local_formats()
             .iter()
             .copied()
+            .chain(
+                crate::registry::supported_formats()
+                    .iter()
+                    .filter(|r| r.version_only)
+                    .map(|r| r.extension),
+            )
             .filter(|f| self.formats.iter().any(|g| g == f))
             .collect()
     }
@@ -259,10 +265,14 @@ pub(crate) fn candidates(inventory: &Path, key: &[u8; 32], skip: bool) -> Result
             continue;
         };
         let path = Path::new(&e.path);
-        let Some(format) = local_format(path) else {
+        let Some(format) = local_format(path)
+            .or_else(|| crate::registry::format(path).filter(|f| crate::registry::version_only(f)))
+        else {
             continue;
         };
-        if skip && super::suggested(path) || !crate::scope::other(path) {
+        if !crate::registry::version_only(format)
+            && (skip && super::suggested(path) || !crate::scope::other(path))
+        {
             continue;
         }
         let folder = match path.parent().and_then(|p| p.components().next()) {

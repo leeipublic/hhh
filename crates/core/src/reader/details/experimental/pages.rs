@@ -14,24 +14,7 @@ pub(super) fn read(mut file: &File, key: &Tag, sample: &mut Sample) -> Result<()
         return Err(BAD);
     }
     file.rewind().map_err(|_| BAD)?;
-    let mut db = Connection::open_in_memory().map_err(|_| "unavailable")?;
-    db.deserialize_read_exact(rusqlite::MAIN_DB, file, n as usize, true)
-        .map_err(|_| BAD)?;
-    db.set_limit(Limit::SQLITE_LIMIT_LENGTH, 65536)
-        .map_err(|_| BAD)?;
-    db.set_limit(Limit::SQLITE_LIMIT_ATTACHED, 0)
-        .map_err(|_| BAD)?;
-    db.execute_batch("PRAGMA trusted_schema=OFF; PRAGMA query_only=ON; PRAGMA temp_store=MEMORY;")
-        .map_err(|_| BAD)?;
-    let mut steps = 0;
-    db.progress_handler(
-        1000,
-        Some(move || {
-            steps += 1;
-            steps > 3000 || crate::reader::cancelled()
-        }),
-    )
-    .map_err(|_| BAD)?;
+    let db = database(file, n)?;
     let ordinary:i64=db.query_row("SELECT count(*) FROM sqlite_schema WHERE name IN ('Project','CanvasNode') AND type='table' AND rootpage>0",[],|r|r.get(0)).map_err(|_|BAD)?;
     if ordinary != 2 {
         return Err("unsupported");
@@ -113,4 +96,29 @@ pub(super) fn read(mut file: &File, key: &Tag, sample: &mut Sample) -> Result<()
     sample.counts.insert("page_links", order.len() as u64);
     sample.pages = Some(order);
     Ok(())
+}
+
+pub(in crate::reader::details) fn database(file: &File, n: u64) -> Result<Connection> {
+    if !(512..=32 * 1024 * 1024).contains(&n) {
+        return Err(LIMIT);
+    }
+    let mut db = Connection::open_in_memory().map_err(|_| "unavailable")?;
+    db.deserialize_read_exact(rusqlite::MAIN_DB, file, n as usize, true)
+        .map_err(|_| BAD)?;
+    db.set_limit(Limit::SQLITE_LIMIT_LENGTH, 65536)
+        .map_err(|_| BAD)?;
+    db.set_limit(Limit::SQLITE_LIMIT_ATTACHED, 0)
+        .map_err(|_| BAD)?;
+    db.execute_batch("PRAGMA trusted_schema=OFF; PRAGMA query_only=ON; PRAGMA temp_store=MEMORY;")
+        .map_err(|_| BAD)?;
+    let mut steps = 0;
+    db.progress_handler(
+        1000,
+        Some(move || {
+            steps += 1;
+            steps > 3000 || crate::reader::cancelled()
+        }),
+    )
+    .map_err(|_| BAD)?;
+    Ok(db)
 }

@@ -253,6 +253,7 @@ pub(crate) mod fallback;
 mod index;
 use fallback::Action;
 pub struct Tracker {
+    optional_versions: Vec<&'static str>,
     // Latest verified basis only. No open handles, scene captures or published
     // history until the desktop explicitly activates this observer.
     staged: Option<BTreeMap<PathBuf, (String, String, Write)>>,
@@ -502,6 +503,8 @@ impl Tracker {
             .map_err(|_| "watch")?;
         let epoch = store.begin_epoch()?;
         let mut t = Self {
+            optional_versions: crate::store::catalog::optional_versions(db, &key)
+                .unwrap_or_default(),
             staged: None,
             index: None,
             streaming: stream.then(|| db.to_owned()),
@@ -2008,11 +2011,24 @@ impl Tracker {
         let staged = self.staged.is_some();
         let source = if staged { Source::Recovery } else { job.source };
         version.extra.policy = self.store.detail_policy();
+        let selected = self.optional_versions.contains(&version.format);
         let capture = match crate::registry::format(path).filter(|_| self.staged.is_none()) {
             Some(ext @ ("kra" | "psd")) => self.store.capture()?.map(|token| (ext, token)),
             _ => None,
         };
         worker.verify(opened, move |opened, stop, slot| {
+            if selected && version.extra.policy.is_some() {
+                version.extra.optional = Some(if opened.size > 128 * 1024 * 1024 {
+                    Err("limited")
+                } else {
+                    crate::reader::optional_sample(version.format, &opened.file, stop).map(
+                        |mut s| {
+                            s.protect(&key);
+                            Box::new(s)
+                        },
+                    )
+                });
+            }
             version.read_reserved(&opened.file, stop, slot);
             let (record, tokens) = measure(opened, &mut version, basis.as_ref(), source, &key)?;
             // Move the already loaded comparison into the pending write. Avoid

@@ -1,6 +1,9 @@
 //! Conservative container diagnostics. These formats lack verified native
 //! saves here. No host attribution, artwork metrics, payload extraction,
 //! scripting, media access or embedded database queries.
+use super::{BTreeMap, Tag};
+use sha2::{Digest, Sha256};
+type Counts = BTreeMap<&'static str, u64>;
 use quick_xml::{Reader, events::Event};
 use std::{
     fs::File,
@@ -31,7 +34,7 @@ pub(super) fn container(mut file: &File, ext: &str) -> Option<&'static str> {
             }
         }
         "clip" => clip(file, len),
-        "prproj" => project(file),
+        "prproj" => project(file, &mut Counts::new(), &mut Vec::new()),
         _ => None,
     }
 }
@@ -55,7 +58,7 @@ fn clip(mut file: &File, len: u64) -> Option<&'static str> {
     (footer == *b"CHNKFoot\0\0\0\0\0\0\0\0").then_some("clip_envelope_only")
 }
 
-fn project(file: &File) -> Option<&'static str> {
+fn project(file: &File, counts: &mut Counts, parts: &mut Vec<Tag>) -> Option<&'static str> {
     const CAP: u64 = 8 * 1024 * 1024;
     let mut input = BufReader::new(file);
     let mut bytes = Vec::new();
@@ -71,6 +74,12 @@ fn project(file: &File) -> Option<&'static str> {
     if bytes.len() as u64 > CAP {
         return Some("xml_size_limit");
     }
+    parts.push(Sha256::digest(&bytes).into());
+    counts.extend([
+        ("sequence_elements", 0),
+        ("video_elements", 0),
+        ("audio_elements", 0),
+    ]);
     let mut xml = Reader::from_str(std::str::from_utf8(&bytes).ok()?);
     xml.config_mut().expand_empty_elements = true;
     let mut root = false;
@@ -96,6 +105,15 @@ fn project(file: &File) -> Option<&'static str> {
                 for a in e.attributes() {
                     a.ok()?;
                 }
+                let kind = match e.name().as_ref() {
+                    "Sequence" => Some("sequence_elements"),
+                    "VideoClipTrackItem" => Some("video_elements"),
+                    "AudioClipTrackItem" => Some("audio_elements"),
+                    _ => None,
+                };
+                if let Some(kind) = kind {
+                    *counts.get_mut(kind)? += 1
+                }
                 depth += 1;
             }
             Event::End(_) => depth = depth.checked_sub(1)?,
@@ -107,4 +125,158 @@ fn project(file: &File) -> Option<&'static str> {
             _ => (),
         }
     }
+}
+
+// Only compare declared container components. Do not equate encoded data
+// changes with a visible edit, a rendered frame or a quantity of artwork.
+pub(super) fn observe(
+    mut file: &File,
+    ext: &str,
+    counts: &mut Counts,
+    parts: &mut Vec<Tag>,
+) -> Option<()> {
+    file.rewind().ok()?;
+    if ext == "prproj" {
+        return (project(file, counts, parts)? == "project_xml_only").then_some(());
+    }
+    let envelope = container(file, ext)?;
+    file.rewind().ok()?;
+    match envelope {
+        "clip_envelope_only" => clip_parts(file, counts, parts),
+        "pdf_envelope_only" => pdf_parts(file, counts, parts),
+        _ => None,
+    }
+}
+
+// Observed, not a vendor contract. Validate every size and the SQL offset.
+// https://github.com/Aodaruma/clipfile-rs/blob/main/docs/format-analysis.md
+fn clip_parts(mut file: &File, counts: &mut Counts, parts: &mut Vec<Tag>) -> Option<()> {
+    fn number(file: &mut &File) -> Option<u64> {
+        let mut buf = [0; 8];
+        file.read_exact(&mut buf).ok()?;
+        Some(u64::from_be_bytes(buf))
+    }
+    let len = file.metadata().ok()?.len();
+    file.seek(SeekFrom::Start(32)).ok()?;
+    if number(&mut file)? != 40 || number(&mut file)? != 256 {
+        return None;
+    }
+    let sql = number(&mut file)?;
+    if number(&mut file)? != 16 || !(80..len).contains(&sql) {
+        return None;
+    }
+    file.seek(SeekFrom::Start(80)).ok()?;
+    let mut start = 80;
+    let mut hasher = Sha256::new();
+    let mut buf = [0; 32768];
+    for i in 0..=10000 {
+        let mut code = [0; 8];
+        file.read_exact(&mut code).ok()?;
+        let size = number(&mut file)?;
+        let end = start + 16u64;
+        let end = end.checked_add(size)?;
+        if end > len {
+            return None;
+        }
+        if start == sql && &code == b"CHNKSQLi" && end == len - 16 {
+            let db = super::experimental::pages::database(file, size).ok()?;
+            let tables:i64=db.query_row("SELECT count(*) FROM sqlite_schema WHERE name IN ('Canvas','Layer') AND type='table' AND rootpage>0",[],|r|r.get(0)).ok()?;
+            if tables != 2 {
+                return None;
+            }
+            let n: i64 = db
+                .query_row(
+                    "SELECT count(*) FROM Layer WHERE (SELECT count(*) FROM Canvas)=1",
+                    [],
+                    |r| r.get(0),
+                )
+                .ok()?;
+            if !(1..=100000).contains(&n) {
+                return None;
+            }
+            counts.insert("layer_rows", n as u64);
+            counts.insert("external_chunks", i);
+            parts.push(hasher.finalize().into());
+            return Some(());
+        }
+        if &code != b"CHNKExta" || size == 0 || end > sql {
+            return None;
+        }
+        hasher.update(size.to_be_bytes());
+        let mut remaining = size;
+        while remaining > 0 {
+            let n = remaining.min(buf.len() as u64) as usize;
+            file.read_exact(&mut buf[..n]).ok()?;
+            hasher.update(&buf[..n]);
+            remaining -= n as u64;
+        }
+        start = end;
+    }
+    None
+}
+
+// PDF 32000-1 §7.3.8. Only plain direct /Length declarations. No filter
+// evaluation, object resolution, encrypted stream interpretation or rendering.
+fn pdf_parts(mut file: &File, counts: &mut Counts, parts: &mut Vec<Tag>) -> Option<()> {
+    let mut bytes = Vec::new();
+    file.by_ref()
+        .take(super::MAX_INPUT + 1)
+        .read_to_end(&mut bytes)
+        .ok()?;
+    if bytes.len() as u64 > super::MAX_INPUT {
+        return None;
+    }
+    let mut data = bytes.as_slice();
+    let mut count = 0;
+    let mut hash = Sha256::new();
+    while let Some(pos) = data.windows(6).position(|w| w == b"stream") {
+        if count >= 10000 {
+            return None;
+        }
+        let prefix = &data[..pos];
+        if prefix.windows(8).any(|w| w == b"/Encrypt") {
+            return None;
+        }
+        let dict = prefix.trim_ascii_end().strip_suffix(b">>")?;
+        let start = dict.windows(2).rposition(|w| w == b"<<")?;
+        let dict = &dict[start + 2..];
+        if dict.len() > 65536 || dict.iter().any(|c| matches!(c, b'%' | b'(' | b')')) {
+            return None;
+        }
+        let i = dict.windows(7).position(|w| w == b"/Length")?;
+        let rest = &dict[i + 7..];
+        if !rest.first()?.is_ascii_whitespace() {
+            return None;
+        }
+        let rest = rest.trim_ascii_start();
+        let digits = rest.iter().take_while(|c| c.is_ascii_digit()).count();
+        let len = std::str::from_utf8(&rest[..digits])
+            .ok()?
+            .parse::<usize>()
+            .ok()?;
+        let tail = rest[digits..].trim_ascii_start();
+        if (!tail.is_empty() && !tail.starts_with(b"/")) || tail.windows(7).any(|w| w == b"/Length")
+        {
+            return None;
+        }
+        data = &data[pos + 6..];
+        data = data
+            .strip_prefix(b"\r\n")
+            .or_else(|| data.strip_prefix(b"\n"))?;
+        let (body, tail) = data.split_at_checked(len)?;
+        data = tail
+            .trim_ascii_start()
+            .strip_prefix(b"endstream")?
+            .trim_ascii_start()
+            .strip_prefix(b"endobj")?;
+        hash.update((len as u64).to_be_bytes());
+        hash.update(body);
+        count += 1;
+    }
+    if count == 0 || data.windows(8).any(|w| w == b"/Encrypt") {
+        return None;
+    }
+    counts.insert("pdf_streams", count);
+    parts.push(hash.finalize().into());
+    Some(())
 }

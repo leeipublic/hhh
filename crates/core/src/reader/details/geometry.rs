@@ -1,6 +1,7 @@
 //! Directory checks alone cannot establish active-scene or model-space counts.
 //! Leave both formats unconfirmed even when these narrow layouts match.
-use super::Snapshot;
+use super::{Snapshot, Tag};
+use sha2::{Digest, Sha256};
 use std::{
     fs::File,
     io::{BufReader, Read, Seek},
@@ -10,10 +11,35 @@ pub(super) fn read(mut file: &File, ext: &str, out: &mut Snapshot) -> Option<()>
     file.rewind().ok()?;
     let length = file.metadata().ok()?.len();
     if ext == "blend" {
-        blend(file, length, out)
+        blend(file, length, out, None)
     } else {
-        drawing(file, length, out)
+        drawing(file, length, out, None)
     }
+}
+pub(super) fn observe(
+    mut file: &File,
+    ext: &str,
+    out: &mut Snapshot,
+    parts: &mut Vec<Tag>,
+) -> Option<()> {
+    file.rewind().ok()?;
+    let len = file.metadata().ok()?.len();
+    if ext == "blend" {
+        blend(file, len, out, Some(parts))
+    } else {
+        drawing(file, len, out, Some(parts))
+    }
+}
+fn hash_bytes(input: &mut impl Read, mut len: u64, hash: &mut Sha256) -> Option<()> {
+    let mut buf = [0; 32768];
+    hash.update(len.to_le_bytes());
+    while len > 0 {
+        let n = len.min(buf.len() as u64) as usize;
+        input.read_exact(&mut buf[..n]).ok()?;
+        hash.update(&buf[..n]);
+        len -= n as u64;
+    }
+    Some(())
 }
 fn word(raw: &[u8]) -> Option<u32> {
     Some(u32::from_le_bytes(raw.try_into().ok()?))
@@ -21,7 +47,8 @@ fn word(raw: &[u8]) -> Option<u32> {
 
 // https://github.com/blender/blender/blob/main/doc/blender_file_format/mystery_of_the_blend.html
 // Uncompressed, 64-bit, little-endian 3.x/4.x only. Never follow pointers.
-fn blend(file: &File, length: u64, out: &mut Snapshot) -> Option<()> {
+fn blend(file: &File, length: u64, out: &mut Snapshot, parts: Option<&mut Vec<Tag>>) -> Option<()> {
+    let mut hash = Sha256::new();
     let mut input = BufReader::new(file);
     let mut header = [0; 12];
     input.read_exact(&mut header).ok()?;
@@ -48,6 +75,11 @@ fn blend(file: &File, length: u64, out: &mut Snapshot) -> Option<()> {
                 if !dna || size != 0 || offset != length {
                     return None;
                 }
+                if let Some(parts) = parts
+                    && objects + meshes > 0
+                {
+                    parts.push(hash.finalize().into());
+                }
                 out.count("object_blocks", objects);
                 out.count("mesh_blocks", meshes);
                 return Some(());
@@ -68,6 +100,11 @@ fn blend(file: &File, length: u64, out: &mut Snapshot) -> Option<()> {
                 if size == 0 || word(&block[20..24])? != 1 {
                     return None;
                 }
+                if parts.is_some() {
+                    hash.update(code);
+                    hash_bytes(&mut input, u64::from(size), &mut hash)?;
+                    skip = 0;
+                }
                 if code == b"OB\0\0" {
                     objects += 1;
                 } else {
@@ -84,7 +121,12 @@ fn blend(file: &File, length: u64, out: &mut Snapshot) -> Option<()> {
 // AC1015 with a six-entry section table only. Validate header CRC,
 // sentinel and non-overlapping byte ranges; no SDK, object decoding or XREF.
 // https://github.com/LibreDWG/libredwg/blob/master/src/decode.c
-fn drawing(mut file: &File, length: u64, out: &mut Snapshot) -> Option<()> {
+fn drawing(
+    mut file: &File,
+    length: u64,
+    out: &mut Snapshot,
+    mut parts: Option<&mut Vec<Tag>>,
+) -> Option<()> {
     let mut header = [0; 97];
     file.read_exact(&mut header).ok()?;
     if !header.starts_with(b"AC1015")
@@ -115,6 +157,9 @@ fn drawing(mut file: &File, length: u64, out: &mut Snapshot) -> Option<()> {
         let start = u64::from(word(&row[1..5])?);
         let size = u64::from(word(&row[5..])?);
         if idx >= 3 && start == 0 && size == 0 {
+            if let Some(p) = parts.as_deref_mut() {
+                p.push([0; 32]);
+            }
             continue;
         }
         let end = start + size;
@@ -124,6 +169,12 @@ fn drawing(mut file: &File, length: u64, out: &mut Snapshot) -> Option<()> {
             || spans.iter().any(|&(a, b)| start < b && end > a)
         {
             return None;
+        }
+        if let Some(p) = parts.as_deref_mut() {
+            file.seek(std::io::SeekFrom::Start(start)).ok()?;
+            let mut hash = Sha256::new();
+            hash_bytes(&mut file, size, &mut hash)?;
+            p.push(hash.finalize().into());
         }
         spans.push((start, end));
     }

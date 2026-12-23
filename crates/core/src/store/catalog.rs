@@ -298,21 +298,51 @@ impl Query {
             || self.reset == Some(true)
     }
 }
+// Old clients could save unknown strings. They cannot grant permission
+// to open any of the newly supported types on upgrade.
+fn choices(db: &Connection, key: &[u8; 32]) -> Result<LocalPolicy> {
+    let mut policy = get::<LocalPolicy>(db, key, "local")?.unwrap_or_default();
+    policy
+        .formats
+        .retain(|f| matches!(f.as_str(), "txt" | "md" | "png" | "svg"));
+    if let Some(extra) = get::<LocalPolicy>(db, key, "more-formats")? {
+        policy.formats.extend(extra.formats);
+    }
+    Ok(policy)
+}
+
+pub(crate) fn optional_versions(path: &Path, key: &[u8; 32]) -> Result<Vec<&'static str>> {
+    let path = path.with_extension("activity-index");
+    if !path.try_exists().map_err(|_| "index")? {
+        return Ok(Vec::new());
+    }
+    let db = connection(&path)?;
+    Ok(choices(&db, key)?
+        .known()
+        .into_iter()
+        .filter(|f| crate::registry::version_only(f))
+        .collect())
+}
 pub fn report(path: &Path, scope: &Scope, key: [u8; 32], q: Query) -> Result<Value> {
     let db = connection(&path.with_extension("activity-index"))?;
     if let Some(ext) = q.erase_local.as_deref() {
         if q.local.is_some()
             || q.policy.is_some()
             || q.reset == Some(true)
-            || !crate::registry::local_formats().contains(&ext)
-            || get::<LocalPolicy>(&db, &key, "local")?
-                .unwrap_or_default()
-                .known()
-                .contains(&ext)
+            || (!crate::registry::local_formats().contains(&ext)
+                && !crate::registry::version_only(ext))
+            || choices(&db, &key)?.known().contains(&ext)
         {
             return Err("invalid");
         }
-        local_formats::erase(&db, &key, ext)?;
+        if crate::registry::version_only(ext) {
+            if path.try_exists().map_err(|_| "index")? {
+                super::Store::open(&resolved(path)?, scope.root(), key)?
+                    .forget_optional(&[ext], true)?;
+            }
+        } else {
+            local_formats::erase(&db, &key, ext)?;
+        }
     } else if q.writes() {
         let cache = path.with_extension("inventory");
         // Policy keys partition the cache. Only an explicit reset discards it.
@@ -325,7 +355,24 @@ pub fn report(path: &Path, scope: &Scope, key: [u8; 32], q: Query) -> Result<Val
             put(&db, &key, "policy", &p)?;
         }
         if let Some(l) = &q.local {
-            put(&db, &key, "local", l)?;
+            let selected = l.known();
+            let revoked: Vec<_> = choices(&db, &key)?
+                .known()
+                .into_iter()
+                .filter(|f| crate::registry::version_only(f) && !selected.contains(f))
+                .collect();
+            if !revoked.is_empty() && path.try_exists().map_err(|_| "index")? {
+                super::Store::open(&resolved(path)?, scope.root(), key)?
+                    .forget_optional(&revoked, false)?;
+            }
+            let (basic, extra) = selected
+                .iter()
+                .map(|f| f.to_string())
+                .partition(|f| matches!(f.as_str(), "txt" | "md" | "png" | "svg"));
+            let tx = db.unchecked_transaction().map_err(storage)?;
+            put(&tx, &key, "local", &LocalPolicy { formats: basic })?;
+            put(&tx, &key, "more-formats", &LocalPolicy { formats: extra })?;
+            tx.commit().map_err(storage)?;
             // Turning a format off deletes its stored bases at once.
             let inventory = resolved(path)?.with_extension("inventory");
             if inventory.try_exists().map_err(|_| "index")? {
@@ -344,7 +391,7 @@ pub fn report(path: &Path, scope: &Scope, key: [u8; 32], q: Query) -> Result<Val
         }
     }
     let policy = get::<Policy>(&db, &key, "policy")?.unwrap_or_default();
-    let local = get::<LocalPolicy>(&db, &key, "local")?.unwrap_or_default();
+    let local = choices(&db, &key)?;
     let mut local = json!({"formats":local.known()});
     if q.local_candidates == Some(true) {
         local["candidates"] = local_formats::candidates(
@@ -483,10 +530,7 @@ impl Catalog {
         // mid-batch. Keep rollback journals and synchronous commits on both DBs.
         db.execute_batch("PRAGMA idx.cache_size=-8192")
             .map_err(storage)?;
-        let local = Local::new(
-            &get::<LocalPolicy>(&db, &key, "local")?.unwrap_or_default(),
-            &key,
-        );
+        let local = Local::new(&choices(&db, &key)?, &key);
         db.execute_batch(local_formats::TABLE).map_err(storage)?;
         local_formats::prune(&db, &key, local.as_ref().map_or(&[][..], |l| &l.formats))?;
         // Only this connection can promote old rows to the current scan.

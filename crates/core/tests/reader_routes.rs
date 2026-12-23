@@ -153,6 +153,9 @@ fn main() -> ExitCode {
         return exit;
     }
     reader_contract::isolation();
+    project_formats::run();
+    #[cfg(any(windows, target_os = "macos"))]
+    optional_samples::automatic();
     if let Some(dir) = std::env::var_os("HHH_QA_FAULT_SAMPLES") {
         matrix::replay(dir.into());
     }
@@ -253,3 +256,10 @@ fn scene_references() {
     drop(tracker);
     assert_eq!(task.analyze(), Err("cancelled"));
 }
+
+#[path = "support/project_formats.rs"]
+mod project_formats;
+
+#[cfg(any(windows, target_os = "macos"))]
+#[path = "support/optional_samples.rs"]
+mod optional_samples;
