@@ -306,3 +306,34 @@ fn correcting_live_history_masks_unrelated_deltas_and_restores_the_snapshot() {
     store.correct(3, Correction::Restore).unwrap();
     assert_eq!(store.rows().unwrap(), original);
 }
+
+#[test]
+fn report_withholds_correction_even_when_its_parent_is_excluded() {
+    use hhh_core::{
+        scope::Scope,
+        store::{Correction, Store},
+    };
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().canonicalize().unwrap().join("project");
+    std::fs::create_dir_all(root.join("private")).unwrap();
+    let db = tmp.path().join("history.sqlite");
+    let mut tracker = Tracker::with_key(&root, &db, &[], [6; 32]).unwrap();
+    for (name, text) in [("private/a", "before"), ("b", "after")] {
+        write_docx(&root.join(format!("{name}.docx")), text, "1");
+        tracker.reconcile().unwrap();
+    }
+    drop(tracker);
+    let mut s = Store::open(&db, &root, [6; 32]).unwrap();
+    s.correct(2, Correction::Link(1)).unwrap();
+    s.bind_scope(
+        Scope::new(&root, &[]).unwrap().root_identity().unwrap(),
+        &["private".into()],
+    )
+    .unwrap();
+    assert_eq!(s.rows().unwrap().len(), 1);
+    let h = s.report_history(true).unwrap();
+    let (_, events, _, corrected) =
+        hhh_core::report::project_rows(&h.rows, &Default::default()).unwrap();
+    assert_eq!(corrected, 1);
+    assert!(events.is_empty() && h.scenes.is_empty());
+}

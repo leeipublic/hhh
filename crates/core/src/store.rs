@@ -660,6 +660,9 @@ impl Store {
 }
 
 fn read_rows(db: &Connection, cipher: &Aes256Gcm) -> Result<Vec<Value>> {
+    scoped_rows(db, cipher, false)
+}
+fn scoped_rows(db: &Connection, cipher: &Aes256Gcm, report: bool) -> Result<Vec<Value>> {
     let mut stmt = db
         .prepare("SELECT id,previous,payload FROM versions ORDER BY id")
         .map_err(storage)?;
@@ -715,7 +718,11 @@ fn read_rows(db: &Connection, cipher: &Aes256Gcm) -> Result<Vec<Value>> {
                 // The file can still be in scope after a move even though
                 // its former location and the comparison basis are private.
                 row["previous"] = Value::Null;
-                row.as_object_mut().ok_or("invalid")?.remove("correction");
+                // Keep the private withholding marker until the report has
+                // removed the corrected row and any associated scene.
+                if !report {
+                    row.as_object_mut().ok_or("invalid")?.remove("correction");
+                }
                 if row["record"]["observation"]["state"] == "changed" {
                     corrections::withhold_change(row, "missing_basis")?;
                 }

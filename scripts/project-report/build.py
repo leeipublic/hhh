@@ -91,6 +91,8 @@ def package():
             f"{HERE}/fonts/OFL.txt:fonts",
             "--add-data",
             f"{notices()}:licenses",
+            "--collect-submodules",
+            "reportlab.graphics.barcode",
             "--collect-all",
             "pypdfium2_raw",
             "--collect-data",

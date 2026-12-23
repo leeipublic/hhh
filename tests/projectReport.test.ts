@@ -14,6 +14,7 @@ test("only explicit public fields leave the form, with all disclosure off", () =
     includeApps: false,
     includeImages: false,
     showAppNames: false,
+    zoneName: Intl.DateTimeFormat().resolvedOptions().timeZone,
     timeZone: expect.stringMatching(/^[+-]\d\d:\d\d$/),
   });
   expect(utcOffset(-345)).toBe("+05:45");

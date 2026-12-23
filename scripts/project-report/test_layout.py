@@ -234,3 +234,26 @@ class ReconciliationTest(unittest.TestCase):
 
         with patch("layout.plan_layout", drop), self.assertRaisesRegex(ValueError, "layout_mismatch"):
             render(report, images)
+
+class CalendarAndCoverageTest(unittest.TestCase):
+    def test_dst_utc_scene_day_and_overlap(self):
+        from sections import rows
+
+        r, _ = full_sample("en")
+        r["timeZone"] = "America/New_York"
+        r["intervals"] = [dict(sessionId="S01", startMs=1741496400000, endMs=1741579200000, kind="running")]
+        r["scenes"][0].update(capturedMs=None, capturedDayUtc="2025-03-09")
+        r["recordings"] = [
+            dict(id="V01", sessionId="S01", startedUs=1000, durationUs=2000, gaps=[], links=[]),
+            dict(id="V02", sessionId="S01", startedUs=2000, durationUs=2000, gaps=[dict(startUs=1600,endUs=2000)], links=[]),
+        ]
+        table = rows(r, "0" * 64)
+        self.assertIn("2025-03-09 UTC", table["scenes"][0])
+        self.assertTrue(any(d[1] == 82800000 for d in table["days"]))
+        self.assertTrue(any("2600 us" in d[0] for d in table["overview"]))
+
+    def test_local_qr(self):
+        from worker import run
+
+        result = run("qr", {"text": "https://example.org/" + "A"*22})
+        self.assertTrue(result["image"].startswith("iVBOR"))

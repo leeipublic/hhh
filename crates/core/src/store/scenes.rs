@@ -9,6 +9,8 @@ CREATE TABLE IF NOT EXISTS scene_images(tag BLOB PRIMARY KEY, image BLOB NOT NUL
 CREATE TABLE IF NOT EXISTS scenes(id INTEGER PRIMARY KEY, version INTEGER REFERENCES versions(id), tag BLOB REFERENCES scene_images(tag), body BLOB NOT NULL) STRICT;";
 
 pub struct ReportHistory {
+    pub generation: i64,
+    pub policy: Option<[u8; 32]>,
     pub rows: Vec<Value>,
     pub scenes: Vec<(Scene, Option<Vec<u8>>)>,
     pub excluded: usize,
@@ -321,7 +323,11 @@ impl Store {
     /// SQLite snapshot. Never return a corrected version's original picture.
     pub fn report_history(&self, include_images: bool) -> Result<ReportHistory> {
         let tx = self.db.unchecked_transaction().map_err(storage)?;
-        let rows = self.rows()?;
+        let generation = tx
+            .query_row("PRAGMA data_version", [], |r| r.get(0))
+            .map_err(storage)?;
+        let policy = self.capture()?.map(|token| Sha256::digest(token).into());
+        let rows = scoped_rows(&tx, &self.cipher, true)?;
         let count: usize = tx
             .query_row("SELECT COUNT(*) FROM versions", [], |r| {
                 r.get::<_, i64>(0).map(|n| n as usize)
@@ -352,11 +358,32 @@ impl Store {
         }
         tx.commit().map_err(storage)?;
         Ok(ReportHistory {
+            generation,
+            policy,
             rows,
             scenes,
             excluded,
             warning: album.warning.is_some(),
         })
+    }
+    /// Use the same connection as report_history. No writer can commit
+    /// between the generation check and the no-clobber publication.
+    pub fn finish_report(
+        &mut self,
+        generation: i64,
+        save: impl FnOnce() -> Result<()>,
+    ) -> Result<()> {
+        let tx = self
+            .db
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(storage)?;
+        let now: i64 = tx
+            .query_row("PRAGMA data_version", [], |r| r.get(0))
+            .map_err(storage)?;
+        if now != generation {
+            return Err("report_stale");
+        }
+        save()
     }
     pub fn picture(&self, id: i64) -> Result<Vec<u8>> {
         if !self.scenes()?.items.iter().any(|s| s.id == id) {

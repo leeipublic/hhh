@@ -1668,6 +1668,11 @@ impl Media {
         };
         let mut result = Vec::new();
         for (work, session) in sessions {
+            let origins: HashMap<_, _> = store
+                .runs_for(&work)?
+                .into_iter()
+                .map(|run| (run.id, run.detail.origin_utc_ms))
+                .collect();
             let markers = store.markers_for(&work)?;
             let links = store.links_for(&work)?;
             for track in store.tracks_for_work(&work)? {
@@ -1702,7 +1707,7 @@ impl Media {
                         json!({"eventId":format!("E{:04}",event+1),"offsetUs":offset,"kind":kind}),
                     );
                 }
-                result.push(json!({"id":format!("V{:02}",result.len()+1),"sessionId":session,"durationUs":end.and_then(|e|e.checked_sub(start)),"gaps":gaps,"links":matches}));
+                result.push(json!({"id":format!("V{:02}",result.len()+1),"sessionId":session,"startedUs":origins.get(&track.run).and_then(|o|o.checked_mul(1000)?.checked_add(start)),"durationUs":end.and_then(|e|e.checked_sub(start)),"gaps":gaps,"links":matches}));
             }
         }
         Ok(result)

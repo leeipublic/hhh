@@ -110,7 +110,7 @@ impl Job {
         )
     }
     fn prepare(&self, app: &AppHandle) -> Result<()> {
-        let (bytes, mut summary) = snapshot::collect(app, self, None)?;
+        let (bytes, mut summary, _) = snapshot::collect(app, self, None)?;
         *self.lease.lock().map_err(|_| FAILED)? = Some(lease(&bytes, &summary["policy"]));
         summary.as_object_mut().ok_or(FAILED)?.remove("policy");
         *self.state.lock().map_err(|_| FAILED)? = json!({"stage":"rendering"});
@@ -282,8 +282,7 @@ fn issue(app: AppHandle, job_id: String) -> Result<Option<Value>> {
     let check = (job.project.clone(), parent.clone());
     app.state::<Host>()
         .call(move |p| p.report_check(&check.0, Some(&check.1)))?;
-    let staged = stage(&path, &data)?;
-    let (bytes, summary) = snapshot::collect(&app, &job, Some(parent.clone()))?;
+    let (bytes, summary, guard) = snapshot::collect(&app, &job, Some(parent.clone()))?;
     if *job.lease.lock().map_err(|_| FAILED)? != Some(lease(&bytes, &summary["policy"])) {
         return Err(STALE);
     }
@@ -298,7 +297,11 @@ fn issue(app: AppHandle, job_id: String) -> Result<Option<Value>> {
         if parent.canonicalize().map_err(|_| STORAGE)? != parent {
             return Err(STORAGE);
         }
-        save_new(staged, &path)?;
+        guard.finish(p, &id, || {
+            let staged = stage(&path, &data)?;
+            frozen.live()?;
+            save_new(staged, &path)
+        })?;
         frozen.cancelled.store(true, Ordering::Release);
         Ok(p.store()
             .and_then(|s| {
@@ -364,6 +367,21 @@ fn read_pdf(path: &Path) -> Result<Vec<u8>> {
         return Err(STALE);
     }
     Ok(data)
+}
+#[cfg(hhh_online)]
+pub(crate) fn qr(app: &AppHandle, text: &str) -> Result<String> {
+    let dir = private_dir()?;
+    let image = worker::run(
+        &worker::executable(app)?,
+        dir.path(),
+        "qr",
+        json!({"text":text}).to_string().into_bytes(),
+        &AtomicBool::new(false),
+    )?;
+    Ok(format!(
+        "data:image/png;base64,{}",
+        image["image"].as_str().ok_or(FAILED)?
+    ))
 }
 pub(crate) fn verify_selected(app: &AppHandle, expected: Option<String>) -> Result<Option<Value>> {
     let expected = reference(expected)?;

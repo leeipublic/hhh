@@ -75,7 +75,11 @@ def run_worker(command):
             )
             return json.loads(reply.stdout)
 
-        result = invoke("render", report=sample(48), images={})
+        if not invoke("qr", text="sample")["image"].startswith("iVBOR"):
+            raise AssertionError("QR failed")
+        model = sample(48)
+        model["timeZone"] = "Asia/Seoul"
+        result = invoke("render", report=model, images={})
         if result["pages"] != 2:
             raise AssertionError(result)
         png = base64.b64decode(invoke("preview", page=2)["image"])

@@ -2,6 +2,7 @@
 
 from collections import Counter, defaultdict
 from datetime import UTC, datetime, timedelta
+from zoneinfo import ZoneInfo
 
 SECTIONS = [
     "title",
@@ -66,8 +67,8 @@ COLUMNS = {
     ),
     "recordings": (
         (54, 53, 92, 134, 192),
-        "ID|S|Duration (us)|Gaps (us)|E / offset (us) / kind",
-        "번호|세션|길이 (us)|공백 (us)|저장 / 위치 (us) / 구분",
+        "ID|S|Duration (us) / start|Gaps (us)|E / offset (us) / kind",
+        "번호|세션|길이 (us) / 시작|공백 (us)|저장 / 위치 (us) / 구분",
     ),
     "exceptions": ((175, 75, 275), "Kind|Count|Reason", "구분|건수|사유"),
 }
@@ -84,17 +85,19 @@ def display(value):
 def rows(report, digest):
     korean = report["locale"] == "ko"
     offset = report["timeZone"]
-    zone = datetime.strptime(offset, "%z").tzinfo
-    epoch = datetime(1970, 1, 1, tzinfo=UTC).astimezone(zone)
+    fixed = offset.startswith(("+", "-"))
+    zone = datetime.strptime(offset, "%z").tzinfo if fixed else ZoneInfo(offset)
+    offset = "UTC" + offset if fixed else offset
+    epoch = datetime(1970, 1, 1, tzinfo=UTC)
 
     def instant(ms):
-        return epoch + timedelta(milliseconds=ms)
+        return (epoch + timedelta(milliseconds=ms)).astimezone(zone)
 
     def stamp(ms):
         if ms is None:
             return "?"
         return (
-            instant(ms).replace(tzinfo=None).isoformat(" ", "milliseconds" if ms % 1000 else "seconds")
+            (instant(ms).replace(tzinfo=None) if fixed else instant(ms)).isoformat(" ", "milliseconds" if ms % 1000 else "seconds")
         )
 
     terms = (
@@ -183,9 +186,10 @@ def rows(report, digest):
             work[i["sessionId"]] += b - a
             while a < b:
                 current = instant(a)
-                stop = min(
-                    b, a + 86400000 - (a + int(zone.utcoffset(None).total_seconds() * 1000)) % 86400000
-                )
+                midnight = datetime.combine(current.date() + timedelta(days=1), datetime.min.time(), zone)
+                stop = min(b, round(midnight.timestamp() * 1000))
+                if stop <= a:
+                    raise ValueError("non-increasing calendar")
                 days[current.date()][0] += stop - a
                 a = stop
     for s in report["sessions"]:
@@ -214,16 +218,19 @@ def rows(report, digest):
         refs = index[f["id"]]
         endpoints = " / ".join((refs[0], refs[-1])) if refs else "-"
         table["files"].append((f["id"], f["alias"], f["format"], len(refs), endpoints))
+    utc_days = Counter()
     count = len(report["scenes"])
     for n, scene in enumerate(report["scenes"]):
         if scene["capturedMs"] is not None:
             days[instant(scene["capturedMs"]).date()][2] += 1
+        elif scene.get("capturedDayUtc"):
+            utc_days[scene["capturedDayUtc"]] += 1
         suffix = " *" if n in {0, (count - 1) // 3, (count - 1) * 2 // 3, count - 1} else ""
         table["scenes"].append(
             (
                 scene["id"],
                 scene["eventId"],
-                stamp(scene["capturedMs"]),
+                (scene["capturedDayUtc"] + " UTC" if scene.get("capturedDayUtc") else stamp(scene["capturedMs"])),
                 word(scene["source"]),
                 word(scene["imageStatus"]) + suffix,
             )
@@ -234,8 +241,12 @@ def rows(report, digest):
             table["days"].append(
                 (f"{previous + timedelta(days=1)} - {day - timedelta(days=1)}", 0, 0, 0)
             )
+        if utc_days:
+            totals[2] = "?" if not totals[2] else str(totals[2]) + "+"
         table["days"].append((day, *totals))
         previous = day
+    for day, number in sorted(utc_days.items()):
+        table["days"].append((day + " UTC", "-", "-", number))
     for a in report["appIntervals"]:
         start, end = a["startMs"], a["endMs"]
         if a["kind"] == "foreground":
@@ -247,11 +258,21 @@ def rows(report, digest):
         table["appIntervals"].append((refs, stamp(start), stamp(end), word(a["kind"]), a["reason"]))
     for app in report["apps"]:
         table["apps"].append((app["id"], app["label"], word(app["labelMode"]), foreground[app["id"]]))
+    coverage = []
     for r in report["recordings"]:
+        start, duration = r.get("startedUs"), r["durationUs"]
+        if start is not None and duration is not None:
+            cursor = 0
+            for gap in sorted(r["gaps"], key=lambda g: g["startUs"]):
+                if gap["startUs"] > cursor:
+                    coverage.append((start + cursor, start + min(duration,gap["startUs"])))
+                cursor = max(cursor, gap["endUs"])
+            if cursor < duration:
+                coverage.append((start + cursor,start + duration))
         gaps = [f"{g['startUs']} - {g['endUs']}" for g in r["gaps"]]
         links = [" / ".join(map(display, (i["eventId"], i["offsetUs"], i["kind"]))) for i in r["links"]]
         table["recordings"].append(
-            (r["id"], r["sessionId"], r["durationUs"], "\n".join(gaps), "\n".join(links))
+            (r["id"], r["sessionId"], display(r["durationUs"]) + (" / " + stamp(start // 1000) if start is not None else ""), "\n".join(gaps), "\n".join(links))
         )
     for e in report["exceptions"]:
         table["exceptions"].append((word(e["kind"]), e["count"], word(e["reason"])))
@@ -267,9 +288,9 @@ def rows(report, digest):
     sources = Counter(e["source"] for e in report["events"])
     table["overview"] = [
         (report["projectLabel"],),
-        (f"{period}   {first}   -   {stamp(report['cutoffMs'])}   UTC{offset}",),
+        (f"{period}   {first}   -   {stamp(report['cutoffMs'])}   {offset}",),
         (
-            f"{cutoff}  {stamp(report['cutoffMs'])}     {issued}  {stamp(report['issuedMs'])}     UTC{offset}",
+            f"{cutoff}  {stamp(report['cutoffMs'])}     {issued}  {stamp(report['issuedMs'])}     {offset}",
         ),
         (
             f"{word(report['scope'])}    ·    {report['schema']}    ·    hhh {report['appVersion']}    ·    layout {report['layoutVersion']}    ·    {report['locale']}",
@@ -277,6 +298,14 @@ def rows(report, digest):
         (entries("totals"),),
         (entries("disclosures"),),
     ]
+    if report["recordings"]:
+        total = end = 0
+        for a,b in sorted(coverage):
+            total += max(0,b-max(a,end))
+            end = max(end,b)
+        known = all(r.get("startedUs") is not None and r["durationUs"] is not None for r in report["recordings"])
+        heading = "중복과 공백을 뺀 녹화 시간" if korean else "Recorded time excluding gaps and overlaps"
+        table["overview"].append((f"{heading}    {total if known else '?'} us",))
     if sources:
         table["overview"].append(("     ".join(f"{word(k)} {v}" for k, v in sources.items()),))
     if table.get("exceptions"):

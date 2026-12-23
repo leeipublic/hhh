@@ -13,6 +13,7 @@ pub(crate) struct Options {
     creator_label: String,
     locale: String,
     time_zone: String,
+    zone_name: Option<String>,
     include_images: bool,
     include_apps: bool,
     show_app_names: bool,
@@ -44,6 +45,15 @@ impl Options {
                     b'0'..=b'9'
                 ]
             )
+            || self.zone_name.as_ref().is_some_and(|n| {
+                n.len() > 90
+                    || n.is_empty()
+                    || n.starts_with('/')
+                    || n.contains("..")
+                    || !n
+                        .bytes()
+                        .all(|c| c.is_ascii_alphanumeric() || b"/_+-".contains(&c))
+            })
             || self.show_app_names && !self.include_apps
         {
             return Err("report_invalid");
@@ -101,7 +111,15 @@ fn applications(
         let capture = format!("R{:03}", i + 1);
         let session = sessions.get(&key);
         let time = |offset| record.started_at.and_then(|t| t.checked_add(offset));
-        for (n, row) in &record.summary.apps {
+        for n in record.products.keys().chain(
+            record
+                .summary
+                .apps
+                .keys()
+                .filter(|n| !record.products.contains_key(n)),
+        ) {
+            let empty = hhh_core::app_session::Row::default();
+            let row = record.summary.apps.get(n).unwrap_or(&empty);
             let product = record.products.get(n);
             let identity = product
                 .and_then(|p| p.product.as_ref())
@@ -126,36 +144,72 @@ fn applications(
     (apps, intervals)
 }
 
+pub(super) struct Guard {
+    store: hhh_core::store::Store,
+    generation: i64,
+    captures: (u64, i64),
+    revision: u64,
+    media: u64,
+    mode: String,
+}
+impl Guard {
+    pub(super) fn finish(
+        mut self,
+        p: &mut crate::runtime::Projects,
+        project: &str,
+        save: impl FnOnce() -> Result<()>,
+    ) -> Result<()> {
+        if self.captures != p.store()?.report_generation()?
+            || self.revision != p.journal.revision
+            || self.mode != p.sessions.mode()
+            || self.media != p.media.epoch(project)
+        {
+            return Err(STALE);
+        }
+        self.store.finish_report(self.generation, save)
+    }
+}
 pub(super) fn collect(
     app: &AppHandle,
     job: &Job,
     destination: Option<PathBuf>,
-) -> Result<(Vec<u8>, Value)> {
+) -> Result<(Vec<u8>, Value, Guard)> {
     let project = job.project.clone();
-    let (store, db, work, captures, mode) = app.state::<Host>().call(move |p| {
-        p.store()?;
-        p.report_check(&project, destination.as_deref())?;
-        let db = p.history_database(&project)?;
-        let work: Vec<_> = p
-            .journal
-            .history
-            .iter()
-            .rev()
-            .filter(|s| s.project == project)
-            .cloned()
-            .collect();
-        let mode = p.sessions.mode().to_owned();
-        let records = p.store()?;
-        let mut captures = vec![];
-        for key in records.ids("sealed")?.into_iter().rev() {
-            let r = records.verified(&key)?;
-            if r.project == project {
-                captures.push((key, r))
+    let (store, db, work, captures, mode, revision, media, changes) =
+        app.state::<Host>().call(move |p| {
+            p.store()?;
+            p.report_check(&project, destination.as_deref())?;
+            let db = p.history_database(&project)?;
+            let work: Vec<_> = p
+                .journal
+                .history
+                .iter()
+                .rev()
+                .filter(|s| s.project == project)
+                .cloned()
+                .collect();
+            let mode = p.sessions.mode().to_owned();
+            let records = p.store()?;
+            let changes = records.report_generation()?;
+            let mut captures = vec![];
+            for key in records.ids("sealed")?.into_iter().rev() {
+                let r = records.verified(&key)?;
+                if r.project == project {
+                    captures.push((key, r))
+                }
             }
-        }
-        let store = p.album(&project, "image", hhh_core::vault::existing_project_key)?;
-        Ok((store, db, work, captures, mode))
-    })?;
+            let store = p.album(&project, "image", hhh_core::vault::existing_project_key)?;
+            Ok((
+                store,
+                db,
+                work,
+                captures,
+                mode,
+                p.journal.revision,
+                p.media.epoch(&project),
+                changes,
+            ))
+        })?;
     job.live()?;
     let o = &job.options;
     let h = store.report_history(o.include_images)?;
@@ -164,6 +218,7 @@ pub(super) fn collect(
     let mut scenes = vec![];
     let mut images = BTreeMap::new();
     for (scene, image) in h.scenes {
+        job.live()?;
         let id = format!("C{:04}", scenes.len() + 1);
         let event = if let Some(n) = scene.version.and_then(|k| indices.get(&k)) {
             let e = &mut events[*n];
@@ -178,7 +233,7 @@ pub(super) fn collect(
         if let Some(bytes) = image {
             images.insert(id.clone(), STANDARD.encode(bytes));
         }
-        scenes.push(json!({"id":id,"eventId":event,"source":scene.source,"capturedMs":hhh_core::report::instant(&scene.date),"imageStatus":if o.include_images{"included"}else{"hidden"}}));
+        scenes.push(json!({"id":id,"eventId":event,"source":scene.source,"capturedDayUtc":(scene.date.len()==10).then_some(&scene.date),"capturedMs":hhh_core::report::instant(&scene.date),"imageStatus":if o.include_images{"included"}else{"hidden"}}));
     }
     if events.is_empty() && work.is_empty() && scenes.is_empty() && captures.is_empty() {
         return Err("report_empty");
@@ -186,7 +241,7 @@ pub(super) fn collect(
     let mut exceptions = vec![];
     let mut note = |kind: &str, count: usize, reason: &str| {
         if count > 0 {
-            exceptions.push(json!({"kind":kind,"count":count,"reason":reason}));
+            exceptions.push(json!({"kind":kind,"count":(reason!="unavailable").then_some(count),"reason":reason}));
         }
     };
     note("records", h.excluded, "excluded");
@@ -210,6 +265,34 @@ pub(super) fn collect(
         note("recordings", 1, "unavailable");
         vec![]
     };
+    let unsupported = events
+        .iter()
+        .filter(|e| {
+            e["limits"]
+                .as_array()
+                .is_some_and(|v| v.iter().any(|s| s == "unsupported"))
+        })
+        .count();
+    note("records", unsupported, "unsupported");
+    note(
+        "intervals",
+        t.intervals
+            .iter()
+            .chain(&app_intervals)
+            .filter(|p| p["kind"] == "gap")
+            .count(),
+        "gap",
+    );
+    note(
+        "recordings",
+        recordings
+            .iter()
+            .filter(|v| {
+                v["durationUs"].is_null() || v["gaps"].as_array().is_some_and(|v| !v.is_empty())
+            })
+            .count(),
+        "gap",
+    );
     let [work_ms, pause_ms, gap_ms] = t.durations;
     let totals = json!({"sessions":work.len(),"events":events.len(),"files":files.len(),"apps":apps.len(),"scenes":scenes.len(),"images":images.len(),"recordings":recordings.len(),"exceptions":exceptions.len(),"workMs":work_ms,"pauseMs":pause_ms,"gapMs":gap_ms,"excluded":h.excluded+corrected});
     let mut summary = totals.clone();
@@ -252,7 +335,7 @@ pub(super) fn collect(
     let report = json!({
         "schema":"project-report/1","reportId":job.id,"layoutVersion":"1","appVersion":env!("CARGO_PKG_VERSION"),
         "projectLabel":o.project_label,"creatorLabel":(!o.creator_label.is_empty()).then_some(&o.creator_label),
-        "locale":o.locale,"timeZone":o.time_zone,"scope":if exceptions.is_empty(){"full"}else{"limited"},
+        "locale":o.locale,"timeZone":o.zone_name.as_ref().unwrap_or(&o.time_zone),"scope":if exceptions.is_empty(){"full"}else{"limited"},
         "cutoffMs":job.cutoff,"issuedMs":job.cutoff,"disclosures":{"includeImages":o.include_images,"includeApps":o.include_apps,"showAppNames":o.show_app_names},
         "totals":totals,"sessions":t.sessions,"intervals":t.intervals,"files":files,"events":events,"apps":apps,"appIntervals":app_intervals,"scenes":scenes,"recordings":recordings,"exceptions":exceptions
     });
@@ -260,8 +343,19 @@ pub(super) fn collect(
     let bytes = serde_json::to_vec(&json!({"report":report,"images":images}))
         .map_err(|_| "report_invalid")?;
     // Include the capture policy in the lease but never in the document.
-    summary["policy"] = json!(mode);
-    Ok((bytes, summary))
+    summary["policy"] = json!([mode, h.policy]);
+    Ok((
+        bytes,
+        summary,
+        Guard {
+            store,
+            generation: h.generation,
+            captures: changes,
+            revision,
+            media,
+            mode,
+        },
+    ))
 }
 
 #[cfg(test)]

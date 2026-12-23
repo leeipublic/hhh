@@ -81,6 +81,13 @@ CREATE TABLE IF NOT EXISTS preferences(key TEXT PRIMARY KEY,ciphertext BLOB NOT 
             )
             .map_err(|_| "damaged")
     }
+    pub(crate) fn report_generation(&self) -> Result<(u64, i64)> {
+        let external = self
+            .conn
+            .query_row("PRAGMA data_version", [], |r| r.get(0))
+            .map_err(db)?;
+        Ok((self.conn.total_changes(), external))
+    }
     pub(crate) fn report_log(&self, project: &str) -> Result<Vec<serde_json::Value>> {
         let key = format!("report.v1.{project}");
         let data: Option<Vec<u8>> = self

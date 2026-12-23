@@ -1,6 +1,7 @@
 import { invoke } from "@tauri-apps/api/core";
 import { useLayoutEffect, useRef, useState, type ReactNode } from "react";
 import { t } from "./i18n";
+import { useSlots } from "./slots";
 import { Icon } from "./Icons";
 import { fingerprint, reportError, type Verification } from "./report";
 import css from "./report.module.css";
@@ -104,6 +105,7 @@ function Recipient({
   close: () => void;
 }) {
   const [value, setValue] = useState(expected ?? "");
+  const { ReportRecovery } = useSlots();
   const [result, setResult] = useState<Verification | null>(null);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
@@ -156,6 +158,7 @@ function Recipient({
       {busy && <progress aria-label={t("report.verify")} />}
       {error && <p role="alert">{error}</p>}
       {result && <VerificationResult result={result} />}
+      {ReportRecovery && !expected && <ReportRecovery />}
     </ReportDialog>
   );
 }

@@ -16,6 +16,7 @@ export function defaultOptions() {
     projectLabel: t("report.defaultName"),
     creatorLabel: "",
     locale: language(),
+    zoneName: Intl.DateTimeFormat().resolvedOptions().timeZone,
     timeZone: utcOffset(new Date().getTimezoneOffset()),
     includeApps: false,
     showAppNames: false,

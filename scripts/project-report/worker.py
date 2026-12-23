@@ -61,6 +61,24 @@ def preview(pdf, page):
 def run(command, request):
     from validation import MAX_FILE, verify
 
+    if command == "qr":
+        from reportlab.graphics.barcode.qrencoder import QRCode, QRErrorCorrectLevel
+        from PIL import Image
+        value = request["text"]
+        if not isinstance(value, str) or len(value.encode()) > 90:
+            raise ValueError()
+        qr = QRCode(6, QRErrorCorrectLevel.M)
+        qr.addData(value)
+        qr.make()
+        size = qr.getModuleCount()
+        bitmap = Image.new("1", (size+8, size+8), 1)
+        for i in range(size):
+            for j in range(size):
+                if qr.isDark(i,j):
+                    bitmap.putpixel((j+4,i+4),0)
+        buffer = io.BytesIO()
+        bitmap.resize(((size+8)*6,)*2,Image.Resampling.NEAREST).save(buffer,"PNG")
+        return {"image":base64.b64encode(buffer.getvalue()).decode("ascii")}
     if command == "render":
         from layout import render
 
@@ -93,7 +111,7 @@ def run(command, request):
 if __name__ == "__main__":
     sys.addaudithook(deny_external)
     try:
-        if len(sys.argv) != 2 or sys.argv[1] not in {"render", "preview", "sign", "verify"}:
+        if len(sys.argv) != 2 or sys.argv[1] not in {"render", "preview", "sign", "verify", "qr"}:
             raise ValueError()
         raw = sys.stdin.buffer.read(400 * 1024 * 1024 + 1)
         if len(raw) > 400 * 1024 * 1024:

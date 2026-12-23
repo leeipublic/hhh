@@ -34,3 +34,26 @@ fn private_fields_and_corrections_are_not_exported() {
     let safe = json!([files, events]).to_string();
     assert!(!safe.contains("hidden") && !safe.contains("secret"));
 }
+#[test]
+fn revoke_capture_or_rotate_permission_invalidates_preview() {
+    use hhh_core::{store::Store, watch::Tracker};
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().canonicalize().unwrap().join("art");
+    std::fs::create_dir(&root).unwrap();
+    let db = tmp.path().join("db");
+    let key = [77; 32];
+    let _tracker = Tracker::with_key(&root, &db, &[], key).unwrap();
+    let mut writer = Store::open(&db, &root, key).unwrap();
+    let mut reader = Store::open(&db, &root, key).unwrap();
+    writer.set_capture(true).unwrap();
+    let initial = reader.report_history(true).unwrap();
+    writer.set_capture(false).unwrap();
+    assert_ne!(reader.report_history(true).unwrap().policy, initial.policy);
+    assert!(
+        reader
+            .finish_report(initial.generation, || panic!("must not save"))
+            .is_err()
+    );
+    writer.set_capture(true).unwrap();
+    assert_ne!(reader.report_history(true).unwrap().policy, initial.policy);
+}
