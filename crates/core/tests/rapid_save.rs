@@ -5,7 +5,10 @@
 #[path = "../../../fixtures/docx/mod.rs"]
 mod fixture;
 
-use hhh_core::{store::Store, watch::Tracker};
+use hhh_core::{
+    store::Store,
+    watch::{Saved, Tracker},
+};
 use sha2::{Digest, Sha256};
 use std::{
     fs,
@@ -43,8 +46,11 @@ impl Trial {
             _temp: temp,
         }
     }
-    fn start(&self) -> Tracker {
-        Tracker::with_key(&self.root, &self.db, &[], KEY).unwrap()
+    fn start(&self) -> Live {
+        Live {
+            tracker: Tracker::with_key(&self.root, &self.db, &[], KEY).unwrap(),
+            saved: None,
+        }
     }
     fn store(&self) -> Store {
         Store::open(&self.db, &self.root, KEY).unwrap()
@@ -66,7 +72,35 @@ impl Trial {
             .is_some_and(|h| h.id == i as i64 + 1 && h.hash == hash)
     }
 }
-fn pump(t: &mut Tracker, limit: Instant) -> bool {
+/// The tracker as the desktop and the CLI drive it: every call may commit a
+/// whole burst and returns all of it.
+struct Live {
+    tracker: Tracker,
+    saved: Option<Saved>,
+}
+impl std::ops::Deref for Live {
+    type Target = Tracker;
+    fn deref(&self) -> &Tracker {
+        &self.tracker
+    }
+}
+impl std::ops::DerefMut for Live {
+    fn deref_mut(&mut self) -> &mut Tracker {
+        &mut self.tracker
+    }
+}
+impl Live {
+    fn tick(&mut self, wait: Duration) -> Result<(), &'static str> {
+        if let Some(last) = self.tracker.tick_batch(wait)?.pop() {
+            self.saved = Some(last);
+        }
+        Ok(())
+    }
+    fn take_saved(&mut self) -> Option<Saved> {
+        self.saved.take()
+    }
+}
+fn pump(t: &mut Live, limit: Instant) -> bool {
     let mut seen = false;
     while Instant::now() < limit {
         t.tick(
@@ -79,7 +113,7 @@ fn pump(t: &mut Tracker, limit: Instant) -> bool {
     }
     seen
 }
-fn finish(t: &mut Tracker) {
+fn finish(t: &mut Live) {
     let deadline = Instant::now() + Duration::from_secs(20);
     let mut seen = false;
     while !seen || t.pending() > 0 {

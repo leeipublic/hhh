@@ -102,7 +102,8 @@ impl Projects {
     }
 
     /// Commit and link the saves that only wait for the rest of their burst.
-    /// Every end of a running span comes through here, also an automatic one.
+    /// Every pause, stop and exit comes through here, also an automatic one. A
+    /// project that stops because of an error does not.
     pub(super) fn keep_verified(&mut self, id: &str) {
         let Some(index) = self
             .items

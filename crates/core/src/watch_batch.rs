@@ -1,6 +1,7 @@
 //! One durable commit for live files that settle together. Saving many files
 //! at once used to cost one disk sync, and one pass of the host's own work,
 //! per file. The last files of a burst could be overwritten before their turn.
+//! For the same reason their first looks are claimed in one transaction.
 //!
 //! Nothing here shortens a check. A result joins only after both digests
 //! agreed, stays in the ordinary queue where a newer notice replaces it, and

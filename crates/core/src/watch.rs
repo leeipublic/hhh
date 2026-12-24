@@ -242,7 +242,7 @@ mod dispatch {
     }
 }
 
-/// Run a dedicated desktop file observation loop. This does not change the
+/// Run the dedicated file observation loop of the desktop app or the CLI. This does not change the
 /// caller's process class or the stability and verification deadlines.
 pub fn run_observer<T>(work: impl FnOnce() -> T) -> T {
     #[cfg(windows)]
@@ -569,7 +569,8 @@ pub struct Tracker {
     pub last_insert: Option<i64>,
     // At most one for a single tick, all of a shared commit for a batch.
     saved: Vec<Saved>,
-    // Hold verified results for a shared commit. Only inside tick_batch.
+    // Hold verified results for a shared commit. Only inside tick_batch and
+    // commit_held.
     grouping: bool,
     // Rows were already committed when this error stopped the same call.
     failure: Option<&'static str>,
