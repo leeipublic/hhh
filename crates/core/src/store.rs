@@ -191,8 +191,12 @@ struct Version {
 fn version(cipher: &Aes256Gcm, row: &rusqlite::Row<'_>) -> Result<(i64, Version)> {
     let id = row.get(0).map_err(storage)?;
     let previous = row.get(1).map_err(storage)?;
-    let blob: Vec<u8> = row.get(2).map_err(storage)?;
-    let bytes = unseal(cipher, version_aad(id, previous).as_bytes(), &blob)?;
+    let blob = row
+        .get_ref(2)
+        .map_err(storage)?
+        .as_blob()
+        .map_err(|_| "storage")?;
+    let bytes = unseal(cipher, version_aad(id, previous).as_bytes(), blob)?;
     Ok((id, serde_json::from_slice(&bytes).map_err(|_| "decrypt")?))
 }
 

@@ -107,7 +107,11 @@ fn apply(mut record: Value, edit: &Decision) -> Result<Value> {
 }
 
 pub(super) fn row(db: &Connection, cipher: &Aes256Gcm, id: i64, v: Version) -> Result<Value> {
-    let mut row = json!({"id":id,"relative":v.relative,"record":v.record});
+    // The decoded version belongs to this projection. Move its potentially
+    // large record instead of serializing a second copy for each refresh.
+    let mut row = json!({"id":id});
+    row["relative"] = Value::String(v.relative);
+    let mut record = v.record;
     if let Some(changes) = v.local_changes {
         row["local_changes"] = changes;
     }
@@ -133,9 +137,10 @@ pub(super) fn row(db: &Connection, cipher: &Aes256Gcm, id: i64, v: Version) -> R
             row["link_basis"] = json!("creator_assigned");
         }
         if edit.day.is_some() || edit.earlier.is_some() {
-            row["record"] = apply(v.record, &edit)?;
+            record = apply(record, &edit)?;
         }
     }
+    row["record"] = record;
     Ok(row)
 }
 

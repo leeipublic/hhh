@@ -271,8 +271,15 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let (mut t, file) = tracked(&tmp);
         let first = Instant::now();
-        let boundary = first + Duration::from_millis(10);
         notice(&mut t, &file, first);
+        // This is a post-admission burst. A FULL SQLite transaction can
+        // take longer than 10ms. The separate backlog test below covers
+        // the opposite ordering and must not inherit the earlier marker.
+        #[cfg(windows)]
+        let admitted = t.pending.jobs[&file].queued;
+        #[cfg(not(windows))]
+        let admitted = first;
+        let boundary = admitted + Duration::from_millis(10);
         assert_eq!(t.save_stage(&file, boundary), SaveStage::NoCurrentHint);
         notice(&mut t, &file, boundary);
         assert_eq!(t.pending.jobs[&file].received, Some(first));
