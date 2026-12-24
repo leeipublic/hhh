@@ -297,7 +297,7 @@ fn issue(app: AppHandle, job_id: String) -> Result<Option<Value>> {
         if parent.canonicalize().map_err(|_| STORAGE)? != parent {
             return Err(STORAGE);
         }
-        guard.finish(p, &id, || {
+        guard.finish(p, || {
             let staged = stage(&path, &data)?;
             frozen.live()?;
             save_new(staged, &path)

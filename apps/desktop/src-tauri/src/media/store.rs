@@ -366,6 +366,30 @@ pub fn is_project_id(id: &str) -> bool {
     id.len() == 64 && id.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
 }
 
+/// The capture epoch invalidates pending window picks even on an idle
+/// service tick. Only commits to this project's index change its version.
+/// Keep the same observer connection until the final publication lock.
+pub(crate) struct ReportGuard {
+    observer: Connection,
+    version: i64,
+}
+
+impl ReportGuard {
+    pub(crate) fn lock(&mut self) -> Result<rusqlite::Transaction<'_>> {
+        let tx = self
+            .observer
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+            .map_err(db)?;
+        let current: i64 = tx
+            .query_row("PRAGMA data_version", [], |row| row.get(0))
+            .map_err(db)?;
+        if current != self.version {
+            return Err("report_stale");
+        }
+        Ok(tx)
+    }
+}
+
 pub struct Store {
     pub(super) db: Connection,
     cipher: Aes256Gcm,
@@ -382,6 +406,21 @@ pub struct Store {
 }
 
 impl Store {
+    pub(super) fn report_guard(&self) -> Result<ReportGuard> {
+        let observer = Connection::open_with_flags(
+            self.dir.join(INDEX),
+            OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NOFOLLOW,
+        )
+        .map_err(db)?;
+        observer
+            .execute_batch("PRAGMA trusted_schema=OFF")
+            .map_err(db)?;
+        let version = observer
+            .query_row("PRAGMA data_version", [], |row| row.get(0))
+            .map_err(db)?;
+        Ok(ReportGuard { observer, version })
+    }
+
     /// Opens or creates a project's media store and reconciles it with the
     /// files on disk. Open one store per project per process, before any
     /// capture for that project starts; recording never resumes on open.

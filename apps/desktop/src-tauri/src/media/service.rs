@@ -1658,14 +1658,15 @@ impl Media {
         db: &Path,
         sessions: Vec<(String, String)>,
         events: std::collections::BTreeMap<i64, usize>,
-    ) -> Result<Vec<serde_json::Value>> {
+    ) -> Result<(Vec<serde_json::Value>, Option<store::ReportGuard>)> {
         use serde_json::json;
         if self.runs.contains_key(project) {
             return Err("report_busy");
         }
         let Some(store) = self.store(project, Some(db), false)? else {
-            return Ok(vec![]);
+            return Ok((vec![], None));
         };
+        let guard = store.report_guard()?;
         let mut result = Vec::new();
         for (work, session) in sessions {
             let origins: HashMap<_, _> = store
@@ -1710,7 +1711,7 @@ impl Media {
                 result.push(json!({"id":format!("V{:02}",result.len()+1),"sessionId":session,"startedUs":origins.get(&track.run).and_then(|o|o.checked_mul(1000)?.checked_add(start)),"durationUs":end.and_then(|e|e.checked_sub(start)),"gaps":gaps,"links":matches}));
             }
         }
-        Ok(result)
+        Ok((result, Some(guard)))
     }
 
     // ---- the timeline ----

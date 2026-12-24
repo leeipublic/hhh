@@ -57,3 +57,20 @@ fn revoke_capture_or_rotate_permission_invalidates_preview() {
     writer.set_capture(true).unwrap();
     assert_ne!(reader.report_history(true).unwrap().policy, initial.policy);
 }
+
+#[test]
+fn report_groups_repeated_saves_without_inventing_comparison_links() {
+    let row = |id, relative| json!({"id":id,"relative":relative,"record":{"schema_version":"1.0","analyzer":{"id":"hhh.docx","version":"1.0.0"},"observed_at":"2026-01-01T00:00:00Z","observation":{"format":"docx","state":"baseline","source":"local_snapshot","limits":["baseline"],"metrics":{"characters":id}}}});
+    let rows = [
+        row(1, "private/a.docx"),
+        row(2, "b/a.docx"),
+        row(3, "private/a.docx"),
+    ];
+    let (files, events, _, _) = project_rows(&rows, &Default::default()).unwrap();
+    assert_eq!(files.len(), 2);
+    assert_eq!(events.len(), 3);
+    assert_eq!(events[0]["fileId"], events[2]["fileId"]);
+    assert_eq!(events[2]["sequence"], 2);
+    assert!(events[2]["previousId"].is_null());
+    assert!(!json!([events, files]).to_string().contains("private"));
+}

@@ -1494,3 +1494,17 @@ fn a_render_finishing_after_its_track_was_deleted_is_refused() {
     // The second track's files went before the stop; no result was added.
     assert!(files(f.dir.path(), "blob").is_empty());
 }
+
+#[test]
+fn report_guard_accepts_idle_ticks_and_rejects_media_writes() {
+    let dir = temp();
+    let mut store = open(dir.path());
+    let shared = super::service::Shared::default();
+    let mut guard = store.report_guard().unwrap();
+    let epoch = shared.epoch(PROJECT);
+    shared.block(PROJECT);
+    assert_ne!(shared.epoch(PROJECT), epoch);
+    drop(guard.lock().unwrap());
+    store.start_run(WORK, &RunDetail::default()).unwrap();
+    assert_eq!(guard.lock().err(), Some("report_stale"));
+}

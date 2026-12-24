@@ -149,23 +149,22 @@ pub(super) struct Guard {
     generation: i64,
     captures: (u64, i64),
     revision: u64,
-    media: u64,
+    media: Option<crate::media::store::ReportGuard>,
     mode: String,
 }
 impl Guard {
     pub(super) fn finish(
         mut self,
         p: &mut crate::runtime::Projects,
-        project: &str,
         save: impl FnOnce() -> Result<()>,
     ) -> Result<()> {
         if self.captures != p.store()?.report_generation()?
             || self.revision != p.journal.revision
             || self.mode != p.sessions.mode()
-            || self.media != p.media.epoch(project)
         {
             return Err(STALE);
         }
+        let _media_lock = self.media.as_mut().map(|guard| guard.lock()).transpose()?;
         self.store.finish_report(self.generation, save)
     }
 }
@@ -175,7 +174,7 @@ pub(super) fn collect(
     destination: Option<PathBuf>,
 ) -> Result<(Vec<u8>, Value, Guard)> {
     let project = job.project.clone();
-    let (store, db, work, captures, mode, revision, media, changes) =
+    let (store, db, work, captures, mode, revision, changes) =
         app.state::<Host>().call(move |p| {
             p.store()?;
             p.report_check(&project, destination.as_deref())?;
@@ -199,16 +198,7 @@ pub(super) fn collect(
                 }
             }
             let store = p.album(&project, "image", hhh_core::vault::existing_project_key)?;
-            Ok((
-                store,
-                db,
-                work,
-                captures,
-                mode,
-                p.journal.revision,
-                p.media.epoch(&project),
-                changes,
-            ))
+            Ok((store, db, work, captures, mode, p.journal.revision, changes))
         })?;
     job.live()?;
     let o = &job.options;
@@ -256,14 +246,14 @@ pub(super) fn collect(
         (vec![], vec![])
     };
     let service = app.state::<crate::media::service::Service>();
-    let recordings = if service.running() {
+    let (recordings, media) = if service.running() {
         let id = job.project.clone();
         service.call_timeout(Duration::from_secs(30), move |m| {
             m.report_tracks(&id, &db, t.media, indices)
         })?
     } else {
         note("recordings", 1, "unavailable");
-        vec![]
+        (vec![], None)
     };
     let unsupported = events
         .iter()

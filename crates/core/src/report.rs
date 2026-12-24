@@ -25,6 +25,10 @@ pub fn instant(date: &str) -> Option<i64> {
 pub type ProjectRows = (Vec<Value>, Vec<Value>, BTreeMap<i64, usize>, usize);
 pub fn project_rows(rows: &[Value], sessions: &BTreeMap<i64, String>) -> Result<ProjectRows> {
     let mut files = Vec::new();
+    // A baseline or rescan can have no comparison basis even at the
+    // same path. Group the alias locally, never infer a comparison.
+    let mut paths = BTreeMap::new();
+    let mut sequences = BTreeMap::<String, usize>::new();
     let mut events: Vec<Value> = Vec::new();
     let mut indices: BTreeMap<i64, usize> = BTreeMap::new();
     let mut corrected = 0;
@@ -44,19 +48,28 @@ pub fn project_rows(rows: &[Value], sessions: &BTreeMap<i64, String>) -> Result<
         let r = &row["record"];
         let public = crate::project_record::project(r, false, "").map_err(|_| INVALID)?;
         let o = &public["record"]["observation"];
-        let fmt = o["format"].as_str().ok_or(INVALID)?;
+        let fmt = r["observation"]["format"].as_str().ok_or(INVALID)?;
         let prev = parent(row)
             .filter(|k| *k < id && children.get(k) == Some(&1))
             .and_then(|v| indices.get(&v))
             .map(|&n| &events[n]);
+        let path = row["relative"].as_str().map(|name| (name, fmt));
         let file = if let Some(p) = prev {
             p["fileId"].as_str().ok_or(INVALID)?.to_string()
+        } else if parent(row).is_none()
+            && let Some(alias) = path.and_then(|k| paths.get(&k))
+        {
+            String::clone(alias)
         } else {
             let key = format!("F{:02}", files.len() + 1);
             files.push(json!({"id":key,"alias":key,"format":fmt}));
             key
         };
-        let sequence = prev.and_then(|p| p["sequence"].as_u64()).unwrap_or(0) + 1;
+        if let Some(k) = path {
+            paths.insert(k, file.clone());
+        }
+        let sequence = sequences.entry(file.clone()).or_default();
+        *sequence += 1;
         let previous = prev.map(|p| &p["id"]);
         let at = r["observed_at"]
             .as_str()
