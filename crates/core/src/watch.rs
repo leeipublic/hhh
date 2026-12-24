@@ -303,6 +303,8 @@ struct Job {
     replace: Option<windows_replace::Proof>,
     #[cfg(windows)]
     admission: Option<crate::scope::Stamp>,
+    #[cfg(windows)]
+    latest_notice: Instant,
     #[cfg(debug_assertions)]
     progress: timing::Progress,
     #[cfg(any(windows, target_os = "macos"))]
@@ -324,6 +326,41 @@ struct Job {
 
 #[cfg(any(windows, target_os = "macos"))]
 impl Job {
+    #[cfg(windows)]
+    fn verification_due(&self, observed: Instant) -> Instant {
+        // A busy owner can reach the scheduled metadata check late. Only
+        // credit time witnessed by a matching handle opened for THIS notice.
+        // queued is recorded after admission. Keep the entire quiet
+        // window after the most recent callback, not the timeline origin.
+        if self.source == Source::Live
+            && self.move_from.is_none()
+            && self.replace.is_none()
+            && self.early == Some(Early::Version)
+            && self.interrupted.is_none()
+            && self.retry == 0
+            && let (Some(admission), Some((first, false))) = (&self.admission, &self.first)
+            && admission == first
+        {
+            return (self.queued + VERIFY).max(self.latest_notice + QUIET);
+        }
+        if self.early.is_none() && self.interrupted.is_some() {
+            // A limited package starts over with a fresh pair of samples.
+            // Reuse only the last notification's clock, never the bytes.
+            let unchanged = self.source == Source::Live
+                && self.move_from.is_none()
+                && self.replace.is_none()
+                && self.admission == self.interrupted
+                && self.first.as_ref().map(|(stamp, _)| stamp) == self.interrupted.as_ref();
+            let since = if unchanged {
+                self.latest_notice
+            } else {
+                self.queued
+            };
+            return (observed + VERIFY).max(since + QUIET);
+        }
+        observed + VERIFY
+    }
+
     fn defer(&mut self) {
         // Keep the admitted ticket, but discard BOTH samples and the worker.
         self.early = None;
@@ -1124,10 +1161,11 @@ impl Tracker {
         }
         let queued = Instant::now();
         #[cfg(any(windows, target_os = "macos"))]
+        let latest = hint.map_or(queued, |h| h.0.min(queued));
+        #[cfg(any(windows, target_os = "macos"))]
         let due = {
             // Count quiet time already spent in the callback queue. The
             // timeline's first notice and rename pairing clock stay separate.
-            let latest = hint.map_or(queued, |h| h.0.min(queued));
             match early {
                 Some(Early::Package) => latest + PACKAGE_QUIET,
                 Some(Early::Version) => latest + (QUIET - VERIFY),
@@ -1145,6 +1183,8 @@ impl Tracker {
                 replace: None,
                 #[cfg(windows)]
                 admission: admission.map(|file| file.into_stamp()),
+                #[cfg(windows)]
+                latest_notice: latest,
                 received: received.filter(|_| source == Source::Live),
                 #[cfg(debug_assertions)]
                 progress: timing::Progress {
@@ -1881,16 +1921,21 @@ impl Tracker {
                 #[cfg(windows)]
                 let overlap = reason == "incomplete_sample"
                     && job.early == Some(Early::Package)
-                    && job.worker.is_some();
+                    && job.worker.is_some()
+                    && job.interrupted.is_some();
                 job.defer();
                 #[cfg(windows)]
                 if overlap {
-                    job.due = job.queued + (QUIET - VERIFY);
+                    job.due = Instant::now();
                 }
                 self.pending.insert_if_absent(path, job);
             }
             Err("checking") => {
-                job.due = Instant::now() + VERIFY;
+                #[cfg(windows)]
+                let due = job.verification_due(Instant::now());
+                #[cfg(not(windows))]
+                let due = Instant::now() + VERIFY;
+                job.due = due;
                 self.pending.insert_if_absent(path, job);
             }
             Err("reader_busy") => {
@@ -2686,6 +2731,74 @@ mod callback_tests {
         // for both reads and a commit after the full verification gap.
         let next_write = later + Duration::from_millis(300);
         assert!(job.due + VERIFY < next_write);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn version_overlap_uses_only_a_matching_admission_and_keeps_both_deadlines() {
+        let tmp = tempfile::tempdir().unwrap();
+        let base = tmp.path().canonicalize().unwrap();
+        let root = base.join("root");
+        std::fs::create_dir(&root).unwrap();
+        let mut t = Tracker::with_key(&root, &base.join("db"), &[], [29; 32]).unwrap();
+        let file = root.join("draft.blend");
+        std::fs::write(&file, b"first").unwrap();
+        let kind = EventKind::Modify(ModifyKind::Any);
+        let first = Instant::now();
+        t.schedule(file.clone(), Source::Live, None, Some((first, kind)));
+        let latest = Instant::now();
+        t.schedule(file.clone(), Source::Live, None, Some((latest, kind)));
+        let mut job = t.pending.remove(&file).unwrap();
+        assert_eq!(t.prepare(&file, &mut job), Err("checking"));
+        // Use a synthetic dispatch clock, not scheduler-dependent sleeps.
+        job.queued = latest + Duration::from_millis(50);
+        let observed = job.due + Duration::from_millis(130);
+        assert_eq!(job.verification_due(observed), latest + QUIET);
+        assert!(job.verification_due(observed) >= job.queued + VERIFY);
+        assert!(job.verification_due(observed) < observed + VERIFY);
+
+        // A notice handled late cannot stand in for a sample we never took.
+        job.queued = observed - Duration::from_millis(40);
+        assert_eq!(job.verification_due(observed), job.queued + VERIFY);
+        job.interrupted = job.admission.clone();
+        assert_eq!(job.verification_due(observed), observed + VERIFY);
+        job.interrupted = None;
+        std::fs::write(&file, b"longer data").unwrap();
+        job.first = Some((t.scope.open(&file).unwrap().into_stamp(), false));
+        assert_eq!(job.verification_due(observed), observed + VERIFY);
+        assert!(t.rows().unwrap().is_empty());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn fallback_counts_only_unchanged_queue_time_and_requires_fresh_samples() {
+        let tmp = tempfile::tempdir().unwrap();
+        let base = tmp.path().canonicalize().unwrap();
+        let root = base.join("root");
+        std::fs::create_dir(&root).unwrap();
+        let mut t = Tracker::with_key(&root, &base.join("db"), &[], [30; 32]).unwrap();
+        let file = root.join("draft.xlsx");
+        std::fs::write(&file, b"partial").unwrap();
+        let kind = EventKind::Modify(ModifyKind::Any);
+        let latest = Instant::now() - Duration::from_millis(175);
+        t.schedule(file.clone(), Source::Live, None, Some((latest, kind)));
+        let mut job = t.pending.remove(&file).unwrap();
+        job.interrupted = job.admission.clone();
+        job.defer();
+        job.due = Instant::now();
+        assert_eq!(t.prepare(&file, &mut job), Err("checking"));
+        let observed = latest + Duration::from_millis(380);
+        assert_eq!(job.verification_due(observed), latest + QUIET);
+        let late = latest + Duration::from_millis(640);
+        assert_eq!(job.verification_due(late), late + VERIFY);
+        // A silent edit before the fresh sample cannot use the old deadline.
+        std::fs::write(&file, b"longer and different").unwrap();
+        job.first = None;
+        assert_eq!(t.prepare(&file, &mut job), Err("checking"));
+        assert!(job.verification_due(observed) >= job.queued + QUIET);
+        job.admission = None;
+        job.first = job.interrupted.clone().map(|stamp| (stamp, false));
+        assert!(job.verification_due(observed) >= job.queued + QUIET);
     }
 
     #[cfg(windows)]
