@@ -49,6 +49,7 @@ async function mediaHost(
     reason?: string;
     paged?: boolean;
     forget?: boolean;
+    busyHistory?: number;
     products?: string[];
   },
 ) {
@@ -329,7 +330,16 @@ async function mediaHost(
       if (cmd === "state" && media.status)
         v.media = { [media.status.project]: media.status };
       if (cmd === "work_history" && options.built)
-        for (const s of v) if (s.id === "s0") s.media = ["run1"];
+        for (const s of v) {
+          if (s.id !== "s0") continue;
+          if (options.busyHistory != null)
+            (media.historyAttempts ??= []).push(!!args.retryMedia);
+          if (options.busyHistory && options.busyHistory > 0) {
+            options.busyHistory--;
+            s.media = [];
+            s.mediaPending = true;
+          } else s.media = ["run1"];
+        }
       return v;
     };
   }, options);
@@ -995,4 +1005,40 @@ test("play brings a scrolled-out recording back into view after resizing", async
   await page.setViewportSize({ width: 900, height: 680 });
   const resized = await position();
   await expect.poll(position).toBeGreaterThan(resized);
+});
+
+test("busy recording history recovers in place and repeated seeks play", async ({
+  page,
+  host,
+}) => {
+  await host();
+  await mediaHost(page, { built: true, available: true, busyHistory: 2 });
+  await page.goto("/");
+  await openSession(page);
+  await button(page, "작업 타임라인").click();
+  await expect
+    .poll(() =>
+      page.evaluate(() => Reflect.get(window, "__media").historyAttempts),
+    )
+    .toEqual([false, true, true]);
+  const panel = page.locator(".workTimeline");
+  const saves = panel
+    .locator(".timeList")
+    .getByRole("button", { name: /여행 원고/ });
+  const position = async () =>
+    Number(
+      await panel.locator(".inlineRecording").getByRole("slider").inputValue(),
+    );
+  for (let i = 0; i < 6; i++) {
+    await page.setViewportSize(
+      i % 2 ? { width: 420, height: 480 } : { width: 1100, height: 740 },
+    );
+    await (i % 2 ? saves.last() : saves.first()).click();
+    const play = button(page, "녹화 재생");
+    await expect(play).toBeEnabled();
+    const before = await position();
+    await play.click();
+    await expect.poll(position).toBeGreaterThan(before);
+    await button(page, "녹화 일시정지").click();
+  }
 });

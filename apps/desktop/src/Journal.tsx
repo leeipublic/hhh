@@ -1509,18 +1509,33 @@ export function JournalView({
   }, [panel, screen]);
   useEffect(() => {
     let ok = true;
-    invoke<Session[]>("work_history", { id: p.id }).then(
-      (v) => {
-        if (ok) {
+    let timer: number | undefined;
+    const load = (attempt: number) => {
+      void invoke<Session[]>("work_history", {
+        id: p.id,
+        retryMedia: attempt > 0,
+      }).then(
+        (v) => {
+          if (!ok) return;
           set(v);
           mark(j.revision);
           fail(false);
-        }
-      },
-      () => ok && fail(true),
-    );
+          if (attempt < 2 && v.some((s) => s.mediaPending)) {
+            timer = window.setTimeout(
+              () => load(attempt + 1),
+              500 * (attempt + 1),
+            );
+          }
+        },
+        () => {
+          if (ok && !attempt) fail(true);
+        },
+      );
+    };
+    load(0);
     return () => {
       ok = false;
+      window.clearTimeout(timer);
     };
   }, [p.id, j.revision, retry]);
   useEffect(() => {

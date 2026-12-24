@@ -417,7 +417,11 @@ async fn work_action(
     .await
 }
 #[tauri::command]
-async fn work_history(app: AppHandle, id: String) -> Result<Vec<serde_json::Value>> {
+async fn work_history(
+    app: AppHandle,
+    id: String,
+    retry_media: Option<bool>,
+) -> Result<Vec<serde_json::Value>> {
     background(move || {
         let project = id.clone();
         let (sessions, db) = app.state::<Host>().call(move |p| {
@@ -433,12 +437,15 @@ async fn work_history(app: AppHandle, id: String) -> Result<Vec<serde_json::Valu
         let media = app.state::<media::service::Service>();
         // A build that records windows lists each session's runs, so the
         // screen shows the timeline even for file-only sessions. A busy
-        // media thread never holds up the list: it comes without media.
+        // media thread must not hold up the first page of file history.
+        // Let a background retry wait longer, especially for large projects.
+        let media_enabled = db.is_some() && media.running();
+        let wait_ms = if retry_media == Some(true) { 5000 } else { 500 };
         let runs = match db {
             Some(db) if media.running() => {
                 let ids: Vec<String> = sessions.iter().map(|s| s.id.clone()).collect();
                 media
-                    .call_timeout(std::time::Duration::from_millis(500), move |m| {
+                    .call_timeout(std::time::Duration::from_millis(wait_ms), move |m| {
                         Ok(ids
                             .iter()
                             .map(|s| m.runs(&project, s, &db))
@@ -455,6 +462,10 @@ async fn work_history(app: AppHandle, id: String) -> Result<Vec<serde_json::Valu
                 let mut value = serde_json::to_value(s).map_err(|_| "journal")?;
                 if let Some(runs) = &runs {
                     value["media"] = serde_json::json!(runs.get(i).cloned().unwrap_or_default());
+                } else if media_enabled {
+                    // The timeline reads its own pages, independently of this list.
+                    value["media"] = serde_json::json!([]);
+                    value["mediaPending"] = serde_json::Value::Bool(true);
                 }
                 Ok(value)
             })

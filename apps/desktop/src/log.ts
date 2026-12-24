@@ -214,6 +214,7 @@ export type Session = {
   // Window-recording runs of this session. Present only when the host
   // records windows; `captures` stays for app recording.
   media?: string[];
+  mediaPending?: boolean;
 };
 type Pref = { enabled: boolean; minutes: number; resume: boolean };
 export type Journal = {
