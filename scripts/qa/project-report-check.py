@@ -12,7 +12,8 @@ import sys
 import tempfile
 
 ROOT = Path(__file__).resolve().parents[2]
-ENV = ROOT / "target/report-build/venv/bin/python"
+WINDOWS = sys.platform == "win32"
+ENV = ROOT / "target/report-build/venv" / ("Scripts/python.exe" if WINDOWS else "bin/python")
 if ENV.is_file() and Path(sys.prefix) != ENV.parent.parent:
     os.execv(ENV, [str(ENV), "-B", *sys.argv])
 if not __debug__:
@@ -85,7 +86,9 @@ def exercise(lang, issuer, receiver, output):
     with tempfile.TemporaryDirectory() as directory:
         def invoke(helper, command, **payload):
             result = subprocess.run(
-                [helper, command], cwd=directory, env={"HOME": directory, "TMPDIR": directory},
+                [helper, command], cwd=directory,
+                env={"HOME": directory, "TMPDIR": directory,
+                     **({"SystemRoot": os.environ["SystemRoot"]} if WINDOWS else {})},
                 input=json.dumps(payload).encode(), capture_output=True, timeout=90, check=True,
             )
             return json.loads(result.stdout)
@@ -118,7 +121,7 @@ if __name__ == "__main__":
     options = parser.parse_args()
     if options.output:
         options.output.mkdir(mode=0o700)
-    local = ROOT / "target/project-report/hhh-report"
+    local = ROOT / "target/project-report" / ("hhh-report.exe" if WINDOWS else "hhh-report")
     peer = options.peer.resolve() if options.peer else local
     ko = exercise("ko", local, peer, options.output)
     en = exercise("en", peer, local, options.output)

@@ -59,6 +59,10 @@ def preview(pdf, page):
 
 
 def run(command, request):
+    if command == "verify" and sys.platform == "win32":
+        from windows_receiver import broker
+
+        return broker()
     from validation import MAX_FILE, verify
 
     if command == "qr":
@@ -111,6 +115,15 @@ def run(command, request):
 if __name__ == "__main__":
     sys.addaudithook(deny_external)
     try:
+        if sys.platform == "win32":
+            import windows_loop
+
+            windows_loop.install()
+        if sys.platform == "win32" and sys.argv[1:] == ["receive"]:
+            from windows_receiver import receive
+
+            print(json.dumps(receive()))
+            sys.exit(0)
         if len(sys.argv) != 2 or sys.argv[1] not in {"render", "preview", "sign", "verify", "qr"}:
             raise ValueError()
         raw = sys.stdin.buffer.read(400 * 1024 * 1024 + 1)

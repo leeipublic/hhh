@@ -67,6 +67,14 @@ def package():
     from fonts.prepare import prepare
 
     static = prepare(CACHE / "fonts")
+    native = []
+    if WINDOWS:
+        subprocess.run([
+            "cl.exe", "/nologo", "/W4", "/WX", "/O2", "/MT", "/EHsc", "/guard:cf",
+            "/std:c++17", "/LD", HERE / "receiver.cpp", "advapi32.lib", "userenv.lib",
+            "/link", "/guard:cf", "/OUT:receiver.dll",
+        ], cwd=CACHE, check=True)
+        native = ["--add-binary", f"{CACHE}/receiver.dll:."]
     build = CACHE / "dist"
     subprocess.run(
         [
@@ -75,6 +83,7 @@ def package():
             "PyInstaller",
             "--noconfirm",
             "--onedir",
+            *native,
             "--name",
             "hhh-report",
             "--distpath",

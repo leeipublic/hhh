@@ -102,7 +102,10 @@ class SmokeTest(unittest.TestCase):
     def test_two_pages_offline(self):
         import pypdfium2 as pdfium
 
-        data = run_worker([sys.executable, str(Path(__file__).with_name("worker.py").resolve())])
+        if sys.platform == "win32":
+            data = run_worker([str(Path(__file__).resolve().parents[2] / "target/project-report/hhh-report.exe")])
+        else:
+            data = run_worker([sys.executable, str(Path(__file__).with_name("worker.py").resolve())])
         with pdfium.PdfDocument(data) as document:
             self.assertEqual(len(document), 2)
             self.assertEqual(document.count_attachments(), 1)
