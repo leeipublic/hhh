@@ -90,7 +90,10 @@ export function Help({
           timer.current = window.setTimeout(() => set(true), 300);
         }}
         onMouseLeave={leave}
-        onFocus={() => set(true)}
+        onFocus={() => {
+          clearTimeout(timer.current);
+          set(true);
+        }}
         onBlur={() => {
           if (!pinned.current) leave();
         }}

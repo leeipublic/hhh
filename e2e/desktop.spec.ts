@@ -194,6 +194,37 @@ test("keyboard-only start, pause and resume label the gap as a rescan", async ({
   ]);
 });
 
+test("keyboard focus returning to help cancels the pending dismissal", async ({
+  page,
+}) => {
+  await page.clock.install();
+  const { choose, start, pause } = await desktop(page);
+  await activateByKeyboard(page, choose);
+  await activateByKeyboard(page, start);
+  await expect(pause).toBeEnabled();
+  const help = page.getByRole("button", { name: "실행 중인 앱 도움말" });
+  const tip = page.getByRole("tooltip");
+  await focusByKeyboard(page, help, "Shift+Tab");
+
+  // Keep the round trip inside the dismissal delay even on a busy host.
+  const now = await page.evaluate(() => Date.now());
+  await page.clock.pauseAt(new Date(now + 5000));
+  await page.keyboard.press("Tab");
+  await expect(help).not.toBeFocused();
+  await page.keyboard.press("Shift+Tab");
+  await expect(help).toBeFocused();
+  await expect(tip).toBeVisible();
+  await page.clock.runFor(250);
+  await expect(help).toBeFocused();
+  await expect(tip).toContainText(
+    "목록에 보여도 사용 시간이 자동으로 기록되지는 않아요.",
+  );
+
+  await page.keyboard.press("Tab");
+  await page.clock.runFor(250);
+  await expect(tip).toBeHidden();
+});
+
 test("file selection filters the log while its sibling keeps receiving saves", async ({
   page,
 }) => {
