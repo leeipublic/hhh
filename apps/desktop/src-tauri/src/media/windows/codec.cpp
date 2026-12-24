@@ -10,6 +10,7 @@
 #include <wmcodecdsp.h>
 #include <codecapi.h>
 #include <wrl/client.h>
+#include <wrl/implements.h>
 #include <algorithm>
 #ifdef _M_X64
 #include <emmintrin.h>
@@ -434,11 +435,47 @@ struct Devices {
         CoTaskMemFree(items);
     }
 };
+// One request owns its completion state, never a pointer to an encoder,
+// output sink or frame. A late callback after timeout can only signal this
+// request; it cannot satisfy the next wait or access released stack data.
+struct PendingEvent final : Microsoft::WRL::RuntimeClass<
+    Microsoft::WRL::RuntimeClassFlags<Microsoft::WRL::ClassicCom>, IMFAsyncCallback> {
+    HANDLE ready = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+    ComPtr<IMFMediaEventGenerator> source;
+    ComPtr<IMFMediaEvent> received;
+    HRESULT status = E_PENDING;
+
+    ~PendingEvent() { if (ready) CloseHandle(ready); }
+    STDMETHOD(GetParameters)(DWORD *, DWORD *) override { return E_NOTIMPL; }
+    STDMETHOD(Invoke)(IMFAsyncResult *result) override {
+        status = source->EndGetEvent(result, &received);
+        SetEvent(ready);
+        return S_OK;
+    }
+};
+
+ComPtr<IMFMediaEvent> waitEvent(IMFMediaEventGenerator *events, ULONGLONG deadline) {
+    if (GetTickCount64() >= deadline) throw HRESULT_FROM_WIN32(ERROR_TIMEOUT);
+    auto request = Microsoft::WRL::Make<PendingEvent>();
+    require(request && request->ready);
+    request->source = events;
+    check(events->BeginGetEvent(request.Get(), nullptr));
+    auto now = GetTickCount64();
+    if (now >= deadline ||
+        WaitForSingleObject(request->ready, DWORD(deadline - now)) != WAIT_OBJECT_0 ||
+        GetTickCount64() >= deadline)
+        throw HRESULT_FROM_WIN32(ERROR_TIMEOUT);
+    check(request->status);
+    require(request->received.Get() != nullptr);
+    return request->received;
+}
+
 struct Encoder {
     Transform mft;
     ComPtr<IMFActivate> device;
     ComPtr<IMFMediaEventGenerator> events;
     unsigned requests{};
+    bool abandoned{};
     struct Timing { int64_t pts, duration; };
     std::deque<Timing> pending;
     Avc avc;
@@ -492,6 +529,7 @@ struct Encoder {
 
     // Hardware MFTs are event-driven. Never wait indefinitely for a driver.
     void pump(bool drain, hhh_sample_fn out, void *ctx) {
+        require(!abandoned);
         if (!events) {
             while (emit(out, ctx)) {}
             return;
@@ -502,10 +540,16 @@ struct Encoder {
             HRESULT hr = events->GetEvent(MF_EVENT_FLAG_NO_WAIT, &event);
             if (hr == MF_E_NO_EVENTS_AVAILABLE) {
                 if (!drain && requests && pending.empty()) return;
-                Sleep(1);
-                continue;
+                // A sleep between polls can consume a full scheduler tick
+                // for every frame. Subscribe once for the empty queue and
+                // keep the original deadline across all events. Never reuse
+                // the transform after abandoning a pending subscription.
+                abandoned = true;
+                event = waitEvent(events.Get(), deadline);
+                abandoned = false;
+            } else {
+                check(hr);
             }
-            check(hr);
             HRESULT status;
             check(event->GetStatus(&status));
             check(status);
@@ -526,6 +570,7 @@ struct Encoder {
 
     void encode(IMFSample *sample, int64_t pts, int64_t duration, bool force,
                 hhh_sample_fn out, void *ctx) {
+        require(!abandoned);
         if (events && !requests) pump(false, out, ctx);
         require(pending.size() < 16);
         if (force) setOption(mft.Get(), CODECAPI_AVEncVideoForceKeyFrame, 1);
@@ -537,6 +582,7 @@ struct Encoder {
     }
 
     void finish(hhh_sample_fn out, void *ctx) {
+        require(!abandoned);
         check(mft->ProcessMessage(MFT_MESSAGE_NOTIFY_END_OF_STREAM, 0));
         check(mft->ProcessMessage(MFT_MESSAGE_COMMAND_DRAIN, 0));
         pump(true, out, ctx);
