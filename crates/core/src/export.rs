@@ -25,7 +25,9 @@ pub(crate) fn digest_until(
     // keep a worker hashing forever, even when its writer outpaces the reader.
     let mut input = file.take(expected.checked_add(1).ok_or("limited")?);
     let mut hash = Sha256::new();
-    let mut block = vec![0; 1024 * 1024];
+    // Keep one byte available for the growth/EOF check even for an empty
+    // file. A small document no longer zeros 1 MiB for every digest pass.
+    let mut block = vec![0; input.limit().min(1024 * 1024) as usize];
     loop {
         if cancelled() {
             return Err("cancelled");
@@ -157,6 +159,26 @@ pub fn verify(
 #[cfg(test)]
 mod digest_tests {
     use super::*;
+
+    #[test]
+    fn small_hashes_include_an_eof_probe_even_for_empty_inputs() {
+        for size in [0, 1, 31, 4096] {
+            let file = tempfile::tempfile().unwrap();
+            file.set_len(size).unwrap();
+            assert_eq!(
+                digest(&file).unwrap(),
+                Sha256::digest(vec![0; size as usize])
+                    .iter()
+                    .map(|b| format!("{b:02x}"))
+                    .collect::<String>()
+            );
+            let changed = digest_until(&file, || {
+                file.set_len(size + 1).unwrap();
+                false
+            });
+            assert_eq!(changed, Err("unstable"));
+        }
+    }
 
     #[test]
     fn rejects_growth_and_truncation_during_hashing() {

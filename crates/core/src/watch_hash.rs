@@ -46,7 +46,7 @@ impl Drop for Permit {
 pub(crate) struct Task<T> {
     cancel: Arc<AtomicBool>,
     thread: Option<JoinHandle<Result<T>>>,
-    permit: Arc<Permit>,
+    _permit: Arc<Permit>,
 }
 impl<T: Send + 'static> Task<T> {
     pub(crate) fn launch(
@@ -73,7 +73,7 @@ impl<T: Send + 'static> Task<T> {
         Ok(Self {
             cancel,
             thread: Some(thread),
-            permit,
+            _permit: permit,
         })
     }
     pub(crate) fn ready(&self) -> bool {
@@ -100,6 +100,121 @@ pub(super) enum Phase {
     Initial(Candidate),
     Verified(Opened, Write),
 }
+// A burst of small Windows saves used to create and join a new OS thread
+// for each digest pass. The process-wide permits already bound the entire
+// two-pass lifetime (including cancelled reads and undelivered results).
+// Reuse at most two threads without admitting any additional work.
+#[cfg(windows)]
+mod windows {
+    use super::*;
+    use std::sync::{Condvar, Mutex, mpsc};
+    use std::time::Duration;
+
+    type Work = Box<dyn FnOnce() + Send>;
+    fn submit(work: Work) -> Result<()> {
+        static QUEUE: Mutex<Option<mpsc::SyncSender<Work>>> = Mutex::new(None);
+        let mut queue = QUEUE.lock().unwrap();
+        // Leave the queue uninitialized if an OS thread cannot be created.
+        // The next admission can then retry, just as the per-pass reader did.
+        if queue.is_none() {
+            let (tx, rx) = mpsc::sync_channel::<Work>(2);
+            let rx = Arc::new(Mutex::new(rx));
+            for _ in 0..2 {
+                let rx = rx.clone();
+                thread::Builder::new()
+                    .name("hhh-live-analysis".into())
+                    .spawn(move || {
+                        loop {
+                            // Never hold the shared receiver across the analysis.
+                            let next = rx.lock().unwrap().recv();
+                            let Ok(work) = next else { return };
+                            work();
+                        }
+                    })
+                    .map_err(|_| "unavailable")?;
+            }
+            *queue = Some(tx);
+        }
+        queue
+            .as_ref()
+            .ok_or("unavailable")?
+            .try_send(work)
+            .map_err(|_| "unavailable")
+    }
+
+    static GATE: Mutex<()> = Mutex::new(());
+    static DONE: Condvar = Condvar::new();
+
+    pub(in crate::watch) struct Worker {
+        cancel: Arc<AtomicBool>,
+        result: Arc<Mutex<Option<Result<Phase>>>>,
+        pub(super) _permit: Arc<Permit>,
+    }
+
+    impl Worker {
+        pub(super) fn launch(
+            permit: Arc<Permit>,
+            run: impl FnOnce(&AtomicBool, &Slot) -> Result<Phase> + Send + 'static,
+        ) -> Result<Self> {
+            let cancel = Arc::new(AtomicBool::new(false));
+            let stop = cancel.clone();
+            let held = permit.clone();
+            let result = Arc::new(Mutex::new(None));
+            let output = result.clone();
+            let aligned = super::super::dispatch::adjusted();
+            submit(Box::new(move || {
+                let read = || {
+                    reader::with_cancellation(&stop, || {
+                        if stop.load(Ordering::Acquire) {
+                            return Err("cancelled");
+                        }
+                        let value = run(&stop, &held.slot)?;
+                        if stop.load(Ordering::Acquire) {
+                            return Err("cancelled");
+                        }
+                        Ok(value)
+                    })
+                };
+                // A panicking reader must not poison other projects or cause
+                // the next invocation to inherit its priority or cancellation.
+                let done = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    if aligned {
+                        super::super::dispatch::run(read)
+                    } else {
+                        read()
+                    }
+                }))
+                .unwrap_or(Err("unavailable"));
+                let _gate = GATE.lock().unwrap();
+                *output.lock().unwrap() = Some(done);
+                DONE.notify_all();
+            }))?;
+            Ok(Self {
+                cancel,
+                result,
+                _permit: permit,
+            })
+        }
+        pub(in crate::watch) fn ready(&self) -> bool {
+            self.result.lock().unwrap().is_some()
+        }
+        pub(in crate::watch) fn take(&mut self) -> Result<Phase> {
+            self.result.lock().unwrap().take().ok_or("reader_busy")?
+        }
+        pub(in crate::watch) fn wait(timeout: Duration, mut pending: impl FnMut() -> bool) {
+            drop(DONE.wait_timeout_while(GATE.lock().unwrap(), timeout, |_| pending()));
+        }
+    }
+
+    impl Drop for Worker {
+        fn drop(&mut self) {
+            self.cancel.store(true, Ordering::Release);
+        }
+    }
+}
+#[cfg(windows)]
+pub(super) use windows::Worker;
+#[cfg(not(windows))]
 pub(super) type Worker = Task<Phase>;
 impl Worker {
     pub(super) fn start(path: PathBuf, opened: Opened, large: bool) -> Result<Self> {
@@ -121,7 +236,7 @@ impl Worker {
         opened: Opened,
         build: impl FnOnce(&Opened, &AtomicBool, &Slot) -> Result<Write> + Send + 'static,
     ) -> Result<()> {
-        *self = Self::launch(self.permit.clone(), move |stop, slot| {
+        *self = Self::launch(self._permit.clone(), move |stop, slot| {
             let write = build(&opened, stop, slot)?;
             let hash = crate::export::digest_until(&opened.file, || stop.load(Ordering::Acquire))?;
             if hash != write.hash {
@@ -142,6 +257,53 @@ mod tests {
         io::{Seek, SeekFrom, Write},
         time::{Duration, Instant},
     };
+
+    #[cfg(windows)]
+    #[test]
+    fn cancelled_worker_holds_its_slot_until_the_reader_really_stops() {
+        let deadline = Instant::now() + Duration::from_secs(30);
+        let reserve = || loop {
+            if let Ok(permit) = Permit::reserve(false) {
+                break permit;
+            }
+            assert!(Instant::now() < deadline);
+            thread::sleep(Duration::from_millis(5));
+        };
+        let permit = reserve();
+        let witness = Arc::downgrade(&permit);
+        let (ready, started) = std::sync::mpsc::channel();
+        let (stop, stopped) = std::sync::mpsc::channel();
+        let (report, result) = std::sync::mpsc::channel();
+        let first = Worker::launch(permit, move |_, _| {
+            ready.send(()).unwrap();
+            stopped.recv_timeout(Duration::from_secs(10)).unwrap();
+            report.send(reader::cancelled()).unwrap();
+            Err("cancelled")
+        })
+        .unwrap();
+        started.recv_timeout(Duration::from_secs(10)).unwrap();
+        drop(first);
+        assert!(witness.upgrade().is_some());
+        stop.send(()).unwrap();
+        assert!(result.recv_timeout(Duration::from_secs(10)).unwrap());
+        while witness.upgrade().is_some() {
+            assert!(Instant::now() < deadline);
+            thread::yield_now();
+        }
+        #[cfg(panic = "unwind")]
+        {
+            let mut failed = Worker::launch(reserve(), |_, _| panic!("reader test")).unwrap();
+            Worker::wait(Duration::from_secs(10), || !failed.ready());
+            assert!(matches!(failed.take(), Err("unavailable")));
+        }
+        let mut next = Worker::launch(reserve(), |_, _| {
+            assert!(!reader::cancelled());
+            Err("fresh")
+        })
+        .unwrap();
+        Worker::wait(Duration::from_secs(10), || !next.ready());
+        assert!(matches!(next.take(), Err("fresh")));
+    }
 
     #[test]
     fn cancellation_is_checked_between_digest_blocks() {
