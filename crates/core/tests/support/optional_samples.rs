@@ -205,6 +205,16 @@ pub(super) fn automatic() {
         .unwrap()
     };
     let mut tracker = start();
+    // A prior survey cannot certify this watcher's inventory generation.
+    // Use the desktop's baseline gate before starting the timed live edits.
+    tracker.prepare_recording().unwrap();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !tracker.prepared() && Instant::now() < deadline {
+        tracker.tick(Duration::from_millis(10)).unwrap();
+        assert!(tracker.issues().is_empty(), "{:?}", tracker.issues());
+    }
+    assert!(tracker.prepared(), "{:?}", tracker.inventory());
+    tracker.activate_recording().unwrap();
     tracker.bind_session("test").unwrap();
     let pump = |t: &mut Tracker, ms| {
         let until = Instant::now() + Duration::from_millis(ms);
@@ -212,7 +222,6 @@ pub(super) fn automatic() {
             t.tick(Duration::from_millis(10)).unwrap();
         }
     };
-    pump(&mut tracker, 500);
     for (ext, _, new, _) in &cases {
         fs::write(root.join(format!("work.{ext}")), new).unwrap();
     }
