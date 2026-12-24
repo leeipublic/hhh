@@ -2841,8 +2841,13 @@ mod callback_tests {
             let mut first = t.pending.remove(&file).unwrap();
             first.due = Instant::now();
             t.pending.insert_if_absent(file.clone(), first);
-            t.tick(Duration::ZERO).unwrap();
-            assert!(t.pending.jobs[&file].early.is_none());
+            // Tests running beside this one can hold both reader slots, and
+            // without a free one the recheck does not start.
+            let end = Instant::now() + Duration::from_secs(20);
+            while t.pending.jobs[&file].early.is_some() {
+                assert!(Instant::now() < end, "the changed file was not noticed");
+                t.tick(Duration::ZERO).unwrap();
+            }
             let new = Instant::now();
             t.schedule(file.clone(), Source::Live, None, Some((new, kind)));
             let mut job = t.pending.remove(&file).unwrap();
