@@ -52,6 +52,22 @@ impl Pending {
             self.jobs.insert(path, job);
         }
     }
+    #[cfg(windows)]
+    pub(super) fn wait_for_reader(&self, timeout: Duration) -> bool {
+        if timeout.is_zero() || self.reading.is_empty() {
+            return false;
+        }
+        super::Worker::wait(timeout, || {
+            self.reading.iter().all(|(_, path)| {
+                self.jobs[path]
+                    .worker
+                    .as_ref()
+                    .is_some_and(|worker| !worker.ready())
+            })
+        });
+        true
+    }
+
     // Returns the next wake-up and, if due, the runnable path. Each lane
     // contributes only its first deadline even when all child slots are busy.
     pub(super) fn next<'a>(

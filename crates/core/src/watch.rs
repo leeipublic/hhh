@@ -52,6 +52,10 @@ mod dispatch {
         static ADJUSTED: Cell<bool> = const { Cell::new(false) };
     }
 
+    pub(super) fn adjusted() -> bool {
+        ADJUSTED.get()
+    }
+
     struct Restore;
     impl Drop for Restore {
         fn drop(&mut self) {
@@ -1392,7 +1396,76 @@ impl Tracker {
     pub fn hint_counts(&self) -> Option<(u64, u64)> {
         self.shadow.as_ref().map(|(_, pairs, gaps)| (*pairs, *gaps))
     }
-    fn event(&mut self, (received, event): (Instant, Event)) -> Result<()> {
+    #[cfg(windows)]
+    fn direct_notice<'a>(&self, (at, event): &'a (Instant, Event)) -> Option<&'a str> {
+        let [path] = event.paths.as_slice() else {
+            return None;
+        };
+        // An inventory's first hint must set the dirty checkpoint before
+        // durable admission. Leave it on the ordinary single-event route.
+        if self.staged.is_some()
+            || (self.index.is_some() && !self.checkpoint_open)
+            || self.ignore_before.is_some_and(|cut| *at < cut)
+            || !matches!(
+                event.kind,
+                EventKind::Create(_)
+                    | EventKind::Modify(
+                        ModifyKind::Any | ModifyKind::Data(_) | ModifyKind::Metadata(_)
+                    )
+            )
+            || !eligible(path)
+        {
+            return None;
+        }
+        self.scope.approved(path).ok()?.to_str()
+    }
+
+    // Only take events already waiting in this observer's inbox. A move,
+    // removal or other boundary is delivered in order, never pre-admitted.
+    #[cfg(windows)]
+    fn notice_group(&mut self, first: (Instant, Event), remaining: usize) -> Result<usize> {
+        if self.direct_notice(&first).is_none() {
+            self.event(first)?;
+            return Ok(1);
+        }
+        let mut group = vec![first];
+        let mut boundary = None;
+        while group.len() < remaining.min(8) {
+            let Ok(next) = self.rx.try_recv() else { break };
+            if self.direct_notice(&next).is_none() {
+                boundary = Some(next);
+                break;
+            }
+            group.push(next);
+        }
+        let count = group.len() + usize::from(boundary.is_some());
+        let names = group
+            .iter()
+            .map(|e| self.direct_notice(e).ok_or("path"))
+            .collect::<Result<Vec<_>>>()?;
+        let ids = self.store.admit_notices(self.epoch, &names);
+        match ids {
+            Ok(ids) => {
+                for (notice, id) in group.into_iter().zip(ids) {
+                    self.admitted_event(notice, Some(id))?;
+                }
+            }
+            Err("rescan") => self.lost.store(true, Ordering::Release),
+            Err(e) => return Err(e),
+        }
+        if let Some(next) = boundary {
+            self.event(next)?;
+        }
+        Ok(count)
+    }
+    fn event(&mut self, event: (Instant, Event)) -> Result<()> {
+        self.admitted_event(event, None)
+    }
+    fn admitted_event(
+        &mut self,
+        (received, event): (Instant, Event),
+        admitted: Option<i64>,
+    ) -> Result<()> {
         if self.ignore_before.is_some_and(|cut| received < cut) {
             return Ok(());
         }
@@ -1511,7 +1584,7 @@ impl Tracker {
                 self.recovery.remove(&path);
             }
             let name = self.scope.approved(&path)?.to_str().ok_or("path")?;
-            match self.store.admit_intent(self.epoch, name) {
+            match admitted.map_or_else(|| self.store.admit_intent(self.epoch, name), Ok) {
                 Ok(seq) => {
                     self.schedule(
                         path.clone(),
@@ -1731,11 +1804,22 @@ impl Tracker {
     fn drain(&mut self, active: Option<&Path>) -> Result<()> {
         let started = Instant::now();
         self.backlog = false;
-        for count in 1..=64 {
+        let mut count = 0;
+        while count < 64 {
             let Ok(event) = self.rx.try_recv() else {
                 break;
             };
-            self.event(event)?;
+            #[cfg(windows)]
+            {
+                count += self
+                    .notice_group(event, 64 - count)
+                    .inspect_err(|_| self.lost.store(true, Ordering::Release))?;
+            }
+            #[cfg(not(windows))]
+            {
+                self.event(event)?;
+                count += 1;
+            }
             if count == 64 || started.elapsed() >= Duration::from_millis(5) {
                 // Give other projects a turn. A result cannot commit while
                 // older hints may still be waiting in this observer's inbox.
@@ -1839,6 +1923,16 @@ impl Tracker {
             Duration::ZERO
         } else {
             wait.min(due.saturating_duration_since(Instant::now()))
+        };
+        // The polling bound still applies to OS notices. A completed
+        // analysis can now wake us sooner. Drain any intervening hints
+        // before considering its result, including cancellation and gaps.
+        #[cfg(windows)]
+        let timeout = if self.pending.wait_for_reader(timeout) {
+            self.drain(None)?;
+            Duration::ZERO
+        } else {
+            timeout
         };
         if let Ok(event) = self.rx.recv_timeout(timeout) {
             self.event(event)?;
@@ -2515,6 +2609,38 @@ pub fn history(root: &Path) -> Result<Vec<Value>> {
 mod callback_tests {
     use super::*;
     use notify::event::Flag;
+
+    #[cfg(windows)]
+    #[test]
+    fn adjacent_notices_stop_at_removal_and_keep_the_following_write_separate() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().canonicalize().unwrap().join("root");
+        std::fs::create_dir(&root).unwrap();
+        let mut t = Tracker::with_key(&root, &tmp.path().join("db"), &[], [37; 32]).unwrap();
+        let (tx, rx) = mpsc::sync_channel(8);
+        t.rx = rx;
+        let write = EventKind::Modify(ModifyKind::Any);
+        let file = root.join("a.tscn");
+        let next = root.join("b.tscn");
+        let hint = |kind, path: &Path| (Instant::now(), Event::new(kind).add_path(path.to_owned()));
+        let first = hint(write, &file);
+        tx.send(hint(write, &file)).unwrap();
+        tx.send(hint(
+            EventKind::Remove(notify::event::RemoveKind::File),
+            &file,
+        ))
+        .unwrap();
+        tx.send(hint(write, &next)).unwrap();
+        assert_eq!(t.notice_group(first, 64).unwrap(), 3);
+        assert_eq!(t.pending(), 0);
+        assert_eq!(t.store.queue_status().unwrap().pending, 0);
+        let following = t.rx.try_recv().unwrap();
+        assert_eq!(t.notice_group(following, 64).unwrap(), 1);
+        assert_eq!(t.pending(), 1);
+        assert!(t.pending.jobs[&next].intent.is_some());
+        assert_eq!(t.store.queue_status().unwrap().pending, 1);
+    }
+
     #[cfg(any(windows, target_os = "macos"))]
     #[test]
     fn next_notice_after_an_interrupted_sample_gets_its_own_deadline_and_marker() {
