@@ -415,9 +415,11 @@ mod tests {
             )
             .unwrap()
         };
+        // The watcher can timestamp this very write before fs::write
+        // returns. Bound both real and injected notices by the operation.
+        let started = Instant::now();
         write("Live");
-        let at = Instant::now();
-        notice(&mut t, &file, at);
+        notice(&mut t, &file, Instant::now());
         while t.pending() > 0 {
             t.tick(Duration::from_millis(20)).unwrap();
         }
@@ -428,7 +430,7 @@ mod tests {
         // The OS notice for the same write may arrive first or start the next
         // generation; either way the instant precedes the commit.
         let received = saved.received.unwrap();
-        assert!(at <= received && received <= committed);
+        assert!(started <= received && received <= committed);
         assert!(saved.generation.is_some());
         assert_eq!(t.take_saved(), None);
 
