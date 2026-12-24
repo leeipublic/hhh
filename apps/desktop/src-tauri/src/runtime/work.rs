@@ -361,6 +361,18 @@ impl Projects {
         gap: bool,
         apps: Option<Choice>,
     ) -> Result<()> {
+        if next != Running
+            && self
+                .journal
+                .active
+                .get(id)
+                .is_some_and(|s| s.state == Running)
+        {
+            // The commit can take a while. As for a stop by the user, windows
+            // are no longer recorded from here on.
+            self.media.block(id, GapReason::Paused);
+            self.keep_verified(id);
+        }
         let s = self.journal.active.get(id).ok_or("stale")?;
         if next == Running {
             self.check_recording_peers(id)?;
@@ -524,7 +536,8 @@ impl Projects {
             return Ok(());
         }
         // Saves made just before the user stops or pauses belong to this span.
-        // Automatic pauses, gaps and app exit do not wait.
+        // Automatic pauses, gaps and app exit do not wait. They keep only
+        // what is already verified (see `shift`).
         if matches!(kind, "stop" | "pause")
             && self
                 .journal

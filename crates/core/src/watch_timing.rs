@@ -45,6 +45,8 @@ pub enum SaveStage {
     Waiting,
     Checking,
     Reading,
+    /// Verified, waiting for the shared commit of its burst.
+    Held,
 }
 
 impl Tracker {
@@ -54,6 +56,8 @@ impl Tracker {
         };
         if job.progress.latest.is_none_or(|at| at < since) {
             SaveStage::NoCurrentHint
+        } else if job.ready.is_some() {
+            SaveStage::Held
         } else if job.worker.is_some() {
             SaveStage::Reading
         } else if job.first.is_some() {
@@ -78,8 +82,9 @@ impl Tracker {
         ))
     }
 
-    /// Only the most recent inserted live version. Check its id against last_insert.
+    /// Live versions of the most recent commit, in commit order. Check each id
+    /// against the delivered row.
     pub fn take_save_timing(&mut self) -> Option<SaveTiming> {
-        self.last_timing.take()
+        (!self.last_timing.is_empty()).then(|| self.last_timing.remove(0))
     }
 }

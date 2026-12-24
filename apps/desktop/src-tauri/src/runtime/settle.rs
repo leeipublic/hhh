@@ -4,41 +4,60 @@
 use super::*;
 use std::time::Instant;
 
-/// One save waits QUIET (750 ms) and VERIFY (250 ms) before analysis. Stay
-/// below the window's three-second freshness check.
+/// One save waits QUIET (750 ms) and VERIFY (250 ms) before analysis. The
+/// final commit may add up to a second for notices that arrived before it, and
+/// once more when the span then ends. The window does not judge freshness while
+/// its own command runs.
 const LIMIT: Duration = Duration::from_millis(2000);
 /// File events already on the way need a moment to reach the tracker.
 const GRACE: Duration = Duration::from_millis(400);
 
 impl Projects {
-    /// Link a committed save to the project's running work session. Only a
-    /// live snapshot joins it; a recheck has no moment in the session.
-    pub(super) fn link_row(&mut self, index: usize, saved: hhh_core::watch::Saved) {
+    /// Link the saves of one tracker step to the project's running work
+    /// session, in commit order. Only a live snapshot joins it; a recheck has
+    /// no moment in the session. The session is stored once for all of them.
+    pub(super) fn link_rows(&mut self, index: usize, saves: &[hhh_core::watch::Saved]) {
         let p = &self.items[index];
-        let row = saved.row;
-        self.sessions.link(&p.view.id, row);
-        if let Some(s) = self.journal.active.get_mut(&p.view.id)
-            && s.state == crate::journal::Phase::Running
-            && !s.rows.contains(&row)
-            && saved.source == "local_snapshot"
-        {
-            s.rows.push(row);
-            match self
-                .sessions
-                .storage()
-                .and_then(|store| store.save_work(&s.id, s))
-            {
-                // The marker follows the stored row and never affects it.
-                Ok(()) => self.media.saved(crate::media::hub::Saved {
-                    project: p.view.id.clone(),
-                    session: s.id.clone(),
-                    row,
-                    received: saved.received,
-                    generation: saved.generation,
-                    source: crate::media::timeline::MarkerSource::LocalSnapshot,
-                }),
-                Err(_) => self.journal.error = true,
+        for saved in saves {
+            self.sessions.link(&p.view.id, saved.row);
+        }
+        let Some(s) = self
+            .journal
+            .active
+            .get_mut(&p.view.id)
+            .filter(|s| s.state == crate::journal::Phase::Running)
+        else {
+            return;
+        };
+        let mut joined = Vec::new();
+        for saved in saves {
+            if saved.source == "local_snapshot" && !s.rows.contains(&saved.row) {
+                s.rows.push(saved.row);
+                joined.push(saved);
             }
+        }
+        if joined.is_empty() {
+            return;
+        }
+        if self
+            .sessions
+            .storage()
+            .and_then(|store| store.save_work(&s.id, s))
+            .is_err()
+        {
+            self.journal.error = true;
+            return;
+        }
+        // The markers follow the stored rows and never affect them.
+        for saved in joined {
+            self.media.saved(crate::media::hub::Saved {
+                project: p.view.id.clone(),
+                session: s.id.clone(),
+                row: saved.row,
+                received: saved.received,
+                generation: saved.generation,
+                source: crate::media::timeline::MarkerSource::LocalSnapshot,
+            });
         }
     }
 
@@ -46,12 +65,13 @@ impl Projects {
     /// Bounded, so a slow or stuck file cannot hold the command.
     pub(super) fn settle(&mut self, id: &str) {
         let started = Instant::now();
-        while started.elapsed() < LIMIT {
-            let Some(index) = self
-                .items
+        let active = |items: &[Project]| {
+            items
                 .iter()
                 .position(|p| p.view.id == id && p.view.tracking && p.tracker.is_some())
-            else {
+        };
+        while started.elapsed() < LIMIT {
+            let Some(index) = active(&self.items) else {
                 return;
             };
             match self.items[index].tick() {
@@ -60,11 +80,11 @@ impl Projects {
                     self.items[index].stop(Some(error));
                     return;
                 }
-                Ok(Some(saved)) => {
-                    self.link_row(index, saved);
+                Ok(saved) if !saved.is_empty() => {
+                    self.link_rows(index, &saved);
                     continue;
                 }
-                Ok(None) => {}
+                Ok(_) => {}
             }
             let elapsed = started.elapsed();
             let p = &self.items[index];
@@ -76,6 +96,24 @@ impl Projects {
                 wake.clamp(Duration::from_millis(2), Duration::from_millis(20))
                     .min(LIMIT.saturating_sub(elapsed)),
             );
+        }
+        // Out of time. What is already verified no longer waits for the rest.
+        self.keep_verified(id);
+    }
+
+    /// Commit and link the saves that only wait for the rest of their burst.
+    /// Every end of a running span comes through here, also an automatic one.
+    pub(super) fn keep_verified(&mut self, id: &str) {
+        let Some(index) = self
+            .items
+            .iter()
+            .position(|p| p.view.id == id && p.view.tracking && p.tracker.is_some())
+        else {
+            return;
+        };
+        match self.items[index].step(|tracker| tracker.commit_held()) {
+            Err(error) => self.items[index].stop(Some(error)),
+            Ok(saved) => self.link_rows(index, &saved),
         }
     }
 }
@@ -162,10 +200,219 @@ mod tests {
             generation: Some(1),
             source: "rescan",
         };
-        projects.link_row(0, rescan);
+        projects.link_rows(0, &[rescan]);
         assert!(projects.journal.active[&id].rows.is_empty());
         assert!(projects.media.saves().is_empty());
         assert!(!projects.journal.error);
+    }
+
+    /// Files saved at the same moment are committed together. Each one still
+    /// becomes one row of the session and one marker, before the stop ends.
+    #[test]
+    fn files_saved_together_each_join_the_session_once() {
+        let tmp = tempfile::tempdir().unwrap();
+        let base = tmp.path().canonicalize().unwrap();
+        let (mut projects, id, file) = recording(&base);
+        let session = projects.journal.active[&id].id.clone();
+        for _ in 0..20 {
+            projects.service_round();
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let written = Instant::now();
+        crate::fixture::write_docx(&file, "saved with the scenes", "draft");
+        for n in 0..6 {
+            std::fs::write(
+                file.with_file_name(format!("{n}.tscn")),
+                format!("[gd_scene format=3]\n[node name=\"N{n}\" type=\"Node\"]\n"),
+            )
+            .unwrap();
+        }
+        projects
+            .action(&id, "stop", Some(&session), None, None)
+            .unwrap();
+        let rows = projects.journal.history[0].rows.clone();
+        assert_eq!(rows.len(), 7);
+        assert!(rows.is_sorted_by(|a, b| a < b), "commit order, no repeats");
+        assert_eq!(saved_rows(&mut projects, &session), rows);
+        marked(&projects, &session, &rows, written, Instant::now());
+        let view = &projects.items[0].view.rows;
+        assert!(rows.iter().all(|id| view.iter().any(|r| r["id"] == *id)));
+    }
+
+    /// Save a burst and return once a save of it is verified and only waits
+    /// for the others: the rows linked so far, and how many wait.
+    #[cfg(debug_assertions)]
+    fn hold(projects: &mut Projects, id: &str, file: &Path) -> (usize, usize) {
+        let names: Vec<_> = (0..6)
+            .map(|n| file.with_file_name(format!("{n}.tscn")))
+            .collect();
+        let written = Instant::now();
+        for path in &names {
+            std::fs::write(
+                path,
+                "[gd_scene format=3]\n[node name=\"N\" type=\"Node\"]\n",
+            )
+            .unwrap();
+        }
+        loop {
+            let tracker = projects.items[0].tracker.as_ref().unwrap();
+            let held = |path: &&PathBuf| {
+                tracker.save_stage(path, written) == hhh_core::watch::SaveStage::Held
+            };
+            let waiting = names.iter().filter(held).count();
+            if waiting > 0 {
+                return (projects.journal.active[id].rows.len(), waiting);
+            }
+            assert!(written.elapsed() < Duration::from_secs(10));
+            let saved = projects.items[0].tick().unwrap();
+            projects.link_rows(0, &saved);
+        }
+    }
+
+    /// An automatic pause and the app's exit do not wait for saves in flight.
+    /// A save that is verified and only waits for its burst is still kept.
+    #[cfg(debug_assertions)]
+    #[test]
+    fn an_automatic_end_keeps_the_saves_that_are_already_verified() {
+        for exit in [false, true] {
+            let tmp = tempfile::tempdir().unwrap();
+            let base = tmp.path().canonicalize().unwrap();
+            let (mut projects, id, file) = recording(&base);
+            let (known, waiting) = hold(&mut projects, &id, &file);
+            let rows = if exit {
+                projects.finish_work();
+                projects.journal.history[0].rows.clone()
+            } else {
+                projects
+                    .change(&id, Phase::Auto, crate::now_ms(), false)
+                    .unwrap();
+                projects.journal.active[&id].rows.clone()
+            };
+            assert!(rows.len() >= known + waiting, "{rows:?} {known} {waiting}");
+        }
+    }
+
+    /// The last commit can take a while. Windows stop being recorded before
+    /// it, also when nobody asked for the pause.
+    #[cfg(debug_assertions)]
+    #[test]
+    fn window_recording_stops_before_an_automatic_end_commits() {
+        use crate::media::service::Msg;
+        let tmp = tempfile::tempdir().unwrap();
+        let base = tmp.path().canonicalize().unwrap();
+        let (mut projects, id, file) = recording(&base);
+        let (gate, messages) = window(&mut projects, &id);
+        let (_, waiting) = hold(&mut projects, &id, &file);
+        assert!(gate.is_open());
+        projects
+            .change(&id, Phase::Auto, crate::now_ms(), false)
+            .unwrap();
+        assert!(!gate.is_open());
+        let after: Vec<Msg> = messages
+            .try_iter()
+            .skip_while(|m| !matches!(m, Msg::Finalize(p, _) if *p == id))
+            .collect();
+        let saved = after.iter().filter(|m| matches!(m, Msg::Saved(_))).count();
+        assert!(saved >= waiting, "sealed before the last {waiting} saves");
+    }
+
+    /// The first save of a burst is durable, the next one fails. The user
+    /// pauses before the next step, and still learns about the failure.
+    #[test]
+    fn a_pause_does_not_hide_that_the_last_saves_failed() {
+        let tmp = tempfile::tempdir().unwrap();
+        let base = tmp.path().canonicalize().unwrap();
+        let (mut projects, _, file) = recording(&base);
+        let p = &mut projects.items[0];
+        let db = rusqlite::Connection::open(&p.db).unwrap();
+        db.execute_batch(&format!(
+            "CREATE TRIGGER refuse BEFORE INSERT ON versions
+             WHEN (SELECT count(*) FROM versions)>{}
+             BEGIN SELECT RAISE(ABORT,'synthetic failure'); END;",
+            p.view.rows.len()
+        ))
+        .unwrap();
+        for n in 0..6 {
+            std::fs::write(
+                file.with_file_name(format!("{n}.tscn")),
+                format!("[gd_scene format=3]\n[node name=\"N{n}\" type=\"Node\"]\n"),
+            )
+            .unwrap();
+        }
+        let end = Instant::now() + Duration::from_secs(10);
+        while p.tick().unwrap().is_empty() {
+            assert!(Instant::now() < end);
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        p.pause().unwrap();
+        assert_eq!(p.view.error, Some("storage"));
+        assert!(!p.view.tracking && p.index.warm.is_none());
+    }
+
+    /// No step follows a pause, so it has to read what the last one could not.
+    #[test]
+    fn a_pause_shows_the_saves_the_last_step_could_not_read() {
+        for lasting in [false, true] {
+            let tmp = tempfile::tempdir().unwrap();
+            let base = tmp.path().canonicalize().unwrap();
+            let (mut projects, _, _) = recording(&base);
+            let p = &mut projects.items[0];
+            let db = rusqlite::Connection::open(&p.db).unwrap();
+            let known = std::mem::take(&mut p.view.rows).len();
+            db.execute_batch("ALTER TABLE versions RENAME TO away")
+                .unwrap();
+            p.step(|_| {
+                Ok(vec![hhh_core::watch::Saved {
+                    row: 1,
+                    received: None,
+                    generation: None,
+                    source: "local_snapshot",
+                }])
+            })
+            .unwrap();
+            if !lasting {
+                db.execute_batch("ALTER TABLE away RENAME TO versions")
+                    .unwrap();
+            }
+            p.pause().unwrap();
+            assert_eq!(p.view.error.is_some(), lasting);
+            assert_eq!(p.view.rows.len(), if lasting { 0 } else { known });
+        }
+    }
+
+    /// Committed saves reach the session even if the history cannot be read
+    /// right after them. The next step reads it again.
+    #[test]
+    fn an_unreadable_history_does_not_cost_the_session_its_saves() {
+        let tmp = tempfile::tempdir().unwrap();
+        let base = tmp.path().canonicalize().unwrap();
+        let (mut projects, _, _) = recording(&base);
+        let db = rusqlite::Connection::open(&projects.items[0].db).unwrap();
+        let p = &mut projects.items[0];
+        let known = p.view.rows.len();
+        assert!(known > 0);
+        p.view.rows.clear();
+        let one = hhh_core::watch::Saved {
+            row: 1,
+            received: None,
+            generation: None,
+            source: "local_snapshot",
+        };
+        let saved = p.step(|_| {
+            db.execute_batch("ALTER TABLE versions RENAME TO away")
+                .unwrap();
+            Ok(vec![one])
+        });
+        assert_eq!(saved, Ok(vec![one]));
+        assert!(p.view.rows.is_empty());
+        assert!(
+            p.step(|_| Ok(vec![])).is_err(),
+            "a lasting error is reported"
+        );
+        db.execute_batch("ALTER TABLE away RENAME TO versions")
+            .unwrap();
+        assert_eq!(p.step(|_| Ok(vec![])), Ok(vec![]));
+        assert_eq!(p.view.rows.len(), known);
     }
 
     #[test]
@@ -248,22 +495,36 @@ mod tests {
         assert!(!projects.items[0].view.tracking);
     }
 
-    /// A stop closes the windows' gates before it waits for saves in
-    /// flight: the writer is told to seal the run before the save settled
-    /// during the wait is passed on.
-    #[test]
-    fn window_recording_stops_before_the_wait_for_saves() {
-        use crate::media::service::{Link, Msg, Shared};
-        let tmp = tempfile::tempdir().unwrap();
-        let base = tmp.path().canonicalize().unwrap();
-        let (mut projects, id, file) = recording(&base);
-        let session = projects.journal.active[&id].id.clone();
+    /// One window of the project is being recorded.
+    fn window(
+        projects: &mut Projects,
+        id: &str,
+    ) -> (
+        std::sync::Arc<crate::media::gate::Gate>,
+        std::sync::mpsc::Receiver<crate::media::service::Msg>,
+    ) {
+        use crate::media::service::{Link, Shared};
+        let session = projects.journal.active[id].id.clone();
         let shared = std::sync::Arc::new(Shared::default());
         let (tx, rx) = std::sync::mpsc::sync_channel(64);
         projects.media = crate::media::hub::Hub::linked(Some(Link::test(shared.clone(), tx)));
         let clock = crate::media::clock::RunClock::start(0);
         let gate = std::sync::Arc::new(crate::media::gate::Gate::open(0, 9));
-        assert!(shared.admit_for_test(&id, &session, 0, gate.clone(), clock));
+        assert!(shared.admit_for_test(id, &session, 0, gate.clone(), clock));
+        (gate, rx)
+    }
+
+    /// A stop closes the windows' gates before it waits for saves in
+    /// flight: the writer is told to seal the run before the save settled
+    /// during the wait is passed on.
+    #[test]
+    fn window_recording_stops_before_the_wait_for_saves() {
+        use crate::media::service::Msg;
+        let tmp = tempfile::tempdir().unwrap();
+        let base = tmp.path().canonicalize().unwrap();
+        let (mut projects, id, file) = recording(&base);
+        let session = projects.journal.active[&id].id.clone();
+        let (gate, rx) = window(&mut projects, &id);
         for _ in 0..20 {
             projects.service_round();
             std::thread::sleep(Duration::from_millis(10));

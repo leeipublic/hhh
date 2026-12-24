@@ -1,6 +1,6 @@
 //! A path index for local pages and exact deadline indexes for dispatch.
 //! Superseding an event removes its previous deadline immediately.
-use super::{Instant, Job, Path, PathBuf};
+use super::{Instant, Job, Path, PathBuf, Source, batch};
 use std::{
     collections::{BTreeMap, BTreeSet},
     time::Duration,
@@ -20,12 +20,21 @@ pub(super) struct Pending {
     scans: Lane,
     // At most two jobs, including at most one large file, hold slots process-wide.
     reading: BTreeSet<Deadline>,
+    // Verified results waiting for a shared commit, in the order they were
+    // verified. They hold no reader slot, and a newer notice replaces them
+    // like any other job.
+    ready: BTreeSet<Deadline>,
+    // Set once per shared commit, see let_late_files_join.
+    pub(super) extended: Option<Instant>,
 }
 
 impl Pending {
     fn index(&mut self, job: &Job) -> &mut BTreeSet<Deadline> {
         if job.worker.is_some() {
             return &mut self.reading;
+        }
+        if job.ready.is_some() {
+            return &mut self.ready;
         }
         let lane = if job.source.rescan() {
             &mut self.scans
@@ -48,6 +57,9 @@ impl Pending {
     }
     pub(super) fn insert_if_absent(&mut self, path: PathBuf, job: Job) {
         if !self.jobs.contains_key(&path) {
+            if job.ready.is_some() && self.ready.is_empty() {
+                self.extended = None;
+            }
             self.index(&job).insert((job.due, path.clone()));
             self.jobs.insert(path, job);
         }
@@ -68,6 +80,84 @@ impl Pending {
         true
     }
 
+    /// Whether verified results must be committed now. While more live files
+    /// of the same burst are being read or about to be, wait for them, but
+    /// never past the shared deadline or the bound on what is held.
+    pub(super) fn commit_due(&self, now: Instant, grouping: bool) -> bool {
+        let Some(deadline) = self.hold_ends() else {
+            return false;
+        };
+        let held: Vec<_> = self
+            .ready
+            .iter()
+            .filter_map(|(_, path)| self.jobs[path].ready.as_deref())
+            .collect();
+        let joining = || {
+            self.reading
+                .iter()
+                .any(|(_, path)| self.jobs[path].source == Source::Live)
+                || self
+                    .live
+                    .small
+                    .first()
+                    .is_some_and(|(due, _)| *due <= now + batch::JOIN)
+        };
+        !grouping || deadline <= now || batch::full(&held) || !joining()
+    }
+    /// The deadline of the first result, or the one extension of it.
+    fn hold_ends(&self) -> Option<Instant> {
+        let (first, _) = self.ready.first()?;
+        Some(self.extended.map_or(*first, |end| end.max(*first)))
+    }
+    /// One slow call of the system can stop the observer far past the
+    /// deadline. Live files whose turn came before it were never started, and
+    /// finished readers were not collected. Without them the commit would
+    /// block the observer once more, and they could be overwritten meanwhile.
+    /// Let them join, once and briefly. A burst that only waits for a free
+    /// reader is no such stall: the verified files must not wait longer.
+    pub(super) fn let_late_files_join(&mut self, now: Instant) -> bool {
+        let Some(&(end, _)) = self.ready.first() else {
+            return false;
+        };
+        if self.extended.is_some() || end + batch::HOLD > now {
+            return false;
+        }
+        let kept_from_turn = self.live.small.first().is_some_and(|(due, _)| *due <= end);
+        let finished = || {
+            self.reading.iter().any(|(_, path)| {
+                let job = &self.jobs[path];
+                job.source == Source::Live && job.worker.as_ref().is_some_and(|w| w.ready())
+            })
+        };
+        if !kept_from_turn && !finished() {
+            return false;
+        }
+        self.extended = Some(now + batch::HOLD / 2);
+        !self.commit_due(now, true)
+    }
+    /// Every verified result, oldest first, or only the oldest.
+    pub(super) fn take_ready(&mut self, all: bool) -> Vec<(PathBuf, Job)> {
+        let limit = if all { usize::MAX } else { 1 };
+        let paths: Vec<_> = self.ready.iter().take(limit).map(|x| x.1.clone()).collect();
+        paths
+            .into_iter()
+            .filter_map(|path| self.remove(&path).map(|job| (path, job)))
+            .collect()
+    }
+    /// Live files whose first look is due by `until` and still needs a claim.
+    pub(super) fn unclaimed(&self, until: Instant) -> impl Iterator<Item = (&Path, i64)> {
+        self.live
+            .local
+            .iter()
+            .take_while(move |(due, _)| *due <= until)
+            .filter_map(|(_, path)| {
+                let job = &self.jobs[path];
+                job.intent
+                    .filter(|_| !job.claimed)
+                    .map(|seq| (path.as_path(), seq))
+            })
+    }
+
     // Returns the next wake-up and, if due, the runnable path. Each lane
     // contributes only its first deadline even when all child slots are busy.
     pub(super) fn next<'a>(
@@ -77,6 +167,9 @@ impl Pending {
         scan_due: Instant,
     ) -> (Instant, Option<&'a Path>) {
         let mut wake = scan_due;
+        if let Some(end) = self.hold_ends() {
+            wake = wake.min(if self.commit_due(now, true) { now } else { end });
+        }
         let mut best = None;
         let mut consider = |item: &'a Deadline, waiting: bool, scan: bool| {
             wake = wake.min(item.0);
@@ -151,8 +244,10 @@ mod tests {
             interrupted: None,
             first: None,
             worker: None,
+            ready: None,
             due,
             claimed: false,
+            claimed_ahead: false,
             retry: 0,
             source,
 

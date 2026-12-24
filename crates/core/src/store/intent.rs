@@ -289,6 +289,47 @@ fn enqueue(
     Ok(seq)
 }
 
+/// One ticket's transition inside the caller's transaction.
+fn advance(
+    tx: &Transaction<'_>,
+    cipher: &Aes256Gcm,
+    path_mac: &Hmac<Sha256>,
+    scope: &Scope,
+    epoch: i64,
+    seq: i64,
+    claim: Option<&str>,
+) -> Result<u8> {
+    let job = Job::load(tx, cipher, epoch, seq)?;
+    let mut attempts = job.attempts(claim.is_none())?;
+    let mut h = path_mac.clone();
+    h.update(job.name.as_bytes());
+    h.verify_slice(&job.tag).map_err(|_| "decrypt")?;
+    if claim.is_some_and(|name| name != job.name)
+        || !allowed(scope, &job.name)
+        || current(tx, cipher, &job.tag)?.map(|x| x.0) != job.basis
+    {
+        return Err("stale");
+    }
+    if claim.is_none() {
+        if attempts >= MAX_RETRIES {
+            tx.execute("DELETE FROM live_intents WHERE seq=?", [seq])
+                .map_err(storage)?;
+            mark_scan(tx, cipher, epoch, true)?;
+            return Err("rescan");
+        }
+        attempts += 1;
+    }
+    save_state(
+        tx,
+        cipher,
+        seq,
+        &proof(seq, epoch, &job.tag, job.basis),
+        attempts,
+        claim.is_some(),
+    )?;
+    Ok(attempts)
+}
+
 impl Store {
     /// Call after binding the approved root and starting a new observation
     /// epoch. Always scan the root as well: a crash before admission or queue
@@ -363,9 +404,10 @@ impl Store {
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(storage)?;
         let epoch = check_owner(&tx, epoch)?;
+        let scope = approved_scope(&tx, &self.cipher)?;
         let mut ids = Vec::with_capacity(names.len());
         for (name, tag) in names.iter().zip(tags) {
-            if !allowed(&approved_scope(&tx, &self.cipher)?, name) {
+            if !allowed(&scope, name) {
                 return Err("outside_scope");
             }
             let seq = match enqueue(&tx, &self.cipher, epoch, &tag, name, 0) {
@@ -447,6 +489,36 @@ impl Store {
         self.transition(epoch, seq, Some(relative))
     }
 
+    /// Claim adjacent tickets with one sync. All are claimed, or none is.
+    pub(crate) fn claim_intents(
+        &mut self,
+        epoch: u64,
+        claims: &[(i64, String)],
+    ) -> Result<Vec<u8>> {
+        let tx = self
+            .db
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(storage)?;
+        let epoch = check_owner(&tx, epoch)?;
+        let scope = approved_scope(&tx, &self.cipher)?;
+        let attempts = claims
+            .iter()
+            .map(|(seq, name)| {
+                advance(
+                    &tx,
+                    &self.cipher,
+                    &self.path_mac,
+                    &scope,
+                    epoch,
+                    *seq,
+                    Some(name),
+                )
+            })
+            .collect::<Result<Vec<_>>>()?;
+        tx.commit().map_err(storage)?;
+        Ok(attempts)
+    }
+
     pub fn retry_intent(&mut self, epoch: u64, seq: i64) -> Result<()> {
         self.transition(epoch, seq, None).map(|_| ())
     }
@@ -458,37 +530,13 @@ impl Store {
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(storage)?;
         let epoch = check_owner(&tx, epoch)?;
-        let job = Job::load(&tx, &self.cipher, epoch, seq)?;
-        let mut attempts = job.attempts(claim.is_none())?;
-        let mut h = self.path_mac.clone();
-        h.update(job.name.as_bytes());
-        h.verify_slice(&job.tag).map_err(|_| "decrypt")?;
-        if claim.is_some_and(|name| name != job.name)
-            || !allowed(&approved_scope(&tx, &self.cipher)?, &job.name)
-            || current(&tx, &self.cipher, &job.tag)?.map(|x| x.0) != job.basis
-        {
-            return Err("stale");
+        let scope = approved_scope(&tx, &self.cipher)?;
+        let result = advance(&tx, &self.cipher, &self.path_mac, &scope, epoch, seq, claim);
+        // An exhausted ticket is retired for good before a full rescan.
+        if matches!(result, Ok(_) | Err("rescan")) {
+            tx.commit().map_err(storage)?;
         }
-        if claim.is_none() {
-            if attempts >= MAX_RETRIES {
-                tx.execute("DELETE FROM live_intents WHERE seq=?", [seq])
-                    .map_err(storage)?;
-                mark_scan(&tx, &self.cipher, epoch, true)?;
-                tx.commit().map_err(storage)?;
-                return Err("rescan");
-            }
-            attempts += 1;
-        }
-        save_state(
-            &tx,
-            &self.cipher,
-            seq,
-            &proof(seq, epoch, &job.tag, job.basis),
-            attempts,
-            claim.is_some(),
-        )?;
-        tx.commit().map_err(storage)?;
-        Ok(attempts)
+        result
     }
 
     /// A late cancellation must never clear a newer ticket.

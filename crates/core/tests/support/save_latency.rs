@@ -4,7 +4,7 @@ use std::time::Instant;
 #[derive(Default)]
 pub(super) struct Sample {
     earlier_hint: usize,
-    missed: [usize; 4],
+    missed: [usize; 5],
     durations: [Vec<u128>; 5],
 }
 
@@ -39,6 +39,7 @@ impl Sample {
             SaveStage::Waiting => 1,
             SaveStage::Checking => 2,
             SaveStage::Reading => 3,
+            SaveStage::Held => 4,
         }] += 1;
     }
 
@@ -55,7 +56,7 @@ impl Sample {
                 .map(|i| values[i])
         });
         eprintln!(
-            "AT04 missing [no_hint,waiting,checking,reading]={:?} p95_us [callback,first,verify,analysis,commit]={p95:?}",
+            "AT04 missing [no_hint,waiting,checking,reading,held]={:?} p95_us [callback,first,verify,analysis,commit]={p95:?}",
             self.missed
         );
     }

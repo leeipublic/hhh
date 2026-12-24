@@ -121,6 +121,8 @@ struct Project {
     db: PathBuf,
     tracker: Option<Tracker>,
     index: Preparation,
+    // Saves were delivered, but the history could not be read after them.
+    reread: bool,
     exclusions: Option<Vec<PathBuf>>,
     children: Vec<hhh_core::store::delegation::Delegation>,
     since: Option<std::time::Instant>,
@@ -365,6 +367,7 @@ impl Project {
             db,
             tracker: None,
             index: Default::default(),
+            reread: false,
             exclusions: Some(vec![]),
             children: vec![],
             since: None,
@@ -429,11 +432,26 @@ impl Project {
     }
 
     fn pause(&mut self) -> Result<()> {
-        let parked = self
-            .tracker
-            .take()
+        let mut error = None;
+        let mut tracker = self.tracker.take();
+        // No step follows. Learn now whether the last saves failed, and read
+        // the history if the last step could not.
+        if let Some(t) = &mut tracker {
+            error = t.take_failure();
+            if self.reread {
+                match t.rows() {
+                    Ok(rows) => {
+                        self.view.rows = rows;
+                        self.reread = false;
+                    }
+                    Err(e) => error = error.or(Some(e)),
+                }
+            }
+        }
+        let parked = tracker
+            .filter(|_| error.is_none())
             .and_then(|mut t| t.park_recording().ok().map(|_| t));
-        self.stop(None);
+        self.stop(error);
         self.set_mode("tracking", "paused").map_err(|_| {
             self.view.error = Some("pause_storage");
             "pause_storage"
@@ -479,17 +497,32 @@ impl Project {
         }
     }
 
-    /// One tracker step. Returns the version it committed, if any.
-    fn tick(&mut self) -> Result<Option<hhh_core::watch::Saved>> {
+    /// One tracker step. Returns every version it committed, in order. The
+    /// history is read again once, however many files were saved together.
+    fn tick(&mut self) -> Result<Vec<hhh_core::watch::Saved>> {
+        self.step(|tracker| tracker.tick_batch(Duration::ZERO))
+    }
+
+    fn step(
+        &mut self,
+        work: impl FnOnce(&mut Tracker) -> Result<Vec<hhh_core::watch::Saved>>,
+    ) -> Result<Vec<hhh_core::watch::Saved>> {
         self.expire_startup();
-        let mut saved = None;
+        let mut saved = Vec::new();
         if let Some(tracker) = &mut self.tracker {
-            tracker.tick(Duration::ZERO)?;
-            let relocated = tracker.location_changed();
-            tracker.last_insert = None;
-            saved = tracker.take_saved();
-            if saved.is_some() || relocated {
-                self.view.rows = tracker.rows()?;
+            saved = work(tracker)?;
+            self.reread |= !saved.is_empty() | tracker.location_changed();
+            if self.reread {
+                match tracker.rows() {
+                    Ok(rows) => {
+                        self.view.rows = rows;
+                        self.reread = false;
+                    }
+                    // The caller links the committed saves first. The next
+                    // step or a pause reads again and reports a lasting error.
+                    Err(_) if !saved.is_empty() => {}
+                    Err(error) => return Err(error),
+                }
             }
             self.view.pending = tracker.pending();
             self.view.error = tracker.issues().first().copied();
@@ -595,8 +628,7 @@ impl Projects {
             let p = &mut self.items[index];
             match p.tick() {
                 Err(error) => p.stop(Some(error)),
-                Ok(Some(saved)) => self.link_row(index, saved),
-                Ok(None) => {}
+                Ok(saved) => self.link_rows(index, &saved),
             }
         }
         for offset in 0..n {
@@ -1508,6 +1540,7 @@ mod tests {
             db,
             tracker: None,
             index: Default::default(),
+            reread: false,
             exclusions: Some(vec![]),
             children: vec![],
             since: None,

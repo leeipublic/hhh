@@ -18,6 +18,8 @@ fn concurrent_versions() {
     let mut latencies = vec![];
     #[cfg(windows)]
     let mut one_second = 0;
+    #[cfg(windows)]
+    let mut late = 0;
     let mut final_heads = 0;
     let mut long = 0;
     for (run, ms) in [100, 500, 1000, 5000, 5000, 5000, 5000]
@@ -62,9 +64,24 @@ fn concurrent_versions() {
             assert_eq!(expected.len(), 13);
             let duration = Duration::from_millis(if state == 2 { 5000 } else { ms });
             while start.elapsed() < duration {
-                watcher.tick(Duration::from_millis(20)).unwrap();
-                if let Some(id) = watcher.last_insert.take() {
-                    let rows = watcher.rows().unwrap();
+                // The call both hosts make, from the observer they run it in.
+                // The rows are read once per delivery, as the hosts do. The
+                // synthetic writes above keep their ordinary priority.
+                let saves = hhh_core::watch::run_observer(|| {
+                    watcher.tick_batch(Duration::from_millis(20)).unwrap()
+                });
+                if saves.is_empty() {
+                    continue;
+                }
+                // This thread also writes the next wave, so a call that runs
+                // past the interval postpones it. An editor would not wait.
+                // A save committed that late does not count as kept.
+                #[cfg(windows)]
+                if ms == 1000 && start.elapsed() >= duration {
+                    late += saves.len();
+                }
+                let rows = watcher.rows().unwrap();
+                for id in saves.into_iter().map(|saved| saved.row) {
                     let row = rows.iter().find(|r| r["id"] == id).unwrap();
                     let file = row["relative"].as_str().unwrap();
                     let head = store.head(file).unwrap().unwrap();
@@ -106,7 +123,7 @@ fn concurrent_versions() {
         sample.report(matched);
         #[cfg(windows)]
         if ms == 1000 {
-            one_second = matched;
+            one_second = matched - late;
         }
         eprintln!(
             "interval={ms} matched={matched}/39 rows={}",

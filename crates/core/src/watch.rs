@@ -1,4 +1,5 @@
-//! A single owner drains OS hints, reopens stable candidates and commits one version at a time.
+//! A single owner drains OS hints, reopens stable candidates and commits verified versions.
+use crate::store::Verified;
 use crate::{
     contract::validate_record,
     edition::Edition,
@@ -38,14 +39,19 @@ mod native_pairs;
 mod windows_replace;
 type Result<T> = std::result::Result<T, &'static str>;
 // In a below-normal host (base 6), match ordinary Windows scheduling (8)
-// for the dedicated observer and its two bounded analysis passes. Never
-// reprioritize the process, an explicitly tuned thread, or unrelated imports.
+// for the dedicated observer and its two bounded analysis passes. In an
+// ordinary host, put only the observer's own thread one step ahead (9). It
+// mostly waits, but on a saturated computer each late turn can cost a save that
+// is about to be overwritten. Whatever else the host does on that thread moves
+// with it. Never reprioritize the process, an explicitly tuned thread, or the
+// threads of an ordinary host that read whole files.
 #[cfg(windows)]
 mod dispatch {
     use std::{cell::Cell, os::windows::io::AsRawHandle, thread::JoinHandle};
     use windows_sys::Win32::System::Threading::{
         BELOW_NORMAL_PRIORITY_CLASS, GetCurrentProcess, GetCurrentThread, GetPriorityClass,
-        GetThreadPriority, SetThreadPriority, THREAD_PRIORITY_HIGHEST, THREAD_PRIORITY_NORMAL,
+        GetThreadPriority, NORMAL_PRIORITY_CLASS, SetThreadPriority, THREAD_PRIORITY_ABOVE_NORMAL,
+        THREAD_PRIORITY_HIGHEST, THREAD_PRIORITY_NORMAL,
     };
 
     thread_local! {
@@ -54,6 +60,15 @@ mod dispatch {
 
     pub(super) fn adjusted() -> bool {
         ADJUSTED.get()
+    }
+
+    /// Whether the workers follow, and the observer's own priority.
+    fn step(class: u32) -> Option<(bool, i32)> {
+        match class {
+            BELOW_NORMAL_PRIORITY_CLASS => Some((true, THREAD_PRIORITY_HIGHEST)),
+            NORMAL_PRIORITY_CLASS => Some((false, THREAD_PRIORITY_ABOVE_NORMAL)),
+            _ => None,
+        }
     }
 
     struct Restore;
@@ -69,13 +84,16 @@ mod dispatch {
 
     pub(super) fn run<T>(work: impl FnOnce() -> T) -> T {
         // SAFETY: pseudo handles are used only by the calling thread.
-        let adjusted = unsafe {
-            GetPriorityClass(GetCurrentProcess()) == BELOW_NORMAL_PRIORITY_CLASS
-                && GetThreadPriority(GetCurrentThread()) == THREAD_PRIORITY_NORMAL
-                && SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST) != 0
+        let raised = unsafe {
+            step(GetPriorityClass(GetCurrentProcess())).and_then(|(background, priority)| {
+                (GetThreadPriority(GetCurrentThread()) == THREAD_PRIORITY_NORMAL
+                    && SetThreadPriority(GetCurrentThread(), priority) != 0)
+                    .then_some(background)
+            })
         };
-        let _restore = adjusted.then(|| {
-            ADJUSTED.set(true);
+        let _restore = raised.map(|background| {
+            // Only a background host passes its adjustment on to its workers.
+            ADJUSTED.set(background);
             Restore
         });
         work()
@@ -187,6 +205,41 @@ mod dispatch {
         assert_eq!(priority(), before);
         assert!(!ADJUSTED.get());
     }
+
+    #[test]
+    fn an_ordinary_host_favours_only_its_observer() {
+        use windows_sys::Win32::System::Threading::HIGH_PRIORITY_CLASS;
+        // SAFETY: only query the current process and thread.
+        let priority = || unsafe { GetThreadPriority(GetCurrentThread()) };
+        assert_eq!(
+            [
+                BELOW_NORMAL_PRIORITY_CLASS,
+                NORMAL_PRIORITY_CLASS,
+                HIGH_PRIORITY_CLASS
+            ]
+            .map(step),
+            [
+                Some((true, THREAD_PRIORITY_HIGHEST)),
+                Some((false, THREAD_PRIORITY_ABOVE_NORMAL)),
+                None
+            ]
+        );
+        if unsafe { GetPriorityClass(GetCurrentProcess()) } != NORMAL_PRIORITY_CLASS {
+            return;
+        }
+        run(|| {
+            assert_eq!(priority(), THREAD_PRIORITY_ABOVE_NORMAL);
+            // Analysis and notification threads keep their ordinary turn.
+            assert!(!adjusted());
+            let worker = std::thread::spawn(move || {
+                // SAFETY: only query the current thread.
+                unsafe { GetThreadPriority(GetCurrentThread()) }
+            });
+            align(&worker);
+            assert_eq!(worker.join().unwrap(), THREAD_PRIORITY_NORMAL);
+        });
+        assert_eq!(priority(), THREAD_PRIORITY_NORMAL);
+    }
 }
 
 /// Run a dedicated desktop file observation loop. This does not change the
@@ -224,7 +277,7 @@ mod timing;
 #[cfg(debug_assertions)]
 pub use timing::{SaveStage, SaveTiming};
 
-/// The version the last tick committed, with the save generation it closed.
+/// One committed version, with the save generation it closed.
 /// Process-local: never store `received` or put either field in a record.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Saved {
@@ -321,8 +374,13 @@ struct Job {
     interrupted: Option<crate::scope::Stamp>,
     first: Option<(crate::scope::Stamp, bool)>,
     worker: Option<Worker>,
+    // Both digests agreed and the reader slot is free again. The file is
+    // reopened and checked once more right before the shared commit.
+    ready: Option<Box<batch::Ready>>,
     due: Instant,
     claimed: bool,
+    // Claimed with a neighbour's transaction, before this file was sampled.
+    claimed_ahead: bool,
     retry: u8,
     source: Source,
     intent: Option<i64>,
@@ -454,6 +512,8 @@ struct CallbackStats {
     peak_ns: std::sync::atomic::AtomicU64,
 }
 
+#[path = "watch_batch.rs"]
+mod batch;
 #[path = "watch_fallback.rs"]
 pub(crate) mod fallback;
 #[path = "watch_index.rs"]
@@ -507,9 +567,14 @@ pub struct Tracker {
     recovery: BTreeMap<PathBuf, (Instant, crate::scope::Stamp)>,
     ignore_before: Option<Instant>,
     pub last_insert: Option<i64>,
-    saved: Option<Saved>,
+    // At most one for a single tick, all of a shared commit for a batch.
+    saved: Vec<Saved>,
+    // Hold verified results for a shared commit. Only inside tick_batch.
+    grouping: bool,
+    // Rows were already committed when this error stopped the same call.
+    failure: Option<&'static str>,
     #[cfg(debug_assertions)]
-    last_timing: Option<SaveTiming>,
+    last_timing: Vec<SaveTiming>,
     _lock: Option<std::fs::File>,
     skipped: BTreeMap<PathBuf, u64>,
     failed: BTreeMap<PathBuf, &'static str>,
@@ -757,9 +822,11 @@ impl Tracker {
             recovery: Default::default(),
             ignore_before: None,
             last_insert: None,
-            saved: None,
+            grouping: false,
+            failure: None,
+            saved: Vec::new(),
             #[cfg(debug_assertions)]
-            last_timing: None,
+            last_timing: Vec::new(),
             _lock: None,
             skipped: Default::default(),
             failed: BTreeMap::new(),
@@ -780,10 +847,14 @@ impl Tracker {
     /// drain while parked: resume reconciles under the same quiet baseline gate
     /// as a new project. A lost notification still forces recovery in drain().
     pub fn park_recording(&mut self) -> Result<()> {
+        // The last call already failed. Its host must not keep this observer.
+        if let Some(error) = self.failure.take() {
+            return Err(error);
+        }
         self.session = None;
         self.prepare_recording()?;
         self.last_insert = None;
-        self.saved = None;
+        self.saved.clear();
         Ok(())
     }
     pub fn prepared(&self) -> bool {
@@ -864,7 +935,7 @@ impl Tracker {
     /// The version the last tick committed, as [`Self::last_insert`] names it.
     /// Take it after every tick: the next commit replaces it.
     pub fn take_saved(&mut self) -> Option<Saved> {
-        self.saved.take()
+        self.saved.pop()
     }
 
     pub fn rows(&self) -> Result<Vec<Value>> {
@@ -1116,7 +1187,9 @@ impl Tracker {
             // Keep rename/recovery/identity guards across a burst. A failed
             // sample has a separate witness checked at the next sample.
             #[cfg(any(windows, target_os = "macos"))]
-            let prior_notice = if old.claimed || old.interrupted.is_some() && old.early.is_none() {
+            let prior_notice = if old.claimed && !old.claimed_ahead
+                || old.interrupted.is_some() && old.early.is_none()
+            {
                 None
             } else {
                 old.received
@@ -1156,6 +1229,7 @@ impl Tracker {
             if same_generation
                 && old.first.is_none()
                 && old.worker.is_none()
+                && old.ready.is_none()
                 && old.retry == 0
                 && let (Some(earlier), Some(now)) = (prior_notice, received)
                 && now.saturating_duration_since(earlier) <= BURST
@@ -1205,8 +1279,10 @@ impl Tracker {
                 detailed_change: false,
                 first: None,
                 worker: None,
+                ready: None,
                 due,
                 claimed: false,
+                claimed_ahead: false,
                 retry: 0,
                 source,
                 intent,
@@ -1363,6 +1439,7 @@ impl Tracker {
     // Scans can discover many more paths than fit in the persistent queue.
     // Materialize a ticket only at dispatch, under the root checkpoint.
     fn claim(&mut self, path: &Path, job: &mut Job) -> Result<()> {
+        job.claimed_ahead = false;
         if job.claimed {
             return Ok(());
         }
@@ -1372,7 +1449,10 @@ impl Tracker {
             None => self.store.admit_intent(self.epoch, name)?,
         };
         job.intent = Some(seq);
-        job.retry = self.store.claim_intent(self.epoch, seq, name)?;
+        job.retry = match self.claim_neighbours(seq, name) {
+            Some(retry) => retry,
+            None => self.store.claim_intent(self.epoch, seq, name)?,
+        };
         job.claimed = true;
         Ok(())
     }
@@ -1420,8 +1500,10 @@ impl Tracker {
         self.scope.approved(path).ok()?.to_str()
     }
 
-    // Only take events already waiting in this observer's inbox. A move,
-    // removal or other boundary is delivered in order, never pre-admitted.
+    // Only take events already waiting in this observer's inbox, as many as
+    // this tick may handle: each further sync delays the first look at every
+    // file of the burst. A move, removal or other boundary is delivered in
+    // order, never pre-admitted.
     #[cfg(windows)]
     fn notice_group(&mut self, first: (Instant, Event), remaining: usize) -> Result<usize> {
         if self.direct_notice(&first).is_none() {
@@ -1430,7 +1512,7 @@ impl Tracker {
         }
         let mut group = vec![first];
         let mut boundary = None;
-        while group.len() < remaining.min(8) {
+        while group.len() < remaining {
             let Ok(next) = self.rx.try_recv() else { break };
             if self.direct_notice(&next).is_none() {
                 boundary = Some(next);
@@ -1888,6 +1970,9 @@ impl Tracker {
     }
     /// Delay until the next local deadline. Hosts cap this to poll OS hints.
     pub fn next_wake(&self) -> Duration {
+        if self.failure.is_some() {
+            return Duration::ZERO;
+        }
         if self.index.as_ref().is_some_and(|w| w.scanning) {
             return Duration::from_millis(4);
         }
@@ -1909,7 +1994,15 @@ impl Tracker {
         matches!(e, "encode" | "outside_scope" | "unavailable")
     }
     /// Runs on the background owner, never on a UI thread. Dropping it stops observation.
+    /// Commits at most one version, see [`Self::take_saved`]. A host that
+    /// follows many files uses [`Self::tick_batch`].
     pub fn tick(&mut self, wait: Duration) -> Result<()> {
+        if let Some(error) = self.failure.take() {
+            return Err(error);
+        }
+        self.step(wait)
+    }
+    fn step(&mut self, wait: Duration) -> Result<()> {
         self.drain(None)?;
         if self.backlog {
             return Ok(());
@@ -1941,6 +2034,13 @@ impl Tracker {
         if self.backlog {
             return Ok(());
         }
+        let now = Instant::now();
+        if self.pending.commit_due(now, self.grouping)
+            && !(self.grouping && self.pending.let_late_files_join(now))
+        {
+            self.commit_ready()?;
+            return self.close_checkpoint();
+        }
         let (_, ready) = self
             .pending
             .next(Instant::now(), self.live_turns >= 8, self.next_scan);
@@ -1960,8 +2060,7 @@ impl Tracker {
             Ok(())
         };
         let outcome = claim.and_then(|()| self.observe(&path, &mut job));
-        // A notification delivered during the final drain may have replaced
-        // this generation or invalidated all work. Never retry its old ticket.
+        // A late startup notice needs the same guard as its recovery job.
         if self.epoch == epoch
             && job.source == Source::Recovery
             && self.recovery.contains_key(&path)
@@ -1981,15 +2080,33 @@ impl Tracker {
             }
             self.pending.insert_if_absent(path.clone(), newer);
         }
+        self.conclude(path, job, epoch, outcome)?;
+        self.close_checkpoint()
+    }
+    /// Apply one finished observation: keep the job for another look, or
+    /// retire its ticket.
+    fn conclude(
+        &mut self,
+        path: PathBuf,
+        mut job: Job,
+        epoch: u64,
+        outcome: Result<()>,
+    ) -> Result<()> {
+        // A notification delivered during the final drain may have replaced
+        // this generation or invalidated all work. Never retry its old ticket.
         if self.epoch != epoch || self.pending.jobs.contains_key(&path) {
-            if let Err(e @ ("storage" | "full" | "decrypt" | "key_unavailable" | "integrity")) =
-                outcome
-            {
-                return Err(e);
-            }
-            return self.close_checkpoint();
+            return match outcome {
+                Err(e @ ("storage" | "full" | "decrypt" | "key_unavailable" | "integrity")) => {
+                    Err(e)
+                }
+                _ => Ok(()),
+            };
         }
         match outcome {
+            Err("verified") => {
+                job.due = Instant::now() + batch::HOLD;
+                self.pending.insert_if_absent(path, job);
+            }
             #[cfg(any(windows, target_os = "macos"))]
             Err(
                 reason @ ("defer" | "damaged" | "limited" | "unreadable" | "mismatch" | "unstable"
@@ -2133,7 +2250,7 @@ impl Tracker {
                 self.cancel(job.intent)?
             }
         }
-        self.close_checkpoint()
+        Ok(())
     }
     fn prepare(&self, path: &Path, job: &mut Job) -> Result<()> {
         let Some((stamp, large)) = job.first.take() else {
@@ -2213,7 +2330,14 @@ impl Tracker {
             mut version,
         } = match worker.take()? {
             Phase::Initial(candidate) => candidate,
-            Phase::Verified(opened, write) => return self.finish(path, job, opened, write),
+            Phase::Verified(opened, write) => {
+                if self.shares_commit(job, &opened, &write) {
+                    job.worker = None;
+                    job.ready = Some(Box::new(batch::Ready { opened, write }));
+                    return Err("verified");
+                }
+                return self.finish(path, job, opened, write);
+            }
         };
         if !opened.unchanged(&self.scope.open(path)?) {
             return Err("unstable");
@@ -2453,6 +2577,33 @@ impl Tracker {
         if self.epoch != write.epoch || self.pending.jobs.contains_key(path) {
             return Ok(());
         }
+        self.recheck(path, job, &opened, &write)?;
+        if let Some(staged) = &mut self.staged {
+            staged.insert(
+                path.to_owned(),
+                (opened.relative.clone(), opened.identity.clone(), write),
+            );
+            self.remember(path, opened);
+            return Ok(());
+        }
+        let repair = self.repair(path, job, &opened);
+        let inserted =
+            self.store
+                .commit_verified(&write.entry(&opened, job.intent, repair.as_ref()))?;
+        if !write.record.is_null() {
+            self.start_delivery();
+        }
+        self.committed(path, job, opened, write, inserted)
+    }
+
+    /// The last look at a verified file, right before its commit.
+    fn recheck(
+        &self,
+        path: &Path,
+        job: &mut Job,
+        opened: &crate::scope::Opened,
+        write: &Write,
+    ) -> Result<()> {
         if self.backlog || !opened.unchanged(&self.scope.open(path)?) {
             return Err("unstable");
         }
@@ -2462,7 +2613,7 @@ impl Tracker {
                 || self
                     .pairs
                     .as_ref()
-                    .and_then(|p| p.source(job.queued, path, &opened, Some(old)))
+                    .and_then(|p| p.source(job.queued, path, opened, Some(old)))
                     .as_deref()
                     != Some(path))
         {
@@ -2471,7 +2622,7 @@ impl Tracker {
         #[cfg(windows)]
         if write.previous.is_some()
             && let Some(proof) = &job.replace
-            && !proof.valid(self, path, &opened)
+            && !proof.valid(self, path, opened)
         {
             // A failed proof cannot authorize this write or its retry.
             job.replace = None;
@@ -2490,54 +2641,44 @@ impl Tracker {
             && self
                 .pairs
                 .as_ref()
-                .and_then(|pairs| pairs.source(job.queued, path, &opened, None))
+                .and_then(|pairs| pairs.source(job.queued, path, opened, None))
                 != Some(self.scope.root().join(name))
         {
             return Err("unstable");
         }
-        if let Some(staged) = &mut self.staged {
-            staged.insert(
-                path.to_owned(),
-                (opened.relative.clone(), opened.identity.clone(), write),
-            );
-            self.remember(path, opened);
-            return Ok(());
-        }
-        let repair = self.repair(path, job, &opened);
-        let inserted = self.store.commit_with_repair(
-            Commit {
-                epoch: write.epoch,
-                relative: &opened.relative,
-                identity: &opened.identity,
-                hash: &write.hash,
-                previous: write.previous,
-                record: &write.record,
-                tokens: write.tokens.as_deref(),
-            },
-            write.moved.as_ref().map(|(from, _)| from.as_str()),
-            job.intent,
-            write.expected,
-            write.local_changes.as_ref(),
-            repair.as_ref(),
-        )?;
+        Ok(())
+    }
+
+    /// Follow-up of a durable commit. `inserted` is empty when only the file
+    /// identity or place changed.
+    fn committed(
+        &mut self,
+        path: &Path,
+        job: &mut Job,
+        opened: crate::scope::Opened,
+        write: Write,
+        inserted: Option<i64>,
+    ) -> Result<()> {
         if !write.record.is_null() {
             let live = write.record["observation"]["source"] == "local_snapshot";
             job.detailed_change = inserted.is_some() && write.previous.is_some() && live;
             self.last_insert = inserted;
-            self.saved = inserted.map(|row| Saved {
+            self.saved.extend(inserted.map(|row| Saved {
                 row,
                 received: job.received.filter(|_| live),
                 generation: job.intent,
                 source: if live { "local_snapshot" } else { "rescan" },
-            });
+            }));
             if let (Some(id), Some((token, picture, rescan))) = (inserted, write.scene) {
                 self.store
                     .captured(id, &write.hash, &token, picture, rescan)?;
             }
             #[cfg(debug_assertions)]
             {
-                self.last_timing = inserted
-                    .and_then(|id| job.progress.complete(id, job.received?, write.analyzed));
+                self.last_timing.extend(
+                    inserted
+                        .and_then(|id| job.progress.complete(id, job.received?, write.analyzed)),
+                );
             }
         }
         job.intent = None;
@@ -2639,6 +2780,31 @@ mod callback_tests {
         assert_eq!(t.pending(), 1);
         assert!(t.pending.jobs[&next].intent.is_some());
         assert_eq!(t.store.queue_status().unwrap().pending, 1);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn every_waiting_notice_of_a_burst_shares_one_admission() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().canonicalize().unwrap().join("root");
+        std::fs::create_dir(&root).unwrap();
+        let mut t = Tracker::with_key(&root, &tmp.path().join("db"), &[], [37; 32]).unwrap();
+        let (tx, rx) = mpsc::sync_channel(80);
+        t.rx = rx;
+        let write = EventKind::Modify(ModifyKind::Any);
+        let hint = |n: usize| {
+            let path = root.join(format!("{n}.tscn"));
+            (Instant::now(), Event::new(write).add_path(path))
+        };
+        (1..70).for_each(|n| tx.send(hint(n)).unwrap());
+        // One tick handles at most 64 notices. The rest stay in order.
+        assert_eq!(t.notice_group(hint(0), 64).unwrap(), 64);
+        assert_eq!(t.pending(), 64);
+        assert_eq!(t.store.queue_status().unwrap().pending, 64);
+        let next = t.rx.try_recv().unwrap();
+        assert_eq!(next.1.paths, [root.join("64.tscn")]);
+        assert_eq!(t.notice_group(next, 64).unwrap(), 6);
+        assert_eq!(t.store.queue_status().unwrap().pending, 70);
     }
 
     #[cfg(any(windows, target_os = "macos"))]

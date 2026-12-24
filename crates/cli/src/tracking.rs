@@ -3,6 +3,7 @@ use hhh_core::watch::{Tracker, database_path, history};
 use std::{
     ffi::OsString,
     io::{self, Write},
+    path::{Path, PathBuf},
     process::ExitCode,
     time::Duration,
 };
@@ -42,18 +43,28 @@ pub fn run(
         }
         exclusions.push(next_path(&mut args)?)
     }
-    let mut t = Tracker::start(&root, &database_path(&root)?, &exclusions)?;
+    hhh_core::watch::run_observer(|| observe(&root, &exclusions, &mut output))
+}
+
+fn observe(
+    root: &Path,
+    exclusions: &[PathBuf],
+    output: &mut impl Write,
+) -> Result<ExitCode, &'static str> {
+    let mut t = Tracker::start(root, &database_path(root)?, exclusions)?;
     eprintln!("Tracking supported local files. Ctrl+C to stop.");
-    let mut last = None;
     let mut reported = Coverage::default();
     loop {
-        t.tick(Duration::from_millis(250))?;
-        if t.last_insert != last {
-            last = t.last_insert;
-            if let Some(row) = t.rows()?.last() {
+        let saves = t.tick_batch(Duration::from_millis(250))?;
+        if !saves.is_empty() {
+            let rows = t.rows()?;
+            for row in rows
+                .iter()
+                .filter(|row| saves.iter().any(|saved| row["id"] == saved.row))
+            {
                 writeln!(output, "{}", portable(row)).map_err(|_| "output")?;
-                output.flush().map_err(|_| "output")?;
             }
+            output.flush().map_err(|_| "output")?;
         }
         let current = Coverage::of(&t);
         if current != reported {

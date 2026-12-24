@@ -44,6 +44,7 @@ pub struct Head {
     pub tokens: Option<Vec<[u8; 32]>>,
 }
 
+#[derive(Clone, Copy)]
 pub struct Commit<'a> {
     pub epoch: u64,
     pub relative: &'a str,
@@ -52,6 +53,16 @@ pub struct Commit<'a> {
     pub previous: Option<i64>,
     pub record: &'a Value,
     pub tokens: Option<&'a [[u8; 32]]>,
+}
+
+/// A verified version with everything its transaction must prove or consume.
+pub(crate) struct Verified<'a> {
+    pub input: Commit<'a>,
+    pub moved_from: Option<&'a str>,
+    pub intent: Option<i64>,
+    pub expected: Option<Revision>,
+    pub local_changes: Option<&'a detail::Extras>,
+    pub repair: Option<&'a catalog::Repair>,
 }
 
 fn storage(err: rusqlite::Error) -> &'static str {
@@ -493,30 +504,52 @@ impl Store {
         expected: Option<Revision>,
         local_changes: Option<&detail::Extras>,
     ) -> Result<Option<i64>> {
-        self.commit_with_repair(input, moved_from, intent, expected, local_changes, None)
+        self.commit_verified(&Verified {
+            input,
+            moved_from,
+            intent,
+            expected,
+            local_changes,
+            repair: None,
+        })
     }
-    pub(crate) fn commit_with_repair(
-        &mut self,
-        input: Commit<'_>,
-        moved_from: Option<&str>,
-        intent: Option<i64>,
-        expected: Option<Revision>,
-        local_changes: Option<&detail::Extras>,
-        repair: Option<&catalog::Repair>,
-    ) -> Result<Option<i64>> {
-        let detailed =
-            input.previous.is_some() && input.record["observation"]["source"] == "local_snapshot";
+    pub(crate) fn commit_verified(&self, entry: &Verified<'_>) -> Result<Option<i64>> {
+        Ok(self.commit_group(std::slice::from_ref(entry))?[0])
+    }
+    #[cfg(test)]
+    pub(crate) fn wait_for_locks(&self, limit: std::time::Duration) {
+        self.db.busy_timeout(limit).unwrap();
+    }
+    /// All entries become durable together, or none does. Each one still
+    /// proves its own epoch, permission, ticket and predecessor.
+    pub(crate) fn commit_group(&self, entries: &[Verified<'_>]) -> Result<Vec<Option<i64>>> {
+        if entries.is_empty() {
+            return Ok(Vec::new());
+        }
         let mut tx = rusqlite::Transaction::new_unchecked(&self.db, TransactionBehavior::Immediate)
             .map_err(storage)?;
-        let id =
-            self.write_observed(&mut tx, input, moved_from, intent, expected, local_changes)?;
-        if let Some(receipt) = repair
-            && !(detailed && id.is_some())
-        {
-            self.save_repair(receipt)?
+        let mut ids = Vec::with_capacity(entries.len());
+        for entry in entries {
+            let input = entry.input;
+            let detailed = input.previous.is_some()
+                && input.record["observation"]["source"] == "local_snapshot";
+            let id = self.write_observed(
+                &mut tx,
+                input,
+                entry.moved_from,
+                entry.intent,
+                entry.expected,
+                entry.local_changes,
+            )?;
+            if let Some(receipt) = entry.repair
+                && !(detailed && id.is_some())
+            {
+                self.save_repair(receipt)?
+            }
+            ids.push(id);
         }
         tx.commit().map_err(storage)?;
-        Ok(id)
+        Ok(ids)
     }
     pub(crate) fn commit_baselines<'a>(
         &self,
