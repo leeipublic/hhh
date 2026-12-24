@@ -123,6 +123,8 @@ mod tests {
             replace: None,
             #[cfg(windows)]
             admission: None,
+            #[cfg(windows)]
+            latest_notice: Instant::now(),
             #[cfg(debug_assertions)]
             progress: Default::default(),
             #[cfg(any(windows, target_os = "macos"))]
