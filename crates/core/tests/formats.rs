@@ -16,6 +16,8 @@ fn concurrent_versions() {
     use sha2::{Digest, Sha256};
     use std::time::{Duration, Instant};
     let mut latencies = vec![];
+    #[cfg(windows)]
+    let mut one_second = 0;
     let mut final_heads = 0;
     let mut long = 0;
     for (run, ms) in [100, 500, 1000, 5000, 5000, 5000, 5000]
@@ -102,6 +104,10 @@ fn concurrent_versions() {
         }
         #[cfg(debug_assertions)]
         sample.report(matched);
+        #[cfg(windows)]
+        if ms == 1000 {
+            one_second = matched;
+        }
         eprintln!(
             "interval={ms} matched={matched}/39 rows={}",
             watcher.rows().unwrap().len()
@@ -113,6 +119,10 @@ fn concurrent_versions() {
         latencies.get((latencies.len() * 95).div_ceil(100).saturating_sub(1))
     );
     assert_eq!((long, final_heads), (156, 91));
+    // Also require both intermediate waves on Windows. The 100/500 ms
+    // diagnostics include limited packages inside the quiet window.
+    #[cfg(windows)]
+    assert_eq!(one_second, 39, "mixed one-second save generations");
     assert!(
         latencies[(latencies.len() * 95).div_ceil(100) - 1] <= 3000,
         "5s group exceeded 3s p95"

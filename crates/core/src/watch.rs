@@ -1030,10 +1030,22 @@ impl Tracker {
         };
         #[cfg(any(windows, target_os = "macos"))]
         let mut interrupted = None;
+        // Windows can deliver another save before the first stability
+        // sample. Capture metadata only, never the file's contents here.
+        #[cfg(windows)]
+        let admission = if source == Source::Live && received.is_some() {
+            self.scope.open(&path).ok()
+        } else {
+            None
+        };
         #[cfg(any(windows, target_os = "macos"))]
         let mut early = if direct_write && source == Source::Live {
             match crate::registry::format(&path) {
                 Some("docx" | "hwpx" | "xlsx" | "pptx" | "kra") => Some(Early::Package),
+                // Bounded non-package readers can sample metadata while
+                // waiting too. Their first byte read still follows QUIET.
+                #[cfg(windows)]
+                Some("psd" | "tscn") if admission.is_some() => Some(Early::Version),
                 Some(ext)
                     if crate::registry::reader_route(ext)
                         == Some(crate::registry::ReaderRoute::VersionOnly) =>
@@ -1047,14 +1059,6 @@ impl Tracker {
         };
         #[cfg(windows)]
         let mut move_from = None;
-        // Windows can deliver another save before the first stability
-        // sample. Capture metadata only, never the file's contents here.
-        #[cfg(windows)]
-        let admission = if source == Source::Live && received.is_some() {
-            self.scope.open(&path).ok()
-        } else {
-            None
-        };
         if let Some(old) = self.pending.remove(&path) {
             #[cfg(windows)]
             if matches!(
@@ -1870,7 +1874,19 @@ impl Tracker {
                     }
                     _ => None,
                 };
+                // A small package can pass both digest checks but lack a
+                // readable body. Discard the speculative work as usual.
+                // Start a fresh *metadata* check inside the remaining quiet
+                // window, without making the fallback read before QUIET.
+                #[cfg(windows)]
+                let overlap = reason == "incomplete_sample"
+                    && job.early == Some(Early::Package)
+                    && job.worker.is_some();
                 job.defer();
+                #[cfg(windows)]
+                if overlap {
+                    job.due = job.queued + (QUIET - VERIFY);
+                }
                 self.pending.insert_if_absent(path, job);
             }
             Err("checking") => {
@@ -2593,8 +2609,13 @@ mod callback_tests {
         std::fs::create_dir(&root).unwrap();
         let mut t = Tracker::with_key(&root, &base.join("db"), &[], [24; 32]).unwrap();
         let data = EventKind::Modify(ModifyKind::Data(notify::event::DataChange::Content));
-        for ext in ["ai", "blend", "clip", "prproj", "dwg", "rpp"] {
+        let extensions = ["ai", "blend", "clip", "prproj", "dwg", "rpp"].into_iter();
+        #[cfg(windows)]
+        let extensions = extensions.chain(["psd", "tscn"]);
+        for ext in extensions {
             let file = root.join(format!("draft.{ext}"));
+            #[cfg(windows)]
+            std::fs::write(&file, b"sample").unwrap();
             let at = Instant::now() - Duration::from_millis(200);
             t.schedule(file.clone(), Source::Live, None, Some((at, data)));
             let job = &t.pending.jobs[&file];
