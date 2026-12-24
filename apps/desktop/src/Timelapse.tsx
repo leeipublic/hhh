@@ -112,26 +112,42 @@ export function Timelapse({
   // Progress arrives at most twice a second; state changes come with it.
   // Polling goes on until every job has ended, and the page reloads as
   // each one ends so its state and result show.
-  const waiting = running.map((j) => j.job).join();
+  // The recorder can queue a render before this panel mounts. Observe those
+  // jobs too, without adding them to the current build's cancel controls.
+  const background = renders
+    .filter((r) => !done(r.state) && !jobs?.some((j) => j.job === r.job))
+    .map(({ job, state }) => ({ job, state, progress: 0 }));
+  const waiting = JSON.stringify([
+    running.map((j) => j.job),
+    background.map((j) => j.job),
+  ]);
   useEffect(() => {
-    if (!jobs || !waiting) return;
+    if (!running.length && !background.length) return;
     let current = true;
+    let busy = false;
     const timer = window.setInterval(() => {
-      media("media_status", { project }).then(
-        (v) => {
-          if (!alive.current || !current) return;
-          const next = follow(jobs, v);
-          setJobs(next.jobs);
-          if (next.ended) changed();
-        },
-        () => {},
-      );
+      if (busy) return;
+      busy = true;
+      media("media_status", { project })
+        .then(
+          (v) => {
+            if (!alive.current || !current) return;
+            const next = follow(jobs ?? [], v);
+            if (jobs) setJobs(next.jobs);
+            if (next.ended || follow(background, v).ended) changed();
+          },
+          () => {},
+        )
+        .finally(() => {
+          busy = false;
+        });
     }, 500);
     return () => {
       current = false;
       window.clearInterval(timer);
     };
-  }, [waiting]);
+  }, [project, session, waiting]);
+
   const failed = jobs?.find((j) => j.state === "failed");
   async function build() {
     fail(undefined);

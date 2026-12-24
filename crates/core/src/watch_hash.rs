@@ -68,6 +68,8 @@ impl<T: Send + 'static> Task<T> {
                 })
             })
             .map_err(|_| "unavailable")?;
+        #[cfg(windows)]
+        super::dispatch::align(&thread);
         Ok(Self {
             cancel,
             thread: Some(thread),

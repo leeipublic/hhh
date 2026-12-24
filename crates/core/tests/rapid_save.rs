@@ -448,3 +448,17 @@ fn verify_repair(initial_len: usize) {
     assert_eq!(rows[1]["previous"], rows[0]["id"]);
     assert_eq!(store.head(NAME).unwrap().unwrap().hash, trial.hash(2));
 }
+
+#[cfg(windows)]
+#[test]
+#[ignore = "real Windows desktop observer, including cold notification latency"]
+fn desktop_two_second_chain() {
+    hhh_core::watch::run_observer(|| paced(2000));
+}
+
+#[cfg(windows)]
+#[test]
+#[ignore = "real Windows desktop observer with the one-second target"]
+fn desktop_one_second_chain() {
+    hhh_core::watch::run_observer(|| paced(1000));
+}

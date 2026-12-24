@@ -6,6 +6,7 @@ import {
   writeFileSync,
   unlinkSync,
   symlinkSync,
+  lstatSync,
   rmSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
@@ -78,7 +79,19 @@ test("catalog generation discovers files, rejects invalid or ambiguous translati
       expect(readFileSync(out, "utf8")).toBe(expanded);
     }
     unlinkSync(file("yue-Hant"));
-    symlinkSync(file("en"), file("es"));
+    try {
+      symlinkSync(file("en"), file("es"));
+    } catch (error) {
+      // A standard Windows account may not have file symlink privileges.
+      // A real NTFS junction has the same Dirent type for the catalog reader.
+      if (
+        process.platform !== "win32" ||
+        (error as NodeJS.ErrnoException).code !== "EPERM"
+      )
+        throw error;
+      symlinkSync(folder, file("es"), "junction");
+    }
+    expect(lstatSync(file("es")).isSymbolicLink()).toBe(true);
     run(/regular file/);
     unlinkSync(file("es"));
     run();

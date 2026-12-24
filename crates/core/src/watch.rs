@@ -33,7 +33,167 @@ mod folder_resume_tests;
 #[cfg(target_os = "macos")]
 #[path = "native_pairs.rs"]
 mod native_pairs;
+#[cfg(windows)]
+#[path = "windows_replace.rs"]
+mod windows_replace;
 type Result<T> = std::result::Result<T, &'static str>;
+// In a below-normal host (base 6), match ordinary Windows scheduling (8)
+// for the dedicated observer and its two bounded analysis passes. Never
+// reprioritize the process, an explicitly tuned thread, or unrelated imports.
+#[cfg(windows)]
+mod dispatch {
+    use std::{cell::Cell, os::windows::io::AsRawHandle, thread::JoinHandle};
+    use windows_sys::Win32::System::Threading::{
+        BELOW_NORMAL_PRIORITY_CLASS, GetCurrentProcess, GetCurrentThread, GetPriorityClass,
+        GetThreadPriority, SetThreadPriority, THREAD_PRIORITY_HIGHEST, THREAD_PRIORITY_NORMAL,
+    };
+
+    thread_local! {
+        static ADJUSTED: Cell<bool> = const { Cell::new(false) };
+    }
+
+    struct Restore;
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            ADJUSTED.set(false);
+            // SAFETY: this guard stays on the calling thread, even on unwind.
+            unsafe {
+                SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_NORMAL);
+            }
+        }
+    }
+
+    pub(super) fn run<T>(work: impl FnOnce() -> T) -> T {
+        // SAFETY: pseudo handles are used only by the calling thread.
+        let adjusted = unsafe {
+            GetPriorityClass(GetCurrentProcess()) == BELOW_NORMAL_PRIORITY_CLASS
+                && GetThreadPriority(GetCurrentThread()) == THREAD_PRIORITY_NORMAL
+                && SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST) != 0
+        };
+        let _restore = adjusted.then(|| {
+            ADJUSTED.set(true);
+            Restore
+        });
+        work()
+    }
+
+    pub(super) fn align<T>(worker: &JoinHandle<T>) {
+        if ADJUSTED.get() {
+            // SAFETY: this is a new dedicated analysis thread. Its handle is
+            // still owned here. Adjust before waiting for its first timeslice.
+            unsafe {
+                if GetPriorityClass(GetCurrentProcess()) == BELOW_NORMAL_PRIORITY_CLASS {
+                    SetThreadPriority(worker.as_raw_handle(), THREAD_PRIORITY_HIGHEST);
+                }
+            }
+        }
+    }
+
+    // notify owns a separate Windows completion thread. Aligning the tracker
+    // alone cannot help if the first notice is delivered after the next save.
+    // Prime that private thread before attaching the project. Never write a
+    // probe into the selected tree or send it through the event queue.
+    pub(super) fn watcher(
+        handler: impl notify::EventHandler,
+        config: notify::Config,
+    ) -> notify::Result<notify::RecommendedWatcher> {
+        use notify::Watcher;
+        if !ADJUSTED.get() {
+            return notify::RecommendedWatcher::new(handler, config);
+        }
+        primed(handler, config)
+    }
+
+    fn primed(
+        mut handler: impl notify::EventHandler,
+        config: notify::Config,
+    ) -> notify::Result<notify::RecommendedWatcher> {
+        use notify::{RecommendedWatcher, RecursiveMode, Watcher};
+        use std::sync::{
+            Arc,
+            atomic::{AtomicBool, Ordering},
+            mpsc,
+        };
+        let Ok(dir) = tempfile::tempdir() else {
+            return RecommendedWatcher::new(handler, config);
+        };
+        let (ready, rx) = mpsc::sync_channel(1);
+        let warming = Arc::new(AtomicBool::new(true));
+        let initial = Arc::clone(&warming);
+        let mut watcher = RecommendedWatcher::new(
+            move |event| {
+                if initial.load(Ordering::Acquire) {
+                    // SAFETY: only this watcher's own Windows callback thread.
+                    // Its lifetime ends with the watcher. Leave manually tuned
+                    // threads and other process classes alone.
+                    unsafe {
+                        if GetPriorityClass(GetCurrentProcess()) == BELOW_NORMAL_PRIORITY_CLASS
+                            && GetThreadPriority(GetCurrentThread()) == THREAD_PRIORITY_NORMAL
+                        {
+                            SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST);
+                        }
+                    }
+                    let _ = ready.try_send(());
+                    return;
+                }
+                handler.handle_event(event);
+            },
+            config,
+        )?;
+        if watcher
+            .watch(dir.path(), RecursiveMode::NonRecursive)
+            .is_ok()
+        {
+            if std::fs::File::create_new(dir.path().join("ready")).is_ok() {
+                let _ = rx.recv_timeout(std::time::Duration::from_secs(2));
+            }
+            // Synchronous detach. Never reuse a watcher with an extra scope.
+            watcher.unwatch(dir.path())?;
+        }
+        warming.store(false, Ordering::Release);
+        Ok(watcher)
+    }
+
+    #[test]
+    fn priming_forwards_only_project_events_including_the_first_save() {
+        use notify::{RecursiveMode, Watcher};
+        use std::{sync::mpsc, time::Duration};
+        let project = tempfile::tempdir().unwrap();
+        let root = project.path().canonicalize().unwrap();
+        let (tx, rx) = mpsc::channel();
+        let mut watcher = primed(tx, notify::Config::default()).unwrap();
+        assert!(rx.try_recv().is_err());
+        watcher.watch(&root, RecursiveMode::Recursive).unwrap();
+        let first = root.join("first.docx");
+        std::fs::write(&first, b"first").unwrap();
+        let event = rx.recv_timeout(Duration::from_secs(5)).unwrap().unwrap();
+        assert_eq!(event.paths, vec![first]);
+    }
+
+    #[test]
+    fn observer_restores_the_callers_priority() {
+        // SAFETY: only query the current thread.
+        let priority = || unsafe { GetThreadPriority(GetCurrentThread()) };
+        let before = priority();
+        run(|| {
+            let observing = priority();
+            run(|| assert_eq!(priority(), observing));
+            assert_eq!(priority(), observing);
+        });
+        assert_eq!(priority(), before);
+        assert!(!ADJUSTED.get());
+    }
+}
+
+/// Run a dedicated desktop file observation loop. This does not change the
+/// caller's process class or the stability and verification deadlines.
+pub fn run_observer<T>(work: impl FnOnce() -> T) -> T {
+    #[cfg(windows)]
+    return dispatch::run(work);
+    #[cfg(not(windows))]
+    work()
+}
+
 const QUIET: Duration = Duration::from_millis(750);
 // Only a live, small package with a verified index can use the early sample.
 // Even then, always reopen after VERIFY and keep both digest checks.
@@ -139,6 +299,10 @@ struct Job {
     sample: Option<crate::scope::Stamp>,
     #[cfg(windows)]
     move_from: Option<(PathBuf, crate::scope::Stamp)>,
+    #[cfg(windows)]
+    replace: Option<windows_replace::Proof>,
+    #[cfg(windows)]
+    admission: Option<crate::scope::Stamp>,
     #[cfg(debug_assertions)]
     progress: timing::Progress,
     #[cfg(any(windows, target_os = "macos"))]
@@ -287,6 +451,8 @@ pub struct Tracker {
     // None marks a removal. Only a verified current snapshot can seed a periodic skip.
     #[cfg(windows)]
     rename_from: Option<(Instant, PathBuf, crate::scope::Stamp, bool)>,
+    #[cfg(windows)]
+    save_chain: Option<windows_replace::Chain>,
     #[cfg(windows)]
     parents: BTreeMap<PathBuf, String>,
     present: BTreeMap<PathBuf, Option<crate::scope::Stamp>>,
@@ -480,7 +646,11 @@ impl Tracker {
         let stats = Arc::new(CallbackStats::default());
         #[cfg(debug_assertions)]
         let counts = stats.clone();
-        let mut watcher = RecommendedWatcher::new(
+        #[cfg(windows)]
+        let make_watcher = dispatch::watcher;
+        #[cfg(not(windows))]
+        let make_watcher = RecommendedWatcher::new;
+        let mut watcher = make_watcher(
             move |event: notify::Result<Event>| {
                 let received = Instant::now();
                 enqueue(&tx, &flag, received, event);
@@ -534,6 +704,8 @@ impl Tracker {
             pending: schedule::Pending::default(),
             #[cfg(windows)]
             rename_from: None,
+            #[cfg(windows)]
+            save_chain: None,
             #[cfg(windows)]
             parents: BTreeMap::new(),
             present: BTreeMap::new(),
@@ -875,6 +1047,14 @@ impl Tracker {
         };
         #[cfg(windows)]
         let mut move_from = None;
+        // Windows can deliver another save before the first stability
+        // sample. Capture metadata only, never the file's contents here.
+        #[cfg(windows)]
+        let admission = if source == Source::Live && received.is_some() {
+            self.scope.open(&path).ok()
+        } else {
+            None
+        };
         if let Some(old) = self.pending.remove(&path) {
             #[cfg(windows)]
             if matches!(
@@ -916,7 +1096,20 @@ impl Tracker {
             // sampled they are one generation dated by the earliest. A notice
             // after sampling is a rewrite: an unseen version's instant never
             // passes to the one that replaces it.
-            if old.first.is_none()
+            // A queued Windows notice may have been delivered before we
+            // sampled the previous one. Matching stamps then describe only
+            // the newest write, not what the older notice referred to.
+            #[cfg(windows)]
+            let same_generation = received.is_some_and(|at| old.queued <= at)
+                && old
+                    .admission
+                    .as_ref()
+                    .zip(admission.as_ref())
+                    .is_some_and(|(before, now)| before.matches(now));
+            #[cfg(not(windows))]
+            let same_generation = true;
+            if same_generation
+                && old.first.is_none()
                 && old.worker.is_none()
                 && old.retry == 0
                 && let (Some(earlier), Some(now)) = (prior_notice, received)
@@ -944,6 +1137,10 @@ impl Tracker {
             Job {
                 #[cfg(windows)]
                 move_from,
+                #[cfg(windows)]
+                replace: None,
+                #[cfg(windows)]
+                admission: admission.map(|file| file.into_stamp()),
                 received: received.filter(|_| source == Source::Live),
                 #[cfg(debug_assertions)]
                 progress: timing::Progress {
@@ -1163,6 +1360,8 @@ impl Tracker {
                 *gaps += u64::from(hint.gap);
             }
         }
+        #[cfg(windows)]
+        let mut replacement = self.replacement_event(received, &event);
         // Windows emits From/To within a directory, Remove/Create across
         // directories. Consume a source
         // exactly once, even if the next notification is outside our scope.
@@ -1276,6 +1475,12 @@ impl Tracker {
                         Some(seq),
                         Some((received, event.kind)),
                     );
+                    #[cfg(windows)]
+                    if let Some(proof) = replacement.take()
+                        && let Some(job) = self.pending.jobs.get_mut(&path)
+                    {
+                        job.replace = Some(proof);
+                    }
                     #[cfg(windows)]
                     if let Some((_, old, stamp, _)) = pair.take()
                         && crate::registry::format(&old) == crate::registry::format(&path)
@@ -1526,6 +1731,7 @@ impl Tracker {
             {
                 self.parents.clear();
                 self.rename_from = None;
+                self.save_chain = None;
             }
             self.present.clear();
             self.recover()?;
@@ -1959,6 +2165,15 @@ impl Tracker {
             return Ok(());
         }
         let deleted = self.present.get(path).is_some_and(Option::is_none);
+        #[cfg(windows)]
+        let replacement = replacement
+            || (job.source == Source::Live
+                && job.replace.as_ref().is_some_and(|proof| {
+                    destination
+                        .as_ref()
+                        .is_some_and(|h| h.identity == proof.old())
+                        && proof.valid(self, path, &opened)
+                }));
         // On Windows a replacement can be reported without a paired rename.
         // Rebind only the live, same-path, byte-identical head, never a missing
         // slot, an offline import, or a different file's earlier history.
@@ -2096,6 +2311,15 @@ impl Tracker {
                     .as_deref()
                     != Some(path))
         {
+            return Err("unstable");
+        }
+        #[cfg(windows)]
+        if write.previous.is_some()
+            && let Some(proof) = &job.replace
+            && !proof.valid(self, path, &opened)
+        {
+            // A failed proof cannot authorize this write or its retry.
+            job.replace = None;
             return Err("unstable");
         }
         if let Some((name, proof)) = &write.moved
@@ -2430,12 +2654,37 @@ mod callback_tests {
             );
         }
         let job = &t.pending.jobs[&file];
+        // Both callbacks were already queued before the first metadata
+        // lookup. Windows cannot prove that they refer to the same save.
+        #[cfg(windows)]
+        assert_eq!(job.received, Some(later));
+        #[cfg(target_os = "macos")]
         assert_eq!(job.received, Some(at));
         assert_eq!(job.due, later + PACKAGE_QUIET);
         // With a callback 200 ms into the 500 ms interval, leave time
         // for both reads and a commit after the full verification gap.
         let next_write = later + Duration::from_millis(300);
         assert!(job.due + VERIFY < next_write);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_verified_package_burst_keeps_the_first_notice_and_latest_quiet_deadline() {
+        let tmp = tempfile::tempdir().unwrap();
+        let base = tmp.path().canonicalize().unwrap();
+        let root = base.join("root");
+        std::fs::create_dir(&root).unwrap();
+        let mut t = Tracker::with_key(&root, &base.join("db"), &[], [25; 32]).unwrap();
+        let file = root.join("draft.docx");
+        std::fs::write(&file, b"unchanged package").unwrap();
+        let kind = EventKind::Create(notify::event::CreateKind::File);
+        let first = Instant::now() - Duration::from_millis(50);
+        t.schedule(file.clone(), Source::Live, None, Some((first, kind)));
+        let latest = Instant::now();
+        t.schedule(file.clone(), Source::Live, None, Some((latest, kind)));
+        let job = &t.pending.jobs[&file];
+        assert_eq!(job.received, Some(first));
+        assert_eq!(job.due, latest + PACKAGE_QUIET);
     }
 
     #[cfg(any(windows, target_os = "macos"))]

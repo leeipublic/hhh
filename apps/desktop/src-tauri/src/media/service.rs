@@ -1334,17 +1334,27 @@ impl Media {
             }
             Event::Sample { sample, change, .. } => {
                 let live = self.runs.get_mut(&project).unwrap();
-                let stills = live.stills;
                 let writer = &live.tracks[i];
                 // Checked again just before keeping: a stop is never
                 // queued behind samples.
                 if !writer.gate.keeps(writer.generation, sample.pts_us) {
                     return;
                 }
+                // A timer flush cannot know when the next smart picture starts.
+                // Cut at a real keyframe shortly before the checkpoint instead.
+                // Idle windows still use the ten-second timer. Never bridge a
+                // gap, resize or stop: those events flush the buffer separately.
                 let due = writer.buffer.as_ref().is_some_and(|b| {
-                    sample.key && !b.samples.is_empty() && b.opened.elapsed() >= SEGMENT
+                    let age = b.opened.elapsed();
+                    sample.key
+                        && !b.samples.is_empty()
+                        && match live.sampler {
+                            sampler::Mode::Smart => age >= SEGMENT - Duration::from_secs(2),
+                            sampler::Mode::Normal => age >= SEGMENT,
+                            sampler::Mode::Interval(_) => false,
+                        }
                 });
-                if due && !stills {
+                if due {
                     self.flush(&project, i, Some(sample.pts_us));
                 }
                 let live = self.runs.get_mut(&project).unwrap();
