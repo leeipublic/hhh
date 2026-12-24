@@ -4,7 +4,7 @@ import { sequence } from "./timeline";
 
 // The host draws over the webview. Use viewport fractions for Retina, zoom
 // and different Windows display scales. Clip to scrolling ancestors too.
-function placement(el: HTMLElement) {
+function placement(el: HTMLElement, reveal = false) {
   const hidden = [0, 0, 0, 0, 0, 0, 0, 0];
   if (
     document.hidden ||
@@ -14,6 +14,15 @@ function placement(el: HTMLElement) {
     document.querySelector('dialog[open], [aria-modal="true"]:not([hidden])')
   )
     return hidden;
+  // The controls can remain reachable after scrolling the picture away.
+  // Only an explicit play may reveal it. Measure after the synchronous scroll
+  // so the native view and the play request agree even before the next frame.
+  if (reveal)
+    el.scrollIntoView({
+      block: "nearest",
+      inline: "nearest",
+      behavior: "instant",
+    });
   const r = el.getBoundingClientRect();
   let left = Math.max(0, r.left),
     top = Math.max(0, r.top),
@@ -138,8 +147,11 @@ export function usePlayback(selection?: { at: number }, target?: Target) {
         if (v.seq !== owner) return failed();
         ready = true;
         toggle.current = () => {
-          if (!previous[6]) return;
-          desired = !(desired ?? playing);
+          const startPlaying = !(desired ?? playing);
+          if (startPlaying) {
+            bounds = previous = placement(el, true);
+          }
+          desired = startPlaying && !!previous[6];
           void sync();
         };
         previous = [];

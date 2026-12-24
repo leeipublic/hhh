@@ -934,3 +934,65 @@ test("reviewing a save keeps the list still and returns from the file to that mo
   await expect(file).toBeFocused();
   await expect(filter).toHaveValue("save");
 });
+
+test("play brings a scrolled-out recording back into view after resizing", async ({
+  page,
+  host,
+}) => {
+  await host();
+  await mediaHost(page, { built: true, available: true });
+  await page.setViewportSize({ width: 1100, height: 740 });
+  await page.goto("/");
+  await openSession(page);
+  await button(page, "작업 타임라인").click();
+  const panel = page.locator(".workTimeline");
+  const viewer = panel.locator(".inlineRecording");
+  const play = button(page, "녹화 재생");
+  const slider = viewer.getByRole("slider");
+  await panel
+    .locator(".timeList")
+    .getByRole("button", { name: /여행 원고/ })
+    .first()
+    .click();
+  await expect(play).toBeEnabled();
+  const picture = viewer.locator(".recordingSurface");
+  const pause = button(page, "녹화 일시정지");
+  const position = async () => Number(await slider.inputValue());
+  for (const [width, height] of [
+    [320, 480],
+    [420, 640],
+    [1100, 740],
+    [1440, 900],
+  ]) {
+    await page.setViewportSize({ width, height });
+    await play.evaluate((el) => el.scrollIntoView({ block: "start" }));
+    await expect(play).toBeInViewport();
+    if (width === 320) {
+      await expect(picture).not.toBeInViewport();
+      await expect
+        .poll(() =>
+          page.evaluate(() => Reflect.get(window, "__media").viewer.bounds[7]),
+        )
+        .toBe(0);
+    }
+    const before = await position();
+    await play.click();
+    await expect.poll(position).toBeGreaterThan(before);
+    await expect(picture).toBeInViewport({ ratio: 0.95 });
+    await expect(pause).toBeInViewport();
+    await pause.click();
+  }
+  // Hiding the video still pauses playback. Resizing alone must not start it.
+  await page.setViewportSize({ width: 420, height: 480 });
+  await play.click();
+  await expect(pause).toBeVisible();
+  await pause.evaluate((el) => el.scrollIntoView({ block: "start" }));
+  await expect(play).toBeEnabled();
+  await page.setViewportSize({ width: 720, height: 540 });
+  await play.press("Space");
+  await expect(pause).toBeVisible();
+  await expect(picture).toBeInViewport({ ratio: 0.95 });
+  await page.setViewportSize({ width: 900, height: 680 });
+  const resized = await position();
+  await expect.poll(position).toBeGreaterThan(resized);
+});
