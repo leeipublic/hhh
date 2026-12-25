@@ -1105,6 +1105,8 @@ mod delayed_hints {
             ".save.txt.6656-0.craft_tmp"
         )));
         assert!(crate::scope::other(Path::new("archive.craft_tmp")));
+        assert!(crate::scope::other(Path::new(".cadcraft-tmp-drawing.svg")));
+        assert!(crate::scope::other(Path::new(".notes.craft_tmp")));
     }
 
     #[test]
