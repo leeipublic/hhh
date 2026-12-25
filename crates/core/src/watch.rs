@@ -347,6 +347,11 @@ enum Early {
     // Only the first metadata sample overlaps the quiet period. No bytes
     // are read and no version can commit before the full quiet period.
     Version,
+    // Another file now holds the document's name, as after a save through a
+    // temporary file. Same schedule as `Version`, for every format. Links to
+    // the earlier file still need their own proof.
+    #[cfg(windows)]
+    Replaced,
 }
 
 struct Job {
@@ -396,8 +401,8 @@ impl Job {
         // window after the most recent callback, not the timeline origin.
         if self.source == Source::Live
             && self.move_from.is_none()
-            && self.replace.is_none()
-            && self.early == Some(Early::Version)
+            && (self.early == Some(Early::Replaced)
+                || self.early == Some(Early::Version) && self.replace.is_none())
             && self.interrupted.is_none()
             && self.retry == 0
             && let (Some(admission), Some((first, false))) = (&self.admission, &self.first)
@@ -421,6 +426,13 @@ impl Job {
             return (observed + VERIFY).max(since + QUIET);
         }
         observed + VERIFY
+    }
+
+    fn replaced(&self) -> bool {
+        #[cfg(windows)]
+        return self.early == Some(Early::Replaced);
+        #[cfg(not(windows))]
+        false
     }
 
     fn defer(&mut self) {
@@ -1170,6 +1182,21 @@ impl Tracker {
         } else {
             None
         };
+        // A temporary file was renamed onto this name, or the name no longer
+        // holds the file last recorded here.
+        #[cfg(windows)]
+        if admission.as_ref().is_some_and(|now| {
+            matches!(
+                hint,
+                Some((_, EventKind::Modify(ModifyKind::Name(RenameMode::To))))
+            ) || direct_write
+                && self
+                    .present
+                    .get(&path)
+                    .is_some_and(|old| old.as_ref().is_none_or(|s| !s.same_file(now)))
+        }) {
+            early = Some(Early::Replaced);
+        }
         #[cfg(windows)]
         let mut move_from = None;
         if let Some(old) = self.pending.remove(&path) {
@@ -1199,6 +1226,11 @@ impl Tracker {
             let prior_notice = old.received;
             #[cfg(any(windows, target_os = "macos"))]
             if early.is_some() {
+                // Attributes set right after the rename belong to that save.
+                #[cfg(windows)]
+                if old.early == Some(Early::Replaced) && direct_write {
+                    early = old.early;
+                }
                 let repaired = old.interrupted.is_some() && old.retry == 0;
                 if !repaired && early != old.early {
                     early = None;
@@ -1248,6 +1280,8 @@ impl Tracker {
             match early {
                 Some(Early::Package) => latest + PACKAGE_QUIET,
                 Some(Early::Version) => latest + (QUIET - VERIFY),
+                #[cfg(windows)]
+                Some(Early::Replaced) => latest + (QUIET - VERIFY),
                 None => queued + QUIET,
             }
         };
@@ -2120,6 +2154,13 @@ impl Tracker {
                     job.received = None;
                 }
                 job.interrupted = match reason {
+                    // A file renamed to a name without history keeps no
+                    // sample: its next write must not count as a repair.
+                    "unstable" | "incomplete_sample"
+                        if job.replaced() && !self.present.contains_key(&path) =>
+                    {
+                        None
+                    }
                     "unstable" | "incomplete_sample" => job.sample.take(),
                     "damaged" | "mismatch" if job.early == Some(Early::Package) => {
                         job.sample.take()
@@ -2258,6 +2299,11 @@ impl Tracker {
             let file = self.scope.open(path)?;
             let size = file.file.metadata().map_err(|_| "read")?.len();
             let large = size >= hashing::THRESHOLD;
+            // A document renamed to another name keeps the ordinary schedule.
+            #[cfg(windows)]
+            if job.replaced() && job.move_from.is_some() {
+                return Err("defer");
+            }
             #[cfg(any(windows, target_os = "macos"))]
             if job.early.is_some()
                 && (large
@@ -2266,10 +2312,11 @@ impl Tracker {
                         .interrupted
                         .as_ref()
                         .is_some_and(|prior| !prior.same_file(&file))
-                    || self
-                        .present
-                        .get(path)
-                        .is_some_and(|old| old.as_ref().is_none_or(|s| !s.same_file(&file))))
+                    || !job.replaced()
+                        && self
+                            .present
+                            .get(path)
+                            .is_some_and(|old| old.as_ref().is_none_or(|s| !s.same_file(&file))))
             {
                 return Err("defer");
             }
@@ -2322,6 +2369,8 @@ impl Tracker {
 
     fn observe(&mut self, path: &Path, job: &mut Job) -> Result<()> {
         let epoch = self.epoch;
+        #[cfg(any(windows, target_os = "macos"))]
+        let replaced = job.replaced();
         let Some(worker) = job.worker.as_mut() else {
             return self.prepare(path, job);
         };
@@ -2344,12 +2393,13 @@ impl Tracker {
             return Err("unstable");
         }
         #[cfg(any(windows, target_os = "macos"))]
-        if job.early == Some(Early::Version) && version.header_only {
+        if (job.early == Some(Early::Version) || replaced) && version.header_only {
             return Err("incomplete_sample");
         }
         let destination = self.store.head(&opened.relative)?;
         #[cfg(any(windows, target_os = "macos"))]
         if job.early.is_some()
+            && !replaced
             && destination
                 .as_ref()
                 .is_some_and(|h| h.identity != opened.identity)
@@ -2627,7 +2677,9 @@ impl Tracker {
         {
             // A failed proof cannot authorize this write or its retry.
             job.replace = None;
-            return Err("unstable");
+            // The document itself is unchanged, so it keeps the time of its
+            // save and only takes two fresh samples.
+            return Err(if job.replaced() { "defer" } else { "unstable" });
         }
         if let Some((name, proof)) = &write.moved
             && !self

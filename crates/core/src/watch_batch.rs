@@ -426,6 +426,36 @@ mod tests {
         );
     }
 
+    /// Another save can use the same temporary name again before the commit.
+    /// The link to the earlier file is then unproven, but the document did
+    /// not change, so its version keeps the time of its save.
+    #[cfg(windows)]
+    #[test]
+    fn a_withdrawn_replacement_proof_costs_the_link_but_not_the_time() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (mut t, root) = held(&tmp);
+        commit(&mut t);
+        let (temp, doc) = (root.join("save.tmp"), root.join(NAMES[0]));
+        write(&root, "save.tmp", "replaced");
+        fs::rename(&temp, &doc).unwrap();
+        let end = Instant::now() + Duration::from_secs(20);
+        t.grouping = true;
+        while !t.pending.jobs.get(&doc).is_some_and(|j| j.ready.is_some()) {
+            assert!(Instant::now() < end, "issues={:?}", t.issues());
+            t.step(Duration::from_millis(2)).unwrap();
+        }
+        t.grouping = false;
+        let job = &t.pending.jobs[&doc];
+        assert!(job.replace.is_some() && job.ready.as_ref().unwrap().write.previous.is_some());
+        write(&root, "save.tmp", "the next save of another file");
+        let saves = finish(&mut t);
+        assert_eq!(saves.len(), 1);
+        assert!(saves[0].received.is_some());
+        let rows = t.rows().unwrap();
+        let row = rows.iter().find(|r| r["id"] == saves[0].row).unwrap();
+        assert!(row["previous"].is_null());
+    }
+
     #[test]
     fn a_gap_discards_every_held_result_and_recovery_finds_each_file_once() {
         let tmp = tempfile::tempdir().unwrap();

@@ -250,6 +250,140 @@ fn an_atomic_replacement_joins_the_burst_it_belongs_to() {
     trial.check(t);
 }
 
+/// The same way of saving, for every format and no slower than saves that
+/// write into the file. Each version still follows the one it replaced.
+#[cfg(windows)]
+#[test]
+fn replaced_documents_keep_every_save_one_second_apart() {
+    let _turn = turn();
+    let mut trial = Trial::new();
+    let mut t = trial.open();
+    let store = trial.store();
+    let staging = trial.db.with_extension("staging");
+    fs::create_dir(&staging).unwrap();
+    for state in 0..4 {
+        mixed::write_set(&staging, &format!("state {state}"));
+        let start = Instant::now();
+        for entry in fs::read_dir(&staging).unwrap() {
+            let path = entry.unwrap().path();
+            let name = path.file_name().unwrap().to_str().unwrap().to_owned();
+            let bytes = fs::read(&path).unwrap();
+            let swap = trial.path(&format!("{name}.tmp"));
+            fs::write(&swap, &bytes).unwrap();
+            fs::rename(&swap, trial.path(&name)).unwrap();
+            trial.note(&name, &bytes);
+        }
+        trial.pump(&mut t, &store, start + Duration::from_millis(1000));
+    }
+    trial.finish(&mut t, &store);
+    trial.check(t);
+}
+
+/// The new file can still be written after it took the document's name. Only
+/// what stayed unchanged for the whole quiet period is a version.
+#[cfg(windows)]
+#[test]
+fn a_replaced_document_still_being_written_is_not_a_version() {
+    let _turn = turn();
+    for late in [300, 600, 700] {
+        let mut trial = Trial::new();
+        let mut t = trial.open();
+        let store = trial.store();
+        trial.write("plan.tscn", &scene("before"));
+        trial.finish(&mut t, &store);
+        let whole = scene("replaced and completed");
+        let (head, tail) = whole.split_at(whole.len() - 12);
+        let swap = trial.path("swap.tmp");
+        fs::write(&swap, head).unwrap();
+        fs::rename(&swap, trial.path("plan.tscn")).unwrap();
+        let start = Instant::now();
+        trial.pump(&mut t, &store, start + Duration::from_millis(late));
+        let mut file = fs::OpenOptions::new()
+            .append(true)
+            .open(trial.path("plan.tscn"))
+            .unwrap();
+        std::io::Write::write_all(&mut file, tail).unwrap();
+        drop(file);
+        let written = Instant::now();
+        trial.note("plan.tscn", &whole);
+        while trial.delivered["plan.tscn"].len() < 2 {
+            assert!(written.elapsed() < LIMIT);
+            trial.call(&mut t, &store);
+        }
+        assert!(
+            written.elapsed() >= Duration::from_millis(750),
+            "late={late}"
+        );
+        trial.finish(&mut t, &store);
+        // Writing on after the rename withdraws the proof of the earlier
+        // file, so only the contents are compared here.
+        let kept: Vec<_> = trial.delivered["plan.tscn"].iter().map(|x| &x.1).collect();
+        assert_eq!(kept, trial.written["plan.tscn"].iter().collect::<Vec<_>>());
+    }
+}
+
+/// An empty file can take a new document's name before its contents are
+/// written. That is no reason to skip the quiet period after the last write.
+#[cfg(windows)]
+#[test]
+fn a_new_name_filled_later_still_waits_for_quiet() {
+    let _turn = turn();
+    let mut trial = Trial::new();
+    let mut t = trial.open();
+    let store = trial.store();
+    let staging = trial.db.with_extension("staging");
+    fs::create_dir(&staging).unwrap();
+    fixture::write_docx(&staging.join("new.docx"), "complete", "synthetic");
+    let bytes = fs::read(staging.join("new.docx")).unwrap();
+    let swap = trial.path("swap.tmp");
+    fs::write(&swap, []).unwrap();
+    fs::rename(&swap, trial.path("new.docx")).unwrap();
+    let start = Instant::now();
+    trial.pump(&mut t, &store, start + Duration::from_millis(600));
+    trial.write("new.docx", &bytes);
+    let written = Instant::now();
+    while trial.delivered.is_empty() {
+        assert!(written.elapsed() < LIMIT);
+        trial.call(&mut t, &store);
+    }
+    assert!(written.elapsed() >= Duration::from_millis(750));
+    trial.finish(&mut t, &store);
+    trial.check(t);
+}
+
+/// Without a proof the contents are kept, but never linked to the file that
+/// held the name before: the old file set aside first, or one recorded
+/// document renamed onto another.
+#[cfg(windows)]
+#[test]
+fn an_unproven_replacement_is_kept_without_a_link() {
+    let _turn = turn();
+    let mut trial = Trial::new();
+    let mut t = trial.open();
+    let store = trial.store();
+    for name in ["a.tscn", "b.tscn", "c.tscn"] {
+        trial.write(name, &scene(name));
+    }
+    trial.finish(&mut t, &store);
+    let bytes = scene("set aside and replaced");
+    fs::write(trial.path("new.tmp"), &bytes).unwrap();
+    fs::rename(trial.path("c.tscn"), trial.path("old.tmp")).unwrap();
+    fs::rename(trial.path("new.tmp"), trial.path("c.tscn")).unwrap();
+    fs::remove_file(trial.path("old.tmp")).unwrap();
+    trial.note("c.tscn", &bytes);
+    fs::rename(trial.path("a.tscn"), trial.path("b.tscn")).unwrap();
+    trial.note("b.tscn", &scene("a.tscn"));
+    trial.finish(&mut t, &store);
+    for name in ["b.tscn", "c.tscn"] {
+        let kept = &trial.delivered[name];
+        assert_eq!(
+            kept.iter().map(|x| &x.1).collect::<Vec<_>>(),
+            trial.written[name].iter().collect::<Vec<_>>()
+        );
+        assert_eq!(kept[1].2, None, "{name}");
+    }
+}
+
 /// A file that cannot be opened never joins the burst. One that is merely
 /// slow to read is covered next to the deadline, in watch_batch.rs.
 #[cfg(windows)]
