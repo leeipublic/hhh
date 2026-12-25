@@ -435,6 +435,13 @@ impl Job {
         false
     }
 
+    /// The bytes being read belong to a large file, which never shares a
+    /// commit.
+    fn large_sample(&self) -> bool {
+        let sample = self.sample.as_ref();
+        sample.is_some_and(|stamp| stamp.len() >= hashing::THRESHOLD)
+    }
+
     fn defer(&mut self) {
         // Keep the admitted ticket, but discard BOTH samples and the worker.
         self.early = None;
@@ -2153,6 +2160,13 @@ impl Tracker {
                     // sampled generation, so it cannot date its replacement.
                     job.received = None;
                 }
+                // A large file changed while it was read: it is being written
+                // right now. Look again no sooner than an ordinary retry.
+                // Notices of other files also end a read, but prove nothing.
+                let writing = reason == "unstable"
+                    && job.worker.is_some()
+                    && job.large_sample()
+                    && !self.backlog;
                 job.interrupted = match reason {
                     // A file renamed to a name without history keeps no
                     // sample: its next write must not count as a repair.
@@ -2180,6 +2194,9 @@ impl Tracker {
                 #[cfg(windows)]
                 if overlap {
                     job.due = Instant::now();
+                }
+                if writing {
+                    job.due = Instant::now() + Duration::from_secs(1);
                 }
                 self.pending.insert_if_absent(path, job);
             }
@@ -2304,9 +2321,12 @@ impl Tracker {
             if job.replaced() && job.move_from.is_some() {
                 return Err("defer");
             }
+            // Only a package is read before the quiet period ends, which is
+            // not worth it for a large one. Every other early sample just
+            // looks at the metadata, whatever the size.
             #[cfg(any(windows, target_os = "macos"))]
             if job.early.is_some()
-                && (large
+                && (large && (cfg!(target_os = "macos") || job.early == Some(Early::Package))
                     || job.retry > 0
                     || job
                         .interrupted
@@ -3045,9 +3065,106 @@ mod callback_tests {
             Some((Instant::now(), data)),
         );
         let mut job = t.pending.remove(&path).unwrap();
+        #[cfg(target_os = "macos")]
         assert_eq!(t.prepare(&path, &mut job), Err("defer"));
+        #[cfg(windows)]
+        {
+            // The size changes nothing about when the bytes may be read.
+            assert_eq!(job.due, job.latest_notice + (QUIET - VERIFY));
+            assert_eq!(t.prepare(&path, &mut job), Err("checking"));
+            assert!(matches!(job.first, Some((_, true))));
+            let read = job.verification_due(job.due);
+            assert_eq!(read, job.due + VERIFY);
+            assert!(read >= job.latest_notice + QUIET);
+        }
         job.defer();
         assert_eq!(job.due, job.queued + QUIET);
+    }
+
+    /// A live save of a large file whose first sample was taken in time.
+    #[cfg(windows)]
+    fn large_sampled(t: &mut Tracker, path: &Path, end: u8) -> Job {
+        use std::io::{Seek, SeekFrom, Write};
+        let mut file = std::fs::File::create(path).unwrap();
+        file.write_all(b"BLENDER-v300 synthetic").unwrap();
+        file.set_len(hashing::THRESHOLD).unwrap();
+        file.seek(SeekFrom::End(-1)).unwrap();
+        file.write_all(&[end]).unwrap();
+        drop(file);
+        let kind = EventKind::Modify(ModifyKind::Data(notify::event::DataChange::Content));
+        t.schedule(
+            path.to_owned(),
+            Source::Live,
+            None,
+            Some((Instant::now() - QUIET, kind)),
+        );
+        let mut job = t.pending.remove(path).unwrap();
+        assert_eq!(t.observe(path, &mut job), Err("checking"));
+        job
+    }
+    #[cfg(windows)]
+    fn large_tracker(tmp: &tempfile::TempDir) -> (Tracker, PathBuf) {
+        let base = tmp.path().canonicalize().unwrap();
+        let root = base.join("root");
+        std::fs::create_dir(&root).unwrap();
+        let mut t = Tracker::with_key(&root, &base.join("db"), &[], [25; 32]).unwrap();
+        // Only the notices given by the test count.
+        t.ignore_before = Some(Instant::now() + Duration::from_secs(60));
+        (t, root.join("big.blend"))
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_large_file_with_an_empty_end_waits_for_the_ordinary_sample() {
+        for (end, early) in [(0, Err("incomplete_sample")), (1, Ok(()))] {
+            let tmp = tempfile::tempdir().unwrap();
+            let (mut t, path) = large_tracker(&tmp);
+            let mut job = large_sampled(&mut t, &path, end);
+            let deadline = Instant::now() + Duration::from_secs(30);
+            loop {
+                assert!(Instant::now() < deadline);
+                let result = t.observe(&path, &mut job);
+                if result != Err("reader_busy") {
+                    assert_eq!(result, early, "end={end}");
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            assert_eq!(t.rows().unwrap().len(), usize::from(end));
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_large_file_caught_being_written_is_left_alone_for_a_second() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (mut t, path) = large_tracker(&tmp);
+        let mut job = large_sampled(&mut t, &path, 1);
+        let deadline = Instant::now() + Duration::from_secs(30);
+        while job.worker.is_none() {
+            assert!(Instant::now() < deadline);
+            assert_eq!(t.prepare(&path, &mut job), Err("reader_busy"));
+        }
+        let epoch = t.epoch;
+        let seen = Instant::now();
+        t.conclude(path.clone(), job, epoch, Err("unstable"))
+            .unwrap();
+        let job = &t.pending.jobs[&path];
+        assert!(job.due >= seen + Duration::from_secs(1));
+        assert!(job.early.is_none() && job.worker.is_none() && job.first.is_none());
+
+        // Notices of other files interrupted it: nothing proves a writer.
+        t.pending.remove(&path).unwrap();
+        let mut job = large_sampled(&mut t, &path, 1);
+        while job.worker.is_none() {
+            assert!(Instant::now() < deadline);
+            assert_eq!(t.prepare(&path, &mut job), Err("reader_busy"));
+        }
+        t.backlog = true;
+        let seen = Instant::now();
+        t.conclude(path.clone(), job, epoch, Err("unstable"))
+            .unwrap();
+        assert!(t.pending.jobs[&path].due < seen + Duration::from_secs(1));
     }
 
     #[cfg(any(windows, target_os = "macos"))]

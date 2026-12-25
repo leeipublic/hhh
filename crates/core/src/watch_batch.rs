@@ -389,6 +389,40 @@ mod tests {
         assert_eq!(t.store.queue_status().unwrap().pending, 0);
     }
 
+    /// A large file commits on its own, so small files that are verified do
+    /// not wait for its reader.
+    #[cfg(windows)]
+    #[test]
+    fn a_large_reader_does_not_hold_back_a_shared_commit() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (mut t, root) = held(&tmp);
+        t.ignore_before = Some(Instant::now() + Duration::from_secs(60));
+        for (name, size, waits) in [("big.blend", BYTES, false), ("small.blend", 4096, true)] {
+            let path = root.join(name);
+            let file = fs::File::create(&path).unwrap();
+            std::io::Write::write_all(&mut &file, b"BLENDER-v300 synthetic").unwrap();
+            file.set_len(size).unwrap();
+            drop(file);
+            let kind = EventKind::Modify(ModifyKind::Any);
+            t.schedule(
+                path.clone(),
+                Source::Live,
+                None,
+                Some((Instant::now(), kind)),
+            );
+            let mut job = t.pending.remove(&path).unwrap();
+            assert_eq!(t.prepare(&path, &mut job), Err("checking"));
+            let end = Instant::now() + Duration::from_secs(20);
+            while job.worker.is_none() {
+                assert!(Instant::now() < end);
+                assert_eq!(t.prepare(&path, &mut job), Err("reader_busy"));
+            }
+            t.pending.insert_if_absent(path.clone(), job);
+            assert_eq!(t.pending.commit_due(Instant::now(), true), !waits, "{name}");
+            t.pending.remove(&path).unwrap();
+        }
+    }
+
     #[test]
     fn a_newer_save_replaces_only_its_own_held_result() {
         let tmp = tempfile::tempdir().unwrap();

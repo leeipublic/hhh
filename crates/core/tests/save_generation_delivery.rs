@@ -279,6 +279,36 @@ fn replaced_documents_keep_every_save_one_second_apart() {
     trial.check(t);
 }
 
+/// The size of a document changes nothing about how soon it may be read. The
+/// small file saved with it is kept as well.
+#[cfg(windows)]
+#[test]
+fn large_documents_keep_every_save_beside_a_small_one() {
+    let _turn = turn();
+    let mut trial = Trial::new();
+    let mut t = trial.open();
+    let store = trial.store();
+    // Without optimization the digests of both files take 0.7 s. Only the
+    // pace of an optimized build tells the two schedules apart. The unit
+    // tests of the watcher do so in every build.
+    let pace = if cfg!(debug_assertions) { 1900 } else { 1000 };
+    let mut bytes = vec![b'x'; 8 * 1024 * 1024];
+    bytes[..12].copy_from_slice(b"BLENDER-v300");
+    for state in 0..4u8 {
+        let start = Instant::now();
+        *bytes.last_mut().unwrap() = b'a' + state;
+        trial.write("paint.blend", &bytes);
+        let swap = trial.path("swap.tmp");
+        fs::write(&swap, &bytes).unwrap();
+        fs::rename(&swap, trial.path("swapped.blend")).unwrap();
+        trial.note("swapped.blend", &bytes);
+        trial.write("scene.tscn", &scene(&format!("state {state}")));
+        trial.pump(&mut t, &store, start + Duration::from_millis(pace));
+    }
+    trial.finish(&mut t, &store);
+    trial.check(t);
+}
+
 /// The new file can still be written after it took the document's name. Only
 /// what stayed unchanged for the whole quiet period is a version.
 #[cfg(windows)]

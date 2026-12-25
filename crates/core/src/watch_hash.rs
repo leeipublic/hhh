@@ -216,13 +216,29 @@ mod windows {
 pub(super) use windows::Worker;
 #[cfg(not(windows))]
 pub(super) type Worker = Task<Phase>;
+#[cfg(windows)]
+fn empty_end(mut file: &std::fs::File) -> Result<bool> {
+    use std::io::{Read, Seek, SeekFrom};
+    let mut end = [0; 4096];
+    file.seek(SeekFrom::End(-(end.len() as i64)))
+        .and_then(|_| file.read_exact(&mut end))
+        .map_err(|_| "read")?;
+    Ok(end.iter().all(|byte| *byte == 0))
+}
 impl Worker {
     pub(super) fn start(path: PathBuf, opened: Opened, large: bool) -> Result<Self> {
         Self::launch(Permit::reserve(large)?, move |stop, _| {
-            let version = Version::inspect(&path, &opened.file).map_err(|e| match e {
+            #[allow(unused_mut)]
+            let mut version = Version::inspect(&path, &opened.file).map_err(|e| match e {
                 "damaged" | "limited" | "mismatch" => e,
                 _ => "unreadable",
             })?;
+            // Space can be reserved first and filled later without a notice.
+            // An empty end is no more finished than a bare header.
+            #[cfg(windows)]
+            if large && empty_end(&opened.file)? {
+                version.header_only = true;
+            }
             let hash = crate::export::digest_until(&opened.file, || stop.load(Ordering::Acquire))?;
             Ok(Phase::Initial(Candidate {
                 opened,
@@ -303,6 +319,15 @@ mod tests {
         .unwrap();
         Worker::wait(Duration::from_secs(10), || !next.ready());
         assert!(matches!(next.take(), Err("fresh")));
+    }
+
+    /// The digest reports the same failure as "read", which is tried again.
+    #[cfg(windows)]
+    #[test]
+    fn a_failed_look_at_the_end_is_tried_again() {
+        let file = tempfile::tempfile().unwrap();
+        file.set_len(100).unwrap();
+        assert_eq!(super::empty_end(&file), Err("read"));
     }
 
     #[test]

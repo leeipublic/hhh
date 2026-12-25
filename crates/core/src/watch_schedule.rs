@@ -80,6 +80,11 @@ impl Pending {
         true
     }
 
+    /// A large file commits on its own, so nobody waits for its reader.
+    fn can_join(job: &Job) -> bool {
+        job.source == Source::Live && !(cfg!(windows) && job.large_sample())
+    }
+
     /// Whether verified results must be committed now. While more live files
     /// of the same burst are being read or about to be, wait for them, but
     /// never past the shared deadline or the bound on what is held.
@@ -95,7 +100,7 @@ impl Pending {
         let joining = || {
             self.reading
                 .iter()
-                .any(|(_, path)| self.jobs[path].source == Source::Live)
+                .any(|(_, path)| Self::can_join(&self.jobs[path]))
                 || self
                     .live
                     .small
@@ -126,7 +131,7 @@ impl Pending {
         let finished = || {
             self.reading.iter().any(|(_, path)| {
                 let job = &self.jobs[path];
-                job.source == Source::Live && job.worker.as_ref().is_some_and(|w| w.ready())
+                Self::can_join(job) && job.worker.as_ref().is_some_and(|w| w.ready())
             })
         };
         if !kept_from_turn && !finished() {
@@ -156,6 +161,24 @@ impl Pending {
                     .filter(|_| !job.claimed)
                     .map(|seq| (path.as_path(), seq))
             })
+    }
+
+    /// Whether a large live file that is due lets small ones go first. Never
+    /// past the time an ordinary sample would have let it start, and no
+    /// other large file may take its turn meanwhile.
+    #[cfg(windows)]
+    fn small_files_first(&self, now: Instant) -> bool {
+        let due = |lane: &BTreeSet<Deadline>| lane.first().is_some_and(|(due, _)| *due <= now);
+        due(&self.live.large)
+            && due(&self.live.small)
+            && super::hashing::Permit::available(false)
+            && self.live.large.first().is_some_and(|(_, path)| {
+                now < self.jobs[path].latest_notice + super::QUIET + super::VERIFY
+            })
+    }
+    #[cfg(not(windows))]
+    fn small_files_first(&self, _: Instant) -> bool {
+        false
     }
 
     // Returns the next wake-up and, if due, the runnable path. Each lane
@@ -189,11 +212,14 @@ impl Pending {
                 polling = true;
             }
         }
+        let held = self.small_files_first(now);
         for (scan, lane) in [(false, &self.live), (true, &self.scans)] {
             if let Some(item) = lane.local.first() {
                 consider(item, true, scan);
             }
-            if let Some(item) = lane.large.first() {
+            if let Some(item) = lane.large.first()
+                && !held
+            {
                 if super::hashing::Permit::available(true) {
                     consider(item, true, scan);
                 } else {
@@ -219,6 +245,8 @@ impl Pending {
 mod tests {
     use super::*;
     use crate::watch::{BURST, INTERVAL, Source, Tracker};
+    #[cfg(windows)]
+    use crate::watch::{QUIET, VERIFY};
     use std::fs;
 
     fn job(source: Source, due: Instant) -> Job {
@@ -287,6 +315,58 @@ mod tests {
             pending.next(now, false, now + INTERVAL),
             (now + Duration::from_millis(1), None)
         );
+    }
+
+    /// Another test can hold the reader slots, so ask until one is free.
+    #[cfg(windows)]
+    #[test]
+    fn small_live_files_go_before_a_large_one_but_not_for_long() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (t, file) = tracked(&tmp);
+        let now = Instant::now();
+        let (small, large) = (Path::new("b.tscn"), Path::new("a.blend"));
+        let ordinary = QUIET + VERIFY;
+        // The bound counts from the notice. A file that already waited for
+        // an ordinary sample is not held again, however recently it was due.
+        for (age, late, expected) in [
+            (ordinary - VERIFY / 2, VERIFY / 2, small),
+            (ordinary, VERIFY, large),
+            (ordinary, Duration::from_millis(1), large),
+        ] {
+            let mut pending = Pending::default();
+            // A large file found by a scan must not use the held one's turn.
+            for (path, source, due, big) in [
+                (large, Source::Live, now - late, true),
+                (
+                    Path::new("scan.blend"),
+                    Source::Periodic,
+                    now - VERIFY,
+                    true,
+                ),
+                (small, Source::Live, now, false),
+            ] {
+                let mut job = job(source, due);
+                job.latest_notice = now - age;
+                job.first = Some((t.scope.open(&file).unwrap().into_stamp(), big));
+                pending.insert_if_absent(path.to_owned(), job);
+            }
+            if expected == small {
+                assert_ne!(
+                    pending.next(now, true, now + INTERVAL).1,
+                    Some(Path::new("scan.blend"))
+                );
+            }
+            let end = Instant::now() + Duration::from_secs(20);
+            loop {
+                assert!(Instant::now() < end, "{expected:?}");
+                match pending.next(now, false, now + INTERVAL).1 {
+                    Some(path) if path == expected => break,
+                    Some(path) => assert_eq!(path, small, "a large file went first"),
+                    None => {}
+                }
+                std::thread::sleep(Duration::from_millis(1));
+            }
+        }
     }
 
     #[test]
