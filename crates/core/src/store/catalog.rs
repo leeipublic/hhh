@@ -143,6 +143,9 @@ mod file_time {
 }
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Creation {
+    // A confirmed arrival without proof of a new file (e.g. an
+    // undirected rename, or discovery in an arriving directory).
+    Arrival,
     AfterRemoval,
     None,
     Hint,
@@ -181,6 +184,9 @@ pub(crate) struct Catalog {
     pub policy: Policy,
     warm: Vec<String>,
     generation: i64,
+    // Only previously unseen paths from the current live full scan.
+    // A delayed directory or child hint can still confirm their arrival.
+    provisional: std::collections::HashSet<[u8; 32]>,
     budget: std::sync::Arc<std::sync::atomic::AtomicU64>,
     pub suggested: u64,
     pub bytes: u128,
@@ -590,6 +596,7 @@ impl Catalog {
         Ok(Self {
             db,
             generation,
+            provisional: Default::default(),
             quiet: false,
             selection,
             cancel: Arc::default(),
@@ -1087,6 +1094,26 @@ impl Catalog {
             Ok(results)
         })
     }
+    pub(crate) fn reset_discoveries(&mut self) {
+        self.provisional.clear();
+    }
+
+    pub(crate) fn save_discovery(
+        &mut self,
+        scope: &Scope,
+        path: &Path,
+        entry: Entry,
+    ) -> Result<()> {
+        self.save_sample(scope, path, entry)?;
+        self.provisional.insert(self.token(scope.approved(path)?)?);
+        Ok(())
+    }
+
+    pub(crate) fn needs_sample(&self, scope: &Scope, path: &Path, arrival: bool) -> Result<bool> {
+        let k = self.token(scope.approved(path)?)?;
+        Ok((arrival && self.provisional.contains(&k)) || self.lookup(&k)?.is_none())
+    }
+
     pub(crate) fn save_sample(&self, scope: &Scope, path: &Path, e: Entry) -> Result<()> {
         let k = self.token(scope.approved(path)?)?;
         // The key includes the root identity, exclusions and policy. Never
@@ -1240,7 +1267,7 @@ impl Catalog {
         }
         let k = self.token(rel)?;
         let mut old = self.lookup(&k)?; // Current watch generation only.
-        let create = creation != Creation::None;
+        let create = !matches!(creation, Creation::None | Creation::Arrival);
         let new = match sample {
             Ok(f) => f,
             Err(_) if scope.folder_id(path).is_ok() => return Ok(()),
@@ -1281,6 +1308,16 @@ impl Catalog {
                 );
             }
         };
+        if self.provisional.remove(&k)
+            && !matches!(creation, Creation::None | Creation::AfterRemoval)
+            && old
+                .as_ref()
+                .is_some_and(|e| e.baseline_at.is_some() && e.id == new.id)
+        {
+            // Enumeration won the race. Its silent sample is not an
+            // earlier version of the newly confirmed arrival.
+            old = None;
+        }
         // The debounce window can contain both an unlink and the arrival of
         // an unrelated document. A rename alone does not imply deletion.
         if creation == Creation::AfterRemoval
@@ -1378,6 +1415,20 @@ impl Catalog {
                 "changed"
             }
             Some(_) if moved => "moved",
+            // A late name notification alone is not a second save. For
+            // files over the digest limit an actual modification must
+            // still be reported as unknown, even with equal metadata.
+            Some(e)
+                if !matches!(creation, Creation::None | Creation::AfterRemoval)
+                    && e.baseline_at.is_none()
+                    && e.id == new.id
+                    && e.parent == new.parent
+                    && e.modified == new.modified
+                    && e.hash.is_none()
+                    && new.hash.is_none() =>
+            {
+                return Ok(());
+            }
             Some(e) if e.hash.is_some() && new.hash.is_some() => return Ok(()),
             _ => "unknown",
         };

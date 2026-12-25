@@ -40,7 +40,11 @@ fn clean_name(path: &Path, backup: bool) -> bool {
         return false;
     };
     let name = name.to_ascii_lowercase();
-    !name.starts_with(['~', '#'])
+    // Temporary siblings visible during an atomic export, including
+    // the short window before the final name has been announced.
+    !name.starts_with(".cadcraft-tmp-")
+        && !(name.starts_with('.') && name.ends_with(".craft_tmp"))
+        && !name.starts_with(['~', '#'])
         && !name.starts_with(".~")
         && !name.starts_with("._")
         && !name.contains(".tmp.")

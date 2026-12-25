@@ -1,7 +1,7 @@
 use super::*;
 use crate::{
     scope::{FileCounts, InventoryPage, Stamp},
-    store::catalog::{Catalog, IO, suggested},
+    store::catalog::{Catalog, Creation, IO, suggested},
 };
 use std::collections::BTreeSet;
 enum Command {
@@ -320,6 +320,7 @@ impl State {
                         self.incoming.fetch_sub(1, Ordering::AcqRel);
                     }
                     Ok(Command::Prepare) => {
+                        cat.reset_discoveries();
                         cat.quiet = true;
                         self.session = None;
                     }
@@ -331,6 +332,7 @@ impl State {
                         self.session = Some(s)
                     }
                     Ok(Command::Scan) => {
+                        cat.reset_discoveries();
                         periodic = true;
                         partial = false;
                         missed.clear();
@@ -448,7 +450,9 @@ impl State {
                         &p,
                         self.session.as_deref(),
                         if e.unlinked {
-                            crate::store::catalog::Creation::AfterRemoval
+                            Creation::AfterRemoval
+                        } else if e.arrival && creation == Creation::None {
+                            Creation::Arrival
                         } else {
                             creation
                         },
@@ -596,7 +600,7 @@ impl State {
                                 continue;
                             }
                         }
-                        if periodic && !cat.missing(scope, &p)? {
+                        if periodic && !cat.needs_sample(scope, &p, live)? {
                             match cat.recheck(scope, &p) {
                                 Ok(()) => {}
                                 Err(e) if Tracker::per_file(e) => {
@@ -678,10 +682,12 @@ impl State {
                                     scope,
                                     &p,
                                     self.session.as_deref(),
-                                    crate::store::catalog::Creation::None,
+                                    Creation::Arrival,
                                     crate::store::catalog::now(),
                                     (true, Ok(e)),
                                 )
+                            } else if periodic && !cat.quiet {
+                                cat.save_discovery(scope, &p, e)
                             } else {
                                 cat.save_sample(scope, &p, e)
                             };
@@ -1006,6 +1012,99 @@ mod delayed_hints {
             assert!(Instant::now() < deadline);
             std::thread::sleep(Duration::from_millis(10));
         }
+    }
+
+    #[test]
+    fn periodic_scan_before_folder_arrival_stays_silent_until_confirmed() {
+        let (temp, scope, db) = project();
+        let mut worker = Worker::start(
+            &scope,
+            &db,
+            KEY,
+            Some("live".into()),
+            std::time::SystemTime::now(),
+        )
+        .unwrap();
+        finish_scan(&mut worker);
+        let staged = temp.path().join("staged");
+        let dir = scope.root().join("incoming");
+        fs::create_dir(&staged).unwrap();
+        fs::write(staged.join("story.txt"), "first").unwrap();
+        fs::rename(staged, &dir).unwrap();
+        worker.restart().unwrap();
+        finish_scan(&mut worker);
+        let rows = || report(&db, &scope, KEY, Query::default()).unwrap()["rows"].clone();
+        assert_eq!(rows(), json!([]));
+        let lost = AtomicBool::new(false);
+        worker.hint(
+            &dir,
+            EventKind::Modify(ModifyKind::Name(RenameMode::Any)),
+            Instant::now(),
+            &lost,
+        );
+        finish_scan(&mut worker);
+        assert_eq!(rows()[0]["after"], "5");
+        assert_eq!(rows()[0]["session"], "live");
+        assert_eq!(rows().as_array().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn large_arrival_with_delayed_child_does_not_hide_later_modifications() {
+        let (_temp, scope, db) = project();
+        let mut worker = Worker::start(
+            &scope,
+            &db,
+            KEY,
+            Some("live".into()),
+            std::time::SystemTime::now(),
+        )
+        .unwrap();
+        finish_scan(&mut worker);
+        let dir = scope.root().join("incoming");
+        fs::create_dir(&dir).unwrap();
+        let path = dir.join("large.png");
+        fs::File::create(&path)
+            .unwrap()
+            .set_len(17 * 1024 * 1024)
+            .unwrap();
+        let lost = AtomicBool::new(false);
+        let at = Instant::now();
+        worker.hint(&dir, EventKind::Create(CreateKind::Folder), at, &lost);
+        finish_scan(&mut worker);
+        let count = || {
+            report(&db, &scope, KEY, Query::default()).unwrap()["rows"]
+                .as_array()
+                .unwrap()
+                .len()
+        };
+        assert_eq!(count(), 1);
+        for kind in [
+            EventKind::Modify(ModifyKind::Name(RenameMode::Any)),
+            EventKind::Create(CreateKind::File),
+        ] {
+            worker.hint(&path, kind, at, &lost);
+            settle(&worker);
+            assert_eq!(count(), 1);
+        }
+        worker.hint(
+            &path,
+            EventKind::Modify(ModifyKind::Any),
+            Instant::now(),
+            &lost,
+        );
+        settle(&worker);
+        assert_eq!(count(), 2);
+    }
+
+    #[test]
+    fn arrival_ignores_editor_staging_name() {
+        assert!(!crate::scope::other(Path::new(
+            ".cadcraft-tmp-13379-0-675932000"
+        )));
+        assert!(!crate::scope::other(Path::new(
+            ".save.txt.6656-0.craft_tmp"
+        )));
+        assert!(crate::scope::other(Path::new("archive.craft_tmp")));
     }
 
     #[test]
