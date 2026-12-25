@@ -211,7 +211,7 @@ fn shared_budget() -> std::sync::Arc<std::sync::atomic::AtomicU64> {
     *pool = Arc::downgrade(&b);
     b
 }
-fn now() -> u64 {
+pub(crate) fn now() -> u64 {
     std::time::UNIX_EPOCH
         .elapsed()
         .unwrap_or_default()

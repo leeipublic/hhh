@@ -9,7 +9,7 @@ enum Command {
     Prepare,
     Bind(String, std::time::SystemTime),
     Scan,
-    Touch(PathBuf, bool, bool, bool, u64),
+    Touch(PathBuf, EventKind, u64),
 }
 struct Page {
     files: Vec<(PathBuf, Option<Stamp>)>,
@@ -42,6 +42,18 @@ impl Drop for Worker {
         self.cancel.store(true, Ordering::Release);
     }
 }
+// A rename with no direction can be the only notification for an
+// entire incoming tree. It is not proof that a file was created.
+fn may_arrive(kind: EventKind) -> bool {
+    matches!(
+        kind,
+        EventKind::Create(_)
+            | EventKind::Modify(ModifyKind::Name(
+                RenameMode::Any | RenameMode::To | RenameMode::Both
+            ))
+    )
+}
+
 impl Worker {
     pub fn start(
         scope: &Scope,
@@ -146,28 +158,18 @@ impl Worker {
         if eligible(path) && self.scanning && !matches!(kind, EventKind::Access(_)) {
             self.touched.insert(path.to_owned());
         }
-        if !self.enabled.load(Ordering::Acquire)
-            || !crate::scope::other(path)
-            || matches!(kind, EventKind::Access(_))
+        if matches!(kind, EventKind::Access(_))
+            || !may_arrive(kind)
+                && (!self.enabled.load(Ordering::Acquire) || !crate::scope::other(path))
         {
             return;
         }
-        let create = matches!(
-            kind,
-            EventKind::Create(_) | EventKind::Modify(ModifyKind::Name(RenameMode::To))
-        );
-        let remove = matches!(
-            kind,
-            EventKind::Remove(_) | EventKind::Modify(ModifyKind::Name(RenameMode::From))
-        );
         self.incoming.fetch_add(1, Ordering::AcqRel);
         if self
             .send
             .try_send(Command::Touch(
                 path.to_owned(),
-                create,
-                remove,
-                matches!(kind, EventKind::Remove(_)),
+                kind,
                 std::time::UNIX_EPOCH
                     .elapsed()
                     .unwrap_or_default()
@@ -196,6 +198,7 @@ struct State {
 }
 struct Change {
     due: Instant,
+    arrival: bool,
     create: bool,
     remove: bool,
     unlinked: bool,
@@ -336,13 +339,30 @@ impl State {
                         cat.suggested = 0;
                         cat.bytes = 0;
                     }
-                    Ok(Command::Touch(p, create, remove, unlinked, at)) => {
+                    Ok(Command::Touch(p, kind, at)) => {
                         self.pending.store(true, Ordering::Release);
                         self.incoming.fetch_sub(1, Ordering::AcqRel);
-                        if !cat.policy.enabled || cat.policy.skip && suggested(scope.approved(&p)?)
-                        {
+                        let arrival = may_arrive(kind);
+                        let track = cat.policy.enabled
+                            && crate::scope::other(&p)
+                            && !(cat.policy.skip && suggested(scope.approved(&p)?));
+                        // Even with other-file recording off, a directory can
+                        // contain supported documents. Probe on this worker.
+                        if !track && !(arrival && scope.folder_id(&p).is_ok()) {
                             continue;
                         }
+                        let create = matches!(
+                            kind,
+                            EventKind::Create(_)
+                                | EventKind::Modify(ModifyKind::Name(RenameMode::To))
+                        );
+                        let unlinked = matches!(kind, EventKind::Remove(_));
+                        let remove = unlinked
+                            || matches!(
+                                kind,
+                                EventKind::Modify(ModifyKind::Name(RenameMode::From))
+                            );
+                        let arrival = arrival || queue.get(&p).is_some_and(|e| e.arrival);
                         if queue.len() >= 4096 {
                             self.tx.send(Err("overflow")).map_err(|_| "cancelled")?;
                             return Ok(());
@@ -355,6 +375,7 @@ impl State {
                             Change {
                                 due: Instant::now()
                                     + Duration::from_millis(if remove { 430 } else { 200 }),
+                                arrival,
                                 create,
                                 remove,
                                 unlinked,
@@ -381,13 +402,21 @@ impl State {
                     return Ok(());
                 }
                 if !e.remove && scope.folder_id(&p).is_ok() {
-                    if e.create {
+                    if e.arrival {
                         directories.insert(p);
                         if directories.len() > 256 {
                             self.tx.send(Err("overflow")).map_err(|_| "cancelled")?;
                             return Ok(());
                         }
                     }
+                    continue;
+                }
+                // A directory-only hint is never a catalog file, even
+                // if the directory vanished during debounce.
+                if !cat.policy.enabled
+                    || !crate::scope::other(&p)
+                    || cat.policy.skip && suggested(scope.approved(&p)?)
+                {
                     continue;
                 }
                 // A verified rename retires the source. Do not count the trailing remove twice.
@@ -537,6 +566,9 @@ impl State {
                     cat.suggested += count;
                     cat.bytes += bytes;
                 }
+                // Only an event-driven subtree proves an arrival. Initial
+                // inventory and ordinary rescans still seed silent baselines.
+                let live = partial && !cat.quiet;
                 let mut extra = vec![];
                 let mut batch = vec![];
                 let mut suggestions = crate::scope::PageDirectory::default();
@@ -578,7 +610,11 @@ impl State {
                         }
                         batch.push(p);
                     }
-                    let samples = cat.sample_page(scope, &batch, &self.cancel)?;
+                    let samples = if live {
+                        batch.iter().map(|p| cat.sample(scope, p, true)).collect()
+                    } else {
+                        cat.sample_page(scope, &batch, &self.cancel)?
+                    };
                     for (p, sample) in batch.into_iter().zip(samples) {
                         match sample {
                             Ok(entry) => {
@@ -601,6 +637,7 @@ impl State {
                                         p,
                                         Change {
                                             due: Instant::now() + Duration::from_millis(250),
+                                            arrival: false,
                                             create: false,
                                             remove: false,
                                             unlinked: false,
@@ -634,7 +671,21 @@ impl State {
                             }
                         }
                         for (p, e) in extra {
-                            match cat.save_sample(scope, &p, e) {
+                            let saved = if live {
+                                // Use the same comparison as a child hint so a
+                                // late notification sees an already recorded version.
+                                cat.observe(
+                                    scope,
+                                    &p,
+                                    self.session.as_deref(),
+                                    crate::store::catalog::Creation::None,
+                                    crate::store::catalog::now(),
+                                    (true, Ok(e)),
+                                )
+                            } else {
+                                cat.save_sample(scope, &p, e)
+                            };
+                            match saved {
                                 Ok(()) => {}
                                 Err(e) if Tracker::per_file(e) => {
                                     scope.verified_selection()?;
@@ -1490,5 +1541,127 @@ mod per_file_failures {
         // The readable file is still compared. A periodic find has no session.
         assert_eq!(r["totals"], json!({"unknown":1}), "{r}");
         alive(&worker);
+    }
+}
+
+#[cfg(all(test, any(windows, target_os = "macos")))]
+mod arrival {
+    use super::*;
+    use crate::store::catalog::{Policy, Query, report};
+    use std::fs;
+
+    fn check(kind: EventKind, enabled: bool) {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap().join("project");
+        fs::create_dir(&root).unwrap();
+        fs::write(root.join("old.txt"), "existing").unwrap();
+        let scope = Scope::new(&root, &["work/private.txt".into()]).unwrap();
+        let key = [41; 32];
+        let db = temp.path().join("history.sqlite");
+        let query = |policy| {
+            report(
+                &db,
+                &scope,
+                key,
+                Query {
+                    policy,
+                    ..Default::default()
+                },
+            )
+            .unwrap()["rows"]
+                .clone()
+        };
+        query(Some(Policy {
+            enabled,
+            skip: true,
+        }));
+        let started = std::time::SystemTime::now();
+        let mut w = Worker::start(&scope, &db, key, Some("live".into()), started).unwrap();
+        let page = |w: &Worker| {
+            w.recv
+                .recv_timeout(Duration::from_secs(3))
+                .expect("missing inventory page")
+                .unwrap()
+        };
+        assert!(page(&w).done);
+        w.scanning = false;
+        let dir = root.join("work");
+        let staged = temp.path().join("outside");
+        fs::create_dir_all(staged.join("nested")).unwrap();
+        fs::write(staged.join("private.txt"), "excluded").unwrap();
+        fs::write(staged.join("nested/item.tscn"), "[gd_scene format=3]\n").unwrap();
+        fs::write(staged.join("draft.tmp"), "one").unwrap();
+        fs::rename(staged.join("draft.tmp"), staged.join("item.txt")).unwrap();
+        fs::rename(staged, &dir).unwrap();
+        let lost = AtomicBool::new(false);
+        let first = Instant::now();
+        w.hint(&dir, kind, first, &lost);
+        let scan = page(&w);
+        assert!(scan.done && scan.partial);
+        assert_eq!(scan.files.len(), 1);
+        assert_eq!(scan.files[0].0, dir.join("nested/item.tscn"));
+        let rows = query(None);
+        assert_eq!(
+            rows.as_array().unwrap().len(),
+            usize::from(enabled),
+            "{rows}"
+        );
+        if enabled {
+            assert_eq!(rows[0]["session"], "live");
+            assert_eq!(rows[0]["after"], "3");
+        }
+        // Deliver the child only after enumeration. A second folder hint
+        // acts as a barrier and must not manufacture a second version.
+        let file = dir.join("item.txt");
+        w.hint(
+            &file,
+            EventKind::Modify(ModifyKind::Name(RenameMode::Any)),
+            first,
+            &lost,
+        );
+        w.hint(
+            &file,
+            EventKind::Create(notify::event::CreateKind::File),
+            first,
+            &lost,
+        );
+        w.hint(&dir, kind, Instant::now(), &lost);
+        assert!(page(&w).done);
+        assert_eq!(query(None), rows);
+        fs::write(&file, "edited").unwrap();
+        w.hint(
+            &file,
+            EventKind::Modify(ModifyKind::Any),
+            Instant::now(),
+            &lost,
+        );
+        w.hint(&dir, kind, Instant::now(), &lost);
+        assert!(page(&w).done);
+        let rows = query(None);
+        assert_eq!(
+            rows.as_array().unwrap().len(),
+            2 * usize::from(enabled),
+            "{rows}"
+        );
+        if enabled {
+            assert_eq!(rows[0]["before"], "3");
+            assert_eq!(rows[0]["after"], "6");
+        }
+        assert!(!lost.load(Ordering::Acquire));
+        w.cancel.store(true, Ordering::Release);
+        w.task.take().unwrap().join().unwrap();
+    }
+
+    #[test]
+    fn scan_before_child_hint() {
+        check(EventKind::Create(notify::event::CreateKind::Folder), true);
+    }
+    #[test]
+    fn folder_only_rename() {
+        check(EventKind::Modify(ModifyKind::Name(RenameMode::Any)), true);
+    }
+    #[test]
+    fn folder_only_rename_without_catalog() {
+        check(EventKind::Modify(ModifyKind::Name(RenameMode::Any)), false);
     }
 }
