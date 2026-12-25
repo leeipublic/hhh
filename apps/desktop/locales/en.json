@@ -150,7 +150,7 @@
     "app.reconnectMovedFolder": "Reconnect moved folder",
     "app.historyBackedUpAndFolderReconnectedRecording": "History backed up and folder reconnected. Recording is paused. Start recording when ready.",
     "app.whichFolderWouldYouLikeToTrack": "Which folder would you like to track?",
-    "app.chooseAProjectFolderThenStartRecording": "Choose a project folder, then start recording. Review changes in Explore each time you save.",
+    "app.chooseAProjectFolderThenStartRecording": "Choose a project folder, then start recording. Saved changes appear in Explore. When you save several times in quick succession, some in-between versions may be missing.",
     "evidence.verifiedLinksBetweenTheRemainingScenesAnd": "Verified links between the remaining scenes and versions.",
     "evidence.couldNotVerifyRecordsCheckForMissing": "Could not verify records. Check for missing or changed data.",
     "evidence.onlyFilesUpTo128MBCan": "Only files up to 128 MB can be compared here.",

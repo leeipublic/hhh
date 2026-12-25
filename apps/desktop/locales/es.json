@@ -150,7 +150,7 @@
     "app.reconnectMovedFolder": "Reconectar carpeta movida",
     "app.historyBackedUpAndFolderReconnectedRecording": "Historial respaldado y carpeta reconectada. La grabación se pausa. Comience a grabar cuando esté lista.",
     "app.whichFolderWouldYouLikeToTrack": "¿Qué carpeta te gustaría rastrear?",
-    "app.chooseAProjectFolderThenStartRecording": "Elija una carpeta del proyecto y luego comience a grabar. Revise los cambios en Explore cada vez que guarde.",
+    "app.chooseAProjectFolderThenStartRecording": "Elija una carpeta del proyecto y luego comience a grabar. Los cambios guardados aparecen en Explorar. Si guarda varias veces seguidas, pueden faltar algunas versiones intermedias.",
     "evidence.verifiedLinksBetweenTheRemainingScenesAnd": "Enlaces verificados entre las escenas restantes y las versiones.",
     "evidence.couldNotVerifyRecordsCheckForMissing": "No se pudo verificar los registros. Compruebe si faltan o se han cambiado los datos.",
     "evidence.onlyFilesUpTo128MBCan": "Aquí solo se pueden comparar archivos de hasta 128 MB.",

@@ -142,7 +142,7 @@
     "app.reconnectMovedFolder": "重新连接已移动的文件夹",
     "app.historyBackedUpAndFolderReconnectedRecording": "历史备份, 文件夹重新连接。记录已暂停。准备好后开始记录。",
     "app.whichFolderWouldYouLikeToTrack": "你想追踪哪个文件夹?",
-    "app.chooseAProjectFolderThenStartRecording": "选择一个工程文件夹, 然后开始记录。每次保存时, 都会审查 Explore 中的变化。",
+    "app.chooseAProjectFolderThenStartRecording": "选择一个工程文件夹, 然后开始记录。已保存的更改会显示在“探索”中。短时间内多次保存时, 部分中间版本可能会缺失。",
     "evidence.verifiedLinksBetweenTheRemainingScenesAnd": "其余场景和版本之间的验证链接。",
     "evidence.couldNotVerifyRecordsCheckForMissing": "无法校验记录。检查丢失或更改的数据。",
     "evidence.onlyFilesUpTo128MBCan": "只有最多128 MB 的文件可以在此比较。",

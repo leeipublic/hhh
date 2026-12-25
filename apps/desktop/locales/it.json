@@ -148,7 +148,7 @@
     "app.reconnectMovedFolder": "Riconnetti la cartella spostata",
     "app.historyBackedUpAndFolderReconnectedRecording": "Cronologia backup e cartella riconnected. La registrazione è in pausa. Iniziare la registrazione quando è pronta.",
     "app.whichFolderWouldYouLikeToTrack": "Quale cartella vuoi tracciare?",
-    "app.chooseAProjectFolderThenStartRecording": "Scegliere una cartella di progetto, quindi iniziare la registrazione. Rivedere le modifiche in Esplora ogni volta che si salva.",
+    "app.chooseAProjectFolderThenStartRecording": "Scegliere una cartella di progetto, quindi iniziare la registrazione. Le modifiche salvate compaiono in Esplora. Se si salva più volte di seguito, alcune versioni intermedie possono mancare.",
     "evidence.verifiedLinksBetweenTheRemainingScenesAnd": "Collegamenti verificati tra le restanti scene e versioni.",
     "evidence.couldNotVerifyRecordsCheckForMissing": "Impossibile verificare i record. Controllare la mancanza o la modifica dei dati.",
     "evidence.onlyFilesUpTo128MBCan": "Qui si possono confrontare solo file fino a 128 MB.",

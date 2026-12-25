@@ -142,7 +142,7 @@
     "app.reconnectMovedFolder": "重新連接已移動的目錄",
     "app.historyBackedUpAndFolderReconnectedRecording": "歷史已支持, 資料夾已重新連線。記錄已暫停。準備好後開始記錄。",
     "app.whichFolderWouldYouLikeToTrack": "你要追蹤哪個資料夾 ?",
-    "app.chooseAProjectFolderThenStartRecording": "選擇專案資料夾, 然後開始記錄。每次你儲存時, 檢視 Explore 中的變更。",
+    "app.chooseAProjectFolderThenStartRecording": "選擇專案資料夾, 然後開始記錄。已儲存的變更會在「探索」中顯示。短時間內多次儲存時, 部分中間版本可能會遺漏。",
     "evidence.verifiedLinksBetweenTheRemainingScenesAnd": "已驗證余下畫面與版本的連結。",
     "evidence.couldNotVerifyRecordsCheckForMissing": "未能驗證紀錄。檢查是否缺少或變更資料。",
     "evidence.onlyFilesUpTo128MBCan": "只有128 MB 的檔案可以在此比較。",

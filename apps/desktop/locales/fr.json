@@ -150,7 +150,7 @@
     "app.reconnectMovedFolder": "Reconnecter le dossier déplacé",
     "app.historyBackedUpAndFolderReconnectedRecording": "Historique sauvegardé et dossier reconnecté. L'enregistrement est interrompu. Démarrer l'enregistrement quand il est prêt.",
     "app.whichFolderWouldYouLikeToTrack": "Quel dossier souhaitez-vous suivre ?",
-    "app.chooseAProjectFolderThenStartRecording": "Choisissez un dossier de projet, puis commencez à enregistrer. Passez en revue les changements dans Explorez chaque fois que vous enregistrez.",
+    "app.chooseAProjectFolderThenStartRecording": "Choisissez un dossier de projet, puis commencez à enregistrer. Les modifications enregistrées apparaissent dans Explorer. Si vous enregistrez plusieurs fois de suite, certaines versions intermédiaires peuvent manquer.",
     "evidence.verifiedLinksBetweenTheRemainingScenesAnd": "Liens vérifiés entre les autres scènes et versions.",
     "evidence.couldNotVerifyRecordsCheckForMissing": "Impossible de vérifier les enregistrements. Vérifiez les données manquantes ou modifiées.",
     "evidence.onlyFilesUpTo128MBCan": "Seuls les fichiers allant jusqu'à 128 Mo peuvent être comparés ici.",

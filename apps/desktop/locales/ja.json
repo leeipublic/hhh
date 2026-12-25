@@ -142,7 +142,7 @@
     "app.reconnectMovedFolder": "移動したフォルダを再接続する",
     "app.historyBackedUpAndFolderReconnectedRecording": "履歴がバックアップされ、フォルダが再接続されます。記録は一時停止されます。準備が整ったときに記録を開始します。",
     "app.whichFolderWouldYouLikeToTrack": "どのフォルダを追跡したいですか?",
-    "app.chooseAProjectFolderThenStartRecording": "プロジェクトフォルダを選択し、記録を開始します。保存するたびに変更を調べます。",
+    "app.chooseAProjectFolderThenStartRecording": "プロジェクトフォルダを選択し、記録を開始します。保存した変更は「探す」で確認できます。短い間隔で何度も保存すると、途中のバージョンが一部残らないことがあります。",
     "evidence.verifiedLinksBetweenTheRemainingScenesAnd": "残りのシーンとバージョンのリンクを検証しました。",
     "evidence.couldNotVerifyRecordsCheckForMissing": "レコードを検証できません。不足しているか、変更されたデータを確認してください。",
     "evidence.onlyFilesUpTo128MBCan": "最大128MBのファイルのみを比較できます。",
