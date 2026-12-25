@@ -9,7 +9,7 @@ enum Command {
     Prepare,
     Bind(String, std::time::SystemTime),
     Scan,
-    Touch(PathBuf, bool, bool, u64),
+    Touch(PathBuf, bool, bool, bool, u64),
 }
 struct Page {
     files: Vec<(PathBuf, Option<Stamp>)>,
@@ -167,6 +167,7 @@ impl Worker {
                 path.to_owned(),
                 create,
                 remove,
+                matches!(kind, EventKind::Remove(_)),
                 std::time::UNIX_EPOCH
                     .elapsed()
                     .unwrap_or_default()
@@ -197,6 +198,7 @@ struct Change {
     due: Instant,
     create: bool,
     remove: bool,
+    unlinked: bool,
     at: u64,
     attempt: u8,
 }
@@ -334,7 +336,7 @@ impl State {
                         cat.suggested = 0;
                         cat.bytes = 0;
                     }
-                    Ok(Command::Touch(p, create, remove, at)) => {
+                    Ok(Command::Touch(p, create, remove, unlinked, at)) => {
                         self.pending.store(true, Ordering::Release);
                         self.incoming.fetch_sub(1, Ordering::AcqRel);
                         if !cat.policy.enabled || cat.policy.skip && suggested(scope.approved(&p)?)
@@ -346,6 +348,7 @@ impl State {
                             return Ok(());
                         }
                         let at = queue.get(&p).map_or(at, |e| e.at);
+                        let unlinked = unlinked || queue.get(&p).is_some_and(|e| e.unlinked);
                         let create = create || queue.get(&p).is_some_and(|e| e.create);
                         queue.insert(
                             p,
@@ -354,6 +357,7 @@ impl State {
                                     + Duration::from_millis(if remove { 430 } else { 200 }),
                                 create,
                                 remove,
+                                unlinked,
                                 at,
                                 attempt: 0,
                             },
@@ -414,7 +418,11 @@ impl State {
                         scope,
                         &p,
                         self.session.as_deref(),
-                        creation,
+                        if e.unlinked {
+                            crate::store::catalog::Creation::AfterRemoval
+                        } else {
+                            creation
+                        },
                         e.at,
                         (e.attempt >= 4, sample),
                     );
@@ -595,6 +603,7 @@ impl State {
                                             due: Instant::now() + Duration::from_millis(250),
                                             create: false,
                                             remove: false,
+                                            unlinked: false,
                                             at: 0,
                                             attempt: 1,
                                         },

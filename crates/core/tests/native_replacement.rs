@@ -349,3 +349,50 @@ fn conservative_mode_keeps_old_rows_and_skips_the_replacement_edge() {
     assert_eq!(live.previous(second.id), None);
     assert_eq!(live.count(), 2);
 }
+
+#[test]
+#[ignore = "macOS editor temporary and backup sequences"]
+fn editor_temp_and_blender_backup_keep_the_previous_version() {
+    let mut live = Live::new();
+    let cases = [
+        ("a.tscn", ".a.tscn.123.craft_tmp", false),
+        ("b.tscn", ".cadcraft-tmp-10", false),
+        ("c.tscn", "c.tscn~", false),
+        ("d.tscn", "work3.part", false),
+        ("cube.blend", "cube.blend@", true),
+        ("box.blend", "box.tmp", true),
+        ("art.blend", "art.blend@", false),
+        ("no.tscn", "other.tscn~", false),
+    ];
+    let bytes = |name: &str, first: bool| -> &[u8] {
+        match (name.ends_with(".blend"), first) {
+            (true, true) => b"BLENDER-v405old",
+            (true, false) => b"BLENDER-v405new",
+            (false, true) => A,
+            (false, false) => B,
+        }
+    };
+    for (name, _, _) in cases {
+        fs::write(live.root.join(name), bytes(name, true)).unwrap();
+    }
+    live.settle();
+    let heads = cases.map(|(name, _, _)| live.read(name, bytes(name, true)).id);
+    for (name, temp, backup) in cases {
+        let p = live.root.join(name);
+        let t = live.root.join(temp);
+        fs::write(&t, bytes(name, false)).unwrap();
+        if backup {
+            fs::rename(&p, p.with_extension("blend1")).unwrap();
+        }
+        fs::rename(t, p).unwrap();
+    }
+    live.settle();
+    for ((name, _, _), head) in cases.into_iter().zip(heads) {
+        let new = live.read(name, bytes(name, false));
+        assert_eq!(
+            live.previous(new.id),
+            (name != "no.tscn").then_some(head),
+            "{name}"
+        );
+    }
+}

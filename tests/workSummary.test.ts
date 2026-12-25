@@ -495,3 +495,18 @@ test("manual project totals never claim a baseline was saved", () => {
   expect(projectInspectionText("psd", { layers: 4 })).toBe("");
   expect(projectInspectionText("dwg", { nonempty_sections: 4 })).toBe("");
 });
+
+test("show local style and scene changes without counting cell or node additions", () => {
+  function detail(format: string, local_changes: object) {
+    return localDetailText({
+      previous: 1,
+      record: { observation: { format } },
+      local_changes,
+    } as unknown as Row);
+  }
+  expect(detail("xlsx", { style_table_changed: 1 })).toContain(
+    "스타일 표 변경",
+  );
+  expect(detail("tscn", { nodes_repositioned: 1 })).toContain("노드 이동");
+  expect(detail("tscn", { nodes_repositioned: 0 })).toBe("");
+});

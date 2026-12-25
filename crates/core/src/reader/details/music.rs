@@ -12,11 +12,17 @@ struct Item {
 #[derive(Default, Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 pub(super) struct Placement {
     timing: Vec<super::Tag>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    volumes: Vec<(Option<super::Tag>, super::Tag)>,
     #[serde(with = "super::experimental::pairs")]
     values: BTreeMap<super::Tag, (f64, f64)>,
 }
 impl Placement {
     pub(super) fn protect(&mut self, f: impl Fn(super::Tag) -> super::Tag) {
+        for (id, gain) in &mut self.volumes {
+            *id = id.map(&f);
+            *gain = f(*gain);
+        }
         for t in &mut self.timing {
             *t = f(*t)
         }
@@ -26,6 +32,19 @@ impl Placement {
             .collect();
     }
     pub fn compare(&self, new: &Self, out: &mut BTreeMap<&'static str, i64>) {
+        let gains = |s: &Self| s.volumes.iter().copied().collect::<BTreeMap<_, _>>();
+        let (a, b) = (gains(self), gains(new));
+        if !a.is_empty()
+            && a.len() == self.volumes.len()
+            && b.len() == new.volumes.len()
+            && (a.len() == 1 || !a.contains_key(&None))
+            && a.keys().eq(b.keys())
+        {
+            out.insert(
+                "track_volumes_changed",
+                a.values().zip(b.values()).filter(|(x, y)| x != y).count() as i64,
+            );
+        }
         if self.timing != new.timing
             || self.values.is_empty()
             || self.values.keys().ne(new.values.keys())
@@ -123,6 +142,13 @@ pub(super) fn read(mut file: &File, key: &super::Tag) -> Result<(u32, u32, Optio
             if depth == 1 {
                 track = tag == "TRACK";
                 tracks += u32::from(track);
+                if track && tracks <= 10000 {
+                    let id = fields
+                        .next()
+                        .filter(|s| guid(s))
+                        .map(|s| super::tag(key, 11, &s.to_ascii_lowercase()));
+                    layout.volumes.push((id, super::tag(key, 10, "1")));
+                }
             } else if track && depth == 2 && tag == "ITEM" {
                 items += 1;
                 if items <= 10000 {
@@ -135,6 +161,20 @@ pub(super) fn read(mut file: &File, key: &super::Tag) -> Result<(u32, u32, Optio
             if depth > 128 {
                 return Err(LIMIT);
             }
+        } else if depth == 2 && track && first == "TRACKID" && tracks <= 10000 {
+            let id = fields.next().filter(|s| guid(s)).ok_or(BAD)?;
+            let stored = &mut layout.volumes.last_mut().ok_or(BAD)?.0;
+            let value = super::tag(key, 11, &id.to_ascii_lowercase());
+            if stored.replace(value).is_some_and(|prior| prior != value) {
+                valid = false;
+            }
+        } else if depth == 2 && track && first == "VOLPAN" && tracks <= 10000 {
+            let gain = fields
+                .next()
+                .and_then(|s| s.parse::<f64>().ok())
+                .filter(|v| v.is_finite())
+                .ok_or(BAD)?;
+            layout.volumes.last_mut().ok_or(BAD)?.1 = super::tag(key, 10, &gain.to_string());
         } else if depth == 1
             && matches!(
                 first,
@@ -184,6 +224,9 @@ pub(super) fn read(mut file: &File, key: &super::Tag) -> Result<(u32, u32, Optio
     }
     if !started || depth != 0 {
         return Err(BAD);
+    }
+    if tracks > 10000 {
+        layout.volumes.clear();
     }
     Ok((tracks, items, valid.then_some(layout)))
 }

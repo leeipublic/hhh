@@ -1,6 +1,6 @@
 //! PSD v1 layer records and user masks, on an already authorized handle.
 //! https://www.adobe.com/devnet-apps/photoshop/fileformatashtml/
-//! No pixels, layer names or arbitrary history text are retained. A raw RGB8
+//! No pixels, layer names or arbitrary history text are retained. A raw RGB
 //! composite equality digest is optional for the local tracking reader.
 use quick_xml::{
     NsReader,
@@ -26,6 +26,8 @@ pub struct Snapshot {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) attributes: Option<Vec<crate::reader::details::layers::Item>>,
     pub layers: u32,
+    #[serde(skip)]
+    pub(crate) merged_alpha: bool,
     /// In source order. Only recognized action kinds, for local display.
     pub history: Vec<String>,
     masks: BTreeMap<u32, Mask>,
@@ -92,15 +94,23 @@ fn inspect(mut file: &File) -> Result<Snapshot> {
     let end = file.metadata().map_err(|_| BAD)?.len();
     file.rewind().map_err(|_| BAD)?;
     let mut input = BufReader::new(file);
-    if read::<12>(&mut input)? != *b"8BPS\0\x01\0\0\0\0\0\0"
-        || !(1..=56).contains(&word(&mut input)?)
-        || !(1..=30_000).contains(&length(&mut input)?)
-        || !(1..=30_000).contains(&length(&mut input)?)
+    if read::<12>(&mut input)? != *b"8BPS\0\x01\0\0\0\0\0\0" {
+        return Err(BAD);
+    }
+    let channels = word(&mut input)?;
+    let height = length(&mut input)?;
+    let width = length(&mut input)?;
+    if !(1..=56).contains(&channels)
+        || !(1..=30_000).contains(&height)
+        || !(1..=30_000).contains(&width)
     {
         return Err(BAD);
     }
-    // 16/32-bit documents can store a different layer stack in Lr16/Lr32.
-    if word(&mut input)? != 8 || !matches!(word(&mut input)?,1..=4|7..=9) {
+    let depth = word(&mut input)?;
+    let mode = word(&mut input)?;
+    if !(depth == 8 && matches!(mode,1..=4|7..=9)
+        || depth == 16 && mode == 3 && matches!(channels, 3 | 4))
+    {
         return Err("unsupported");
     }
     let color = length(&mut input)?;
@@ -118,19 +128,37 @@ fn inspect(mut file: &File) -> Result<Snapshot> {
     if bundle_end + 2 > end {
         return Err(BAD);
     }
+    if depth == 16 {
+        let start = input.stream_position().map_err(|_| BAD)?;
+        input.seek(SeekFrom::Start(bundle_end)).map_err(|_| BAD)?;
+        match word(&mut input)? {
+            0 if bundle_end
+                + 2
+                + 2 * u64::from(width) * u64::from(height) * u64::from(channels)
+                == end => {}
+            1 if bundle_end + 2 + 2 * u64::from(height) * u64::from(channels) < end => (),
+            _ => return Err("unsupported"),
+        }
+        input.seek(SeekFrom::Start(start)).map_err(|_| BAD)?;
+    }
     let mut result = Snapshot {
         attributes: Some(Vec::new()),
         profile: None,
         rgb: None,
         tiles: None,
         layers: 0,
+        merged_alpha: false,
         history,
         masks: BTreeMap::new(),
     };
     if bundle == 0 {
         return Ok(result);
     }
-    let info = length(&mut input)?;
+    let info = if depth == 16 {
+        deep_layers(&mut input, bundle_end)?
+    } else {
+        length(&mut input)?
+    };
     let info_end = input.stream_position().map_err(|_| BAD)? + u64::from(info);
     if info_end > bundle_end {
         return Err(BAD);
@@ -138,7 +166,9 @@ fn inspect(mut file: &File) -> Result<Snapshot> {
     if info == 0 {
         return Ok(result);
     }
-    let n = i16::from_be_bytes(read(&mut input)?).unsigned_abs() as usize;
+    let signed = i16::from_be_bytes(read(&mut input)?);
+    result.merged_alpha = signed < 0;
+    let n = signed.unsigned_abs() as usize;
     if n > MAX_ENTRIES {
         return Err(LIMIT);
     }
@@ -191,7 +221,7 @@ fn inspect(mut file: &File) -> Result<Snapshot> {
         }
         let mask = match (layer.ambiguous, layer.channel, layer.settings) {
             (false, None, None) => Mask::Absent,
-            (false, Some((offset, len)), Some(settings)) if len <= encoded => {
+            (false, Some((offset, len)), Some(settings)) if depth == 8 && len <= encoded => {
                 input
                     .seek(SeekFrom::Start(start + offset))
                     .map_err(|_| BAD)?;
@@ -212,6 +242,44 @@ fn inspect(mut file: &File) -> Result<Snapshot> {
         return Err(BAD);
     }
     Ok(result)
+}
+
+// RGB16 uses an additional layer-info block, after the ordinary layer
+// data and the global mask. Never search opaque pixel data for a signature.
+fn deep_layers(input: &mut (impl Read + Seek), end: u64) -> Result<u32> {
+    for _ in 0..2 {
+        let size = length(input)?;
+        if input.seek_relative(i64::from(size)).is_err()
+            || input.stream_position().map_err(|_| BAD)? > end
+        {
+            return Err(BAD);
+        }
+    }
+    let mut found = None;
+    for _ in 0..MAX_ENTRIES {
+        let pos = input.stream_position().map_err(|_| BAD)?;
+        if pos == end {
+            if let Some((offset, size)) = found {
+                input.seek(SeekFrom::Start(offset)).map_err(|_| BAD)?;
+                return Ok(size);
+            }
+            return Err("unsupported");
+        }
+        if pos + 12 > end || read::<4>(input)? != *b"8BIM" {
+            return Err(BAD);
+        }
+        let key = read::<4>(input)?;
+        let size = length(input)?;
+        if key == *b"Lr16" && found.replace((pos + 12, size)).is_some() {
+            return Err(BAD);
+        }
+        let next = pos + 12 + u64::from(size).next_multiple_of(4);
+        if next > end {
+            return Err(BAD);
+        }
+        input.seek(SeekFrom::Start(next)).map_err(|_| BAD)?;
+    }
+    Err(LIMIT)
 }
 
 #[derive(Default)]

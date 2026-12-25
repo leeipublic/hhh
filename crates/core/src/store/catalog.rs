@@ -143,6 +143,7 @@ mod file_time {
 }
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Creation {
+    AfterRemoval,
     None,
     Hint,
     DuringWatch,
@@ -512,6 +513,25 @@ pub(crate) fn suggested(path: &Path) -> bool {
             .any(|v| c.as_os_str().eq_ignore_ascii_case(v))
     })
 }
+// A short burst of document jobs must not erase a live local comparison
+// basis. Keep the checked handle, the global admission limits and the final
+// stamp check. Inventory scans continue to use nonblocking admission.
+fn admit_detail<T>(live: bool, cancel: &AtomicBool, reserve: impl Fn() -> Result<T>) -> Result<T> {
+    use std::time::{Duration, Instant};
+    let start = Instant::now();
+    loop {
+        if cancel.load(Ordering::Acquire) {
+            return Err("cancelled");
+        }
+        match reserve() {
+            Err("reader_busy") if live && start.elapsed() < Duration::from_millis(500) => {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            result => return result,
+        }
+    }
+}
+
 impl Catalog {
     pub fn open(path: &Path, scope: &Scope, key: [u8; 32]) -> Result<Self> {
         // The quarantine check and ATTACH below open these files with NOFOLLOW too.
@@ -705,8 +725,11 @@ impl Catalog {
                     .is_ok())
         {
             let permit = if file.size >= crate::watch::hashing::THRESHOLD {
-                match crate::watch::hashing::Permit::reserve(true) {
+                match admit_detail(live && complex, cancel, || {
+                    crate::watch::hashing::Permit::reserve(true)
+                }) {
                     Ok(p) => Some(p),
+                    Err("cancelled") => return Err("cancelled"),
                     Err(_) => {
                         return Self::entry(
                             budget, scope, path, file, live, false, directory, local, cancel,
@@ -749,7 +772,7 @@ impl Catalog {
                 detail = Some((|| {
                     let _slot = permit
                         .is_none()
-                        .then(crate::reader::Slot::reserve)
+                        .then(|| admit_detail(live, cancel, crate::reader::Slot::reserve))
                         .transpose()?;
                     let mut sample = crate::reader::optional_sample(format, &file.file, cancel)?;
                     sample.protect(&local.key);
@@ -1258,6 +1281,24 @@ impl Catalog {
                 );
             }
         };
+        // The debounce window can contain both an unlink and the arrival of
+        // an unrelated document. A rename alone does not imply deletion.
+        if creation == Creation::AfterRemoval
+            && let Some(prior) = &old
+            && prior.id != new.id
+        {
+            self.log(
+                session,
+                rel,
+                "deleted",
+                (Some(prior.size), Some(0)),
+                None,
+                at,
+                None,
+            )?;
+            local_formats::forget(&self.db, &k)?;
+            old = None;
+        }
         if create
             && let Some(previous) = &old
             && let Some(cut) = previous.baseline_at
@@ -2309,4 +2350,57 @@ mod creation_tests {
             assert!(of(None, modified) == Creation::Hint);
         }
     }
+}
+#[cfg(all(test, any(windows, target_os = "macos")))]
+#[test]
+fn live_detail_survives_reader_contention() {
+    // The two reader slots are process-wide. Isolate this saturation test.
+    const MARKER: &str = "HHH_CATALOG_CONTENTION_TEST";
+    if std::env::var_os(MARKER).is_none() {
+        let run = std::process::Command::new(std::env::current_exe().unwrap())
+            .arg("live_detail_survives_reader_contention")
+            .env(MARKER, "1")
+            .output()
+            .unwrap();
+        assert!(
+            run.status.success() && String::from_utf8_lossy(&run.stdout).contains("1 passed"),
+            "{}",
+            String::from_utf8_lossy(&run.stdout)
+        );
+        return;
+    }
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().canonicalize().unwrap().join("root");
+    std::fs::create_dir(&root).unwrap();
+    let scope = Scope::new(&root, &[]).unwrap();
+    let db = tmp.path().join("project.sqlite");
+    let key = [6; 32];
+    report(
+        &db,
+        &scope,
+        key,
+        Query {
+            policy: Some(Policy {
+                enabled: true,
+                skip: true,
+            }),
+            local: Some(LocalPolicy {
+                formats: vec!["gd".into()],
+            }),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let mut cat = Catalog::open(&db, &scope, key).unwrap();
+    let path = root.join("scene.gd");
+    std::fs::write(&path, b"extends Node\n@export var score = 42\n").unwrap();
+    let _first = crate::reader::Slot::reserve().unwrap();
+    let second = crate::reader::Slot::reserve().unwrap();
+    let release = std::thread::spawn(move || {
+        std::thread::sleep(std::time::Duration::from_millis(60));
+        drop(second);
+    });
+    let sample = cat.sample(&scope, &path, true).unwrap();
+    release.join().unwrap();
+    sample.local.unwrap().map(|_| ()).unwrap();
 }

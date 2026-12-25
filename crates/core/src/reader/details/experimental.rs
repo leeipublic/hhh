@@ -268,6 +268,9 @@ impl Sample {
         if !self.parts.is_empty() && !new.parts.is_empty() {
             let changed = i64::from(self.parts != new.parts);
             match ext {
+                "ase" | "aseprite" => {
+                    changes.insert("cel_pixels_changed", changed);
+                }
                 "dwg" => {
                     changes.insert(
                         "sections_changed",

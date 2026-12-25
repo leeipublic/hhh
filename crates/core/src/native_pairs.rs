@@ -124,18 +124,15 @@ unsafe extern "C" fn receive(
         }
         return;
     }
-    let temp = path
-        .extension()
-        .is_some_and(|e| e.eq_ignore_ascii_case("tmp"));
-    if !temp && !eligible(path) {
+    let temp = temporary(path, None);
+    if !temp
+        && !eligible(path)
+        && !path
+            .extension()
+            .is_some_and(|e| e.eq_ignore_ascii_case("blend1"))
+    {
         return;
     }
-    let path = if temp {
-        let Some(parent) = path.parent() else { return };
-        parent
-    } else {
-        path
-    };
     events.push_back(Entry {
         at: Instant::now(),
         path: path.to_owned(),
@@ -144,6 +141,75 @@ unsafe extern "C" fn receive(
         seq,
         flags,
     });
+}
+
+// Keep the source name only in the bounded event queue. Suffix-derived
+// names must correspond to the exact destination, even on case-sensitive volumes.
+fn temporary(path: &Path, target: Option<&Path>) -> bool {
+    if eligible(path) || crate::registry::local_format(path).is_some() {
+        return false;
+    }
+    let Some(name) = path.file_name().and_then(|s| s.to_str()) else {
+        return false;
+    };
+    if path
+        .extension()
+        .is_some_and(|e| e.eq_ignore_ascii_case("tmp") || e.eq_ignore_ascii_case("part"))
+        || name
+            .strip_prefix(".cadcraft-tmp-")
+            .is_some_and(|s| !s.is_empty())
+    {
+        return true;
+    }
+    let base = name
+        .strip_suffix('~')
+        .or_else(|| name.strip_suffix('@').filter(|n| n.ends_with(".blend")))
+        .or_else(|| {
+            name.strip_prefix('.')?
+                .strip_suffix(".craft_tmp")?
+                .rsplit_once('.')
+                .map(|(n, _)| n)
+        });
+    base.is_some_and(|s| target.is_none_or(|t| t.file_name().is_some_and(|n| n == s)))
+}
+
+// Blender moves the old generation to <name>.blend1 before installing
+// its new one. Require BOTH consecutive rename pairs and the old inode
+// still present as the sibling backup. There may be a displaced older backup.
+fn backed_up(events: &VecDeque<Entry>, from: &Entry, to: &Entry, dev: u64, old: &str) -> bool {
+    if !to.path.extension().is_some_and(|e| e == "blend") {
+        return false;
+    }
+    if from.path != to.path.with_extension("blend@") && from.path != to.path.with_extension("tmp") {
+        return false;
+    }
+    let backup = to.path.with_extension("blend1");
+    let Some(prior) = events
+        .iter()
+        .rev()
+        .find(|e| e.path == to.path && e.seq < from.seq)
+    else {
+        return false;
+    };
+    if prior.flags & (RENAME | REMOVED) != RENAME
+        || old != format!("{}:{}", dev, prior.inode)
+        || to.at.saturating_duration_since(prior.at) > Duration::from_secs(1)
+        || events.iter().any(|e| {
+            e.path == to.path
+                && (e.seq > to.seq || (e.inode == prior.inode && e.flags & REMOVED != 0))
+        })
+    {
+        return false;
+    }
+    events.iter().any(|e| {
+        e.path == backup
+            && e.seq < from.seq
+            && prior.seq.checked_add(1) == Some(e.seq)
+            && e.inode == prior.inode
+            && e.flags & (RENAME | REMOVED) == RENAME
+    }) && backup
+        .symlink_metadata()
+        .is_ok_and(|m| m.is_file() && m.dev() == dev && m.ino() == prior.inode && m.nlink() == 1)
 }
 
 impl Drop for Pairs {
@@ -263,8 +329,14 @@ impl Pairs {
         }
         if from.temp {
             let old = old?;
-            if Some(from.path.as_path()) != path.parent() || old == opened.identity {
+            if from.path.parent() != path.parent()
+                || !temporary(&from.path, Some(path))
+                || old == opened.identity
+            {
                 return None;
+            }
+            if backed_up(&events, from, to, md.dev(), old) {
+                return Some(path.to_owned());
             }
             // An overwrite additionally emits the displaced target immediately
             // after the pair. A prior unlink then create has no such proof.
@@ -363,6 +435,10 @@ mod tests {
         pair.pop_back();
         pair.pop_back();
         assert!(!matches(&pair));
+    }
+    #[test]
+    fn tracked_names_never_become_cad_temporary_files() {
+        assert!(!temporary(Path::new(".cadcraft-tmp-drawing.tscn"), None));
     }
     #[test]
     fn a_busy_reader_does_not_extend_the_window_for_a_new_job() {

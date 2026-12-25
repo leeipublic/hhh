@@ -12,6 +12,7 @@ use unicode_segmentation::UnicodeSegmentation;
 #[derive(Default)]
 pub(crate) struct Layout {
     pub table: bool,
+    pub bold_runs: u32,
     starts: Vec<usize>,
     sections: Vec<usize>,
 }
@@ -101,6 +102,7 @@ pub(super) fn read(
             docx::Fault::Encrypted => "encrypted",
             docx::Fault::Unsupported => "unsupported",
         })?;
+        out.bold_runs = Some(layout.bold_runs);
         vec![(String::new(), doc.body)]
     } else {
         hwpx::with_layout(file, Some(&mut layout))?
@@ -163,6 +165,7 @@ pub(crate) fn align(a: &Paragraphs, b: &Paragraphs) -> Option<Alignment> {
         }
         total.moves += found.moves;
         total.edits += found.edits;
+        total.uncertain_characters |= found.uncertain_characters;
         total.added += found.added;
         total.removed += found.removed;
         total.edited.extend(
@@ -198,6 +201,7 @@ pub(crate) struct Alignment {
     pub moved: Vec<(usize, usize)>,
     /// Old and new positions of the edited pairs.
     pub edited: Vec<(usize, usize)>,
+    uncertain_characters: bool,
     inserted: Vec<usize>,
     deleted: Vec<usize>,
 }
@@ -214,7 +218,7 @@ impl Alignment {
     ) -> Option<(i64, i64)> {
         // Two unmatched sides can be a replacement at the document edge,
         // or a paragraph moved and edited. Neither side is a confirmed total.
-        if self.added != 0 && self.removed != 0 {
+        if self.uncertain_characters || self.added != 0 && self.removed != 0 {
             return None;
         }
         let (x, y) = (a.1.as_ref()?, b.1.as_ref()?);
@@ -268,6 +272,8 @@ fn align_gaps<T: Hash + Eq>(old: &[T], new: &[T], single: bool) -> Alignment {
         .collect();
     let stable = increasing(anchors.iter().map(|&(i, _)| i));
     let mut result = Alignment::default();
+    let mut unmatched_old = std::collections::HashSet::new();
+    let mut unmatched_new = std::collections::HashSet::new();
     let mut kept = Vec::with_capacity(stable.len() + 1);
     let mut skip_old = vec![false; old.len()];
     let mut skip_new = vec![false; new.len()];
@@ -298,14 +304,32 @@ fn align_gaps<T: Hash + Eq>(old: &[T], new: &[T], single: bool) -> Alignment {
             .take_while(|&p| same(p))
             .count();
         let (a, b) = (&a[..a.len() - suffix], &b[..b.len() - suffix]);
+        if single {
+            // Across separate gaps these could be moved repeated paragraphs.
+            unmatched_old.extend(a.iter().map(|&x| &old[x]));
+            unmatched_new.extend(b.iter().map(|&y| &new[y]));
+        }
         let repeated = a.iter().map(|&x| &old[x]).chain(b.iter().map(|&y| &new[y]));
-        if (single && !a.is_empty() && !b.is_empty() && (a.len() != 1 || b.len() != 1))
-            || repeated
-                .into_iter()
-                .any(|k| counts[k].0 > 1 || counts[k].1 > 1)
+        // For a paragraph, identical neighbours can leave just one
+        // substitution or a pure insertion/deletion. A repeated copy
+        // cannot identify a move, but the edit count is still determined.
+        let simple = single
+            && result.moves == 0
+            && (a.is_empty() || b.is_empty() || (a.len() == 1 && b.len() == 1));
+        if simple
+            && ((!a.is_empty() && !b.is_empty() && (n == 0 || n == last))
+                || repeated.clone().any(|k| counts[k].0 > 1 || counts[k].1 > 1))
+        {
+            result.uncertain_characters = true;
+        }
+        if !simple
+            && ((single && !a.is_empty() && !b.is_empty() && (a.len() != 1 || b.len() != 1))
+                || repeated
+                    .into_iter()
+                    .any(|k| counts[k].0 > 1 || counts[k].1 > 1))
         {
             result.undecided += a.len().max(b.len());
-        } else if a.len() == b.len() && n != 0 && n != last {
+        } else if a.len() == b.len() && (simple || n != 0 && n != last) {
             result.edits += a.len();
             result
                 .edited
@@ -318,6 +342,9 @@ fn align_gaps<T: Hash + Eq>(old: &[T], new: &[T], single: bool) -> Alignment {
             result.removed += a.len();
             result.added += b.len();
         }
+    }
+    if !unmatched_old.is_disjoint(&unmatched_new) {
+        result.undecided += 1;
     }
     result
 }
@@ -399,6 +426,17 @@ mod tests {
         assert_eq!(run("", "AB").added, 2);
     }
 
+    #[test]
+    fn single_paragraph_replacements_and_contiguous_repeats() {
+        for (old, new) in [("a", "b"), ("abc", "xbc"), ("abbc", "axbc")] {
+            let delta = align_gaps(old.as_bytes(), new.as_bytes(), true);
+            assert_eq!((delta.edits, delta.undecided), (1, 0));
+        }
+        assert!(align_gaps(b"aaxbb", b"abxba", true).undecided > 0);
+        assert!(align_gaps(b"aab", b"aba", true).undecided > 0);
+        let inserted = align_gaps(b"abbc", b"abbbc", true);
+        assert_eq!((inserted.added, inserted.moves), (1, 0));
+    }
     #[test]
     fn increasing_returns_one_longest_chain() {
         assert_eq!(increasing([3, 0, 1, 2]), vec![1, 2, 3]);

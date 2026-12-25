@@ -456,6 +456,19 @@ fn inspect_sparse_cells_and_explicit_slide_order() {
     assert_eq!(report["metrics"]["populated_cells"], 1);
     assert_eq!(report["changes"]["cell_values_changed"], 1);
     assert!(!report.to_string().contains("Private"));
+    for (name, bold) in [("normal.xlsx", ""), ("bold.xlsx", "<b/>")] {
+        let mut parts = excel(1);
+        parts.push((
+            "xl/styles.xml",
+            format!(
+                r#"<styleSheet xmlns="{EXCEL}"><fonts><font>{bold}</font></fonts></styleSheet>"#
+            ),
+        ));
+        write(name, parts);
+    }
+    let styles = inspect(&scope, "bold.xlsx".as_ref(), Some("normal.xlsx".as_ref())).unwrap();
+    assert_eq!(styles["changes"]["style_table_changed"], 1);
+    assert_eq!(styles["changes"]["cell_values_changed"], 0);
     write("a.pptx", slides(false));
     write("b.pptx", slides(true));
     let report = inspect(&scope, "b.pptx".as_ref(), Some("a.pptx".as_ref())).unwrap();

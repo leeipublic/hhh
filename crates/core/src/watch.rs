@@ -662,6 +662,7 @@ fn measure(
         let deadline = Instant::now() + Duration::from_secs(30);
         let current = tokens(&snapshot.body, key, deadline);
         if current.is_some() {
+            version.extra.bold_runs = Some(layout.bold_runs);
             version.extra.paragraphs = layout.collect(key, &[(String::new(), snapshot.body)]);
         }
         let now = OffsetDateTime::now_local()

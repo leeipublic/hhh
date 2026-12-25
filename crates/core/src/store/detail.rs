@@ -86,6 +86,7 @@ pub(crate) struct Extras {
     pub optional: Option<Result<Box<Sample>>>,
     pub layers: Option<Vec<crate::reader::details::layers::Item>>,
     pub paragraphs: Option<Paragraphs>,
+    pub bold_runs: Option<u32>,
     pub prior_text: Option<crate::text::Tokens>,
     pub pixels: Option<Tag>,
     pub legacy: Option<Value>,
@@ -302,6 +303,8 @@ struct Trail {
     optional: Option<(String, Box<Sample>)>,
     layers: Option<Vec<crate::reader::details::layers::Item>>,
     paragraphs: Option<Paragraphs>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    bold_runs: Option<u32>,
     // Separate optional field keeps the old paragraph digest list readable.
     #[serde(default)]
     paragraph_spans: Option<Vec<std::ops::Range<usize>>>,
@@ -382,6 +385,12 @@ impl Store {
         if let (Some(a), Some(b)) = (&trail.layers, &x.layers) {
             crate::reader::details::layers::compare(a, b, facts);
         }
+        if let (Some(a), Some(b)) = (trail.bold_runs, x.bold_runs)
+            && a != b
+        {
+            facts.insert("bold_runs_delta".into(), i64::from(b) - i64::from(a));
+        }
+        trail.bold_runs = x.bold_runs;
         trail.layers = x.layers.clone();
         trail.paragraphs = x.paragraphs.clone();
         trail.paragraph_spans = trail.paragraphs.as_mut().and_then(|p| p.1.take());

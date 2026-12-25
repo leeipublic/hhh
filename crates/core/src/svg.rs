@@ -274,7 +274,26 @@ pub(crate) fn read(bytes: &[u8], key: &[u8; 32], deadline: Instant) -> Result<Ba
 
 pub(crate) fn compare(old: &Basis, new: &Basis) -> Map<String, Value> {
     let mut out = Map::new();
-    let found = alignment(old.list("items"), new.list("items"));
+    let mut found = alignment(old.list("items"), new.list("items"));
+    if found.undecided > 0 {
+        // Repeated groups have no stable identity. Compare occurrences in
+        // document order; only retain moves proved by unique anchors.
+        let numbered = |items: &[u64]| {
+            let mut seen = HashMap::new();
+            items
+                .iter()
+                .map(|&id| {
+                    let n = seen.entry(id).or_insert(0usize);
+                    *n += 1;
+                    (id, *n)
+                })
+                .collect::<Vec<_>>()
+        };
+        let by_order = alignment(&numbered(old.list("items")), &numbered(new.list("items")));
+        if by_order.moves == 0 && found.moves == 0 {
+            found = by_order;
+        }
+    }
     out.insert("elements_moved".into(), json!(found.moves));
     out.insert("elements_changed".into(), json!(found.edits));
     out.insert("elements_added".into(), json!(found.added));
@@ -305,6 +324,13 @@ mod tests {
 
     fn diff(a: &str, b: &str) -> Value {
         crate::local::compare_bytes("svg", a.as_bytes(), b.as_bytes()).unwrap()["changes"].clone()
+    }
+
+    #[test]
+    fn repeated_groups_can_gain_an_identical_sibling() {
+        let c = diff("<svg><g/><g/></svg>", "<svg><g/><g/><g/></svg>");
+        assert_eq!(c["elements_added"], 1);
+        assert_eq!(c["elements_moved"], 0);
     }
 
     #[test]

@@ -28,6 +28,7 @@ const CAP: usize = 8 * 1024 * 1024;
 #[serde(rename_all = "lowercase")]
 pub(crate) enum Basis {
     Tscn(u32),
+    Scene(u32, crate::tscn::Positions),
     Xlsx(u32),
     Pptx(u32),
     Office(Contents),
@@ -37,7 +38,13 @@ pub(crate) enum Basis {
 impl Basis {
     fn parse(format: &str, file: &File) -> Result<Self> {
         match child_reader(format).ok_or("unsupported")? {
-            ChildReader::Tscn => crate::tscn::read_tscn(file).map(Self::Tscn),
+            ChildReader::Tscn => {
+                let (n, detail) = crate::tscn::tracked(file)?;
+                Ok(match detail {
+                    Some(d) => Self::Scene(n, d),
+                    None => Self::Tscn(n),
+                })
+            }
             ChildReader::Xlsx | ChildReader::Pptx => {
                 let (count, detail) = sheets::tracked(file, format)?;
                 Ok(match detail {
@@ -56,7 +63,7 @@ impl Basis {
     }
     pub(crate) fn metrics(&self) -> Option<Value> {
         match self {
-            Self::Tscn(n) => Some(json!({"nodes":n})),
+            Self::Tscn(n) | Self::Scene(n, _) => Some(json!({"nodes":n})),
             Self::Xlsx(n) => Some(json!({"worksheets":n})),
             Self::Pptx(n) => Some(json!({"slides":n})),
             Self::Office(data) => Self::total(data).metrics(),
@@ -82,7 +89,7 @@ impl Basis {
     }
     fn total(data: &Contents) -> Self {
         match data {
-            Contents::Book(_) => Self::Xlsx(data.count()),
+            Contents::Book(_) | Contents::StyledBook(_, _) => Self::Xlsx(data.count()),
             Contents::Deck(_) => Self::Pptx(data.count()),
         }
     }
@@ -100,6 +107,7 @@ impl Basis {
         if !live {
             // Manually linked imports use only the v1 metrics.
             match self {
+                Self::Scene(n, _) => *self = Self::Tscn(*n),
                 Self::Office(data) => *self = Self::total(data),
                 Self::Psd(p) => (p.rgb, p.tiles, p.profile) = (None, None, None),
                 Self::Kra(k) => k.tiles = None,
@@ -116,6 +124,7 @@ impl Basis {
             *value = mac.finalize().into_bytes().into();
         };
         match self {
+            Self::Scene(_, data) => data.protect(protect),
             Self::Office(data) => data.protect(protect),
             Self::Psd(p) => {
                 for item in p.attributes.iter_mut().flatten() {
@@ -156,6 +165,9 @@ impl Basis {
             return (None, None);
         };
         let local = match (&old, self) {
+            (Self::Scene(_, a), Self::Scene(_, b)) => {
+                a.moved(b).map(|n| json!({"nodes_repositioned":n}))
+            }
             (Self::Office(a), Self::Office(b)) => {
                 let mut changes = std::collections::BTreeMap::new();
                 sheets::compare(a, b, &mut changes).then(|| json!(changes))
@@ -194,7 +206,7 @@ impl Basis {
         match (old, self) {
             (Self::Office(data), _) => self.public_changes(&Self::total(data)),
             (_, Self::Office(data)) => Self::total(data).public_changes(old),
-            (Self::Tscn(a), Self::Tscn(b)) => {
+            (Self::Tscn(a) | Self::Scene(a, _), Self::Tscn(b) | Self::Scene(b, _)) => {
                 Some(json!({"nodes_net_change":i64::from(*b)-i64::from(*a)}))
             }
             (Self::Xlsx(a), Self::Xlsx(b)) => {
@@ -366,10 +378,13 @@ fn validate(expected: ChildReader, basis: Basis) -> Result<Basis> {
     // Reject wrong units and counts outside the v1 schema before caching
     // a basis. A faulty child must not invalidate the entire import batch.
     let count = match (expected, &basis) {
-        (ChildReader::Tscn, Basis::Tscn(n))
+        (ChildReader::Tscn, Basis::Tscn(n) | Basis::Scene(n, _))
         | (ChildReader::Xlsx, Basis::Xlsx(n))
         | (ChildReader::Pptx, Basis::Pptx(n)) => Some(*n),
-        (ChildReader::Xlsx, Basis::Office(data @ Contents::Book(_)))
+        (
+            ChildReader::Xlsx,
+            Basis::Office(data @ (Contents::Book(_) | Contents::StyledBook(_, _))),
+        )
         | (ChildReader::Pptx, Basis::Office(data @ Contents::Deck(_)))
             if data.bounded() =>
         {

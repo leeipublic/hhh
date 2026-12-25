@@ -56,6 +56,8 @@ pub(crate) fn input_limit(ext: &str) -> u64 {
 struct Snapshot {
     project: Option<experimental::Sample>,
     scene: Option<crate::tscn::Declarations>,
+    bold_runs: Option<u32>,
+    layers: Option<Vec<layers::Item>>,
     placement: Option<music::Placement>,
     office: Option<sheets::Contents>,
     samples: Option<tiles::TileSet>,
@@ -198,6 +200,18 @@ pub fn inspect(scope: &Scope, current: &Path, previous: Option<&Path>) -> Result
                 now.limit("paragraph_alignment_unavailable");
             }
         }
+        if let (Some(a), Some(b)) = (then.bold_runs, now.bold_runs)
+            && a != b
+        {
+            changes.insert("bold_runs_delta", i64::from(b) - i64::from(a));
+        }
+        if let (Some(a), Some(b)) = (&then.layers, &now.layers) {
+            let mut facts = BTreeMap::new();
+            layers::compare(a, b, &mut facts);
+            if let Some(&n) = facts.get("layers_renamed") {
+                changes.insert("layers_renamed", n);
+            }
+        }
         if let (Some(a), Some(b)) = (&then.samples, &now.samples) {
             if let (Some(x), Some(y)) = (&then.composite, &now.composite)
                 && x.profile != y.profile
@@ -255,6 +269,7 @@ fn read(file: &File, ext: &str, key: &[u8; 32], comparing: bool) -> Result<Snaps
         "kra" | "psd" => {
             if ext == "kra" {
                 let data = crate::kra::read_kra(file)?;
+                result.layers = data.attributes;
                 result.samples = data.tiles;
                 if let Some(time) = data.editor_seconds {
                     result.count("editor_seconds", time);
@@ -314,9 +329,11 @@ fn read(file: &File, ext: &str, key: &[u8; 32], comparing: bool) -> Result<Snaps
 mod music;
 mod shapes;
 
-// Adobe PSD v1, three 8-bit RGB planes. Row lengths include PackBits controls.
+// Adobe PSD v1, three or four RGB planes of 8 or 16 bits. Row lengths include PackBits controls.
 // Decode once, sharing row validation between tracking, inspection and scenes.
 struct Composite {
+    stride: usize,
+    four_planes: bool,
     width: usize,
     height: usize,
     pixels: Vec<u8>,
@@ -325,10 +342,27 @@ struct Composite {
 }
 impl Composite {
     fn tiles(&self) -> Option<tiles::TileSet> {
+        if self.stride == 8 {
+            return tiles::tiles16(
+                self.width,
+                self.height,
+                if self.four_planes {
+                    tiles::PSD_PLANES16
+                } else {
+                    4
+                },
+                self.pixels.chunks_exact(self.width * 8),
+                super::cancelled,
+            );
+        }
         tiles::tiles(
             self.width,
             self.height,
-            2,
+            if self.four_planes {
+                tiles::PSD_PLANES8
+            } else {
+                2
+            },
             self.pixels.chunks_exact(self.width * 4),
             super::cancelled,
         )
@@ -342,7 +376,11 @@ fn composite(mut file: &File) -> Option<Composite> {
     file.rewind().ok()?;
     let mut header = [0; 26];
     file.read_exact(&mut header).ok()?;
-    if &header[..14] != b"8BPS\0\x01\0\0\0\0\0\0\0\x03" || header[22..] != [0, 8, 0, 3] {
+    let channels = usize::from(header[13]);
+    if &header[..13] != b"8BPS\0\x01\0\0\0\0\0\0\0"
+        || !matches!(channels, 3 | 4)
+        || !matches!(header[22..], [0, 8 | 16, 0, 3])
+    {
         return None;
     }
     let height = u32::from_be_bytes(header[14..18].try_into().ok()?) as usize;
@@ -351,12 +389,26 @@ fn composite(mut file: &File) -> Option<Composite> {
     if count == 0 || count > 16 * 1024 * 1024 || width > 16384 || height > 16384 {
         return None;
     }
-    let profile = crate::psd::composite_profile(file)?;
+    let bytes = usize::from(header[23] / 8);
+    if count * bytes > 16 * 1024 * 1024 {
+        return None;
+    }
+    let stride = 4 * bytes;
+    let mut profile = crate::psd::composite_profile(file)?;
+    // Keep the old RGB8 cache comparable, but never compare a spot/alpha
+    // plane or a changed precision to a differently encoded composite.
+    if channels != 3 || bytes != 1 {
+        profile = Sha256::new()
+            .chain_update(profile)
+            .chain_update([header[13], header[23]])
+            .finalize()
+            .into();
+    }
     let mut method = [0; 2];
     file.read_exact(&mut method).ok()?;
-    let rows = height * 3;
+    let rows = height * channels;
     let sizes = match u16::from_be_bytes(method) {
-        0 => vec![width; rows],
+        0 => vec![width * bytes; rows],
         1 => {
             let mut table = vec![0; rows * 2];
             file.read_exact(&mut table).ok()?;
@@ -376,33 +428,34 @@ fn composite(mut file: &File) -> Option<Composite> {
     }
     let mut reader = std::io::BufReader::new(file);
     let mut encoded = vec![0; *sizes.iter().max()?];
-    let mut row = vec![0; width];
-    let mut pixels = vec![255; count * 4];
+    let mut row = vec![0; width * bytes];
+    let mut pixels = vec![255; count * stride];
     let mut hash = Sha256::new();
     for (index, n) in sizes.into_iter().enumerate() {
         if super::cancelled() {
             return None;
         }
-        let bytes = &mut encoded[..n];
-        reader.read_exact(bytes).ok()?;
+        let chunk = &mut encoded[..n];
+        reader.read_exact(chunk).ok()?;
         let data = if method[1] == 1 {
-            crate::psd::unpack(bytes, &mut row)?;
+            crate::psd::unpack(chunk, &mut row)?;
             &row[..]
         } else {
-            &bytes[..]
+            &chunk[..]
         };
         hash.update(data);
-        let start = (index % height) * width * 4;
-        for (p, &sample) in pixels[start..start + width * 4]
-            .as_chunks_mut::<4>()
-            .0
-            .iter_mut()
-            .zip(data)
+        let start = (index % height) * width * stride;
+        let ch = (index / height) * bytes;
+        for (p, sample) in pixels[start..start + width * stride]
+            .chunks_exact_mut(stride)
+            .zip(data.chunks_exact(bytes))
         {
-            p[index / height] = sample;
+            p[ch..ch + bytes].copy_from_slice(sample);
         }
     }
     Some(Composite {
+        stride,
+        four_planes: channels == 4,
         width,
         height,
         pixels,
@@ -419,7 +472,17 @@ pub(super) fn track_rgb(file: &File, data: &mut crate::psd::Snapshot) {
 }
 pub(crate) fn rgb_pixels(file: &File) -> Option<(usize, usize, Vec<u8>)> {
     let image = composite(file)?;
-    Some((image.width, image.height, image.pixels))
+    let mut pixels = if image.stride == 8 {
+        image.pixels.into_iter().step_by(2).collect()
+    } else {
+        image.pixels
+    };
+    if image.four_planes && !crate::psd::read_psd(file).ok()?.merged_alpha {
+        for p in pixels.as_chunks_mut::<4>().0 {
+            p[3] = 255;
+        }
+    }
+    Some((image.width, image.height, pixels))
 }
 fn pixel_diff(a: &Composite, b: &Composite) -> Option<(usize, usize)> {
     if (a.width, a.height, a.profile) != (b.width, b.height, b.profile) {
@@ -428,17 +491,15 @@ fn pixel_diff(a: &Composite, b: &Composite) -> Option<(usize, usize)> {
     let mut changed = 0;
     for (p, q) in a
         .pixels
-        .chunks_exact(a.width * 4)
-        .zip(b.pixels.chunks_exact(b.width * 4))
+        .chunks_exact(a.width * a.stride)
+        .zip(b.pixels.chunks_exact(b.width * b.stride))
     {
         if super::cancelled() {
             return None;
         }
         changed += p
-            .as_chunks::<4>()
-            .0
-            .iter()
-            .zip(q.as_chunks::<4>().0)
+            .chunks_exact(a.stride)
+            .zip(q.chunks_exact(b.stride))
             .filter(|(x, y)| x != y)
             .count();
     }
