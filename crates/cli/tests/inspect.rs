@@ -114,7 +114,21 @@ fn scoped_paragraph_counts_do_not_expose_text_or_treat_moves_as_edits() {
         compare(&["PRIVATE", "나", "end"])["changes"]["paragraph_edits"],
         1
     );
-    assert!(compare(&["PRIVATE", "PRIVATE", "end"])["changes"]["paragraph_edits"].is_null());
+    let repeated = compare(&["PRIVATE", "PRIVATE", "end"]);
+    assert_eq!(repeated["changes"]["paragraph_edits"], 1);
+    assert_eq!(repeated["changes"]["paragraph_moves"], 0);
+    assert!(repeated["changes"]["edit_characters_added"].is_null());
+    assert!(repeated["changes"]["edit_characters_removed"].is_null());
+    // Multiple unmatched paragraphs still have no unambiguous pairing.
+    let ambiguous = compare(&["PRIVATE", "PRIVATE", "PRIVATE"]);
+    assert!(ambiguous["changes"]["paragraph_edits"].is_null());
+    assert!(
+        ambiguous["limits"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|v| v == "paragraph_alignment_unavailable")
+    );
 }
 
 #[test]
