@@ -248,7 +248,8 @@ fn larger_premiere_xml_preserves_timeline_and_checks_total_inflated_size() {
 fn ai_editing_data_uses_active_page_links_and_complete_compression() {
     use std::io::Write;
     let mut z = flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::fast());
-    z.write_all(b"%!PS-Adobe-3.0\n%%EndSetup\n%AI5_BeginLayer\n1 1 1 1 0 0 -1 0 0 0 Lb\n(PRIVATE) Ln\n1 2 m\n2 4 L\nS\nLB\n%AI5_EndLayer--\n%%PageTrailer\n%%Trailer\n%%EOF\n").unwrap();
+    let art = b"%!PS-Adobe-3.0\n%%EndSetup\n%AI5_BeginLayer\n1 1 1 1 0 0 -1 0 0 0 Lb\n(PRIVATE) Ln\n1 2 m\n2 4 L\nS\nLB\n%AI5_EndLayer--\n%%PageTrailer\n%%Trailer\n%%EOF\n";
+    z.write_all(art).unwrap();
     let data = [b"%AI12_CompressedData".as_slice(), &z.finish().unwrap()].concat();
     let doc = |data: &[u8], link: usize| {
         let mut b = b"%PDF-1.5\n".to_vec();
@@ -287,7 +288,25 @@ fn ai_editing_data_uses_active_page_links_and_complete_compression() {
     };
     let a = doc(&data, 5);
     assert_eq!(compare("ai", &a, &a)["metrics"]["ai_layers"], 1);
-    for bad in [doc(&data, 4), doc(&data[..data.len() - 2], 5)] {
+    let ai24 = [
+        b"%AI24_ZStandard_Data".as_slice(),
+        &zstd::encode_all(art.as_slice(), 1).unwrap(),
+    ]
+    .concat();
+    assert_eq!(
+        compare("ai", &a, &doc(&ai24, 5))["metrics"]["ai_subpaths"],
+        1
+    );
+    for bad in [
+        doc(&data, 4),
+        doc(&data[..data.len() - 2], 5),
+        doc(&ai24[..ai24.len() - 1], 5),
+        doc(&[ai24.as_slice(), b"extra"].concat(), 5),
+        doc(
+            &[ai24.as_slice(), &zstd::encode_all(&[][..], 1).unwrap()].concat(),
+            5,
+        ),
+    ] {
         let m = compare("ai", &a, &bad);
         assert!(m["metrics"]["ai_layers"].is_null());
         assert_eq!(m["metrics"]["painted_paths"], 0);
@@ -410,4 +429,129 @@ fn skipped_pdf_image_keeps_xref_offsets_but_is_never_page_content() {
     let ok = pdf(5);
     assert_eq!(compare("ai", &ok, &ok)["metrics"]["painted_paths"], 1);
     assert!(compare("ai", &ok, &pdf(4))["metrics"]["painted_paths"].is_null());
+}
+
+#[test]
+fn photoshop_paths_without_ai_layers_require_balanced_markers() {
+    let a = "%!PS-Adobe-2.0 EPSF-1.2\n%%EndSetup\n%Adobe_Photoshop_Path_Begin:<< /defaultFill false >>\n*u\n1 XR\n10 2 m\n0 1 2 3 4 5 C\nn\n*U\n%Adobe_Photoshop_Path_End\n%%PageTrailer\n%%EOF\n";
+    let b = a.replace("10 2 m", "11 2 m");
+    let d = compare("ai", a.as_bytes(), b.as_bytes());
+    assert_eq!(d["metrics"]["ai_layers"], 0, "{d}");
+    assert_eq!(d["metrics"]["ai_subpaths"], 1);
+    assert_eq!(d["changes"]["ai_subpath_differences"], 1);
+    for invalid in [
+        b.replace("*U\n", ""),
+        b.replace("%Adobe_Photoshop_Path_End", ""),
+        b.replace("1 XR", "showpage"),
+        b.replace("11 2 m", "NaN 2 m"),
+        b.replace("11 2 m", "11 2 m\n%AI5_BeginLayer"),
+    ] {
+        assert!(
+            compare("ai", a.as_bytes(), invalid.as_bytes())["metrics"]["ai_subpaths"].is_null()
+        );
+    }
+}
+
+#[test]
+fn ai_paints_only_linked_form_instances_with_nested_stream_metadata() {
+    let pdf = |page: &str, form: &str, params: &str| {
+        let mut data = String::from("%PDF-1.7\n");
+        let mut index = String::from("xref\n0 8\n0000000000 65535 f \n");
+        for (i, object) in [
+            "<</Type/Catalog/Pages 2 0 R>>".to_owned(),
+            "<</Type/Pages/Kids[3 0 R]/Count 1>>".to_owned(),
+            "<</Contents 4 0 R/Type/Page/Parent 2 0 R/Resources 5 0 R>>".to_owned(),
+            format!("<</Length {}>>stream\n{page}\nendstream", page.len()),
+            "<</XObject<</x0 7 0 R>>>>".to_owned(),
+            format!("<</Length 3/Type/EmbeddedFile/Params<<{params}>>>>stream\nabc\nendstream"),
+            format!("<</Length {}/Type/XObject/Subtype/Form/BBox[0 0 3 3]/Resources 5 0 R>>stream\n{form}\nendstream", form.len()),
+        ].into_iter().enumerate() {
+            index += &format!("{:010} 00000 n \n", data.len());
+            data += &format!("{} 0 obj\n{object}\nendobj\n", i+1);
+        }
+        let x = data.len();
+        format!("{data}{index}trailer\n<</Size 8/Root 1 0 R>>\nstartxref\n{x}\n%%EOF\n")
+            .into_bytes()
+    };
+    let form = "0 0 1 1 re f BT (PRIVATE) Tj ET";
+    let params = "/Size 3/ModDate(D:20260101)/Length 99";
+    let a = pdf("/x0 Do", form, params);
+    let d = compare("ai", &a, &pdf("/x0 Do /x0 Do", form, params));
+    assert_eq!(d["metrics"]["pdf_streams"], 3, "{d}");
+    assert_eq!(d["metrics"]["painted_paths"], 2);
+    assert_eq!(d["changes"]["text_runs"], 1);
+    assert_eq!(
+        compare("ai", &a, &pdf("q Q", form, params))["metrics"]["painted_paths"],
+        0
+    );
+    for bad in [
+        pdf("/x0 Do", "/x0 Do", params),
+        pdf("/x0 Do", "q", params),
+        pdf("/x0 Do", form, "/Date("),
+        pdf("/x0 Do", form, "/Size 3/Size 3"),
+        pdf("/missing Do", form, params),
+        pdf(&"/x0 Do ".repeat(4097), "q Q", params),
+    ] {
+        assert!(compare("ai", &a, &bad)["metrics"]["painted_paths"].is_null());
+    }
+}
+
+#[test]
+fn ac1032_accepts_only_the_known_data_stream_tail() {
+    use opendwg::{
+        bits::BitReader,
+        codec::crc16,
+        container::{self, SectionName::Header},
+        section::header,
+    };
+    let old = modern_dwg(1.);
+    let mut doc = container::read(&modern_dwg(2.)).unwrap();
+    let mut vars = header::decode(&doc.sections[&Header], doc.version, doc.codepage).unwrap();
+    let u = &mut vars.unknown;
+    u.unknown_bs1 = -1;
+    u.unknown_bs2 = -1;
+    u.unknown_bs3 = -1;
+    u.unknown_bs4 = -1;
+    u.unknown_bl11 = Some(0);
+    u.unknown_bl12 = Some(0);
+    u.unknown_b3 = Some(false);
+    // Move the encoded tail ahead of the strings, preserving the handles
+    // and terminal byte padding. Recompute the checksum for both variants.
+    let mut h = header::encode_r2018(&vars).unwrap();
+    let pad = header::decode_with_diagnostics(&h, doc.version, doc.codepage)
+        .unwrap()
+        .unread
+        .trailing as usize;
+    let end = h.len() - 18;
+    let mut r = BitReader::new(&h[24..end]);
+    let split = r.read_rl().unwrap();
+    r.seek_bit((split - 17) as u64).unwrap();
+    let at = split as usize - 17 - r.read_rs().unwrap() as usize;
+    let mut bits: Vec<_> = (0..(end - 24) * 8)
+        .map(|i| (h[24 + i / 8] >> (7 - i % 8)) & 1)
+        .collect();
+    let n = bits.len() - pad;
+    bits[at..n].rotate_right(77);
+    for (dst, b) in h[24..end].iter_mut().zip(bits.as_chunks::<8>().0) {
+        *dst = b.iter().fold(0u8, |v, bit| v << 1 | bit);
+    }
+    h[24..28].copy_from_slice(&(split + 77).to_le_bytes());
+    let mut save = |h: &mut [u8]| {
+        let checksum = crc16(0xc0c1, &h[16..end]);
+        h[end..end + 2].copy_from_slice(&checksum.to_le_bytes());
+        doc.sections.insert(Header, h.to_vec());
+        container::write_r2018(&doc).unwrap()
+    };
+    let good = save(&mut h);
+    let d = compare("dwg", &old, &good);
+    assert_eq!(d["changes"]["radii_changed"], 1, "{d}");
+    assert_eq!(d["metrics"]["cad_circles"], 1);
+    // A wrong tail value produces the same two warnings as the good case.
+    h[24 + (at + 5) / 8] ^= 128 >> ((at + 5) % 8);
+    let bad = save(&mut h);
+    assert_eq!(
+        opendwg::Drawing::from_bytes(&bad).unwrap().diagnostics(),
+        opendwg::Drawing::from_bytes(&good).unwrap().diagnostics()
+    );
+    assert!(compare("dwg", &old, &bad)["metrics"]["cad_circles"].is_null());
 }

@@ -445,6 +445,9 @@ export function summarize(
 // Details belong only to the local, validated pair. They are neither public
 // payload fields nor absolute counts that can be carried across versions.
 const detailLabels = () => ({
+  nodes_repositioned: localize("formats.nodeMoves"),
+  cell_styles_changed: localize("formats.cellStyles"),
+  style_table_changed: localize("formats.styleTable"),
   worksheets_changed: localize("workSummary.changedSheets"),
   cell_values_changed: localize("workSummary.cellValuesChanged"),
   formulas_changed: localize("workSummary.formulasChanged"),
@@ -478,23 +481,27 @@ function localDetail(row: Row) {
     return;
   }
   const fields =
-    format === "xlsx"
-      ? ([
-          "worksheets_changed",
-          "cell_values_changed",
-          "formulas_changed",
-          "cells_added",
-          "cells_removed",
-        ] as const)
-      : format === "pptx"
+    format === "tscn"
+      ? (["nodes_repositioned"] as const)
+      : format === "xlsx"
         ? ([
-            "slides_with_changed_text_runs",
-            "slide_moves",
-            "objects_moved",
-            "picture_parts_changed",
-            "slides_with_changed_object_counts",
+            "style_table_changed",
+            "cell_styles_changed",
+            "worksheets_changed",
+            "cell_values_changed",
+            "formulas_changed",
+            "cells_added",
+            "cells_removed",
           ] as const)
-        : [];
+        : format === "pptx"
+          ? ([
+              "slides_with_changed_text_runs",
+              "slide_moves",
+              "objects_moved",
+              "picture_parts_changed",
+              "slides_with_changed_object_counts",
+            ] as const)
+          : [];
   const result: NonNullable<Row["local_changes"]> = {};
   for (const field of fields) {
     const value = detail[field];
@@ -637,12 +644,14 @@ function optionalText(
     styles_changed: localize("formats.styles"),
     sizes_changed: localize("formats.sizes"),
     objects_moved: localize("workSummary.objectsMoved"),
+    track_volumes_changed: localize("formats.trackVolumes"),
     items_moved: localize("formats.moved"),
     length_changes: localize("formats.length"),
     sections_changed: localize("formats.sectionsChanged"),
   };
   const flags: Record<string, string> = {
     composite_changed: localize("workSummary.compositeChanged"),
+    cel_pixels_changed: localize("formats.celPixels"),
     stream_data_changed: localize("formats.streamsChanged"),
     external_data_changed: localize("formats.chunksChanged"),
     block_data_changed: localize("formats.chunksChanged"),
@@ -773,6 +782,7 @@ export function localDetailText(row: Row) {
     (format === "docx" || format === "hwpx")
   ) {
     const {
+      bold_runs_delta: bold,
       paragraph_moves: m,
       paragraph_edits: e,
       edit_characters_added: added,
@@ -780,6 +790,12 @@ export function localDetailText(row: Row) {
     } = v.facts;
     const moved = count(m) && m > 0 && m <= 10000;
     return [
+      format === "docx" && Number.isSafeInteger(bold) && bold
+        ? localize("formats.boldRuns") +
+          " " +
+          (bold > 0 ? "+" : "") +
+          bold.toLocaleString(locale())
+        : "",
       moved ? localize("workSummary.paragraphsMovedM", { m: String(m) }) : "",
       count(e) && e > 0 && e <= 10000
         ? localize("workSummary.paragraphsEditedE", { e: String(e) })
@@ -809,6 +825,7 @@ export function localDetailText(row: Row) {
     for (const [field, label] of Object.entries({
       layers_added: localize("workSummary.layersAdded"),
       layers_removed: localize("workSummary.layersRemoved"),
+      layers_renamed: localize("formats.layersRenamed"),
       layer_moves: localize("workSummary.layerOrderChanges"),
       visibility_changes: localize("workSummary.layerVisibilityChanges"),
       opacity_changes: localize("workSummary.opacityChanges"),

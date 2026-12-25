@@ -124,11 +124,15 @@ pub(super) fn ora(n: u8, path: &str) -> Vec<u8> {
     ])
 }
 pub(super) fn sketch(x: u8, zoom: u8) -> Vec<u8> {
+    sketch_version(x, zoom, 136)
+}
+pub(super) fn sketch_version(x: u8, zoom: u8, version: u16) -> Vec<u8> {
+    let meta = format!(r#"{{"version":{version},"compatibilityVersion":99}}"#);
     let user = format!(r#"{{"zoom":{zoom}}}"#);
     let page = format!(
         r#"{{"_class":"page","do_objectID":"id","layers":[{{"_class":"group","do_objectID":"g","name":"PRIVATE","frame":{{"x":{x},"y":0,"width":4,"height":4}},"layers":[{{"_class":"rectangle","do_objectID":"r","frame":{{"x":0,"y":0,"width":4,"height":4}}}}]}}]}}"#
     );
-    package(&[("meta.json",br#"{"version":136,"compatibilityVersion":99}"#),("user.json",user.as_bytes()),("document.json",br#"{"_class":"document","pages":[{"_class":"MSJSONFileReference","_ref":"pages/id"}]}"#),("pages/id.json",page.as_bytes())])
+    package(&[("meta.json",meta.as_bytes()),("user.json",user.as_bytes()),("document.json",br#"{"_class":"document","pages":[{"_class":"MSJSONFileReference","_ref":"pages/id"}]}"#),("pages/id.json",page.as_bytes())])
 }
 #[cfg(any(windows, target_os = "macos"))]
 pub(super) fn automatic() {

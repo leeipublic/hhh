@@ -79,6 +79,11 @@ fn groups_move_once_and_zoom_is_ignored() {
         1
     );
     assert!(pair("sketch", &a, &a[..60]).is_err());
+    assert_eq!(
+        pair("sketch", &a, &sketch_version(5, 1, 137)).unwrap()["changes"]["objects_moved"],
+        1
+    );
+    assert!(pair("sketch", &a, &sketch_version(5, 1, 138)).is_err());
 }
 
 #[test]
@@ -157,4 +162,28 @@ static func PRIVATE(
 #[test]
 fn automatic_formats_follow_individual_consent_and_survive_restart() {
     samples::automatic();
+}
+#[test]
+fn local_direct_edits() {
+    let a = ase(1, false);
+    let mut b = a.clone();
+    *b.last_mut().unwrap() = 0;
+    for ext in ["ase", "aseprite"] {
+        assert_eq!(
+            pair(ext, &a, &b).unwrap()["changes"]["cel_pixels_changed"],
+            1
+        );
+    }
+    let a = b"extends Node\n@export var speed: int = 1\n";
+    let b = b"extends Node\n@export var speed: int = 2\n";
+    assert_eq!(
+        pair("gd", a, b).unwrap()["changes"]["properties_changed"],
+        1
+    );
+    let a = b"[gd_resource type=\"Resource\" format=2]\n[resource]\nx = 1";
+    let b = b"[gd_resource type=\"Resource\" format=2]\n[resource]\nx = 2";
+    assert_eq!(
+        pair("tres", a, b).unwrap()["changes"]["properties_changed"],
+        1
+    );
 }

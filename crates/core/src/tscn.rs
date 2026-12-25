@@ -40,6 +40,53 @@ pub(crate) fn paths(file: &File) -> Result<(u32, DeclaredPaths)> {
     let count = inspect(file, Some(&mut paths), false)?;
     Ok((count.external, paths))
 }
+// Keep only keyed equality tags, never paths, scripts or node names.
+type Tag = [u8; 32];
+#[derive(serde::Serialize, serde::Deserialize)]
+pub(crate) struct Positions {
+    scene: Option<Tag>,
+    nodes: Vec<(Tag, Option<Tag>)>,
+}
+impl Positions {
+    pub(crate) fn protect(&mut self, protect: impl Fn(&mut Tag)) {
+        if let Some(scene) = &mut self.scene {
+            protect(scene);
+        }
+        for (id, pos) in &mut self.nodes {
+            protect(id);
+            if let Some(p) = pos {
+                protect(p);
+            }
+        }
+    }
+    pub(crate) fn moved(&self, new: &Self) -> Option<usize> {
+        if self.scene != new.scene {
+            return None;
+        }
+        let old: BTreeMap<_, _> = self.nodes.iter().copied().collect();
+        Some(
+            new.nodes
+                .iter()
+                .filter(|(id, pos)| old.get(id).is_some_and(|p| p != pos))
+                .count(),
+        )
+    }
+}
+pub(crate) fn tracked(mut file: &File) -> Result<(u32, Option<Positions>)> {
+    let original = file.stream_position().map_err(|_| BAD)?;
+    let data = diagnostic(file);
+    file.seek(SeekFrom::Start(original)).map_err(|_| BAD)?;
+    let data = data?;
+    let positions = data.detail.map(|d| Positions {
+        scene: d.scene,
+        nodes: d
+            .values
+            .into_iter()
+            .map(|(id, n)| (Sha256::digest(id.to_be_bytes()).into(), n.position))
+            .collect(),
+    });
+    Ok((data.nodes, positions))
+}
 pub(crate) fn diagnostic(file: &File) -> Result<Declarations> {
     inspect(file, None, true)
 }
@@ -453,7 +500,7 @@ struct Node {
     position: Option<[u8; 32]>,
 }
 impl Declarations {
-    // Explicit comparison only. Node IDs are scoped to the selected scene.
+    // Node IDs are scoped to the selected scene.
     pub(crate) fn compare(&self, next: &Self, out: &mut BTreeMap<&'static str, i64>) {
         let (Some(a), Some(b)) = (&self.detail, &next.detail) else {
             return;

@@ -1,6 +1,7 @@
 //! Aseprite 1.x, image layers and linked cels. No image extraction.
 //! https://github.com/aseprite/aseprite/blob/main/docs/ase-file-specs.md
 use super::*;
+use sha2::{Digest, Sha256};
 use std::{
     collections::HashSet,
     io::{Read, Seek},
@@ -52,6 +53,8 @@ pub(super) fn read(mut file: &File, out: &mut Sample) -> Result<()> {
     let mut budget = 10000usize.checked_sub(frames as usize).ok_or(LIMIT)?;
     let mut inflated = 256 * 1024 * 1024u64;
     let mut layers = Vec::new();
+    let mut pixels = Sha256::new();
+    pixels.update(depth.to_le_bytes());
     let mut seen = HashSet::new();
     let (mut time, mut links, mut direct, mut tags) = (0, 0, 0, 0);
     let mut palette = None;
@@ -95,23 +98,33 @@ pub(super) fn read(mut file: &File, out: &mut Sample) -> Result<()> {
                     take(&mut chunk, 7)?;
                     match kind {
                         0 | 2 => {
-                            let bytes =
-                                depth * u64::from(word(&mut chunk)?) * u64::from(word(&mut chunk)?);
+                            let (w, h) = (word(&mut chunk)?, word(&mut chunk)?);
+                            for v in [i, layer, w, h] {
+                                pixels.update(v.to_le_bytes());
+                            }
+                            let bytes = depth * u64::from(w) * u64::from(h);
                             if bytes == 0 {
                                 return Err(BAD);
                             }
                             inflated = inflated.checked_sub(bytes).ok_or(LIMIT)?;
                             if kind == 0 {
-                                take(&mut chunk, bytes as usize)?;
+                                pixels.update(take(&mut chunk, bytes as usize)?);
                             } else {
                                 let mut decoder = flate2::bufread::ZlibDecoder::new(chunk);
-                                if std::io::copy(
-                                    &mut decoder.by_ref().take(bytes + 1),
-                                    &mut std::io::sink(),
-                                )
-                                .map_err(|_| BAD)?
-                                    != bytes
-                                {
+                                let mut buf = [0; 8192];
+                                let mut remaining = bytes;
+                                loop {
+                                    if crate::reader::cancelled() {
+                                        return Err("cancelled");
+                                    }
+                                    let n = decoder.read(&mut buf).map_err(|_| BAD)?;
+                                    if n == 0 {
+                                        break;
+                                    }
+                                    remaining = remaining.checked_sub(n as u64).ok_or(BAD)?;
+                                    pixels.update(&buf[..n]);
+                                }
+                                if remaining != 0 {
                                     return Err(BAD);
                                 }
                                 chunk = decoder.into_inner();
@@ -174,6 +187,7 @@ pub(super) fn read(mut file: &File, out: &mut Sample) -> Result<()> {
     if !input.is_empty() || layers.is_empty() {
         return Err(BAD);
     }
+    out.parts.push(pixels.finalize().into());
     out.counts.extend([
         ("frames", frames.into()),
         ("playback_ms", time),

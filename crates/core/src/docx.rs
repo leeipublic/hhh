@@ -230,6 +230,7 @@ enum Scope {
     Flow,
     Paragraph,
     Run,
+    RunProperties,
     Text,
     Ignore,
 }
@@ -311,6 +312,8 @@ impl Story {
             "altChunk" => return Err(Fault::Unsupported),
             "p" => Paragraph,
             "r" if parent == Paragraph => Run,
+            "rPr" if parent == Run => RunProperties,
+            _ if parent == RunProperties => Ignore,
             "t" if parent == Run => Text,
             "delText" if parent == Run && self.mark.as_ref().is_some_and(|m| m.deletion) => Text,
             "ins" | "del" if parent == Paragraph => {
@@ -443,6 +446,16 @@ fn parse(
                     Scope::Ignore
                 };
                 if let Some(layout) = layout.as_deref_mut() {
+                    if story.stack.last() == Some(&Scope::RunProperties)
+                        && elem.local_name().as_ref() == "b"
+                        && word(xml.resolver().resolve_element(elem.name()).0)
+                        && matches!(
+                            attribute(xml.resolver(), &elem, "val")?.as_deref(),
+                            None | Some("1" | "on" | "true")
+                        )
+                    {
+                        layout.bold_runs += 1;
+                    }
                     match elem.local_name().as_ref() {
                         "p" if scope == Scope::Paragraph => layout.mark(story.snapshot.body.len()),
                         "tbl" if scope != Scope::Ignore => layout.table = true,

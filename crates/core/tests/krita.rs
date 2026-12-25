@@ -383,10 +383,12 @@ fn visibility_without_a_merged_image() {
         zip.write_all(b"application/x-krita").unwrap();
         zip.start_file("maindoc.xml", SimpleFileOptions::default())
             .unwrap();
-        write!(zip,r#"<DOC xmlns="http://www.calligra.org/DTD/krita"><IMAGE><layers><layer nodetype="paintlayer" uuid="{{4ce122ec-1392-423f-883c-779fa155876e}}" opacity="255" visible="{visible}"/></layers></IMAGE></DOC>"#).unwrap();
+        write!(zip,r#"<DOC xmlns="http://www.calligra.org/DTD/krita"><IMAGE><layers><layer nodetype="paintlayer" name="Layer{visible}" uuid="{{4ce122ec-1392-423f-883c-779fa155876e}}" opacity="255" visible="{visible}"/></layers></IMAGE></DOC>"#).unwrap();
         zip.finish().unwrap();
         t.reconcile().unwrap();
     }
     let rows = t.rows().unwrap();
     assert_eq!(rows[1]["detail_v2"]["facts"]["visibility_changes"], 1);
+    assert_eq!(rows[1]["detail_v2"]["facts"]["layers_renamed"], 1);
+    assert!(!rows[1].to_string().contains("Layer1"));
 }

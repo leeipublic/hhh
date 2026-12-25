@@ -337,17 +337,64 @@ pub(in crate::reader::details) fn modern(mut file: &File) -> Option<bool> {
     ))
 }
 
+// One AC1032 writer puts the final four BS, two BL and one B at the
+// end of the data stream instead of after the handles. Verify the precise
+// location and values, without changing a byte or re-encoding the drawing.
+fn data_stream_tail(bytes: &[u8], drawing: &opendwg::Drawing) -> Option<()> {
+    use opendwg::{Version, bits::BitReader, container, section::header};
+    if drawing.source_version() != Some(Version::R2018) || drawing.diagnostics().len() != 2 {
+        return None;
+    }
+    let raw = container::read(bytes).ok()?;
+    let src = raw.sections.get(&container::SectionName::Header)?;
+    // Decode the original CRC-framed header independently. Exactly these
+    // two header warnings must account for every diagnostic in the drawing.
+    let h = header::decode_with_diagnostics(src, raw.version, raw.codepage).ok()?;
+    if h.diagnostics != drawing.diagnostics()
+        || h.unread.data != 77
+        || h.unread.strings != 0
+        || h.unread.trailing >= 8
+    {
+        return None;
+    }
+    // R2018 body follows the sentinel and 64-bit byte length. This layout
+    // uses the short string-size trailer (16 bits and a presence flag).
+    let size = u32::from_le_bytes(src.get(16..20)?.try_into().ok()?) as usize;
+    let mut bits = BitReader::new(src.get(24..)?.get(..size)?);
+    let split = u64::try_from(bits.read_rl().ok()?).ok()?;
+    let length_pos = split.checked_sub(17)?;
+    bits.seek_bit(length_pos).ok()?;
+    let strings = u64::try_from(bits.read_rs().ok()?).ok()?;
+    if !bits.read_b().ok()? {
+        return None;
+    }
+    let data_end = length_pos.checked_sub(strings)?;
+    bits.seek_bit(data_end.checked_sub(77)?).ok()?;
+    for _ in 0..4 {
+        if bits.read_bs().ok()? != -1 {
+            return None;
+        }
+    }
+    (bits.read_bl().ok()? == 0
+        && bits.read_bl().ok()? == 0
+        && !bits.read_b().ok()?
+        && bits.bit_pos() == data_end)
+        .then_some(())
+}
+
 pub(in crate::reader::details) fn read_modern(file: &File) -> Option<Measurements> {
     use opendwg::{
         Drawing,
         object::{Entity, Object},
     };
-    let drawing = Drawing::from_bytes(&contents(file)?).ok()?;
+    let bytes = contents(file)?;
+    let drawing = Drawing::from_bytes(&bytes).ok()?;
     // Includes checksum mismatches and recovery from unreadable objects.
     // Never compare repaired or partial drawings as if they were complete.
     if !drawing.diagnostics().is_empty() {
-        return None;
+        data_stream_tail(&bytes, &drawing)?;
     }
+    drop(bytes);
     let mut out = Measurements::new();
     for (_, name) in TYPES {
         out.count(name, 0);

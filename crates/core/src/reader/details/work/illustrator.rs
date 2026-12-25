@@ -2,6 +2,8 @@
 //! Follow the active tree of one classic xref revision. Never execute PostScript,
 //! resolve external assets or follow unreferenced preview objects.
 use super::*;
+mod forms;
+use forms::Forms;
 use std::{collections::BTreeSet, io::Read};
 type Dict<'a> = BTreeMap<&'a [u8], &'a [u8]>;
 #[derive(Clone, Copy)]
@@ -122,6 +124,30 @@ impl<'a> Tokens<'a> {
         Some(result)
     }
 }
+// The final top-level token before "stream" is its complete dictionary.
+// Nested /Params, strings and arrays cannot supply the object's /Length.
+pub(in crate::reader::details) fn stream_info(prefix: &[u8]) -> Option<(usize, bool)> {
+    let mut tokens = Tokens(prefix.trim_ascii_end());
+    let last = loop {
+        let item = tokens.token(0)?;
+        if tokens.0.is_empty() {
+            break item;
+        }
+    };
+    if last.len() > 65536 {
+        return None;
+    }
+    let d = Tokens(last).dict()?;
+    if let Some(params) = d.get(b"Params".as_slice())
+        && params.starts_with(b"<<")
+    {
+        Tokens(params).dict()?;
+    }
+    let len = number(d.get(b"Length".as_slice())?)?;
+    let keep = matches!(d.get(b"Subtype".as_slice()).copied(), None | Some(b"/Form"));
+    Some((len, keep))
+}
+
 fn number(s: &[u8]) -> Option<usize> {
     if s.is_empty() || s.len() > 16 || !s.iter().all(u8::is_ascii_digit) {
         return None;
@@ -148,7 +174,11 @@ fn refs(value: &[u8]) -> Option<Vec<usize>> {
     }
     Some(ids)
 }
-type Objects<'a> = BTreeMap<usize, Tokens<'a>>;
+#[derive(Default)]
+struct Objects<'a> {
+    full: BTreeMap<usize, Tokens<'a>>,
+    images: BTreeSet<usize>,
+}
 type Gaps = BTreeMap<usize, (usize, usize)>;
 fn index<'a>(bytes: &'a [u8], gaps: &Gaps) -> Option<(Objects<'a>, usize)> {
     let offset = |pos: usize| match gaps.range(..=pos).next_back() {
@@ -198,7 +228,7 @@ fn index<'a>(bytes: &'a [u8], gaps: &Gaps) -> Option<(Objects<'a>, usize)> {
         return None;
     }
     let root = Tokens(trailer.get(b"Root".as_slice())?).reference()?;
-    let mut objects = Objects::new();
+    let mut objects = Objects::default();
     let mut end = off;
     for (start, i) in offsets.into_iter().rev() {
         let mut obj = Tokens(bytes.get(offset(start)?..offset(end)?)?);
@@ -207,16 +237,22 @@ fn index<'a>(bytes: &'a [u8], gaps: &Gaps) -> Option<(Objects<'a>, usize)> {
         }
         obj.expect(b"0")?;
         obj.expect(b"obj")?;
-        // Never interpret a shortened object or follow a link into a gap.
+        // Never treat a shortened object as content or follow a link into a gap.
         if gaps.range(start..end).next().is_none() {
-            objects.insert(i, obj);
+            objects.full.insert(i, obj);
+        } else if obj
+            .dict()
+            .is_some_and(|d| d.get(b"Subtype".as_slice()).copied() == Some(b"/Image"))
+        {
+            // A Do may invoke a skipped image, never parse its payload.
+            objects.images.insert(i);
         }
         end = start;
     }
     Some((objects, root))
 }
 fn dictionary<'a>(objects: &Objects<'a>, id: usize) -> Option<Dict<'a>> {
-    let mut t = *objects.get(&id)?;
+    let mut t = *objects.full.get(&id)?;
     if t.0.len() > 1024 * 1024 {
         return None;
     }
@@ -226,7 +262,13 @@ fn dictionary<'a>(objects: &Objects<'a>, id: usize) -> Option<Dict<'a>> {
 }
 fn stream(mut obj: Tokens<'_>, output: &mut Vec<u8>, max: usize) -> Option<()> {
     let d = obj.dict()?;
-    if [b"F".as_slice(), b"Subtype", b"Type", b"DecodeParms"]
+    if d.contains_key(b"Subtype".as_slice()) || d.contains_key(b"Type".as_slice()) {
+        return None;
+    }
+    decode(obj, &d, output, max)
+}
+fn decode(mut obj: Tokens<'_>, d: &Dict<'_>, output: &mut Vec<u8>, max: usize) -> Option<()> {
+    if [b"F".as_slice(), b"DecodeParms"]
         .iter()
         .any(|&k| d.contains_key(k))
     {
@@ -296,7 +338,7 @@ pub(in crate::reader::details) fn read(bytes: &[u8], gaps: &Gaps) -> Option<Meas
 fn page_features(objects: &Objects<'_>, tree: usize) -> Option<Measurements> {
     let expected = number(dictionary(objects, tree)?.get(b"Count".as_slice())?)?;
     let mut visited = BTreeSet::new();
-    let mut stack = vec![(tree, None)];
+    let mut stack = vec![(tree, None, None)];
     let mut out = Measurements::new();
     for k in METRICS {
         out.count(k, 0);
@@ -304,9 +346,9 @@ fn page_features(objects: &Objects<'_>, tree: usize) -> Option<Measurements> {
     for k in [Kind::Path, Kind::Text] {
         out.work.0.entry(k).or_default();
     }
-    let mut budget = 16 * 1024 * 1024;
+    let mut forms = Forms::new(objects);
     let mut pages = 0u32;
-    while let Some((id, parent)) = stack.pop() {
+    while let Some((id, parent, inherited)) = stack.pop() {
         if !visited.insert(id) || visited.len() > 2048 {
             return None;
         }
@@ -316,10 +358,11 @@ fn page_features(objects: &Objects<'_>, tree: usize) -> Option<Measurements> {
         {
             return None;
         }
+        let resources = d.get(b"Resources".as_slice()).copied().or(inherited);
         match *d.get(b"Type".as_slice())? {
             b"/Pages" => {
                 for i in refs(d.get(b"Kids".as_slice())?)?.into_iter().rev() {
-                    stack.push((i, Some(id)));
+                    stack.push((i, Some(id), resources));
                 }
             }
             b"/Page" => {
@@ -328,11 +371,18 @@ fn page_features(objects: &Objects<'_>, tree: usize) -> Option<Measurements> {
                     if !visited.insert(k) {
                         return None;
                     }
-                    stream(*objects.get(&k)?, &mut page, budget)?;
+                    stream(*objects.full.get(&k)?, &mut page, forms.remaining)?;
                     page.push(b' ');
                 }
-                budget = budget.checked_sub(page.len())?;
-                operations(&page, pages, &mut out)?;
+                forms.remaining = forms.remaining.checked_sub(page.len())?;
+                operations(
+                    &page,
+                    pages,
+                    &mut out,
+                    State::default(),
+                    resources,
+                    &mut forms,
+                )?;
                 pages += 1;
             }
             _ => return None,
@@ -343,6 +393,13 @@ fn page_features(objects: &Objects<'_>, tree: usize) -> Option<Measurements> {
     }
     out.count("pages", pages.into());
     Some(out)
+}
+fn finite(v: &[u8]) -> bool {
+    v.len() <= 64
+        && std::str::from_utf8(v)
+            .ok()
+            .and_then(|s| s.parse::<f64>().ok())
+            .is_some_and(f64::is_finite)
 }
 fn operation(args: &[&[u8]], op: &[u8]) -> Tag {
     let mut h = Sha256::new();
@@ -358,11 +415,18 @@ struct State {
     fill: Tag,
     stroke: Tag,
 }
-fn operations(bytes: &[u8], page: u32, out: &mut Measurements) -> Option<()> {
+fn operations<'a>(
+    bytes: &[u8],
+    page: u32,
+    out: &mut Measurements,
+    mut state: State,
+    resources: Option<&'a [u8]>,
+    forms: &mut Forms<'_, 'a>,
+) -> Option<()> {
     let mut t = Tokens(bytes);
     let mut args = vec![];
     let mut stack = vec![];
-    let mut state = State::default();
+    let mut xobjects = None;
     let mut path = Sha256::new();
     let mut active = false;
     let mut text = false;
@@ -383,16 +447,7 @@ fn operations(bytes: &[u8], page: u32, out: &mut Measurements) -> Option<()> {
             args.push(op);
             continue;
         }
-        let numeric = |n| {
-            args.len() == n
-                && args.iter().all(|v| {
-                    v.len() <= 64
-                        && std::str::from_utf8(v)
-                            .ok()
-                            .and_then(|s| s.parse::<f64>().ok())
-                            .is_some_and(f64::is_finite)
-                })
-        };
+        let numeric = |n| args.len() == n && args.iter().all(|v| finite(v));
         let token = operation(&args, op);
         match op {
             b"q" if !active && stack.len() < 128 => stack.push(state),
@@ -482,9 +537,17 @@ fn operations(bytes: &[u8], page: u32, out: &mut Measurements) -> Option<()> {
                 out.add(Kind::Text, token, token);
             }
             b"W" | b"W*" if active => (),
-            b"gs" | b"w" | b"J" | b"j" | b"M" | b"d" | b"ri" | b"i" | b"CS" | b"cs" | b"Do"
-            | b"sh" | b"BMC" | b"BDC" | b"EMC" | b"MP" | b"DP" | b"Tc" | b"Tw" | b"Tz" | b"TL"
-            | b"Tf" | b"Tr" | b"Ts" | b"Td" | b"TD" | b"Tm" | b"T*" => (),
+            b"Do" if !active && !text && args.len() == 1 => {
+                if xobjects.is_none() {
+                    xobjects = Some(forms.xobjects(resources?)?);
+                }
+                let name = args[0].strip_prefix(b"/")?;
+                let target = xobjects.as_ref()?.get(name)?;
+                forms.paint(target, state, page, out)?;
+            }
+            b"gs" | b"w" | b"J" | b"j" | b"M" | b"d" | b"ri" | b"i" | b"CS" | b"cs" | b"sh"
+            | b"BMC" | b"BDC" | b"EMC" | b"MP" | b"DP" | b"Tc" | b"Tw" | b"Tz" | b"TL" | b"Tf"
+            | b"Tr" | b"Ts" | b"Td" | b"TD" | b"Tm" | b"T*" => (),
             _ => return None,
         }
         if out.counts["painted_paths"] + out.counts["text_runs"] > 18000 {
@@ -538,24 +601,41 @@ fn editing_data(objects: &Objects<'_>, mut id: usize) -> Option<Measurements> {
         if !seen.insert(k) {
             return None;
         }
-        stream(*objects.get(&k)?, &mut packed, MAX)?;
+        stream(*objects.full.get(&k)?, &mut packed, MAX)?;
         if i == 1 {
             second = packed.len();
         }
     }
-    let marker = b"%AI12_CompressedData";
-    let z = packed
-        .strip_prefix(marker)
-        .or_else(|| packed[second..].strip_prefix(marker))?;
     let mut plain = Vec::new();
-    let mut decoder = flate2::bufread::ZlibDecoder::new(z);
-    decoder
-        .by_ref()
-        .take((MAX + 1) as u64)
-        .read_to_end(&mut plain)
-        .ok()?;
-    if decoder.total_in() != z.len() as u64 {
-        return None;
+    let data = [packed.as_slice(), &packed[second..]]
+        .into_iter()
+        .find(|v| {
+            v.starts_with(b"%AI12_CompressedData") || v.starts_with(b"%AI24_ZStandard_Data")
+        })?;
+    if let Some(z) = data.strip_prefix(b"%AI12_CompressedData") {
+        let mut decoder = flate2::bufread::ZlibDecoder::new(z);
+        decoder
+            .by_ref()
+            .take((MAX + 1) as u64)
+            .read_to_end(&mut plain)
+            .ok()?;
+        if decoder.total_in() != z.len() as u64 {
+            return None;
+        }
+    } else {
+        let z = data.strip_prefix(b"%AI24_ZStandard_Data")?;
+        let mut decoder = zstd::stream::read::Decoder::with_buffer(z)
+            .ok()?
+            .single_frame();
+        decoder.window_log_max(24).ok()?;
+        decoder
+            .by_ref()
+            .take((MAX + 1) as u64)
+            .read_to_end(&mut plain)
+            .ok()?;
+        if !decoder.finish().is_empty() {
+            return None;
+        }
     }
     artwork(&plain)
 }
@@ -575,6 +655,9 @@ pub(in crate::reader::details) fn artwork(bytes: &[u8]) -> Option<Measurements> 
         .map(<[u8]>::trim_ascii)
         .filter(|l| !l.is_empty());
     lines.find(|&l| l == b"%%EndSetup")?;
+    // Photoshop path exports have no layers. Require the explicit path
+    // markers and compound-path brackets, never accept arbitrary PostScript.
+    let mut group_start = None;
     let mut out = Measurements::new();
     let mut depth = 0;
     let mut layers = 0;
@@ -587,14 +670,39 @@ pub(in crate::reader::details) fn artwork(bytes: &[u8]) -> Option<Measurements> 
         }
     };
     while let Some(line) = lines.next() {
+        let photoshop = group_start.is_some();
         match line {
-            b"%%PageTrailer" | b"%%Trailer" if depth == 0 && layers > 0 => {
+            b"%%PageTrailer" | b"%%Trailer"
+                if depth == 0 && !photoshop && (layers > 0 || paths > 0) =>
+            {
                 out.count("ai_layers", layers);
                 out.count("ai_subpaths", paths);
                 out.work.0.entry(Kind::AiSubpath).or_default();
                 return Some(out);
             }
+            b"%%PageTrailer" | b"%%Trailer" => return None,
+            b"%Adobe_Photoshop_Path_Begin:<< /defaultFill false >>"
+            | b"%Adobe_Photoshop_Path_Begin:<< /defaultFill true >>"
+                if layers == 0 && !photoshop =>
+            {
+                if lines.next()? != b"*u" {
+                    return None;
+                }
+                group_start = Some(paths);
+            }
+            b"*U" if photoshop && path.is_none() => {
+                if paths == group_start.take()? || lines.next()? != b"%Adobe_Photoshop_Path_End" {
+                    return None;
+                }
+            }
+            b"0 XR" | b"1 XR" if photoshop && path.is_none() => continue,
+            b"n" if photoshop && path.is_some() => finish(&mut path, &mut out),
+            _ if line.starts_with(b"%Adobe_Photoshop_Path_") => return None,
             b"%AI5_BeginLayer" => {
+                if photoshop || (layers == 0 && paths != 0) {
+                    return None;
+                }
+
                 finish(&mut path, &mut out);
                 if depth >= 64 || layers + paths >= 18000 {
                     return None;
@@ -639,7 +747,7 @@ pub(in crate::reader::details) fn artwork(bytes: &[u8]) -> Option<Measurements> 
                 return None;
             }
             _ if line.starts_with(b"%") => continue,
-            _ if depth == 0 => return None,
+            _ if depth == 0 && !photoshop => return None,
             _ => {
                 let mut tokens = Tokens(line);
                 let mut coords = Vec::new();
@@ -657,20 +765,13 @@ pub(in crate::reader::details) fn artwork(bytes: &[u8]) -> Option<Measurements> 
                     b"m" | b"l" | b"L" => 2,
                     b"v" | b"V" | b"y" | b"Y" => 4,
                     b"c" | b"C" => 6,
+                    _ if photoshop => return None,
                     _ => {
                         finish(&mut path, &mut out);
                         continue;
                     }
                 };
-                if coords.len() != expected
-                    || !coords.iter().all(|v| {
-                        v.len() <= 64
-                            && std::str::from_utf8(v)
-                                .ok()
-                                .and_then(|n| n.parse::<f64>().ok())
-                                .is_some_and(f64::is_finite)
-                    })
-                {
+                if coords.len() != expected || !coords.iter().all(|v| finite(v)) {
                     return None;
                 }
                 if op == b"m" {

@@ -97,6 +97,9 @@ export type Row = {
   relative: string;
   // Local-only, authenticated by the host. Never copy into a publication.
   local_changes?: {
+    nodes_repositioned?: number;
+    style_table_changed?: number;
+    cell_styles_changed?: number;
     worksheets_changed?: number;
     address_compared_sheets?: number;
     cell_values_changed?: number;

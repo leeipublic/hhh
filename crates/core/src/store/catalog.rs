@@ -143,6 +143,7 @@ mod file_time {
 }
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Creation {
+    AfterRemoval,
     None,
     Hint,
     DuringWatch,
@@ -1258,6 +1259,24 @@ impl Catalog {
                 );
             }
         };
+        // The debounce window can contain both an unlink and the arrival of
+        // an unrelated document. A rename alone does not imply deletion.
+        if creation == Creation::AfterRemoval
+            && let Some(prior) = &old
+            && prior.id != new.id
+        {
+            self.log(
+                session,
+                rel,
+                "deleted",
+                (Some(prior.size), Some(0)),
+                None,
+                at,
+                None,
+            )?;
+            local_formats::forget(&self.db, &k)?;
+            old = None;
+        }
         if create
             && let Some(previous) = &old
             && let Some(cut) = previous.baseline_at

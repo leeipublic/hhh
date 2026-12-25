@@ -6,6 +6,8 @@
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 const SIDE: usize = 64;
+pub(crate) const PSD_PLANES8: u32 = 5;
+pub(crate) const PSD_PLANES16: u32 = 6;
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct TileSet {
     width: usize,
@@ -91,11 +93,16 @@ impl<const N: usize> Builder<N> {
         for (part, digest) in row.chunks(SIDE * N).zip(&mut self.band) {
             for pixel in part.as_chunks::<N>().0 {
                 // Colour under a fully transparent pixel is not visible.
-                digest.update(if pixel[N - N / 4..].iter().all(|&b| b == 0) {
-                    &[0; N]
-                } else {
-                    pixel
-                });
+                // A fourth PSD channel can be an arbitrary saved selection.
+                digest.update(
+                    if !matches!(self.encoding, PSD_PLANES8 | PSD_PLANES16)
+                        && pixel[N - N / 4..].iter().all(|&b| b == 0)
+                    {
+                        &[0; N]
+                    } else {
+                        pixel
+                    },
+                );
             }
         }
         self.top += 1;

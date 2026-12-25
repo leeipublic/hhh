@@ -474,3 +474,86 @@ fn unknown_paragraph_matches_do_not_claim_character_edits() {
 
 #[path = "support/comparison_pairs.rs"]
 mod comparison_pairs;
+
+#[test]
+fn composite_uses_all_samples_in_rgb_and_four_channel_documents() {
+    for (depth, channels) in [(8, 4), (16, 3), (16, 4)] {
+        let mut bytes = psd(2, 1, false, 0);
+        bytes[13] = channels;
+        bytes[23] = depth;
+        bytes.resize(40 + 2 * usize::from(channels) * usize::from(depth / 8), 0);
+        let mut changed = bytes.clone();
+        *changed.last_mut().unwrap() = 1;
+        assert_eq!(
+            compare("psd", &bytes, &changed)["changes"]["changed_pixels"],
+            1
+        );
+    }
+}
+#[test]
+fn track_gain_and_scene_position() {
+    let a = "<REAPER_PROJECT 0.1\n<TRACK\nVOLPAN 1 0 -1 -1 1\n>\n>\n";
+    let b = a.replace("VOLPAN 1", "VOLPAN 0.5");
+    assert_eq!(
+        compare("rpp", a.as_bytes(), b.as_bytes())["changes"]["track_volumes_changed"],
+        1
+    );
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("scene");
+    fs::create_dir(&root).unwrap();
+    let mut t =
+        hhh_core::watch::Tracker::with_key(&root, &tmp.path().join("data"), &[], [1; 32]).unwrap();
+    for x in [1, 2] {
+        fs::write(root.join("main.tscn"),format!("[gd_scene format=3]\n[node name=\"Scene\" type=\"Node2D\" unique_id=42]\nposition = Vector2({x}, 0)\n")).unwrap();
+        t.reconcile().unwrap();
+    }
+    assert_eq!(
+        t.rows().unwrap()[1]["local_changes"]["nodes_repositioned"],
+        1
+    );
+}
+
+#[test]
+fn direct_bold_runs_are_not_text_edits() {
+    let tmp = tempfile::tempdir().unwrap();
+    let make = |value| {
+        let p = tmp.path().join("bold.docx");
+        docx::write_package(
+            &p,
+            &format!(
+                r#"<w:document xmlns:w="{}"><w:body><w:p><w:r><w:rPr><w:b w:val="{value}"/></w:rPr><w:t>abc</w:t></w:r></w:p></w:body></w:document>"#,
+                docx::WORD
+            ),
+            "",
+        );
+        fs::read(p).unwrap()
+    };
+    let result = compare("docx", &make(0), &make(1));
+    assert_eq!(result["changes"]["bold_runs_delta"], 1);
+    assert_eq!(result["changes"]["characters"], 0);
+}
+#[test]
+fn track_reorder_does_not_change_gain() {
+    let track =
+        |id, n| format!("<TRACK {{00000000-0000-0000-0000-00000000000{id}}}\nVOLPAN {n} 0\n>\n");
+    let a = track(1, 1);
+    let b = track(2, 0);
+    let x = format!("<REAPER_PROJECT 0.1\n{a}{b}>\n");
+    let y = format!("<REAPER_PROJECT 0.1\n{b}{a}>\n");
+    assert_eq!(
+        compare("rpp", x.as_bytes(), y.as_bytes())["changes"]["track_volumes_changed"],
+        0
+    );
+}
+
+#[test]
+fn fourth_channel_zero_does_not_hide_encoded_sample_changes() {
+    let mut a = psd(1, 1, false, 0);
+    a[13] = 4;
+    a.push(0);
+    let mut b = a.clone();
+    b[40] = 1;
+    let report = compare("psd", &a, &b);
+    assert_eq!(report["changes"]["changed_pixels"], 1);
+    assert_eq!(report["changes"]["changed_sample_area_upper_bound"], 1);
+}

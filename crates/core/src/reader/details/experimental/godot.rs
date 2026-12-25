@@ -8,10 +8,18 @@ pub(super) struct Source {
     values: BTreeMap<Tag, Tag>,
     #[serde(with = "super::pairs")]
     signatures: BTreeMap<Tag, Tag>,
+    #[serde(
+        default,
+        with = "super::pairs",
+        skip_serializing_if = "BTreeMap::is_empty"
+    )]
+    globals: BTreeMap<Tag, Tag>,
+    #[serde(default)]
+    globals_measured: bool,
 }
 impl Source {
     pub(super) fn protect(&mut self, f: impl Fn(Tag) -> Tag) {
-        for map in [&mut self.values, &mut self.signatures] {
+        for map in [&mut self.values, &mut self.signatures, &mut self.globals] {
             *map = std::mem::take(map)
                 .into_iter()
                 .map(|(k, v)| (f(k), f(v)))
@@ -42,6 +50,16 @@ impl Source {
             .filter(|k| other.values.contains_key(*k))
             .count();
         let script = ext == "gd";
+        if script && self.globals_measured && other.globals_measured {
+            let common = self
+                .globals
+                .keys()
+                .filter(|k| other.globals.contains_key(*k))
+                .count();
+            out.insert("properties_changed", changed(&self.globals, &other.globals));
+            out.insert("properties_added", (other.globals.len() - common) as i64);
+            out.insert("properties_removed", (self.globals.len() - common) as i64);
+        }
         if script {
             out.insert(
                 "function_signatures_changed",
@@ -162,6 +180,34 @@ fn functions(text: &str, key: &Tag, src: &mut Source) -> Result<()> {
             src.add(key, n, &body)?;
             body.clear();
         }
+        // Only direct top-level declarations, never comments, strings
+        // or local variables inside a function.
+        let decl = line
+            .strip_prefix("@export ")
+            .or_else(|| line.strip_prefix("static "))
+            .unwrap_or(line)
+            .trim_start();
+        if let Some(rest) = decl
+            .strip_prefix("var ")
+            .or_else(|| decl.strip_prefix("const "))
+        {
+            let id = rest
+                .trim_start()
+                .split([':', '=', ' ', '\t'])
+                .next()
+                .ok_or(BAD)?;
+            if id.is_empty()
+                || !id.chars().all(|c| c.is_alphanumeric() || c == '_')
+                || src.globals.len() >= 32768
+                || src
+                    .globals
+                    .insert(tag(key, 84, id), tag(key, 85, line))
+                    .is_some()
+            {
+                return Err(BAD);
+            }
+            continue;
+        }
         let Some(def) = line
             .strip_prefix("static ")
             .unwrap_or(line)
@@ -183,7 +229,7 @@ fn functions(text: &str, key: &Tag, src: &mut Source) -> Result<()> {
     if let Some(n) = name {
         src.add(key, n, &body)?;
     }
-    if src.values.is_empty() {
+    if src.values.is_empty() && src.globals.is_empty() {
         return Err("unsupported");
     }
     Ok(())
@@ -199,7 +245,7 @@ fn resources(text: &str, key: &Tag, src: &mut Source) -> Result<u64> {
         || !header
             .trim_end_matches(']')
             .split_whitespace()
-            .any(|s| s == "format=3")
+            .any(|s| matches!(s, "format=3" | "format=2"))
     {
         return Err("unsupported");
     }
@@ -222,6 +268,14 @@ fn resources(text: &str, key: &Tag, src: &mut Source) -> Result<u64> {
                 line.split_once(" id=\"")
                     .and_then(|(_, s)| s.split_once('"'))
                     .map(|(s, _)| s)
+                    .or_else(|| {
+                        line.split_once(" id=")?
+                            .1
+                            .trim_end_matches(']')
+                            .split_whitespace()
+                            .next()
+                            .filter(|s| s.parse::<u32>().is_ok())
+                    })
                     .filter(|s| !s.is_empty() && s.len() < 129 && !s.contains(['@', ':']))
                     .ok_or(BAD)?
             } else {
@@ -258,6 +312,7 @@ pub(super) fn read(mut file: &File, ext: &str, key: &Tag, sample: &mut Sample) -
     let mut src = Source::default();
     if ext == "gd" {
         functions(&text, key, &mut src)?;
+        src.globals_measured = true;
         sample.counts.insert("functions", src.values.len() as u64);
     } else {
         sample

@@ -354,29 +354,8 @@ fn pdf_parts(
             return None;
         }
         let prefix = prefix.strip_suffix(b"stream")?;
-        let dict = prefix.trim_ascii_end().strip_suffix(b">>")?;
-        let start = dict.windows(2).rposition(|w| w == b"<<")?;
-        let dict = &dict[start + 2..];
-        if dict.len() > 65536 || dict.iter().any(|c| matches!(c, b'%' | b'(' | b')')) {
-            return None;
-        }
-        let i = dict.windows(7).position(|w| w == b"/Length")?;
-        let rest = &dict[i + 7..];
-        if !rest.first()?.is_ascii_whitespace() {
-            return None;
-        }
-        let rest = rest.trim_ascii_start();
-        let digits = rest.iter().take_while(|c| c.is_ascii_digit()).count();
-        let len = std::str::from_utf8(&rest[..digits])
-            .ok()?
-            .parse::<usize>()
-            .ok()?;
-        let tail = rest[digits..].trim_ascii_start();
-        if (!tail.is_empty() && !tail.starts_with(b"/")) || tail.windows(7).any(|w| w == b"/Length")
-        {
-            return None;
-        }
-        let skip = len > 16 << 20 || dict.windows(8).any(|w| w == b"/Subtype");
+        let (len, keep) = work::illustrator::stream_info(prefix)?;
+        let skip = len > 16 << 20 || !keep;
         let mut ch = [0];
         input.read_exact(&mut ch).ok()?;
         if ch[0] == b'\r' {

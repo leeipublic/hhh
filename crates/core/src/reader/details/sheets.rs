@@ -27,20 +27,26 @@ use std::{
 const MAX_TRACKED_PARTS: u32 = 256;
 const MAX_TRACKED_CELLS: usize = 4096;
 #[derive(Serialize, Deserialize)]
-pub(crate) struct Cell(Tag, (bool, Tag), #[serde(default)] Option<(Tag, Tag)>);
+pub(crate) struct Cell(
+    Tag,
+    (bool, Tag),
+    #[serde(default)] Option<(Tag, Tag)>,
+    #[serde(default)] Option<u32>,
+);
 type Cells = Vec<Cell>;
 #[derive(Serialize, Deserialize)]
 pub(crate) struct Slide(Tag, Tag, Tag, #[serde(default)] Option<Vec<Shape>>);
 #[derive(Serialize, Deserialize)]
 pub(crate) enum Contents {
     Book(Vec<(Tag, Cells)>),
+    StyledBook(Vec<(Tag, Cells)>, Tag),
     Deck(Vec<Slide>),
 }
 
 impl Contents {
     pub(crate) fn count(&self) -> u32 {
         match self {
-            Self::Book(v) => v.len() as u32,
+            Self::Book(v) | Self::StyledBook(v, _) => v.len() as u32,
             Self::Deck(v) => v.len() as u32,
         }
     }
@@ -48,7 +54,7 @@ impl Contents {
     pub(crate) fn bounded(&self) -> bool {
         self.count() <= MAX_TRACKED_PARTS
             && match self {
-                Self::Book(v) => {
+                Self::Book(v) | Self::StyledBook(v, _) => {
                     v.iter().map(|(_, cells)| cells.len()).sum::<usize>() <= MAX_TRACKED_CELLS
                 }
                 Self::Deck(x) => {
@@ -62,11 +68,14 @@ impl Contents {
     }
 
     pub(crate) fn protect(&mut self, mut protect: impl FnMut(&mut Tag)) {
+        if let Self::StyledBook(_, style) = self {
+            protect(style);
+        }
         match self {
-            Self::Book(v) => {
+            Self::Book(v) | Self::StyledBook(v, _) => {
                 for (id, cells) in v {
                     protect(id);
-                    for Cell(address, (_, value), location) in cells {
+                    for Cell(address, (_, value), location, _) in cells {
                         if let Some((row, col)) = location {
                             protect(row);
                             protect(col);
@@ -122,12 +131,12 @@ pub(super) fn read(file: &File, ext: &str, key: &Tag, out: &mut Snapshot) -> Res
     out.count(metric, manifest.parts.len() as u32);
     match parse(file, ext, key, manifest, 100000) {
         Ok(data) => {
-            if let Contents::Book(sheets) = &data {
+            if let Contents::Book(sheets) | Contents::StyledBook(sheets, _) = &data {
                 let cells = sheets.iter().flat_map(|(_, cells)| cells);
                 out.count("populated_cells", cells.clone().count() as u32);
                 out.count(
                     "formula_cells",
-                    cells.filter(|Cell(_, (formula, _), _)| *formula).count() as u32,
+                    cells.filter(|Cell(_, (formula, _), _, _)| *formula).count() as u32,
                 );
             }
             out.office = Some(data);
@@ -200,7 +209,15 @@ fn parse(
         Contents::Deck(deck)
     } else {
         book.sort_unstable_by_key(|(id, _)| *id);
-        Contents::Book(book)
+        // An editor can rewrite a font or fill while leaving every cell's
+        // style index unchanged. Report the part change separately.
+        if package.contains("xl/styles.xml")
+            && let Ok(xml) = part(&mut package, "xl/styles.xml")
+        {
+            Contents::StyledBook(book, tag(key, 11, &xml))
+        } else {
+            Contents::Book(book)
+        }
     })
 }
 
@@ -410,7 +427,11 @@ fn sheet(
                             }
                             let (col, r) =
                                 raw.split_at(raw.find(|c: char| c.is_ascii_digit()).ok_or(BAD)?);
-                            current = Some((addr, (tag(id, 6, r), tag(id, 7, col))));
+                            let style = match e.try_get_attribute("s").map_err(|_| BAD)? {
+                                Some(_) => get(&e, "s")?.parse::<u32>().ok(),
+                                None => Some(0),
+                            };
+                            current = Some((addr, (tag(id, 6, r), tag(id, 7, col)), style));
                             kind = if e.try_get_attribute("t").map_err(|_| BAD)?.is_some() {
                                 get(&e, "t")?
                             } else {
@@ -472,7 +493,7 @@ fn sheet(
                     } else {
                         continue;
                     };
-                    cells.push(Cell(addr.0, entry, Some(addr.1)));
+                    cells.push(Cell(addr.0, entry, Some(addr.1), addr.2));
                 }
                 if depth == 1 {
                     in_data = false;
@@ -494,7 +515,7 @@ fn sheet(
 type RowIndex = HashMap<Vec<(Tag, bool, Tag)>, Tag>;
 fn unique_rows(cells: &Cells) -> Option<RowIndex> {
     let mut rows: BTreeMap<Tag, Vec<(Tag, bool, Tag)>> = BTreeMap::new();
-    for Cell(_, (formula, value), location) in cells {
+    for Cell(_, (formula, value), location, _) in cells {
         let (row, col) = (*location)?;
         rows.entry(row).or_default().push((col, *formula, *value));
     }
@@ -509,8 +530,17 @@ fn unique_rows(cells: &Cells) -> Option<RowIndex> {
 }
 
 pub(crate) fn compare(a: &Contents, b: &Contents, out: &mut BTreeMap<&'static str, i64>) -> bool {
+    if let (Contents::StyledBook(_, x), Contents::StyledBook(_, y)) = (a, b)
+        && x != y
+    {
+        out.insert("style_table_changed", 1);
+    }
     match (a, b) {
-        (Contents::Book(a), Contents::Book(b)) if a.len() == b.len() => {
+        (
+            Contents::Book(a) | Contents::StyledBook(a, _),
+            Contents::Book(b) | Contents::StyledBook(b, _),
+        ) if a.len() == b.len() => {
+            let mut styles = 0;
             let mut formulas = 0;
             let mut values = 0;
             let mut added = 0;
@@ -521,7 +551,7 @@ pub(crate) fn compare(a: &Contents, b: &Contents, out: &mut BTreeMap<&'static st
                 if id != next {
                     return false;
                 }
-                let before = (formulas, values, added, removed);
+                let before = (formulas, values, added, removed, styles);
                 let mut skipped_old = std::collections::HashSet::new();
                 let mut skipped_new = std::collections::HashSet::new();
                 let by_row = if let (Some(old), Some(current)) = (unique_rows(x), unique_rows(y)) {
@@ -539,19 +569,22 @@ pub(crate) fn compare(a: &Contents, b: &Contents, out: &mut BTreeMap<&'static st
                 };
                 let mut x: HashMap<_, _> = x
                     .iter()
-                    .filter_map(|Cell(addr, value, loc)| {
+                    .filter_map(|Cell(addr, value, loc, style)| {
                         (!loc.is_some_and(|(r, _)| skipped_old.contains(&r)))
-                            .then_some((*addr, *value))
+                            .then_some((*addr, (*value, *style)))
                     })
                     .collect();
-                for Cell(addr, v, loc) in y {
+                for Cell(addr, v, loc, style) in y {
                     if loc.is_some_and(|(r, _)| skipped_new.contains(&r)) {
                         continue;
                     }
-                    let Some(old) = x.remove(addr) else {
+                    let Some((old, prior_style)) = x.remove(addr) else {
                         added += 1;
                         continue;
                     };
+                    if prior_style.is_some() && style.is_some() && prior_style != *style {
+                        styles += 1;
+                    }
                     if old != *v {
                         if old.0 || v.0 {
                             formulas += 1;
@@ -561,13 +594,16 @@ pub(crate) fn compare(a: &Contents, b: &Contents, out: &mut BTreeMap<&'static st
                     }
                 }
                 removed += x.len() as i64;
-                if !skipped_old.is_empty() || before != (formulas, values, added, removed) {
+                if !skipped_old.is_empty() || before != (formulas, values, added, removed, styles) {
                     sheets += 1;
                     by_address += i64::from(!by_row);
                 }
             }
             if by_address > 0 {
                 out.insert("address_compared_sheets", by_address);
+            }
+            if styles > 0 {
+                out.insert("cell_styles_changed", styles);
             }
             out.insert("worksheets_changed", sheets);
             out.insert("cell_values_changed", values);

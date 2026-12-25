@@ -273,7 +273,7 @@ fn objects(key: &Tag, items: &mut Items, parent: Tag, layers: &Value, depth: u32
 fn sketch(pkg: &mut Package, key: &Tag, s: &mut Sample) -> Result<Drawing> {
     let mut json = |p: &str| serde_json::from_slice::<Value>(&bytes(pkg, p)?).map_err(|_| BAD);
     let meta = json("meta.json")?;
-    if meta["version"] != 136 || meta["compatibilityVersion"] != 99 {
+    if !matches!(meta["version"].as_u64(), Some(136 | 137)) || meta["compatibilityVersion"] != 99 {
         return Err("unsupported");
     }
     let document = json("document.json")?;
