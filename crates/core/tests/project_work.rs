@@ -439,6 +439,22 @@ fn photoshop_paths_without_ai_layers_require_balanced_markers() {
     assert_eq!(d["metrics"]["ai_layers"], 0, "{d}");
     assert_eq!(d["metrics"]["ai_subpaths"], 1);
     assert_eq!(d["changes"]["ai_subpath_differences"], 1);
+    let wrap = |source: &str| {
+        source
+            .replace(
+                "%%EndSetup\n",
+                "%%EndSetup\n%AI5_BeginLayer\n1 1 1 1 0 0 0 0 0 0 Lb\n(QA) Ln\n",
+            )
+            .replace("%%PageTrailer", "LB\n%AI5_EndLayer--\n%%PageTrailer")
+    };
+    let layered = wrap(&b);
+    let d = compare("ai", wrap(a).as_bytes(), layered.as_bytes());
+    assert_eq!(d["metrics"]["ai_layers"], 1, "{d}");
+    assert_eq!(d["changes"]["ai_subpath_differences"], 1);
+    let crossed = layered
+        .replace("LB\n%AI5_EndLayer--\n", "")
+        .replace("*U\n", "LB\n%AI5_EndLayer--\n*U\n");
+    assert!(compare("ai", a.as_bytes(), crossed.as_bytes())["metrics"]["ai_subpaths"].is_null());
     for invalid in [
         b.replace("*U\n", ""),
         b.replace("%Adobe_Photoshop_Path_End", ""),

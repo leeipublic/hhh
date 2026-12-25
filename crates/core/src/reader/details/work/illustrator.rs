@@ -655,7 +655,7 @@ pub(in crate::reader::details) fn artwork(bytes: &[u8]) -> Option<Measurements> 
         .map(<[u8]>::trim_ascii)
         .filter(|l| !l.is_empty());
     lines.find(|&l| l == b"%%EndSetup")?;
-    // Photoshop path exports have no layers. Require the explicit path
+    // Photoshop paths may be standalone or inside a layer. Require path
     // markers and compound-path brackets, never accept arbitrary PostScript.
     let mut group_start = None;
     let mut out = Measurements::new();
@@ -683,7 +683,7 @@ pub(in crate::reader::details) fn artwork(bytes: &[u8]) -> Option<Measurements> 
             b"%%PageTrailer" | b"%%Trailer" => return None,
             b"%Adobe_Photoshop_Path_Begin:<< /defaultFill false >>"
             | b"%Adobe_Photoshop_Path_Begin:<< /defaultFill true >>"
-                if layers == 0 && !photoshop =>
+                if (layers == 0 || depth > 0) && !photoshop && path.is_none() =>
             {
                 if lines.next()? != b"*u" {
                     return None;
@@ -733,7 +733,7 @@ pub(in crate::reader::details) fn artwork(bytes: &[u8]) -> Option<Measurements> 
                 layers += 1;
                 depth += 1;
             }
-            b"LB" if depth > 0 => {
+            b"LB" if depth > 0 && !photoshop => {
                 if !matches!(lines.next()?, b"%AI5_EndLayer--" | b"%AI5_EndLayer") {
                     return None;
                 }
