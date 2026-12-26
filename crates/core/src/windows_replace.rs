@@ -17,7 +17,7 @@ pub(super) enum Chain {
     From(Instant, PathBuf, Proof),
     Leaving(Instant, PathBuf, Replaced),
     Aside(Instant, PathBuf, Replaced, PathBuf),
-    Taking(Instant, PathBuf, Replaced, PathBuf),
+    Taking(Instant, PathBuf, Replaced, Fresh),
 }
 
 /// What the document's name held before a save.
@@ -50,10 +50,21 @@ impl Proof {
         })
     }
     pub(super) fn valid(&self, t: &Tracker, path: &Path, now: &Opened) -> bool {
+        self.valid_since(t, path, &now.stamp(), now.changed().ok())
+    }
+    /// `named` is when the saved file got its name, or last changed otherwise.
+    /// The name of a sealed version can have changed again since.
+    pub(super) fn valid_since(
+        &self,
+        t: &Tracker,
+        path: &Path,
+        now: &Stamp,
+        named: Option<std::time::SystemTime>,
+    ) -> bool {
         t.automatic_replacement
             && t.staged.is_none()
             && !t.lost.load(Ordering::Acquire)
-            && self.new.matches(now)
+            && self.new == *now
             && t.known_parent(path, &self.was.parent)
             && t.present.get(path).is_some_and(|known| match known {
                 Some(stamp) => stamp.identity() == self.was.old,
@@ -62,13 +73,13 @@ impl Proof {
             && t.scope
                 .parent_identity(path)
                 .is_ok_and(|p| p == self.was.parent)
-            && self.vacated(t, now)
+            && self.vacated(t, named)
     }
     /// The saved file no longer has the temporary name. The next save may
     /// already be using it for a new file, which was written after this one
     /// got its name. A file that had the document's name before was written
     /// earlier: if it is there, two files traded their names, which is no save.
-    fn vacated(&self, t: &Tracker, now: &Opened) -> bool {
+    fn vacated(&self, t: &Tracker, named: Option<std::time::SystemTime>) -> bool {
         let begun = Instant::now();
         // That next save may take or leave the name between the two looks.
         for look in 0.. {
@@ -79,7 +90,7 @@ impl Proof {
                     && id != self.new.identity()
                     && id != self.was.old
                     && self.was.unread.iter().all(|file| file != id)
-                    && now.changed().is_ok_and(|named| other.modified() > named);
+                    && named.is_some_and(|named| other.modified() > named);
             }
             match t.scope.confirmed_absent(&self.temp, &self.was.parent) {
                 Ok(true) => return true,
@@ -100,14 +111,28 @@ impl Proof {
 }
 
 /// A file that is no document, with its last notice and whether it was
-/// written since its creation was seen.
-pub(super) struct Fresh(Instant, PathBuf, bool);
+/// written since its creation was seen. The last field is the last notice that
+/// came after a pause. ReplaceFile also changes the attributes of a file
+/// written long ago, such as a backup it puts back, so only the time of the
+/// file tells whether that was a write.
+pub(super) struct Fresh(Instant, PathBuf, bool, Option<Instant>);
+impl Fresh {
+    fn written_for_this_save(&self, file: &Stamp) -> bool {
+        // File times can be as coarse as the system's clock tick.
+        const TICK: Duration = Duration::from_millis(20);
+        let Some(resumed) = self.3 else { return true };
+        file.modified().elapsed().is_ok_and(|age| {
+            // A later time is that of an edit under the document's name.
+            age <= resumed.elapsed() + QUIET && age + TICK >= self.0.elapsed()
+        })
+    }
+}
 const FRESH: usize = 1024;
 
 impl Tracker {
-    /// Follow files created beside documents. Returns true when this notice
+    /// Follow files created beside documents. Returns the file when this notice
     /// takes the name from one that was created and written just now.
-    fn fresh_file_left(&mut self, at: Instant, path: &Path, kind: EventKind) -> bool {
+    fn fresh_file_left(&mut self, at: Instant, path: &Path, kind: EventKind) -> Option<Fresh> {
         let known = self.fresh.iter().position(|f| f.1 == path);
         match kind {
             EventKind::Create(_) => {
@@ -120,23 +145,31 @@ impl Tracker {
                     {
                         self.fresh.remove(oldest);
                     }
-                    self.fresh.push(Fresh(at, path.to_owned(), false));
+                    self.fresh.push(Fresh(at, path.to_owned(), false, None));
                 }
             }
             EventKind::Modify(ModifyKind::Name(_)) | EventKind::Remove(_) => {
                 return known
                     .map(|i| self.fresh.remove(i))
-                    .is_some_and(|f| f.2 && at.saturating_duration_since(f.0) <= QUIET);
+                    .filter(|f| f.2 && at.saturating_duration_since(f.0) <= QUIET);
             }
             EventKind::Modify(_) => {
-                if let Some(i) = known {
-                    self.fresh[i].0 = at;
-                    self.fresh[i].2 = true;
+                if let Some(file) = known.map(|i| &mut self.fresh[i]) {
+                    if at.saturating_duration_since(file.0) > QUIET {
+                        file.3 = Some(at);
+                    }
+                    file.0 = at;
+                    file.2 = true;
                 }
             }
             _ => {}
         }
-        false
+        None
+    }
+    fn is_fresh(&self, at: Instant, path: &Path) -> bool {
+        self.fresh
+            .iter()
+            .any(|f| f.1 == path && f.2 && at.saturating_duration_since(f.0) <= QUIET)
     }
     /// What a save of this document replaces. Either the name still held the
     /// recorded file and no newer contents are waiting, or it held a file
@@ -235,18 +268,23 @@ impl Tracker {
             ) if recent(first) && p.parent() == dest.parent() && !eligible(p) => {
                 Some(Aside(first, dest, was, p.clone()))
             }
-            // Attributes of the file that stepped aside, or of the folder.
-            // Neither says anything about the name the document had.
+            // Attributes of the file that stepped aside, of the folder, or of
+            // the new file: ReplaceFile gives it those of the old one, mostly
+            // but not always after its rename. None of them says anything
+            // about the name the document had.
             (Some(Aside(first, dest, was, aside)), EventKind::Modify(ModifyKind::Any))
-                if recent(first) && (p == &aside || dest.parent() == Some(p.as_path())) =>
+                if recent(first)
+                    && (p == &aside
+                        || dest.parent() == Some(p.as_path())
+                        || self.is_fresh(at, p)) =>
             {
                 Some(Aside(first, dest, was, aside))
             }
             (
                 Some(Aside(first, dest, was, _)),
                 EventKind::Modify(ModifyKind::Name(RenameMode::From)),
-            ) if recent(first) && fresh && p.parent() == dest.parent() && !eligible(p) => {
-                Some(Taking(first, dest, was, p.clone()))
+            ) if recent(first) && p.parent() == dest.parent() && !eligible(p) => {
+                Some(Taking(first, dest, was, fresh?))
             }
             (
                 Some(Taking(first, dest, mut was, temp)),
@@ -254,7 +292,12 @@ impl Tracker {
             ) if recent(first) && p == &dest => {
                 // ReplaceFile still has the file to itself at this point.
                 was.aside = true;
-                return Proof::new(temp, self.scope.stamp(p).ok()?, was);
+                let new = self.scope.stamp(p).ok()?;
+                return Proof::new(
+                    temp.written_for_this_save(&new).then_some(temp.1)?,
+                    new,
+                    was,
+                );
             }
             _ => None,
         };
@@ -289,6 +332,7 @@ mod tests {
         t.reconcile().unwrap();
         assert!(t.present[&doc].is_some());
         let (new, aside) = (root.join("new.data"), root.join("a.old"));
+        let other = root.join("other.data");
         let link = |t: &mut Tracker, case: &str| {
             fs::write(&new, "[gd_scene format=3]\n").unwrap();
             fs::rename(&doc, &aside).unwrap();
@@ -308,6 +352,43 @@ mod tests {
                 "not created" => drop(notices.remove(0)),
                 "never written" => drop(notices.remove(1)),
                 "written long ago" => notices[2..].iter_mut().for_each(|n| n.2 = now + long),
+                "touched" => {
+                    notices.insert(5, (EventKind::Modify(ModifyKind::Any), &new, now));
+                }
+                "paused" => {
+                    notices.insert(2, (EventKind::Modify(ModifyKind::Any), &new, now + long));
+                    notices[3..].iter_mut().for_each(|n| n.2 = now + long);
+                }
+                // A backup or template that this session saw being written.
+                "old one touched" | "old one touched before" => {
+                    let file = fs::File::options().write(true).open(&doc).unwrap();
+                    let past = std::time::SystemTime::now() - Duration::from_secs(10);
+                    file.set_modified(past).unwrap();
+                    let place = if case == "old one touched" { 5 } else { 2 };
+                    notices.insert(place, (EventKind::Modify(ModifyKind::Any), &new, now));
+                    notices[2..].iter_mut().for_each(|n| n.2 = now + long);
+                }
+                // It was written again after a pause, but not for this save.
+                "rewritten once and touched" | "rewritten once and touched before" => {
+                    let file = fs::File::options().write(true).open(&doc).unwrap();
+                    let past = std::time::SystemTime::now() - Duration::from_secs(10);
+                    file.set_modified(past).unwrap();
+                    let then = now - Duration::from_secs(10);
+                    let place = if case.ends_with("before") { 2 } else { 5 };
+                    notices.insert(place, (EventKind::Modify(ModifyKind::Any), &new, now));
+                    notices[..2].iter_mut().for_each(|n| n.2 = then - long);
+                    notices.insert(2, (EventKind::Modify(ModifyKind::Any), &new, then));
+                }
+                // The document was written after an old file had been put there.
+                "edited before it was read" => {
+                    let then = now - Duration::from_secs(10);
+                    notices.iter_mut().for_each(|n| n.2 = then + long);
+                    notices[..2].iter_mut().for_each(|n| n.2 = then);
+                    notices.insert(5, (EventKind::Modify(ModifyKind::Any), &new, then + long));
+                }
+                "another touched" => {
+                    notices.insert(5, (EventKind::Modify(ModifyKind::Any), &other, now));
+                }
                 "slow" => notices[5..].iter_mut().for_each(|n| n.2 = now + long),
                 "name reused" => {
                     notices.insert(2, (EventKind::Remove(RemoveKind::Any), &new, now));
@@ -327,7 +408,18 @@ mod tests {
             proof.is_some()
         };
         assert!(link(&mut t, ""));
+        // ReplaceFile gives the new file the attributes of the old one. The
+        // notice can come before its rename instead of after it.
+        assert!(link(&mut t, "touched"));
+        // The new file was written with a pause.
+        assert!(link(&mut t, "paused"));
         for case in [
+            "old one touched",
+            "old one touched before",
+            "rewritten once and touched",
+            "rewritten once and touched before",
+            "edited before it was read",
+            "another touched",
             "not created",
             "never written",
             "written long ago",
@@ -424,7 +516,7 @@ mod tests {
             let now = t.scope.open(&doc).unwrap();
             fs::hard_link(&doc, &new).unwrap();
             let proof = t.pending.jobs[&doc].replace.as_ref().unwrap();
-            assert!(!proof.vacated(&t, &now));
+            assert!(!proof.vacated(&t, now.changed().ok()));
             drop(now);
             fs::remove_file(&new).unwrap();
             // That link was the last change of the document.
@@ -492,7 +584,7 @@ mod tests {
             // The file that stepped aside now has the other one's old name.
             fs::rename(&aside, &new).unwrap();
             let now = t.scope.open(&doc).unwrap();
-            assert!(!proof.vacated(&t, &now), "save {n}");
+            assert!(!proof.vacated(&t, now.changed().ok()), "save {n}");
             fs::remove_file(&new).unwrap();
         }
     }

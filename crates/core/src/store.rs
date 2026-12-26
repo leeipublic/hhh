@@ -523,11 +523,27 @@ impl Store {
     /// All entries become durable together, or none does. Each one still
     /// proves its own epoch, permission, ticket and predecessor.
     pub(crate) fn commit_group(&self, entries: &[Verified<'_>]) -> Result<Vec<Option<i64>>> {
+        self.commit_together(entries).map_err(|refused| refused.0)
+    }
+    /// The flag tells that the transaction never began, as when another
+    /// program keeps the database locked. Trying each entry alone would only
+    /// wait as long again.
+    pub(crate) fn commit_together(
+        &self,
+        entries: &[Verified<'_>],
+    ) -> std::result::Result<Vec<Option<i64>>, (&'static str, bool)> {
         if entries.is_empty() {
             return Ok(Vec::new());
         }
-        let mut tx = rusqlite::Transaction::new_unchecked(&self.db, TransactionBehavior::Immediate)
-            .map_err(storage)?;
+        let tx = rusqlite::Transaction::new_unchecked(&self.db, TransactionBehavior::Immediate)
+            .map_err(|e| (storage(e), true))?;
+        self.write_group(tx, entries).map_err(|e| (e, false))
+    }
+    fn write_group(
+        &self,
+        mut tx: rusqlite::Transaction<'_>,
+        entries: &[Verified<'_>],
+    ) -> Result<Vec<Option<i64>>> {
         let mut ids = Vec::with_capacity(entries.len());
         for entry in entries {
             let input = entry.input;

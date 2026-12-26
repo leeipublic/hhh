@@ -348,6 +348,10 @@ struct Write {
     hash: String,
     record: Value,
     tokens: Option<Vec<[u8; 32]>>,
+    // Proves that this version was current after both digests. Without it a
+    // newer notice discards the result.
+    #[cfg(windows)]
+    seal: Option<seal::Seal>,
 }
 
 /// A folder seen under its new name, until its documents have followed.
@@ -591,6 +595,9 @@ mod batch;
 pub(crate) mod fallback;
 #[path = "watch_index.rs"]
 mod index;
+#[cfg(windows)]
+#[path = "watch_seal.rs"]
+mod seal;
 use fallback::Action;
 pub struct Tracker {
     ledger_path: PathBuf,
@@ -621,6 +628,9 @@ pub struct Tracker {
     foreign: BTreeSet<PathBuf>,
     #[cfg(windows)]
     fresh: Vec<windows_replace::Fresh>,
+    // Files that had already changed when their sealed version was committed.
+    #[cfg(windows)]
+    looks: BTreeMap<PathBuf, Instant>,
     backlog: bool,
     checkpoint_open: bool,
     live_turns: u8,
@@ -892,6 +902,8 @@ impl Tracker {
             foreign: BTreeSet::new(),
             #[cfg(windows)]
             fresh: Vec::new(),
+            #[cfg(windows)]
+            looks: BTreeMap::new(),
             backlog: false,
             checkpoint_open: false,
             live_turns: 0,
@@ -1046,6 +1058,14 @@ impl Tracker {
         self.scope.exclusions()
     }
     pub fn pending(&self) -> usize {
+        #[cfg(windows)]
+        return self.pending.jobs.len()
+            + self
+                .looks
+                .keys()
+                .filter(|path| !self.pending.jobs.contains_key(*path))
+                .count();
+        #[cfg(not(windows))]
         self.pending.jobs.len()
     }
     /// A local-only page. Both lookup keys are relative and only select
@@ -1569,6 +1589,7 @@ impl Tracker {
             && self.failed.is_empty()
             && !self.backlog
             && self.pending.jobs.is_empty()
+            && self.next_look().is_none()
             && !self.lost.load(Ordering::Acquire)
         {
             self.scope.verified_selection()?;
@@ -1623,10 +1644,15 @@ impl Tracker {
     fn shares_admission(&self, (at, event): &(Instant, Event)) -> bool {
         // An inventory's first hint must set the dirty checkpoint before
         // durable admission. Leave it on the ordinary single-event route.
+        // A save of a known document gives the inventory nothing to do.
         event.paths.len() == 1
             && !event.need_rescan()
             && self.staged.is_none()
-            && (self.index.is_none() || self.checkpoint_open)
+            && (self.checkpoint_open
+                || self
+                    .index
+                    .as_ref()
+                    .is_none_or(|w| w.ignores(&event.paths[0], event.kind)))
             && self.ignore_before.is_none_or(|cut| *at >= cut)
             && matches!(
                 event.kind,
@@ -1654,26 +1680,25 @@ impl Tracker {
 
     // Only take events already waiting in this observer's inbox, as many as
     // this tick may handle: each further sync delays the first look at every
-    // file of the burst. A ticket only asks for a look at one name, so it can
-    // be durable before the removals and renames ahead of it are read. They
-    // are still handled in order, and each ends the tickets it always ended.
+    // file of the burst.
     #[cfg(windows)]
     fn notice_group(&mut self, first: (Instant, Event), remaining: usize) -> Result<usize> {
-        if !self.shares_admission(&first) {
-            self.event(first)?;
-            return Ok(1);
-        }
-        let mut group = vec![first];
-        let mut boundary = None;
-        while group.len() < remaining {
+        let mut separate = !self.shares_admission(&first);
+        let mut group = std::collections::VecDeque::from([first]);
+        while !separate && group.len() < remaining {
             let Ok(next) = self.rx.try_recv() else { break };
-            if !self.shares_admission(&next) {
-                boundary = Some(next);
-                break;
-            }
-            group.push(next);
+            separate = !self.shares_admission(&next);
+            group.push_back(next);
         }
-        let count = group.len() + usize::from(boundary.is_some());
+        let count = group.len();
+        self.admit_in_order(group, separate)?;
+        Ok(count)
+    }
+    // A ticket only asks for a look at one name, so it can be durable before
+    // the removals and renames ahead of it are read. They are still handled in
+    // order, and each ends the tickets it always ended.
+    #[cfg(windows)]
+    fn admit_group(&mut self, group: Vec<(Instant, Event)>) -> Result<()> {
         let mut names: Vec<_> = group.iter().map(|e| self.admits(e)).collect();
         // Only a waiting save loses its ticket at once. One that is being
         // committed right now still has to find out for itself.
@@ -1708,10 +1733,7 @@ impl Tracker {
             Err("rescan") => self.lost.store(true, Ordering::Release),
             Err(e) => return Err(e),
         }
-        if let Some(next) = boundary {
-            self.event(next)?;
-        }
-        Ok(count)
+        Ok(())
     }
     fn event(&mut self, event: (Instant, Event)) -> Result<()> {
         self.admitted_event(event, None)
@@ -2298,7 +2320,7 @@ impl Tracker {
             false
         }
     }
-    fn remember(&mut self, path: &Path, opened: crate::scope::Opened) {
+    fn remember(&mut self, path: &Path, now: crate::scope::Stamp) {
         #[cfg(target_os = "macos")]
         {
             let _ = self.scope.remember_parents(path, &mut self.folders);
@@ -2315,8 +2337,7 @@ impl Tracker {
                 self.parents.insert(path.to_owned(), id);
             }
         }
-        self.present
-            .insert(path.to_owned(), Some(opened.into_stamp()));
+        self.present.insert(path.to_owned(), Some(now));
     }
 
     fn drain(&mut self, active: Option<&Path>) -> Result<()> {
@@ -2358,6 +2379,7 @@ impl Tracker {
         #[cfg(windows)]
         if active.is_none() && !self.backlog && !self.lost.load(Ordering::Acquire) {
             self.settle_folders()?;
+            self.follow_looks();
         }
         if self.lost.swap(false, Ordering::AcqRel) {
             if let Some((hints, _, gaps)) = &mut self.shadow {
@@ -2387,6 +2409,7 @@ impl Tracker {
                 self.save_chain = None;
                 self.fresh.clear();
                 self.foreign.clear();
+                self.looks.clear();
             }
             self.present.clear();
             self.recover()?;
@@ -2413,6 +2436,17 @@ impl Tracker {
         }
         self.close_checkpoint()
     }
+    /// When to look at a file again whose change was not reported yet.
+    fn next_look(&self) -> Option<Instant> {
+        #[cfg(windows)]
+        return self.looks.values().min().copied();
+        #[cfg(not(windows))]
+        None
+    }
+    fn next_check(&self) -> Instant {
+        self.next_look()
+            .map_or(self.next_scan, |look| look.min(self.next_scan))
+    }
     /// Delay until the next local deadline. Hosts cap this to poll OS hints.
     pub fn next_wake(&self) -> Duration {
         if self.failure.is_some() {
@@ -2426,7 +2460,7 @@ impl Tracker {
         }
         let now = Instant::now();
         self.pending
-            .next(now, self.live_turns >= 8, self.next_scan)
+            .next(now, self.live_turns >= 8, self.next_check())
             .0
             .saturating_duration_since(now)
     }
@@ -2456,7 +2490,7 @@ impl Tracker {
         }
         let (due, _) = self
             .pending
-            .next(Instant::now(), self.live_turns >= 8, self.next_scan);
+            .next(Instant::now(), self.live_turns >= 8, self.next_check());
         let timeout = if self.index.as_ref().is_some_and(|w| w.scanning) {
             wait.min(Duration::from_millis(4))
         } else if self.periodic.is_some() {
@@ -2475,6 +2509,10 @@ impl Tracker {
             timeout
         };
         if let Ok(event) = self.rx.recv_timeout(timeout) {
+            #[cfg(windows)]
+            self.notice_group(event, 64)
+                .inspect_err(|_| self.lost.store(true, Ordering::Release))?;
+            #[cfg(not(windows))]
             self.event(event)?;
             self.drain(None)?
         }
@@ -2490,7 +2528,7 @@ impl Tracker {
         }
         let (_, ready) = self
             .pending
-            .next(Instant::now(), self.live_turns >= 8, self.next_scan);
+            .next(Instant::now(), self.live_turns >= 8, self.next_check());
         let Some(path) = ready.map(Path::to_owned) else {
             return self.close_checkpoint();
         };
@@ -2907,7 +2945,7 @@ impl Tracker {
                 }
                 // No new bytes. Keep the immutable old head and do not rebind.
                 // A later edit of this unproved identity starts a new baseline.
-                self.remember(path, opened);
+                self.remember(path, opened.stamp());
             }
             return Ok(());
         }
@@ -2967,7 +3005,14 @@ impl Tracker {
             && h.hash == hash
         {
             if h.identity != opened.identity || moved_from.is_some() {
+                #[cfg(windows)]
+                let seal = match moved_from {
+                    None => self.prepare_seal(path, job.source, &opened),
+                    Some(_) => None,
+                };
                 let write = Write {
+                    #[cfg(windows)]
+                    seal,
                     local_changes: None,
                     scene: None,
                     #[cfg(debug_assertions)]
@@ -2989,14 +3034,19 @@ impl Tracker {
                 if self.backlog || !opened.unchanged(&self.scope.open(path)?) {
                     return Err("unstable");
                 }
-                if let Some(repair) = self.repair(path, job, &opened) {
+                if let Some(repair) = self.repair(path, job, (&opened.relative, opened.size)) {
                     self.store.save_repair(&repair)?
                 }
-                self.remember(path, opened);
+                self.remember(path, opened.stamp());
             }
             return Ok(());
         }
         let linked = previous.is_some();
+        #[cfg(windows)]
+        let seal = match relocation {
+            None => self.prepare_seal(path, job.source, &opened),
+            Some(_) => None,
+        };
         let (moved, mut basis) = match relocation {
             Some((from, proof, head)) => (Some((from, proof)), Some(head)),
             None => (None, if linked { destination } else { None }),
@@ -3040,6 +3090,8 @@ impl Tracker {
                 version.extra.prior_text = basis.as_mut().and_then(|head| head.tokens.take());
             }
             Ok(Write {
+                #[cfg(windows)]
+                seal,
                 local_changes: Some(version.extra),
                 scene: capture.map(|(ext, token)| {
                     (
@@ -3067,7 +3119,7 @@ impl Tracker {
         &mut self,
         path: &Path,
         job: &mut Job,
-        opened: crate::scope::Opened,
+        opened: crate::scope::Kept,
         write: Write,
     ) -> Result<()> {
         // A readable ZIP directory alone cannot establish a completed save.
@@ -3086,10 +3138,10 @@ impl Tracker {
                 path.to_owned(),
                 (opened.relative.clone(), opened.identity.clone(), write),
             );
-            self.remember(path, opened);
+            self.remember(path, opened.stamp());
             return Ok(());
         }
-        let repair = self.repair(path, job, &opened);
+        let repair = self.repair(path, job, (&opened.relative, opened.size));
         let inserted =
             self.store
                 .commit_verified(&write.entry(&opened, job.intent, repair.as_ref()))?;
@@ -3104,10 +3156,11 @@ impl Tracker {
         &self,
         path: &Path,
         job: &mut Job,
-        opened: &crate::scope::Opened,
+        opened: &crate::scope::Kept,
         write: &Write,
     ) -> Result<()> {
-        if self.backlog || !opened.unchanged(&self.scope.open(path)?) {
+        let now = self.scope.open(path)?;
+        if self.backlog || !opened.unchanged(&now) {
             return Err("unstable");
         }
         #[cfg(target_os = "macos")]
@@ -3125,7 +3178,7 @@ impl Tracker {
         #[cfg(windows)]
         if write.previous.is_some()
             && let Some(proof) = &job.replace
-            && !proof.valid(self, path, opened)
+            && !proof.valid(self, path, &now)
         {
             // A failed proof cannot authorize this write or its retry.
             job.replace = None;
@@ -3160,10 +3213,12 @@ impl Tracker {
         &mut self,
         path: &Path,
         job: &mut Job,
-        opened: crate::scope::Opened,
-        write: Write,
+        opened: crate::scope::Kept,
+        #[allow(unused_mut)] mut write: Write,
         inserted: Option<i64>,
     ) -> Result<()> {
+        #[cfg(windows)]
+        let seal = write.seal.take();
         if !write.record.is_null() {
             let live = write.record["observation"]["source"] == "local_snapshot";
             job.detailed_change = inserted.is_some() && write.previous.is_some() && live;
@@ -3199,7 +3254,12 @@ impl Tracker {
             self.parents.remove(&self.scope.root().join(&name));
             self.present.remove(&self.scope.root().join(name));
         }
-        self.remember(path, opened);
+        #[cfg(windows)]
+        if let Some(seal) = seal {
+            self.remember_sealed(path, opened, seal);
+            return Ok(());
+        }
+        self.remember(path, opened.stamp());
         Ok(())
     }
 }

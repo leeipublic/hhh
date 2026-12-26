@@ -149,6 +149,23 @@ impl Pending {
             .filter_map(|path| self.remove(&path).map(|job| (path, job)))
             .collect()
     }
+    /// The files with a verified result, in the order they were verified.
+    #[cfg(windows)]
+    pub(super) fn held(&self) -> Vec<PathBuf> {
+        self.ready.iter().map(|(_, path)| path.clone()).collect()
+    }
+    #[cfg(windows)]
+    pub(super) fn holds_any(&self) -> bool {
+        !self.ready.is_empty()
+    }
+    #[cfg(windows)]
+    pub(super) fn being_read(&self) -> Vec<PathBuf> {
+        self.reading.iter().map(|(_, path)| path.clone()).collect()
+    }
+    #[cfg(windows)]
+    pub(super) fn sealed(&self, path: &Path) -> Option<&super::seal::Seal> {
+        self.jobs.get(path)?.ready.as_ref()?.write.seal.as_ref()
+    }
     /// Live files whose first look is due by `until` and still needs a claim.
     pub(super) fn unclaimed(&self, until: Instant) -> impl Iterator<Item = (&Path, i64)> {
         self.live

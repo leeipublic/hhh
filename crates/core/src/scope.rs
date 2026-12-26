@@ -72,6 +72,43 @@ pub struct Opened {
     pub(crate) modified: SystemTime,
 }
 
+/// A verified file on its way to the commit. The handle keeps its file ID from
+/// being used again until then.
+#[cfg(not(windows))]
+pub(crate) type Kept = Opened;
+/// A deleted file does not pass its NTFS ID on, and Windows refuses to rename any folder
+/// above an open file. A sealed result can wait, so it lets go of its file.
+#[cfg(windows)]
+pub(crate) struct Kept {
+    pub(crate) relative: String,
+    pub(crate) identity: String,
+    pub(crate) size: u64,
+    modified: SystemTime,
+    _file: Option<File>,
+}
+#[cfg(windows)]
+impl Kept {
+    pub(crate) fn new(opened: Opened, release: bool) -> Self {
+        Self {
+            relative: opened.relative,
+            identity: opened.identity,
+            size: opened.size,
+            modified: opened.modified,
+            _file: (!release).then_some(opened.file),
+        }
+    }
+    pub(crate) fn stamp(&self) -> Stamp {
+        Stamp {
+            identity: self.identity.clone(),
+            size: self.size,
+            modified: self.modified,
+        }
+    }
+    pub(crate) fn unchanged(&self, now: &Opened) -> bool {
+        now.stamp() == self.stamp()
+    }
+}
+
 #[derive(PartialEq, Clone)]
 pub(crate) struct Stamp {
     identity: String,

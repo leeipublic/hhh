@@ -126,6 +126,14 @@ impl Worker {
             counts: Default::default(),
         })
     }
+    /// Whether this notice can neither give the index work nor find it
+    /// working right now. Turning the index on or off does not matter. A
+    /// commit within the group can still start a repair, and the notice after
+    /// it then opens the checkpoint. Startup reads tickets and scans anyway.
+    #[cfg(windows)]
+    pub(super) fn ignores(&self, path: &Path, kind: EventKind) -> bool {
+        !self.busy() && !may_arrive(kind) && !crate::scope::other(path)
+    }
     pub(super) fn accepts_repair(&self, relative: &Path) -> bool {
         self.enabled.load(Ordering::Acquire)
             && !(self.skip.load(Ordering::Acquire) && suggested(relative))

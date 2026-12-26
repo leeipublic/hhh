@@ -108,7 +108,7 @@ impl<T> Drop for Task<T> {
 
 pub(super) enum Phase {
     Initial(Candidate),
-    Verified(Opened, Write),
+    Verified(crate::scope::Kept, Write),
 }
 // A burst of small Windows saves used to create and join a new OS thread
 // for each digest pass. The process-wide permits already bound the entire
@@ -211,6 +211,21 @@ mod windows {
         pub(in crate::watch) fn take(&mut self) -> Result<Phase> {
             self.result.lock().unwrap().take().ok_or("reader_busy")?
         }
+        /// A verified result that suits the caller. Anything else stays, to
+        /// be taken in its turn.
+        pub(in crate::watch) fn take_if(
+            &self,
+            suits: impl FnOnce(&crate::scope::Kept, &Write) -> bool,
+        ) -> Option<(crate::scope::Kept, Write)> {
+            let mut result = self.result.lock().unwrap();
+            if !matches!(&*result, Some(Ok(Phase::Verified(o, w))) if suits(o, w)) {
+                return None;
+            }
+            match result.take() {
+                Some(Ok(Phase::Verified(opened, write))) => Some((opened, write)),
+                _ => None,
+            }
+        }
         pub(in crate::watch) fn wait(timeout: Duration, mut pending: impl FnMut() -> bool) {
             drop(DONE.wait_timeout_while(GATE.lock().unwrap(), timeout, |_| pending()));
         }
@@ -263,11 +278,18 @@ impl Worker {
         build: impl FnOnce(&Opened, &AtomicBool, &Slot) -> Result<Write> + Send + 'static,
     ) -> Result<()> {
         *self = Self::launch(self._permit.clone(), move |stop, slot| {
-            let write = build(&opened, stop, slot)?;
+            #[allow(unused_mut)]
+            let mut write = build(&opened, stop, slot)?;
             let hash = crate::export::digest_until(&opened.file, || stop.load(Ordering::Acquire))?;
             if hash != write.hash {
                 return Err("unstable");
             }
+            #[cfg(windows)]
+            if let Some(seal) = &mut write.seal {
+                seal.confirm(&opened)?;
+            }
+            #[cfg(windows)]
+            let opened = crate::scope::Kept::new(opened, write.seal.is_some());
             Ok(Phase::Verified(opened, write))
         })?;
         Err("reader_busy")
