@@ -28,6 +28,7 @@ fn foreground_saves_survive_busy_readers() {
         );
         return;
     }
+    subtree_while_decoding();
     local_versions_while_decoding();
     let tmp = tempfile::tempdir().unwrap();
     let dir = tmp.path().canonicalize().unwrap();
@@ -171,4 +172,73 @@ fn local_versions_while_decoding() {
         query(serde_json::json!({}))["rows"],
         serde_json::json!(rows)
     );
+}
+
+// Deliver the directory alone. A slow decoder must not block capture of
+// siblings, even if an edit arrives before discovery finishes.
+fn subtree_while_decoding() {
+    use crate::{scope::Scope, store::catalog};
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().canonicalize().unwrap().join("local");
+    fs::create_dir(&root).unwrap();
+    let db = tmp.path().join("record.sqlite");
+    let scope = Scope::new(&root, &[]).unwrap();
+    let key = [75; 32];
+    let query = |q| catalog::report(&db, &scope, key, serde_json::from_value(q).unwrap()).unwrap();
+    query(serde_json::json!({"policy":{"enabled":true,"skip":true},"local":{"formats":["txt"]}}));
+    let mut w = index::Worker::start(
+        &scope,
+        &db,
+        key,
+        Some("live".into()),
+        std::time::SystemTime::now(),
+    )
+    .unwrap();
+    w.test_pass(false);
+    let stop = AtomicBool::new(false);
+    let hold = [
+        crate::reader::Execution::decode(&stop, true).unwrap(),
+        crate::reader::Execution::decode(&stop, true).unwrap(),
+    ];
+    let dir = root.join("arrived");
+    fs::create_dir(&dir).unwrap();
+    for name in ["a.txt", "b.txt"] {
+        fs::write(dir.join(name), "A").unwrap();
+    }
+    w.hint(
+        &dir,
+        EventKind::Create(notify::event::CreateKind::Folder),
+        Instant::now(),
+        &stop,
+    );
+    for version in ["B", "ABC"] {
+        std::thread::sleep(Duration::from_millis(850));
+        assert_eq!(query(serde_json::json!({}))["rows"], serde_json::json!([]));
+        for name in ["a.txt", "b.txt"] {
+            let path = dir.join(name);
+            fs::write(&path, version).unwrap();
+            w.hint(
+                &path,
+                EventKind::Modify(ModifyKind::Any),
+                Instant::now(),
+                &stop,
+            );
+        }
+    }
+    std::thread::sleep(Duration::from_millis(850));
+    drop(hold);
+    assert!(w.test_pass(true).is_empty());
+    let data = query(serde_json::json!({}));
+    let rows = data["rows"].as_array().unwrap();
+    assert_eq!(rows.len(), 6, "{rows:?}");
+    for name in ["arrived/a.txt", "arrived/b.txt"] {
+        let chain: Vec<_> = rows.iter().rev().filter(|r| r["path"] == name).collect();
+        assert_eq!(chain.len(), 3);
+        assert_eq!(chain[0]["local"]["state"], "baseline");
+        assert_eq!(chain[1]["before"], "1");
+        assert_eq!(chain[1]["after"], "1");
+        assert_eq!(chain[2]["after"], "3");
+        assert!(chain[1..].iter().all(|r| r["local"]["state"] == "compared"));
+    }
+    assert!(!stop.load(Ordering::Acquire));
 }

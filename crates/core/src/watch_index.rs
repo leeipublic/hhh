@@ -255,6 +255,10 @@ impl State {
         let mut analysis = Analysis::default();
         let mut captured =
             std::collections::VecDeque::<(PathBuf, Change, Result<Entry>, Creation)>::new();
+        // A directory notification can be the only event for its children.
+        // Keep one bounded slice of names, never a second set of buffers.
+        let mut arrivals = std::collections::VecDeque::<PathBuf>::new();
+        let mut staged_page = None;
         let mut barrier = None;
         while !self.cancel.load(Ordering::Acquire) {
             let delay = if !captured.is_empty() {
@@ -265,6 +269,13 @@ impl State {
                 Duration::from_millis(40)
             };
             for i in 0..128 {
+                // Sample discoveries before accepting later child hints.
+                if !arrivals.is_empty() {
+                    if !captured.is_empty() {
+                        std::thread::sleep(delay);
+                    }
+                    break;
+                }
                 // Never cross a session, repair or inventory boundary
                 // with samples from the prior generation still in flight.
                 if barrier.is_some() && !captured.is_empty() {
@@ -423,6 +434,25 @@ impl State {
                 {
                     break;
                 }
+                if let Some(p) = arrivals.pop_front() {
+                    if self.cancel.load(Ordering::Acquire) {
+                        return Ok(());
+                    }
+                    scope.verified_selection()?;
+                    let change = Change {
+                        due: Instant::now(),
+                        arrival: true,
+                        create: false,
+                        remove: false,
+                        unlinked: false,
+                        at: crate::store::catalog::now(),
+                        attempt: 0,
+                    };
+                    let (sample, _) =
+                        cat.sample_hint(scope, &p, false, self.started, &mut analysis);
+                    captured.push_back((p, change, sample, Creation::Arrival));
+                    continue;
+                }
                 let Some(p) = queue
                     .iter()
                     .filter(|(_, e)| e.due <= Instant::now())
@@ -546,7 +576,16 @@ impl State {
                     }
                 }
             }
-            if !captured.is_empty() || barrier.is_some() {
+            // Only announce a completed slice after all of its rows are durable.
+            if captured.is_empty()
+                && arrivals.is_empty()
+                && let Some(page) = staged_page.take()
+            {
+                scope.verified_selection()?;
+                self.untracked.store(unavailable.len(), Ordering::Release);
+                self.tx.send(Ok(page)).map_err(|_| "cancelled")?;
+            }
+            if !arrivals.is_empty() || !captured.is_empty() || barrier.is_some() {
                 self.pending.store(true, Ordering::Release);
                 continue;
             }
@@ -665,7 +704,8 @@ impl State {
                         batch.push(p);
                     }
                     let samples = if live {
-                        batch.iter().map(|p| cat.sample(scope, p, true)).collect()
+                        arrivals.extend(batch.drain(..));
+                        Vec::new()
                     } else {
                         cat.sample_page(scope, &batch, &self.cancel)?
                     };
@@ -725,18 +765,7 @@ impl State {
                             }
                         }
                         for (p, e) in extra {
-                            let saved = if live {
-                                // Use the same comparison as a child hint so a
-                                // late notification sees an already recorded version.
-                                cat.observe(
-                                    scope,
-                                    &p,
-                                    self.session.as_deref(),
-                                    Creation::Arrival,
-                                    crate::store::catalog::now(),
-                                    (true, Ok(e)),
-                                )
-                            } else if periodic && !cat.quiet {
+                            let saved = if periodic && !cat.quiet {
                                 cat.save_discovery(scope, &p, e)
                             } else {
                                 cat.save_sample(scope, &p, e)
@@ -771,17 +800,20 @@ impl State {
             if done && !partial && !self.cancel.load(Ordering::Acquire) {
                 cat.summary(&page.counts, !page.incomplete, missed.len())?;
             }
-            self.tx
-                .send(Ok(Page {
-                    files: candidates,
-                    counts: page.counts.clone(),
-                    partial,
-                    done,
-                    incomplete: page.incomplete,
-                    network: page.network,
-                    unreadable,
-                }))
-                .map_err(|_| "cancelled")?;
+            let result = Page {
+                files: candidates,
+                counts: page.counts.clone(),
+                partial,
+                done,
+                incomplete: page.incomplete,
+                network: page.network,
+                unreadable,
+            };
+            if arrivals.is_empty() {
+                self.tx.send(Ok(result)).map_err(|_| "cancelled")?;
+            } else {
+                staged_page = Some(result);
+            }
             if done {
                 pass = None;
                 retired.clear();
@@ -1701,6 +1733,27 @@ mod arrival {
     use crate::store::catalog::{Policy, Query, report};
     use std::fs;
 
+    // A time-sliced inventory can span several pages even for one folder.
+    impl Worker {
+        pub(in crate::watch) fn test_pass(&self, partial: bool) -> Vec<PathBuf> {
+            let mut paths = Vec::new();
+            let end = Instant::now() + Duration::from_secs(3);
+            loop {
+                let page = self
+                    .recv
+                    .recv_timeout(end.saturating_duration_since(Instant::now()))
+                    .expect("missing inventory page")
+                    .unwrap();
+                assert_eq!(page.partial, partial);
+                assert!(!page.incomplete && page.unreadable.is_empty());
+                paths.extend(page.files.into_iter().map(|(p, _)| p));
+                if page.done {
+                    return paths;
+                }
+            }
+        }
+    }
+
     fn check(kind: EventKind, enabled: bool) {
         let temp = tempfile::tempdir().unwrap();
         let root = temp.path().canonicalize().unwrap().join("project");
@@ -1728,13 +1781,7 @@ mod arrival {
         }));
         let started = std::time::SystemTime::now();
         let mut w = Worker::start(&scope, &db, key, Some("live".into()), started).unwrap();
-        let page = |w: &Worker| {
-            w.recv
-                .recv_timeout(Duration::from_secs(3))
-                .expect("missing inventory page")
-                .unwrap()
-        };
-        assert!(page(&w).done);
+        w.test_pass(false);
         w.scanning = false;
         let dir = root.join("work");
         let staged = temp.path().join("outside");
@@ -1747,10 +1794,7 @@ mod arrival {
         let lost = AtomicBool::new(false);
         let first = Instant::now();
         w.hint(&dir, kind, first, &lost);
-        let scan = page(&w);
-        assert!(scan.done && scan.partial);
-        assert_eq!(scan.files.len(), 1);
-        assert_eq!(scan.files[0].0, dir.join("nested/item.tscn"));
+        assert_eq!(w.test_pass(true), [dir.join("nested/item.tscn")]);
         let rows = query(None);
         assert_eq!(
             rows.as_array().unwrap().len(),
@@ -1777,7 +1821,7 @@ mod arrival {
             &lost,
         );
         w.hint(&dir, kind, Instant::now(), &lost);
-        assert!(page(&w).done);
+        w.test_pass(true);
         assert_eq!(query(None), rows);
         fs::write(&file, "edited").unwrap();
         w.hint(
@@ -1787,7 +1831,7 @@ mod arrival {
             &lost,
         );
         w.hint(&dir, kind, Instant::now(), &lost);
-        assert!(page(&w).done);
+        w.test_pass(true);
         let rows = query(None);
         assert_eq!(
             rows.as_array().unwrap().len(),
