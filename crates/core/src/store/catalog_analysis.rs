@@ -37,7 +37,7 @@ impl Analysis {
             let (tx, rx) = mpsc::sync_channel::<Input>(Self::CAPACITY);
             let stop = self.stop.clone();
             let worker = std::thread::Builder::new()
-                .name("hhh-local-detail".into())
+                .name("hhh-index-detail".into())
                 .spawn(move || {
                     while let Ok(input) = rx.recv() {
                         if stop.load(Ordering::Acquire) {
