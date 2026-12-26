@@ -479,9 +479,11 @@ function Chips({ r, inList = false }: { r: Row; inList?: boolean }) {
         <span data-tone="gray">
           <Icon name={o.state === "changed" ? "pencil" : "doc"} />
           {version
-            ? o.state === "baseline"
-              ? t("journal.firstSave")
-              : t("log.fileChanged2")
+            ? o.source === "rescan"
+              ? t("activityOverview.rescan")
+              : o.state === "baseline"
+                ? t("journal.firstSave")
+                : t("log.fileChanged2")
             : summary(r)}
         </span>
       )}

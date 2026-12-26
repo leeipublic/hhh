@@ -539,7 +539,14 @@ test("only a matching successful local baseline qualifies a version-only save", 
     detail_v2: detail,
   };
   expect(localVersionDetail(row)).toBe("기준 저장 · 선 4");
+  const rescan: Row = {
+    ...row,
+    record: { observation: { ...observation, source: "rescan" } },
+    detail_v2: { ...detail, source: "rescan" },
+  };
+  expect(localVersionDetail(rescan)).toBe("기준 저장 · 선 4");
   const invalid: Row[] = [
+    { ...rescan, detail_v2: detail },
     { ...row, previous: 1 },
     { ...row, correction: "linked" },
     { ...row, detail_v2: undefined },

@@ -759,7 +759,8 @@ function optionalText(
 function versionOnly(row: Row) {
   const { source, state, limits } = row.record.observation;
   return (
-    source === "local_snapshot" &&
+    ((source === "local_snapshot" && row.detail_v2?.source === "live") ||
+      (source === "rescan" && row.detail_v2?.source === "rescan")) &&
     (state === "baseline" || state === "changed") &&
     limits?.includes("format_unconfirmed") &&
     limits.includes("unsupported") &&

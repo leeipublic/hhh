@@ -348,46 +348,52 @@ test("verified optional changes qualify only the row with a matching basis", asy
   await expect(chips.filter({ hasText: "내부 구조 미확인" })).toHaveCount(2);
 });
 
-test("a verified local baseline belongs to the first save only", async ({
-  page: p,
-  sharing,
-}) => {
-  await installHost(p, { sharing });
-  await p.addInitScript(() => {
-    const ipc = Reflect.get(window, "__TAURI_INTERNALS__"),
-      original = ipc.invoke;
-    ipc.invoke = async (cmd: string, args: any) => {
-      const data = await original(cmd, args);
-      if (cmd === "state") {
-        const row = data.projects[0].rows[1];
-        row.record.observation.limits = [
-          "baseline",
-          "unsupported",
-          "format_unconfirmed",
-        ];
-        row.detail_v2 = {
-          state: "baseline",
-          basis: null,
-          source: "live",
-          revision: 0,
-          facts: {
-            optional_format_blend: 1,
-            optional_baseline: 1,
-            optional_object_blocks: 4,
-          },
+for (const source of ["local_snapshot", "rescan"])
+  test(
+    "a verified local baseline belongs to its own source " + source,
+    async ({ page: p, sharing }) => {
+      await installHost(p, { sharing });
+      await p.addInitScript((source) => {
+        const ipc = Reflect.get(window, "__TAURI_INTERNALS__"),
+          original = ipc.invoke;
+        ipc.invoke = async (cmd: string, args: any) => {
+          const data = await original(cmd, args);
+          if (cmd === "state") {
+            const row = data.projects[0].rows[1];
+            row.record.observation.source = source;
+            row.record.observation.limits = [
+              "baseline",
+              "unsupported",
+              "format_unconfirmed",
+            ];
+            row.detail_v2 = {
+              state: "baseline",
+              basis: null,
+              source: source === "rescan" ? "rescan" : "live",
+              revision: 0,
+              facts: {
+                optional_format_blend: 1,
+                optional_baseline: 1,
+                optional_object_blocks: 4,
+              },
+            };
+          }
+          return data;
         };
-      }
-      return data;
-    };
-  });
-  await p.goto("/?optional");
-  await button(p, "탐색").click();
-  await p.locator(".sessionRow").first().click();
-  await button(p, "파일").click();
-  const chips = p.locator(".trace .chips");
-  const first = chips.filter({ hasText: "첫 저장본" });
-  await expect(first.filter({ hasText: "기기 전용 · 기준 저장" })).toHaveCount(
-    1,
+      }, source);
+      await p.goto("/?optional");
+      await button(p, "탐색").click();
+      await p.locator(".sessionRow").first().click();
+      await button(p, "파일").click();
+      const chips = p.locator(".trace .chips");
+      const first = chips.filter({
+        hasText: source === "rescan" ? "재검사" : "첫 저장본",
+      });
+      await expect(
+        first.filter({ hasText: "기기 전용 · 기준 저장" }),
+      ).toHaveCount(1);
+      await expect(chips.filter({ hasText: "내부 구조 미확인" })).toHaveCount(
+        1,
+      );
+    },
   );
-  await expect(chips.filter({ hasText: "내부 구조 미확인" })).toHaveCount(1);
-});

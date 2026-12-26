@@ -872,7 +872,8 @@ function Entries({
     const warning = analysisWarning(r.observation.limits);
     const detail = reference
       ? localize("workLog.movedNoNewSave")
-      : version && (group.status === "initial" || changed)
+      : version &&
+          (group.status === "initial" || changed || group.kind === "rescan")
         ? ""
         : summaryDetail(
             row,
