@@ -1,7 +1,7 @@
 use super::*;
 use crate::{
     scope::{FileCounts, InventoryPage, Stamp},
-    store::catalog::{Catalog, Creation, IO, suggested},
+    store::catalog::{Analysis, Catalog, Creation, Entry, IO, suggested},
 };
 use std::collections::BTreeSet;
 enum Command {
@@ -252,17 +252,36 @@ impl State {
                 .map_err(|_| "cancelled")?;
         }
         let mut directories = BTreeSet::new();
+        let mut analysis = Analysis::default();
+        let mut captured =
+            std::collections::VecDeque::<(PathBuf, Change, Result<Entry>, Creation)>::new();
+        let mut barrier = None;
         while !self.cancel.load(Ordering::Acquire) {
-            let delay = if pass.is_some() {
+            let delay = if !captured.is_empty() {
+                Duration::from_millis(5)
+            } else if pass.is_some() {
                 Duration::ZERO
             } else {
                 Duration::from_millis(40)
             };
             for i in 0..128 {
-                match self
-                    .rx
-                    .recv_timeout(if i == 0 { delay } else { Duration::ZERO })
-                {
+                // Never cross a session, repair or inventory boundary
+                // with samples from the prior generation still in flight.
+                if barrier.is_some() && !captured.is_empty() {
+                    std::thread::sleep(delay);
+                    break;
+                }
+                let next = match barrier.take() {
+                    Some(command) => Ok(command),
+                    None => self
+                        .rx
+                        .recv_timeout(if i == 0 { delay } else { Duration::ZERO }),
+                };
+                match next {
+                    Ok(cmd) if !captured.is_empty() && !matches!(cmd, Command::Touch(..)) => {
+                        barrier = Some(cmd);
+                        break;
+                    }
                     Ok(Command::Fallback(p, action, stamp)) => {
                         // Stay busy until the counts below are published.
                         self.pending.store(true, Ordering::Release);
@@ -390,7 +409,20 @@ impl State {
                     Err(_) => break,
                 }
             }
+            // Each verified input is at most MAX_BYTES. Reserve room for
+            // one more before opening it. Never queue unbounded originals.
             for _ in 0..8 {
+                if barrier.is_some()
+                    || captured.len() >= Analysis::CAPACITY
+                    || captured
+                        .iter()
+                        .filter_map(|(_, _, e, _)| e.as_ref().ok())
+                        .map(|e| e.size.min(crate::local::MAX_BYTES))
+                        .sum::<u64>()
+                        > crate::local::MAX_BYTES
+                {
+                    break;
+                }
                 let Some(p) = queue
                     .iter()
                     .filter(|(_, e)| e.due <= Instant::now())
@@ -421,13 +453,18 @@ impl State {
                 {
                     continue;
                 }
+                if e.remove && !captured.is_empty() {
+                    queue.insert(p, e);
+                    break;
+                }
                 // A verified rename retires the source. Do not count the trailing remove twice.
                 if e.remove && cat.missing(scope, &p)? {
                     unavailable.remove(&codes.hash_one(&p));
                     continue;
                 }
                 scope.verified_selection()?;
-                let (sample, creation) = cat.sample_hint(scope, &p, e.create, self.started);
+                let (sample, creation) =
+                    cat.sample_hint(scope, &p, e.create, self.started, &mut analysis);
                 // An undirected rename can deliver the missing source first.
                 // Give the destination the same head start as a paired rename.
                 // observe() still verifies identity and absence before logging.
@@ -442,6 +479,15 @@ impl State {
                     queue.insert(p, e);
                     continue;
                 }
+                captured.push_back((p, e, sample, creation));
+            }
+            // Retire samples in capture order even if a later result is
+            // ready first. Recheck scope and selection in the transaction.
+            while let Some((_, _, entry, _)) = captured.front_mut() {
+                if entry.as_mut().is_ok_and(|e| !e.ready()) {
+                    break;
+                }
+                let (p, mut e, sample, creation) = captured.pop_front().unwrap();
                 let denied = matches!(sample, Err("outside_scope"));
                 let readable = sample.is_ok();
                 let observed = cat.transaction(|cat| {
@@ -468,7 +514,7 @@ impl State {
                 if observed == Err("locked") && !denied && e.attempt < 4 {
                     e.attempt += 1;
                     e.due = Instant::now() + Duration::from_millis(250);
-                    queue.insert(p, e);
+                    queue.entry(p).or_insert(e);
                 } else {
                     if observed == Err("locked") && !readable {
                         // Scope was rechecked in the transaction. A single inaccessible
@@ -499,6 +545,10 @@ impl State {
                         retired.insert(p);
                     }
                 }
+            }
+            if !captured.is_empty() || barrier.is_some() {
+                self.pending.store(true, Ordering::Release);
+                continue;
             }
             if !removals.is_empty() {
                 let now = Instant::now();

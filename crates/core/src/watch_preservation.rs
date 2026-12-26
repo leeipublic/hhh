@@ -28,6 +28,7 @@ fn foreground_saves_survive_busy_readers() {
         );
         return;
     }
+    local_versions_while_decoding();
     let tmp = tempfile::tempdir().unwrap();
     let dir = tmp.path().canonicalize().unwrap();
     let root = dir.join("files");
@@ -92,4 +93,82 @@ fn foreground_saves_survive_busy_readers() {
 mod structured {
     use crate as hhh_core;
     include!("../tests/support/optional_samples.rs");
+}
+
+// A slow local decoder must not prevent capture of the next generation.
+// The control keeps both decoder permits until all three edits are stable.
+fn local_versions_while_decoding() {
+    use crate::{scope::Scope, store::catalog};
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path().canonicalize().unwrap();
+    let root = dir.join("local");
+    fs::create_dir(&root).unwrap();
+    let db = dir.join("record.sqlite");
+    let scope = Scope::new(&root, &[]).unwrap();
+    let key = [71; 32];
+    let query = |q| catalog::report(&db, &scope, key, serde_json::from_value(q).unwrap()).unwrap();
+    query(
+        serde_json::json!({"policy":{"enabled":true,"skip":true},"local":{"formats":["txt","svg"]}}),
+    );
+    let mut t =
+        Tracker::start_selected_using(&root, &db, &[], &scope.root_identity().unwrap(), |_| {
+            Ok(key)
+        })
+        .unwrap();
+    t.prepare_recording().unwrap();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !t.prepared() {
+        assert!(Instant::now() < deadline);
+        t.tick(Duration::from_millis(20)).unwrap();
+    }
+    t.activate_recording().unwrap();
+    t.bind_session("preservation").unwrap();
+    let stop = AtomicBool::new(false);
+    let hold = [
+        crate::reader::Execution::decode(&stop, true).unwrap(),
+        crate::reader::Execution::decode(&stop, true).unwrap(),
+    ];
+    for content in ["A", "longer", "A"] {
+        fs::write(root.join("a.txt"), content).unwrap();
+        fs::write(
+            root.join("b.svg"),
+            format!(r#"<svg xmlns="http://www.w3.org/2000/svg"><text>{content}</text></svg>"#),
+        )
+        .unwrap();
+        let until = Instant::now() + Duration::from_millis(1100);
+        while Instant::now() < until {
+            t.tick(Duration::from_millis(25)).unwrap();
+        }
+    }
+    assert!(
+        query(serde_json::json!({}))["rows"]
+            .as_array()
+            .unwrap()
+            .is_empty()
+    );
+    drop(hold);
+    let until = Instant::now() + Duration::from_secs(8);
+    let rows = loop {
+        t.tick(Duration::from_millis(25)).unwrap();
+        let data = query(serde_json::json!({}));
+        let rows = data["rows"].as_array().unwrap();
+        if rows.len() >= 6 {
+            break rows.clone();
+        }
+        assert!(Instant::now() < until, "{rows:?}");
+    };
+    assert_eq!(rows.len(), 6);
+    for name in ["a.txt", "b.svg"] {
+        let chain: Vec<_> = rows.iter().rev().filter(|r| r["path"] == name).collect();
+        assert_eq!(chain.len(), 3);
+        assert_eq!(chain[0]["local"]["state"], "baseline");
+        assert!(chain[1..].iter().all(|r| r["local"]["state"] == "compared"));
+        assert_ne!(chain[0]["after"], chain[1]["after"]);
+        assert_eq!(chain[0]["after"], chain[2]["after"]);
+    }
+    drop(t);
+    assert_eq!(
+        query(serde_json::json!({}))["rows"],
+        serde_json::json!(rows)
+    );
 }

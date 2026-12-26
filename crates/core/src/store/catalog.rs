@@ -35,6 +35,10 @@ impl Default for Policy {
         }
     }
 }
+#[path = "catalog_analysis.rs"]
+mod analysis;
+pub(crate) use analysis::Analysis;
+
 #[derive(Serialize, Deserialize)]
 pub(crate) struct Entry {
     baseline_at: Option<u64>,
@@ -48,6 +52,8 @@ pub(crate) struct Entry {
     /// Local detail read from the same bytes as `hash`. Never serialized.
     #[serde(skip)]
     local: Option<Result<crate::local::Basis>>,
+    #[serde(skip)]
+    pending: Option<analysis::Pending>,
 }
 /// File times before 1970 (old archives, FAT/ZIP defaults, time zone shifts)
 /// are valid on every supported file system. serde's own `SystemTime` format
@@ -707,7 +713,9 @@ impl Catalog {
         mut directory: Option<&mut crate::scope::PageDirectory>,
         local: Option<&Local>,
         cancel: &AtomicBool,
+        analysis: Option<&mut Analysis>,
     ) -> Result<Entry> {
+        let mut deferred = None;
         let mut fingerprint = None;
         let mut detail = None;
         let wanted = local.and_then(|l| Some((l, l.wants(Path::new(&file.relative))?)));
@@ -804,24 +812,36 @@ impl Catalog {
             }
             fingerprint = Some(digest);
             if let Some((l, format)) = wanted.filter(|_| !complex) {
-                detail = Some(match kept {
-                    Some(bytes) => crate::local::analyze(format, &bytes, &l.key),
-                    None => Err("limited"),
-                });
+                match (kept, analysis) {
+                    (Some(bytes), Some(worker)) => deferred = Some((worker, format, bytes, l.key)),
+                    (Some(bytes), None) => {
+                        detail = Some(crate::local::analyze(format, &bytes, &l.key))
+                    }
+                    (None, _) => detail = Some(Err("limited")),
+                }
+            }
+        }
+        let parent = match directory {
+            Some(d) => d.identity()?,
+            None => scope.parent_identity(path)?,
+        };
+        let mut pending = None;
+        if let Some((worker, format, bytes, key)) = deferred {
+            match worker.submit(format, bytes, key) {
+                Ok(rx) => pending = Some(rx),
+                Err(code) => detail = Some(Err(code)),
             }
         }
         Ok(Entry {
             baseline_at: (!live).then(now),
-            parent: match directory {
-                Some(d) => d.identity()?,
-                None => scope.parent_identity(path)?,
-            },
+            parent,
             path: file.relative,
             id: file.identity,
             size: file.size,
             modified: file.modified,
             hash: fingerprint,
             local: detail,
+            pending,
         })
     }
     fn save(&self, k: &[u8], e: &Entry) -> Result<()> {
@@ -887,6 +907,7 @@ impl Catalog {
             None,
             self.local.as_ref(),
             &self.cancel,
+            None,
         )?;
         self.save(&k, &e)
     }
@@ -966,6 +987,7 @@ impl Catalog {
             None,
             self.local.as_ref(),
             &self.cancel,
+            None,
         )
     }
     // A create notification may be delivered after enumeration, or refer
@@ -977,16 +999,27 @@ impl Catalog {
         path: &Path,
         create: bool,
         started: std::time::SystemTime,
+        analysis: &mut Analysis,
     ) -> (Result<Entry>, Creation) {
-        if !create {
-            return (self.sample(scope, path, true), Creation::None);
-        }
-        let file = match scope.open_other(path) {
+        let file = match Self::open_byte(scope, path) {
             Ok(file) => file,
-            Err(err) => return (Err(err), Creation::Hint),
+            Err(err) => {
+                return (
+                    Err(err),
+                    if create {
+                        Creation::Hint
+                    } else {
+                        Creation::None
+                    },
+                );
+            }
         };
-        let birth = file.file.metadata().and_then(|m| m.created()).ok();
-        let creation = Creation::of(birth, file.modified, started, std::time::SystemTime::now());
+        let creation = if create {
+            let birth = file.file.metadata().and_then(|m| m.created()).ok();
+            Creation::of(birth, file.modified, started, std::time::SystemTime::now())
+        } else {
+            Creation::None
+        };
         let sample = Self::entry(
             &self.budget,
             scope,
@@ -997,6 +1030,7 @@ impl Catalog {
             None,
             self.local.as_ref(),
             &self.cancel,
+            Some(analysis),
         );
         (sample, creation)
     }
@@ -1046,6 +1080,7 @@ impl Catalog {
                                 Some(&mut directory),
                                 local,
                                 cancel,
+                                None,
                             )
                         }),
                 );
@@ -1223,6 +1258,7 @@ impl Catalog {
             None,
             self.local.as_ref(),
             &self.cancel,
+            None,
         )?;
         scope.verified_selection()?;
         if !live || action == Action::Detailed {
@@ -2075,6 +2111,7 @@ fn restart_preserves_unknown_content_without_retaining_a_stale_digest() {
             None,
             None,
             &cat.cancel,
+            None,
         )
         .unwrap();
         cat.transaction(|c| c.save_sample(&scope, &p, entry))
@@ -2175,6 +2212,7 @@ mod file_time_tests {
             modified,
             hash: None,
             local: None,
+            pending: None,
         }
     }
     fn round_trip(t: SystemTime) -> SystemTime {
