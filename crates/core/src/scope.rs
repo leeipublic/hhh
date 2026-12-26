@@ -85,6 +85,10 @@ impl Stamp {
     pub(crate) fn identity(&self) -> &str {
         &self.identity
     }
+    #[cfg(windows)]
+    pub(crate) fn modified(&self) -> SystemTime {
+        self.modified
+    }
     pub(crate) fn len(&self) -> u64 {
         self.size
     }
@@ -108,6 +112,11 @@ impl Opened {
         }
         platform::verify_attached(&self.file)?;
         platform::verify(&self.file, path, false)
+    }
+    /// When anything about the file last changed, its name included.
+    #[cfg(windows)]
+    pub(crate) fn changed(&self) -> Checked<SystemTime> {
+        platform::changed(&self.file)
     }
     pub(crate) fn stamp(&self) -> Stamp {
         Stamp {
@@ -752,6 +761,15 @@ impl Scope {
         let parent = descend(self.directory()?, relative.parent().ok_or(DENIED)?)?;
         self.open_child(path, relative, &parent)
     }
+    /// Which file has this name now, and its size and time. Never its bytes:
+    /// this also answers while another program keeps the file to itself.
+    #[cfg(windows)]
+    pub(crate) fn stamp(&self, path: &Path) -> Checked<Stamp> {
+        let relative = self.approved(path)?;
+        let parent = descend(self.directory()?, relative.parent().ok_or(DENIED)?)?;
+        let file = platform::attributes(&parent, relative.file_name().ok_or(DENIED)?)?;
+        Ok(Self::checked_file(path, relative, file)?.into_stamp())
+    }
     fn open_child(&self, path: &Path, relative: &Path, parent: &File) -> Checked<Opened> {
         let file =
             platform::child(parent, relative.file_name().ok_or(DENIED)?, false).map_err(local)?;
@@ -1061,6 +1079,28 @@ mod platform {
             info.VolumeSerialNumber,
             u128::from_le_bytes(info.FileId.Identifier)
         ))
+    }
+
+    pub(super) fn changed(file: &File) -> Checked<std::time::SystemTime> {
+        // Between the epochs of Windows and Unix, in units of 100 ns.
+        const EPOCH: i64 = 116_444_736_000_000_000;
+        let mut info = FILE_BASIC_INFO::default();
+        // SAFETY: the handle remains open and the output matches FileBasicInfo.
+        if unsafe {
+            GetFileInformationByHandleEx(
+                file.as_raw_handle(),
+                FileBasicInfo,
+                (&raw mut info).cast(),
+                size_of::<FILE_BASIC_INFO>() as u32,
+            )
+        } == 0
+        {
+            return Err(UNAVAILABLE);
+        }
+        // File systems that do not keep this time report zero.
+        let since = u64::try_from(info.ChangeTime - EPOCH).map_err(|_| UNAVAILABLE)?;
+        Ok(std::time::UNIX_EPOCH
+            + std::time::Duration::new(since / 10_000_000, (since % 10_000_000) as u32 * 100))
     }
 
     pub(super) fn verify_attached(file: &File) -> Checked<()> {

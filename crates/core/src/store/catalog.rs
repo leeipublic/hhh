@@ -927,6 +927,38 @@ impl Catalog {
             .map_err(storage)?;
         result
     }
+    /// Bytes that were read for this entry.
+    pub(crate) fn read(entry: &Entry) -> u64 {
+        entry.hash.map_or(0, |_| entry.size)
+    }
+    /// Notes of documents only. A plain transaction leaves the list of changes
+    /// alone, which another connection may be reading or writing for longer
+    /// than this thread may wait. The first statement takes the write lock.
+    pub fn notes<T>(&mut self, f: impl FnOnce(&mut Self) -> Result<T>) -> Result<T> {
+        self.db
+            .execute_batch("BEGIN; DELETE FROM idx.files WHERE 0")
+            .map_err(storage)?;
+        #[cfg(windows)]
+        self.absent.borrow_mut().clear();
+        let result = f(self);
+        self.db
+            .execute_batch(if result.is_ok() { "COMMIT" } else { "ROLLBACK" })
+            .map_err(storage)?;
+        result
+    }
+    /// One file of a shared transaction. Its own failure undoes only its rows.
+    pub fn part<T>(&mut self, f: impl FnOnce(&mut Self) -> Result<T>) -> Result<T> {
+        self.db.execute_batch("SAVEPOINT part").map_err(storage)?;
+        let result = f(self);
+        self.db
+            .execute_batch(if result.is_ok() {
+                "RELEASE part"
+            } else {
+                "ROLLBACK TO part; RELEASE part"
+            })
+            .map_err(storage)?;
+        result
+    }
     #[allow(clippy::too_many_arguments)]
     fn log(
         &self,

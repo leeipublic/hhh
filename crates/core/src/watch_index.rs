@@ -1,7 +1,7 @@
 use super::*;
 use crate::{
     scope::{FileCounts, InventoryPage, Stamp},
-    store::catalog::{Catalog, Creation, IO, suggested},
+    store::catalog::{Catalog, Creation, Entry, IO, suggested},
 };
 use std::collections::BTreeSet;
 enum Command {
@@ -9,7 +9,7 @@ enum Command {
     Prepare,
     Bind(String, std::time::SystemTime),
     Scan,
-    Touch(PathBuf, EventKind, u64),
+    Touch(PathBuf, EventKind, u64, Instant),
 }
 struct Page {
     files: Vec<(PathBuf, Option<Stamp>)>,
@@ -83,12 +83,20 @@ impl Worker {
             enabled: enabled.clone(),
             session,
             started,
+            #[cfg(windows)]
+            adjusted: false,
         };
         let id = scope.root_identity()?;
         let (root, excluded, path) = (scope.root().to_owned(), scope.exclusions(), path.to_owned());
+        #[cfg(windows)]
+        let adjusted = dispatch::adjusted();
         let task = std::thread::Builder::new()
             .name("inventory".into())
             .spawn(move || {
+                #[cfg(windows)]
+                {
+                    state.adjusted = adjusted;
+                }
                 let result = (|| {
                     let scope = Scope::new(&root, &excluded)?;
                     if scope.root_identity()? != id {
@@ -175,6 +183,7 @@ impl Worker {
                     .unwrap_or_default()
                     .saturating_sub(received.elapsed())
                     .as_millis() as u64,
+                received,
             ))
             .is_err()
         {
@@ -195,7 +204,21 @@ struct State {
     untracked: Arc<std::sync::atomic::AtomicUsize>,
     session: Option<String>,
     started: std::time::SystemTime,
+    // The host runs below normal priority, and its observer does not.
+    #[cfg(windows)]
+    adjusted: bool,
 }
+/// Changed files that share one transaction of the catalog. With a disk sync
+/// for each of them, the last files of a burst were read only after the next
+/// save had overwritten them.
+const GROUP: usize = 32;
+/// Reading more than this before the commit would keep the first files waiting.
+const GROUP_BYTES: u64 = 16 * 1024 * 1024;
+/// Files that are slow to read do not hold back the ones already read.
+const GROUP_TIME: Duration = Duration::from_millis(100);
+/// Documents are noted one by one as their versions become durable. The first
+/// is stored at once, and more that follow it within this time together.
+const NOTES: Duration = Duration::from_millis(100);
 struct Change {
     due: Instant,
     arrival: bool,
@@ -207,10 +230,125 @@ struct Change {
     // Its folder is gone and no scan found the file elsewhere (Windows).
     #[cfg(windows)]
     settled: bool,
+    // First notice of this name that is still waiting.
+    first: Instant,
     at: u64,
     attempt: u8,
 }
+type Sampled = (PathBuf, Change, Result<Entry>, Creation);
+type Observed = (PathBuf, Change, Result<()>, bool, bool);
 impl State {
+    /// Note the size and time of documents whose version is already durable.
+    /// One that changed again meanwhile gets a note of its own later.
+    fn note(
+        &self,
+        cat: &mut Catalog,
+        scope: &Scope,
+        files: &mut Vec<(PathBuf, Option<Stamp>)>,
+        tracked: &mut BTreeSet<PathBuf>,
+        unavailable: &mut std::collections::HashSet<u64>,
+        codes: &std::collections::hash_map::RandomState,
+    ) -> Result<()> {
+        use std::hash::BuildHasher;
+        let count = files.len();
+        let mut wanted = vec![];
+        for (p, stamp) in files.drain(..) {
+            if cat.policy.enabled && !(cat.policy.skip && suggested(scope.approved(&p)?)) {
+                wanted.push((p, stamp));
+            }
+        }
+        if !wanted.is_empty() {
+            let session = self.session.as_deref();
+            let results = cat.notes(|cat| {
+                let mut results = vec![];
+                for (p, stamp) in wanted {
+                    let result = cat.part(|cat| {
+                        cat.promote_skipped(scope, &p, stamp, Action::Detailed, session)
+                    });
+                    match result {
+                        Err(e) if !Tracker::per_file(e) && !matches!(e, "unstable" | "locked") => {
+                            return Err(e);
+                        }
+                        result => results.push((p, result)),
+                    }
+                }
+                Ok(results)
+            })?;
+            for (p, result) in results {
+                match result {
+                    Ok(_) => {
+                        unavailable.remove(&codes.hash_one(&p));
+                    }
+                    Err("unstable" | "locked") => {}
+                    Err(_) => {
+                        // Only this file's bytes go untracked.
+                        scope.verified_selection()?;
+                        unavailable.insert(codes.hash_one(&p));
+                    }
+                }
+                tracked.remove(&p);
+            }
+            self.tracked.store(tracked.len(), Ordering::Release);
+        }
+        self.incoming.fetch_sub(count, Ordering::AcqRel);
+        Ok(())
+    }
+    /// Compare the sampled files and store them in one transaction, each in a
+    /// part of its own. Nothing is read from the files here.
+    fn commit(
+        &self,
+        cat: &mut Catalog,
+        scope: &Scope,
+        group: Vec<Sampled>,
+    ) -> Result<Vec<Observed>> {
+        if group.is_empty() {
+            return Ok(vec![]);
+        }
+        let mut fatal = None;
+        let done = cat.transaction(|cat| {
+            let mut done = vec![];
+            for (p, e, sample, creation) in group {
+                let denied = matches!(sample, Err("outside_scope"));
+                let readable = sample.is_ok();
+                let observed = cat.part(|cat| {
+                    let replaced = e.replaced
+                        && match &sample {
+                            Ok(file) => !cat.recorded_elsewhere(scope, &p, file)?,
+                            Err(_) => false,
+                        };
+                    cat.observe(
+                        scope,
+                        &p,
+                        self.session.as_deref(),
+                        if e.unlinked && !replaced {
+                            Creation::AfterRemoval
+                        } else if e.arrival && creation == Creation::None {
+                            Creation::Arrival
+                        } else {
+                            creation
+                        },
+                        e.at,
+                        (e.attempt >= 4, sample),
+                    )
+                });
+                match observed {
+                    // Storage, key and damage errors stop the worker, but
+                    // not before the files already compared are stored.
+                    Err(error) if error != "locked" && !Tracker::per_file(error) => {
+                        fatal = Some(error);
+                        break;
+                    }
+                    observed => done.push((p, e, observed, denied, readable)),
+                }
+            }
+            if self.cancel.load(Ordering::Acquire) {
+                return Err("cancelled");
+            }
+            scope.verified_selection()?;
+            Ok(done)
+        })?;
+        fatal.map_or(Ok(done), Err)
+    }
     fn run(&mut self, scope: &Scope, path: &Path, key: [u8; 32]) -> Result<()> {
         let mut cat = Catalog::open(path, scope, key)?;
         cat.cancel = self.cancel.clone();
@@ -260,17 +398,52 @@ impl State {
         // Changed files whose folder is gone from its name.
         #[cfg(windows)]
         let mut gone = std::collections::BTreeMap::<PathBuf, Change>::new();
+        #[cfg(windows)]
+        let mut raised = false;
+        // Documents whose verified size and time only need to be noted, and
+        // when the next ones may be.
+        let mut verified: Vec<(PathBuf, Option<Stamp>)> = vec![];
+        let mut noted = Instant::now();
         while !self.cancel.load(Ordering::Acquire) {
-            let delay = if pass.is_some() {
+            #[cfg(windows)]
+            dispatch::follow(self.adjusted, pass.is_none() || partial, &mut raised);
+            let mut delay = if pass.is_some() {
                 Duration::ZERO
             } else {
                 Duration::from_millis(40)
             };
+            let now = Instant::now();
+            if !verified.is_empty() {
+                delay = delay.min(noted.saturating_duration_since(now));
+            }
+            // More was due than the last turn could take.
+            if queue.values().any(|e| e.due <= now) {
+                delay = Duration::ZERO;
+            }
             for i in 0..128 {
-                match self
+                let next = self
                     .rx
-                    .recv_timeout(if i == 0 { delay } else { Duration::ZERO })
-                {
+                    .recv_timeout(if i == 0 { delay } else { Duration::ZERO });
+                if let Ok(Command::Fallback(p, Action::Detailed, stamp)) = next {
+                    self.pending.store(true, Ordering::Release);
+                    removals.remove(&p);
+                    verified.push((p, stamp));
+                    continue;
+                }
+                // Whatever else happened to a document comes after its note.
+                // A touch never names a document this thread records.
+                if !verified.is_empty() && !matches!(next, Ok(Command::Touch(..)) | Err(_)) {
+                    self.note(
+                        &mut cat,
+                        scope,
+                        &mut verified,
+                        &mut tracked,
+                        &mut unavailable,
+                        &codes,
+                    )?;
+                    noted = Instant::now() + NOTES;
+                }
+                match next {
                     Ok(Command::Fallback(p, action, stamp)) => {
                         // Stay busy until the counts below are published.
                         self.pending.store(true, Ordering::Release);
@@ -306,9 +479,7 @@ impl State {
                                     unavailable.remove(&codes.hash_one(&p));
                                     tracked.remove(&p);
                                 }
-                                Err("unstable" | "locked")
-                                    if !cat.quiet || action == Action::Detailed =>
-                                {
+                                Err("unstable" | "locked") if !cat.quiet => {
                                     tracked.remove(&p);
                                 }
                                 Err("locked" | "unstable") => {
@@ -349,7 +520,7 @@ impl State {
                         cat.suggested = 0;
                         cat.bytes = 0;
                     }
-                    Ok(Command::Touch(p, kind, at)) => {
+                    Ok(Command::Touch(p, kind, at, received)) => {
                         self.pending.store(true, Ordering::Release);
                         self.incoming.fetch_sub(1, Ordering::AcqRel);
                         let arrival = may_arrive(kind);
@@ -393,6 +564,7 @@ impl State {
                                 kind,
                                 EventKind::Modify(ModifyKind::Name(RenameMode::To))
                             ) || queue.get(&p).is_some_and(|e| e.replaced));
+                        let first = queue.get(&p).map_or(received, |e| e.first);
                         let unlinked = unlinked || queue.get(&p).is_some_and(|e| e.unlinked);
                         let create = create || queue.get(&p).is_some_and(|e| e.create);
                         queue.insert(
@@ -407,6 +579,7 @@ impl State {
                                 replaced,
                                 #[cfg(windows)]
                                 settled: false,
+                                first,
                                 at,
                                 attempt: 0,
                             },
@@ -416,110 +589,129 @@ impl State {
                     Err(_) => break,
                 }
             }
-            for _ in 0..8 {
-                let Some(p) = queue
-                    .iter()
-                    .filter(|(_, e)| e.due <= Instant::now())
-                    .min_by_key(|(_, e)| (e.remove, e.due))
-                    .map(|(p, _)| p.clone())
-                else {
-                    break;
-                };
-                let mut e = queue.remove(&p).unwrap();
-                if self.cancel.load(Ordering::Acquire) {
-                    return Ok(());
-                }
-                if !e.remove && scope.folder_id(&p).is_ok() {
-                    // A listed folder covers those below it.
-                    if e.arrival
-                        && !(cfg!(windows)
-                            && p.ancestors().skip(1).any(|a| directories.contains(a)))
+            let mut observed = vec![];
+            // Removals are judged one by one, and only after the files that
+            // are due with them are committed: a rename retires its source.
+            for removing in [false, true] {
+                let begun = Instant::now();
+                let mut group = vec![];
+                let mut bytes = 0;
+                for _ in 0..if removing { 8 } else { GROUP } {
+                    let now = Instant::now();
+                    let Some(p) = queue
+                        .iter()
+                        .filter(|(_, e)| e.remove == removing && e.due <= now)
+                        .min_by_key(|(_, e)| e.due)
+                        .map(|(p, _)| p.clone())
+                    else {
+                        break;
+                    };
+                    // One that was reported before it is due may be the
+                    // removed file under its new name. Later ones are not.
+                    let last = queue[&p].due;
+                    if removing
+                        && queue
+                            .values()
+                            .any(|e| !e.remove && e.due <= now && e.first <= last)
                     {
-                        directories.insert(p);
-                        if directories.len() > if cfg!(windows) { 4096 } else { 256 } {
+                        break;
+                    }
+                    let mut e = queue.remove(&p).unwrap();
+                    if self.cancel.load(Ordering::Acquire) {
+                        return Ok(());
+                    }
+                    if !e.remove && scope.folder_id(&p).is_ok() {
+                        // A listed folder covers those below it.
+                        if e.arrival
+                            && !(cfg!(windows)
+                                && p.ancestors().skip(1).any(|a| directories.contains(a)))
+                        {
+                            directories.insert(p);
+                            if directories.len() > if cfg!(windows) { 4096 } else { 256 } {
+                                self.tx.send(Err("overflow")).map_err(|_| "cancelled")?;
+                                return Ok(());
+                            }
+                        }
+                        continue;
+                    }
+                    // A directory-only hint is never a catalog file, even
+                    // if the directory vanished during debounce.
+                    if !cat.policy.enabled
+                        || !crate::scope::other(&p)
+                        || cat.policy.skip && suggested(scope.approved(&p)?)
+                    {
+                        continue;
+                    }
+                    // A verified rename retires the source. Do not count the trailing remove twice.
+                    if e.remove && cat.missing(scope, &p)? {
+                        unavailable.remove(&codes.hash_one(&p));
+                        continue;
+                    }
+                    scope.verified_selection()?;
+                    let (sample, creation) = cat.sample_hint(scope, &p, e.create, self.started);
+                    // An undirected rename can deliver the missing source first.
+                    // Give the destination the same head start as a paired rename.
+                    // observe() still verifies identity and absence before logging.
+                    // A folder can be renamed right after a save in it. Its scan
+                    // finds the file again and retires this name. Only when no
+                    // scan or arrival is left to do that was the folder deleted.
+                    #[cfg(windows)]
+                    if sample.is_err()
+                        && !e.settled
+                        && p.parent()
+                            .is_some_and(|folder| scope.folder_absent(folder) == Ok(true))
+                    {
+                        if gone.len() >= 65536 {
                             self.tx.send(Err("overflow")).map_err(|_| "cancelled")?;
                             return Ok(());
                         }
+                        e.remove = true;
+                        // Whatever takes the name in a new folder is no save of it.
+                        e.replaced = false;
+                        e.due = Instant::now() + Duration::from_secs(1);
+                        gone.insert(p, e);
+                        continue;
                     }
-                    continue;
-                }
-                // A directory-only hint is never a catalog file, even
-                // if the directory vanished during debounce.
-                if !cat.policy.enabled
-                    || !crate::scope::other(&p)
-                    || cat.policy.skip && suggested(scope.approved(&p)?)
-                {
-                    continue;
-                }
-                // A verified rename retires the source. Do not count the trailing remove twice.
-                if e.remove && cat.missing(scope, &p)? {
-                    unavailable.remove(&codes.hash_one(&p));
-                    continue;
-                }
-                scope.verified_selection()?;
-                let (sample, creation) = cat.sample_hint(scope, &p, e.create, self.started);
-                // An undirected rename can deliver the missing source first.
-                // Give the destination the same head start as a paired rename.
-                // observe() still verifies identity and absence before logging.
-                // A folder can be renamed right after a save in it. Its scan
-                // finds the file again and retires this name. Only when no
-                // scan or arrival is left to do that was the folder deleted.
-                #[cfg(windows)]
-                if sample.is_err()
-                    && !e.settled
-                    && p.parent()
-                        .is_some_and(|folder| scope.folder_absent(folder) == Ok(true))
-                {
-                    if gone.len() >= 65536 {
-                        self.tx.send(Err("overflow")).map_err(|_| "cancelled")?;
-                        return Ok(());
+                    if !e.remove
+                        && sample.is_err()
+                        && scope
+                            .parent_identity(&p)
+                            .is_ok_and(|parent| scope.confirmed_absent(&p, &parent) == Ok(true))
+                    {
+                        e.remove = true;
+                        e.due = Instant::now() + Duration::from_millis(230);
+                        queue.insert(p, e);
+                        continue;
                     }
-                    e.remove = true;
-                    // Whatever takes the name in a new folder is no save of it.
-                    e.replaced = false;
-                    e.due = Instant::now() + Duration::from_secs(1);
-                    gone.insert(p, e);
-                    continue;
+                    // Whether an unreadable file is still there is judged now,
+                    // not after the others are read.
+                    if removing || sample.is_err() {
+                        let one = vec![(p, e, sample, creation)];
+                        observed.extend(self.commit(&mut cat, scope, one)?);
+                        continue;
+                    }
+                    bytes += sample.as_ref().map_or(0, Catalog::read);
+                    group.push((p, e, sample, creation));
+                    if bytes >= GROUP_BYTES || begun.elapsed() >= GROUP_TIME {
+                        break;
+                    }
                 }
-                if !e.remove
-                    && sample.is_err()
-                    && scope
-                        .parent_identity(&p)
-                        .is_ok_and(|parent| scope.confirmed_absent(&p, &parent) == Ok(true))
+                if !verified.is_empty()
+                    && (pass.is_some() || !group.is_empty() || noted <= Instant::now())
                 {
-                    e.remove = true;
-                    e.due = Instant::now() + Duration::from_millis(230);
-                    queue.insert(p, e);
-                    continue;
-                }
-                let replaced = e.replaced
-                    && match &sample {
-                        Ok(file) => !cat.recorded_elsewhere(scope, &p, file)?,
-                        Err(_) => false,
-                    };
-                let denied = matches!(sample, Err("outside_scope"));
-                let readable = sample.is_ok();
-                let observed = cat.transaction(|cat| {
-                    let result = cat.observe(
+                    self.note(
+                        &mut cat,
                         scope,
-                        &p,
-                        self.session.as_deref(),
-                        if e.unlinked && !replaced {
-                            Creation::AfterRemoval
-                        } else if e.arrival && creation == Creation::None {
-                            Creation::Arrival
-                        } else {
-                            creation
-                        },
-                        e.at,
-                        (e.attempt >= 4, sample),
-                    );
-                    if self.cancel.load(Ordering::Acquire) {
-                        return Err("cancelled");
-                    }
-                    scope.verified_selection()?;
-                    result
-                });
+                        &mut verified,
+                        &mut tracked,
+                        &mut unavailable,
+                        &codes,
+                    )?;
+                    noted = Instant::now() + NOTES;
+                }
+                observed.extend(self.commit(&mut cat, scope, group)?);
+            }
+            for (p, mut e, observed, denied, readable) in observed {
                 if observed == Err("locked") && !denied && e.attempt < 4 {
                     e.attempt += 1;
                     e.due = Instant::now() + Duration::from_millis(250);
@@ -605,6 +797,7 @@ impl State {
             self.pending.store(
                 waiting
                     || !removals.is_empty()
+                    || !verified.is_empty()
                     || !queue.is_empty()
                     || !directories.is_empty()
                     || pass.is_some() && periodic,
@@ -709,6 +902,7 @@ impl State {
                                     replaced: false,
                                     #[cfg(windows)]
                                     settled: false,
+                                    first: Instant::now(),
                                     at: crate::store::catalog::now(),
                                     attempt: 0,
                                 },
@@ -777,6 +971,7 @@ impl State {
                                             replaced: false,
                                             #[cfg(windows)]
                                             settled: false,
+                                            first: Instant::now(),
                                             at: if cfg!(windows) {
                                                 crate::store::catalog::now()
                                             } else {

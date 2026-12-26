@@ -124,7 +124,7 @@ impl Pending {
         let Some(&(end, _)) = self.ready.first() else {
             return false;
         };
-        if self.extended.is_some() || end + batch::HOLD > now {
+        if self.extended.is_some() || end + batch::STALL > now {
             return false;
         }
         let kept_from_turn = self.live.small.first().is_some_and(|(due, _)| *due <= end);
@@ -137,7 +137,7 @@ impl Pending {
         if !kept_from_turn && !finished() {
             return false;
         }
-        self.extended = Some(now + batch::HOLD / 2);
+        self.extended = Some(now + batch::STALL / 2);
         !self.commit_due(now, true)
     }
     /// Every verified result, oldest first, or only the oldest.

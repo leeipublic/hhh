@@ -389,16 +389,17 @@ impl Store {
     /// A new hint supersedes only the matching path. On saturation the
     /// observer must request a full rescan rather than dropping a ticket.
     pub fn admit_intent(&mut self, epoch: u64, relative: &str) -> Result<i64> {
-        self.admit_notices(epoch, &[relative])?
+        self.admit_notices(epoch, &[(relative, true)])?
             .pop()
             .ok_or("storage")
     }
 
     // Sync one bounded group of adjacent callbacks. Every hint still gets
     // its own authenticated sequence, even a rewrite of the very same path.
-    // Nothing can be scheduled until the FULL transaction is durable.
-    pub(crate) fn admit_notices(&mut self, epoch: u64, names: &[&str]) -> Result<Vec<i64>> {
-        let tags: Vec<_> = names.iter().map(|name| self.path_key(name)).collect();
+    // Nothing can be scheduled until the FULL transaction is durable. A name
+    // that comes with `false` was removed: its ticket ends instead.
+    pub(crate) fn admit_notices(&mut self, epoch: u64, names: &[(&str, bool)]) -> Result<Vec<i64>> {
+        let tags: Vec<_> = names.iter().map(|(name, _)| self.path_key(name)).collect();
         let tx = self
             .db
             .transaction_with_behavior(TransactionBehavior::Immediate)
@@ -406,9 +407,14 @@ impl Store {
         let epoch = check_owner(&tx, epoch)?;
         let scope = approved_scope(&tx, &self.cipher)?;
         let mut ids = Vec::with_capacity(names.len());
-        for (name, tag) in names.iter().zip(tags) {
+        for ((name, wanted), tag) in names.iter().zip(tags) {
             if !allowed(&scope, name) {
                 return Err("outside_scope");
+            }
+            if !wanted {
+                tx.execute("DELETE FROM live_intents WHERE path_key=?", [tag])
+                    .map_err(storage)?;
+                continue;
             }
             let seq = match enqueue(&tx, &self.cipher, epoch, &tag, name, 0) {
                 Err("rescan") => {
@@ -725,16 +731,21 @@ mod tests {
         let (_dir, mut store, epoch) = fixture();
         let a = "a.tscn";
         let b = "b.tscn";
-        let seq = store.admit_notices(epoch, &[a, b, a]).unwrap();
+        let seq = store
+            .admit_notices(epoch, &[(a, true), (b, true), (a, true)])
+            .unwrap();
         assert!(seq[0] < seq[1] && seq[1] < seq[2]);
         assert_eq!(store.queue_status().unwrap().pending, 2);
         assert_eq!(store.claim_intent(epoch, seq[0], a), Err("stale"));
         let before = watermarks(&store.db).unwrap();
         assert_eq!(
-            store.admit_notices(epoch, &[a, "../outside.tscn"]),
+            store.admit_notices(epoch, &[(a, true), ("../outside.tscn", true)]),
             Err("outside_scope")
         );
-        assert_eq!(store.admit_notices(epoch + 1, &[b, a]), Err("stale"));
+        assert_eq!(
+            store.admit_notices(epoch + 1, &[(b, true), (a, true)]),
+            Err("stale")
+        );
         assert_eq!(watermarks(&store.db).unwrap(), before);
         assert_eq!(store.claim_intent(epoch, seq[1], b), Ok(0));
         assert_eq!(store.claim_intent(epoch, seq[2], a), Ok(0));
@@ -761,7 +772,7 @@ mod tests {
         }
         tx.commit().unwrap();
         assert_eq!(
-            store.admit_notices(epoch, &["last.tscn", "overflow.tscn"]),
+            store.admit_notices(epoch, &[("last.tscn", true), ("overflow.tscn", true)]),
             Err("rescan")
         );
         let status = store.queue_status().unwrap();

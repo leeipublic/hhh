@@ -9,10 +9,14 @@
 //! transaction is refused, every file is judged on its own.
 use super::*;
 
-/// The longest a verified result waits for the rest of its burst. Only after a
-/// stall of at least this long, half of it is added once for the files that
-/// the stall kept from joining (see `let_late_files_join`).
-pub(super) const HOLD: Duration = Duration::from_millis(50);
+/// The longest a verified result waits for the rest of its burst. On Windows,
+/// reading a dozen documents takes most of it, and whatever misses the commit
+/// waits for its whole disk sync before the next look.
+pub(super) const HOLD: Duration = Duration::from_millis(if cfg!(windows) { 100 } else { 50 });
+/// After a stall of at least this long past the deadline, half of it is added
+/// once for the files that the stall kept from joining (see
+/// `let_late_files_join`).
+pub(super) const STALL: Duration = Duration::from_millis(50);
 /// A live file due this soon belongs to the burst in progress.
 pub(super) const JOIN: Duration = Duration::from_millis(10);
 /// First looks due this soon are claimed with the one that is due now.
@@ -468,15 +472,27 @@ mod tests {
         );
     }
 
-    /// Another save can use the same temporary name again before the commit.
-    /// The link to the earlier file is then unproven, but the document did
-    /// not change, so its version keeps the time of its save.
+    /// Another save can use the same temporary name again before the commit,
+    /// which says nothing about this one. A proof that is withdrawn costs the
+    /// link, but the document did not change, so its version keeps its time.
     #[cfg(windows)]
     #[test]
     fn a_withdrawn_replacement_proof_costs_the_link_but_not_the_time() {
+        replaced_then(true);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn the_next_use_of_a_temporary_name_costs_nothing() {
+        replaced_then(false);
+    }
+
+    #[cfg(windows)]
+    fn replaced_then(withdrawn: bool) {
         let tmp = tempfile::tempdir().unwrap();
         let (mut t, root) = held(&tmp);
         commit(&mut t);
+        let first = t.store.head(NAMES[0]).unwrap().unwrap().id;
         let (temp, doc) = (root.join("save.tmp"), root.join(NAMES[0]));
         write(&root, "save.tmp", "replaced");
         fs::rename(&temp, &doc).unwrap();
@@ -490,12 +506,16 @@ mod tests {
         let job = &t.pending.jobs[&doc];
         assert!(job.replace.is_some() && job.ready.as_ref().unwrap().write.previous.is_some());
         write(&root, "save.tmp", "the next save of another file");
+        if withdrawn {
+            t.disable_replacement_links();
+        }
         let saves = finish(&mut t);
         assert_eq!(saves.len(), 1);
         assert!(saves[0].received.is_some());
         let rows = t.rows().unwrap();
         let row = rows.iter().find(|r| r["id"] == saves[0].row).unwrap();
-        assert!(row["previous"].is_null());
+        let expected = (!withdrawn).then_some(first);
+        assert_eq!(row["previous"].as_i64(), expected);
     }
 
     #[test]
@@ -697,7 +717,7 @@ mod tests {
                     std::thread::yield_now();
                 }
             }
-            let end = Instant::now() - HOLD;
+            let end = Instant::now() - STALL;
             hold_until(&mut t, &root, end);
             if !started {
                 let mut job = t.pending.remove(&late).unwrap();
@@ -711,9 +731,9 @@ mod tests {
             t.grouping = false;
             assert!(t.rows().unwrap().is_empty(), "started={started}");
             // The others wait once more, and only briefly.
-            let later = Instant::now() + HOLD / 2;
+            let later = Instant::now() + STALL / 2;
             assert!(t.pending.commit_due(later, true));
-            assert!(!t.pending.let_late_files_join(later + HOLD));
+            assert!(!t.pending.let_late_files_join(later + STALL));
             // Not a test of how fast this computer reads the file.
             t.pending.extended = Some(far);
             let saves = loop {
@@ -737,7 +757,7 @@ mod tests {
         let end = Instant::now() + HOLD;
         hold_until(&mut t, &root, end);
         let late = sampled(&mut t, &root, end - JOIN);
-        for over in [Duration::ZERO, JOIN, HOLD - Duration::from_millis(1)] {
+        for over in [Duration::ZERO, JOIN, STALL - Duration::from_millis(1)] {
             assert!(!t.pending.let_late_files_join(end + over), "{over:?}");
             assert!(t.pending.commit_due(end + over, true));
         }
@@ -745,7 +765,7 @@ mod tests {
         let mut job = t.pending.remove(&late).unwrap();
         job.due = end + JOIN;
         t.pending.insert_if_absent(late, job);
-        assert!(!t.pending.let_late_files_join(end + HOLD * 2));
+        assert!(!t.pending.let_late_files_join(end + STALL * 2));
         assert_eq!(finish(&mut t).len(), NAMES.len() + 1);
     }
 

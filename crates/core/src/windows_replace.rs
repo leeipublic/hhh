@@ -8,42 +8,94 @@
 use super::*;
 use crate::scope::{Opened, Stamp};
 
+/// How long to look at a temporary name that is neither free nor readable.
+const LOOKS: Duration = Duration::from_millis(5);
+
 pub(super) enum Chain {
     Temp(Instant, PathBuf, bool),
     Removed(Instant, PathBuf, Proof),
     From(Instant, PathBuf, Proof),
-    Leaving(Instant, PathBuf, String, String),
-    Aside(Instant, PathBuf, String, String, PathBuf),
-    Taking(Instant, PathBuf, String, String, PathBuf),
+    Leaving(Instant, PathBuf, Replaced),
+    Aside(Instant, PathBuf, Replaced, PathBuf),
+    Taking(Instant, PathBuf, Replaced, PathBuf),
 }
 
-pub(super) struct Proof {
-    temp: PathBuf,
+/// What the document's name held before a save.
+pub(super) struct Replaced {
     parent: String,
+    // The recorded file.
     old: String,
-    new: Stamp,
+    // Files of later saves that were replaced before they were read.
+    unread: Vec<String>,
     // The document's own rename already marked its name as empty.
     aside: bool,
 }
 
+pub(super) struct Proof {
+    temp: PathBuf,
+    new: Stamp,
+    was: Replaced,
+    // Since then a file was renamed to the temporary name. The next save
+    // creates its own file there, so this one came from somewhere else.
+    refilled: bool,
+}
+
 impl Proof {
+    fn new(temp: PathBuf, new: Stamp, was: Replaced) -> Option<Self> {
+        (new.identity() != was.old).then_some(Self {
+            temp,
+            new,
+            was,
+            refilled: false,
+        })
+    }
     pub(super) fn valid(&self, t: &Tracker, path: &Path, now: &Opened) -> bool {
         t.automatic_replacement
             && t.staged.is_none()
             && !t.lost.load(Ordering::Acquire)
             && self.new.matches(now)
-            && t.known_parent(path, &self.parent)
+            && t.known_parent(path, &self.was.parent)
             && t.present.get(path).is_some_and(|known| match known {
-                Some(stamp) => stamp.identity() == self.old,
-                None => self.aside,
+                Some(stamp) => stamp.identity() == self.was.old,
+                None => self.was.aside,
             })
             && t.scope
                 .parent_identity(path)
-                .is_ok_and(|p| p == self.parent)
-            && t.scope.confirmed_absent(&self.temp, &self.parent) == Ok(true)
+                .is_ok_and(|p| p == self.was.parent)
+            && self.vacated(t, now)
+    }
+    /// The saved file no longer has the temporary name. The next save may
+    /// already be using it for a new file, which was written after this one
+    /// got its name. A file that had the document's name before was written
+    /// earlier: if it is there, two files traded their names, which is no save.
+    fn vacated(&self, t: &Tracker, now: &Opened) -> bool {
+        let begun = Instant::now();
+        // That next save may take or leave the name between the two looks.
+        for look in 0.. {
+            if let Ok(other) = t.scope.stamp(&self.temp) {
+                let id = other.identity();
+                return !self.refilled
+                    && !t.refilled.contains(&self.temp)
+                    && id != self.new.identity()
+                    && id != self.was.old
+                    && self.was.unread.iter().all(|file| file != id)
+                    && now.changed().is_ok_and(|named| other.modified() > named);
+            }
+            match t.scope.confirmed_absent(&self.temp, &self.was.parent) {
+                Ok(true) => return true,
+                Ok(false) if look < 3 || begun.elapsed() < LOOKS => {}
+                _ => break,
+            }
+        }
+        false
+    }
+    /// A save that is being committed is not among the waiting ones when a
+    /// notice about its temporary name arrives. Keep it if it has to wait.
+    pub(super) fn remember(&mut self, refilled: &[PathBuf]) {
+        self.refilled |= refilled.contains(&self.temp);
     }
     pub(super) fn old(&self) -> &str {
-        &self.old
+        &self.was.old
     }
 }
 
@@ -86,24 +138,35 @@ impl Tracker {
         }
         false
     }
-    /// What a save of this document replaces: its folder, the identity of the
-    /// recorded file, and whether that file was moved aside. Either the name
-    /// still held that file and no newer contents are waiting, or it held a
-    /// file already proven to follow it that was not read yet.
-    fn replaced_version(&self, path: &Path) -> Option<(String, String, bool)> {
+    /// What a save of this document replaces. Either the name still held the
+    /// recorded file and no newer contents are waiting, or it held a file
+    /// already proven to follow it that was not read yet.
+    fn replaced_version(&self, path: &Path) -> Option<Replaced> {
         let parent = self.scope.parent_identity(path).ok()?;
         if !self.known_parent(path, &parent) {
             return None;
         }
         if let Some(job) = self.pending.jobs.get(path) {
-            let earlier = job.replace.as_ref().filter(|p| p.parent == parent)?;
-            return Some((parent, earlier.old.clone(), earlier.aside));
+            let earlier = job.replace.as_ref().filter(|p| p.was.parent == parent)?;
+            let mut unread = earlier.was.unread.clone();
+            unread.push(earlier.new.identity().to_owned());
+            return Some(Replaced {
+                parent,
+                old: earlier.was.old.clone(),
+                unread,
+                aside: earlier.was.aside,
+            });
         }
         if self.foreign.contains(path) {
             return None;
         }
         let old = self.present.get(path)?.as_ref()?.identity().to_owned();
-        Some((parent, old, false))
+        Some(Replaced {
+            parent,
+            old,
+            unread: Vec::new(),
+            aside: false,
+        })
     }
     // Keep only one chain. An unexpected event, including any other
     // destination, consumes the partial chain without linking anything.
@@ -113,6 +176,14 @@ impl Tracker {
         let [p] = event.paths.as_slice() else {
             return None;
         };
+        if event.kind == EventKind::Modify(ModifyKind::Name(RenameMode::To)) && !eligible(p) {
+            self.refilled.push(p.clone());
+            for job in self.pending.jobs.values_mut() {
+                if let Some(proof) = job.replace.as_mut().filter(|proof| proof.temp == *p) {
+                    proof.refilled = true;
+                }
+            }
+        }
         if !self.automatic_replacement
             || self.staged.is_some()
             || event.need_rescan()
@@ -138,22 +209,9 @@ impl Tracker {
             (Some(Temp(first, tmp, true)), EventKind::Remove(_))
                 if recent(first) && eligible(p) && tmp.parent() == p.parent() =>
             {
-                let (parent, old, aside) = self.replaced_version(p)?;
-                let new = self.scope.open(p).ok()?;
-                if new.identity == old {
-                    return None;
-                }
-                Some(Removed(
-                    first,
-                    p.clone(),
-                    Proof {
-                        temp: tmp,
-                        parent,
-                        old,
-                        new: new.into_stamp(),
-                        aside,
-                    },
-                ))
+                let was = self.replaced_version(p)?;
+                let proof = Proof::new(tmp, self.scope.stamp(p).ok()?, was)?;
+                Some(Removed(first, p.clone(), proof))
             }
             (
                 Some(Removed(first, dest, proof)),
@@ -168,43 +226,35 @@ impl Tracker {
             // file just written. Two renames in a row, in one folder: trading
             // names or putting an older file back never looks like this.
             (_, EventKind::Modify(ModifyKind::Name(RenameMode::From))) if eligible(p) => {
-                let (parent, old, _) = self.replaced_version(p)?;
-                Some(Leaving(at, p.clone(), parent, old))
+                let was = self.replaced_version(p)?;
+                Some(Leaving(at, p.clone(), was))
             }
             (
-                Some(Leaving(first, dest, parent, old)),
+                Some(Leaving(first, dest, was)),
                 EventKind::Modify(ModifyKind::Name(RenameMode::To)),
             ) if recent(first) && p.parent() == dest.parent() && !eligible(p) => {
-                Some(Aside(first, dest, parent, old, p.clone()))
+                Some(Aside(first, dest, was, p.clone()))
             }
             // Attributes of the file that stepped aside, or of the folder.
             // Neither says anything about the name the document had.
-            (Some(Aside(first, dest, parent, old, aside)), EventKind::Modify(ModifyKind::Any))
+            (Some(Aside(first, dest, was, aside)), EventKind::Modify(ModifyKind::Any))
                 if recent(first) && (p == &aside || dest.parent() == Some(p.as_path())) =>
             {
-                Some(Aside(first, dest, parent, old, aside))
+                Some(Aside(first, dest, was, aside))
             }
             (
-                Some(Aside(first, dest, parent, old, _)),
+                Some(Aside(first, dest, was, _)),
                 EventKind::Modify(ModifyKind::Name(RenameMode::From)),
             ) if recent(first) && fresh && p.parent() == dest.parent() && !eligible(p) => {
-                Some(Taking(first, dest, parent, old, p.clone()))
+                Some(Taking(first, dest, was, p.clone()))
             }
             (
-                Some(Taking(first, dest, parent, old, temp)),
+                Some(Taking(first, dest, mut was, temp)),
                 EventKind::Modify(ModifyKind::Name(RenameMode::To)),
             ) if recent(first) && p == &dest => {
-                let new = self.scope.open(p).ok()?;
-                if new.identity == old {
-                    return None;
-                }
-                return Some(Proof {
-                    temp,
-                    parent,
-                    old,
-                    new: new.into_stamp(),
-                    aside: true,
-                });
+                // ReplaceFile still has the file to itself at this point.
+                was.aside = true;
+                return Proof::new(temp, self.scope.stamp(p).ok()?, was);
             }
             _ => None,
         };
@@ -299,5 +349,219 @@ mod tests {
         assert!(!link(&mut t, "waiting"));
         t.pending = schedule::Pending::default();
         assert!(link(&mut t, ""));
+    }
+
+    /// ReplaceFile and other savers keep the file to themselves for a moment
+    /// after its rename, and the next save can start before this one is read.
+    #[test]
+    fn neither_a_held_file_nor_the_next_save_costs_the_link() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let tmp = tempfile::tempdir().unwrap();
+        let base = tmp.path().canonicalize().unwrap();
+        let root = base.join("project");
+        fs::create_dir(&root).unwrap();
+        let scene = |n: u8| format!("[gd_scene format=3]\n[node name=\"{n}\" type=\"Node\"]\n");
+        let (doc, new, aside) = (root.join("a.tscn"), root.join("a.tmp"), root.join("a.old"));
+        fs::write(&doc, scene(0)).unwrap();
+        let mut t = Tracker::with_key(&root, &base.join("db"), &[], [5; 32]).unwrap();
+        t.reconcile().unwrap();
+        // Only the notices below count, not the ones Windows sends.
+        let cut = Instant::now() + Duration::from_secs(60);
+        t.ignore_before = Some(cut);
+        let notice = |t: &mut Tracker, kind, path: &Path| {
+            t.event((cut, Event::new(kind).add_path(path.to_owned())))
+                .unwrap()
+        };
+        for (n, over) in [(1, true), (2, false)] {
+            fs::write(&new, scene(n)).unwrap();
+            if !over {
+                fs::rename(&doc, &aside).unwrap();
+            }
+            fs::rename(&new, &doc).unwrap();
+            let held = fs::File::options()
+                .read(true)
+                .share_mode(0)
+                .open(&doc)
+                .unwrap();
+            notice(&mut t, EventKind::Create(CreateKind::Any), &new);
+            notice(&mut t, EventKind::Modify(ModifyKind::Any), &new);
+            if over {
+                notice(&mut t, EventKind::Remove(RemoveKind::Any), &doc);
+            } else {
+                notice(&mut t, rename(RenameMode::From), &doc);
+                notice(&mut t, rename(RenameMode::To), &aside);
+            }
+            notice(&mut t, rename(RenameMode::From), &new);
+            notice(&mut t, rename(RenameMode::To), &doc);
+            drop(held);
+            let job = &t.pending.jobs[&doc];
+            assert!(job.early == Some(Early::Replaced), "{over} looked late");
+            let valid = |t: &Tracker| {
+                let proof = t.pending.jobs[&doc].replace.as_ref().unwrap();
+                proof.valid(t, &doc, &t.scope.open(&doc).unwrap())
+            };
+            assert!(job.replace.is_some(), "{over} lost its proof");
+            assert!(valid(&t));
+            // The next save has begun, and its writer still holds the file.
+            // File times can be as coarse as the system's clock tick.
+            std::thread::sleep(Duration::from_millis(20));
+            fs::write(&new, scene(9)).unwrap();
+            let held = fs::File::options()
+                .read(true)
+                .share_mode(0)
+                .open(&new)
+                .unwrap();
+            assert!(valid(&t), "{over}");
+            drop(held);
+            fs::remove_file(&new).unwrap();
+            if !over {
+                // Trading names is no save: the old document is not gone.
+                fs::rename(&aside, &new).unwrap();
+                assert!(!valid(&t));
+                fs::remove_file(&new).unwrap();
+            }
+            // Another name of the very same file is no rename either.
+            let now = t.scope.open(&doc).unwrap();
+            fs::hard_link(&doc, &new).unwrap();
+            let proof = t.pending.jobs[&doc].replace.as_ref().unwrap();
+            assert!(!proof.vacated(&t, &now));
+            drop(now);
+            fs::remove_file(&new).unwrap();
+            // That link was the last change of the document.
+            std::thread::sleep(Duration::from_millis(20));
+            // Later saves can take and leave the name during one look at it.
+            let done = AtomicBool::new(false);
+            let lost = std::thread::scope(|threads| {
+                threads.spawn(|| {
+                    while !done.load(Ordering::Acquire) {
+                        fs::write(&new, scene(9)).unwrap();
+                        std::thread::sleep(Duration::from_millis(3));
+                        fs::remove_file(&new).unwrap();
+                        std::thread::sleep(Duration::from_millis(3));
+                    }
+                });
+                let lost = (0..2000).filter(|_| !valid(&t)).count();
+                done.store(true, Ordering::Release);
+                lost
+            });
+            assert_eq!(lost, 0, "{over}");
+            // Record this one before the next kind of save.
+            let end = Instant::now() + Duration::from_secs(20);
+            while t.pending() > 0 {
+                assert!(Instant::now() < end);
+                t.tick(Duration::from_millis(5)).unwrap();
+            }
+            let rows = t.rows().unwrap();
+            let last = rows.last().unwrap();
+            assert_eq!(rows.len(), usize::from(n) + 1);
+            assert_eq!(last["previous"], rows[rows.len() - 2]["id"], "{over}");
+        }
+    }
+
+    /// A save that was not read yet can be the file whose name is traded.
+    #[test]
+    fn a_trade_with_an_unread_save_is_no_save_either() {
+        let tmp = tempfile::tempdir().unwrap();
+        let base = tmp.path().canonicalize().unwrap();
+        let root = base.join("project");
+        fs::create_dir(&root).unwrap();
+        let scene = |n: u8| format!("[gd_scene format=3]\n[node name=\"{n}\" type=\"Node\"]\n");
+        let (doc, new, aside) = (root.join("a.tscn"), root.join("a.tmp"), root.join("a.old"));
+        fs::write(&doc, scene(0)).unwrap();
+        let mut t = Tracker::with_key(&root, &base.join("db"), &[], [6; 32]).unwrap();
+        t.reconcile().unwrap();
+        let cut = Instant::now() + Duration::from_secs(60);
+        t.ignore_before = Some(cut);
+        for n in 1..=3 {
+            fs::write(&new, scene(n)).unwrap();
+            fs::rename(&doc, &aside).unwrap();
+            fs::rename(&new, &doc).unwrap();
+            for (kind, path) in [
+                (EventKind::Create(CreateKind::Any), &new),
+                (EventKind::Modify(ModifyKind::Any), &new),
+                (rename(RenameMode::From), &doc),
+                (rename(RenameMode::To), &aside),
+                (rename(RenameMode::From), &new),
+                (rename(RenameMode::To), &doc),
+            ] {
+                t.event((cut, Event::new(kind).add_path(path.clone())))
+                    .unwrap();
+            }
+            let proof = t.pending.jobs[&doc].replace.as_ref().unwrap();
+            assert!(proof.valid(&t, &doc, &t.scope.open(&doc).unwrap()));
+            // The file that stepped aside now has the other one's old name.
+            fs::rename(&aside, &new).unwrap();
+            let now = t.scope.open(&doc).unwrap();
+            assert!(!proof.vacated(&t, &now), "save {n}");
+            fs::remove_file(&new).unwrap();
+        }
+    }
+
+    /// A file that had the document's name between two saves can be unknown
+    /// here: the notices were read late, or it was never recorded. Its trade
+    /// for the saved one is still no save.
+    #[test]
+    fn a_trade_with_a_file_never_seen_is_no_save() {
+        for late in [true, false] {
+            let tmp = tempfile::tempdir().unwrap();
+            let base = tmp.path().canonicalize().unwrap();
+            let root = base.join("project");
+            fs::create_dir(&root).unwrap();
+            let (doc, new, aside) = (root.join("a.tscn"), root.join("a.tmp"), root.join("a.old"));
+            let scene = "[gd_scene format=3]\n";
+            fs::write(&doc, scene).unwrap();
+            let mut t = Tracker::with_key(&root, &base.join("db"), &[], [6; 32]).unwrap();
+            t.reconcile().unwrap();
+            // Only the notices below count, not the ones Windows sends.
+            let cut = Instant::now() + Duration::from_secs(60);
+            t.ignore_before = Some(cut);
+            let notice = |t: &mut Tracker, kind, path: &Path| {
+                t.event((cut, Event::new(kind).add_path(path.to_owned())))
+                    .unwrap()
+            };
+            for _ in 0..2 {
+                let _ = fs::remove_file(&aside);
+                fs::write(&new, scene).unwrap();
+                fs::rename(&doc, &aside).unwrap();
+                fs::rename(&new, &doc).unwrap();
+            }
+            for _ in 0..if late { 2 } else { 1 } {
+                notice(&mut t, EventKind::Create(CreateKind::Any), &new);
+                notice(&mut t, EventKind::Modify(ModifyKind::Any), &new);
+                notice(&mut t, rename(RenameMode::From), &doc);
+                notice(&mut t, rename(RenameMode::To), &aside);
+                notice(&mut t, rename(RenameMode::From), &new);
+                notice(&mut t, rename(RenameMode::To), &doc);
+            }
+            let valid = |t: &Tracker| {
+                let proof = t.pending.jobs[&doc].replace.as_ref().unwrap();
+                proof.valid(t, &doc, &t.scope.open(&doc).unwrap())
+            };
+            assert!(valid(&t));
+            fs::rename(&aside, &new).unwrap();
+            // Its notices may still be on their way.
+            assert!(!valid(&t), "late {late}");
+            // Written to since then, only they can tell it from a new file.
+            std::thread::sleep(Duration::from_millis(20));
+            fs::write(&new, scene).unwrap();
+            notice(&mut t, rename(RenameMode::From), &aside);
+            notice(&mut t, rename(RenameMode::To), &new);
+            assert!(!valid(&t), "late {late}");
+            // Also for a save that had already left the queue by then.
+            let proof = t.pending.jobs.get_mut(&doc).unwrap().replace.as_mut();
+            let proof = proof.unwrap();
+            proof.refilled = false;
+            assert!(!valid(&t), "late {late}");
+            // It keeps that when it has to wait for another turn.
+            let job = t.pending.remove(&doc).unwrap();
+            let epoch = t.epoch;
+            t.conclude(doc.clone(), job, epoch, Err("unstable"))
+                .unwrap();
+            t.refilled.clear();
+            assert!(!valid(&t), "late {late}");
+            // It says nothing about the name once that is free again.
+            fs::remove_file(&new).unwrap();
+            assert!(valid(&t));
+        }
     }
 }

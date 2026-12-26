@@ -111,6 +111,50 @@ mod dispatch {
         }
     }
 
+    /// A shared reader takes on the adjustment of the observer it now works
+    /// for, and keeps it while it waits for the next file. Raised only once
+    /// it runs, it would first wait behind every busy program for its turn.
+    pub(super) fn reader(raise: bool) {
+        // SAFETY: only the calling thread, which this module's host created.
+        unsafe {
+            let raise =
+                raise && GetPriorityClass(GetCurrentProcess()) == BELOW_NORMAL_PRIORITY_CLASS;
+            ADJUSTED.set(raise);
+            SetThreadPriority(
+                GetCurrentThread(),
+                if raise {
+                    THREAD_PRIORITY_HIGHEST
+                } else {
+                    THREAD_PRIORITY_NORMAL
+                },
+            );
+        }
+    }
+
+    /// The thread that lists other files follows the observer's adjustment
+    /// only while it records changes. Listing a whole project keeps the
+    /// priority of its host. `now` is what the thread already has.
+    pub(super) fn follow(adjusted: bool, recording: bool, now: &mut bool) {
+        let raise = adjusted && recording;
+        if raise == *now {
+            return;
+        }
+        // SAFETY: only the calling thread, which this module's host created.
+        unsafe {
+            if GetPriorityClass(GetCurrentProcess()) != BELOW_NORMAL_PRIORITY_CLASS && raise {
+                return;
+            }
+            let priority = if raise {
+                THREAD_PRIORITY_HIGHEST
+            } else {
+                THREAD_PRIORITY_NORMAL
+            };
+            if SetThreadPriority(GetCurrentThread(), priority) != 0 {
+                *now = raise;
+            }
+        }
+    }
+
     // notify owns a separate Windows completion thread. Aligning the tracker
     // alone cannot help if the first notice is delivered after the next save.
     // Prime that private thread before attaching the project. Never write a
@@ -595,6 +639,10 @@ pub struct Tracker {
     rename_from: Option<(Instant, PathBuf, crate::scope::Stamp, bool)>,
     #[cfg(windows)]
     save_chain: Option<windows_replace::Chain>,
+    // Names a file was renamed to since this turn began. Saves that are being
+    // committed are not among the pending ones that keep this themselves.
+    #[cfg(windows)]
+    refilled: Vec<PathBuf>,
     #[cfg(windows)]
     parents: BTreeMap<PathBuf, String>,
     present: BTreeMap<PathBuf, Option<crate::scope::Stamp>>,
@@ -863,6 +911,8 @@ impl Tracker {
             rename_from: None,
             #[cfg(windows)]
             save_chain: None,
+            #[cfg(windows)]
+            refilled: Vec::new(),
             #[cfg(windows)]
             parents: BTreeMap::new(),
             present: BTreeMap::new(),
@@ -1211,7 +1261,7 @@ impl Tracker {
         // sample. Capture metadata only, never the file's contents here.
         #[cfg(windows)]
         let admission = if source == Source::Live && received.is_some() {
-            self.scope.open(&path).ok()
+            self.scope.stamp(&path).ok()
         } else {
             None
         };
@@ -1245,7 +1295,7 @@ impl Tracker {
                 && self
                     .present
                     .get(&path)
-                    .is_some_and(|old| old.as_ref().is_none_or(|s| !s.same_file(now)))
+                    .is_some_and(|old| old.as_ref().is_none_or(|s| s.identity() != now.identity()))
         }) {
             early = Some(Early::Replaced);
         }
@@ -1313,7 +1363,7 @@ impl Tracker {
                     .admission
                     .as_ref()
                     .zip(admission.as_ref())
-                    .is_some_and(|(before, now)| before.matches(now));
+                    .is_some_and(|(before, now)| before == now);
             #[cfg(not(windows))]
             let same_generation = true;
             if same_generation
@@ -1352,7 +1402,7 @@ impl Tracker {
                 #[cfg(windows)]
                 replace,
                 #[cfg(windows)]
-                admission: admission.map(|file| file.into_stamp()),
+                admission,
                 #[cfg(windows)]
                 latest_notice: latest,
                 received: received.filter(|_| source == Source::Live),
@@ -1568,37 +1618,48 @@ impl Tracker {
     pub fn hint_counts(&self) -> Option<(u64, u64)> {
         self.shadow.as_ref().map(|(_, pairs, gaps)| (*pairs, *gaps))
     }
+    /// Whether this notice can share one admission with those next to it.
     #[cfg(windows)]
-    fn direct_notice<'a>(&self, (at, event): &'a (Instant, Event)) -> Option<&'a str> {
-        let [path] = event.paths.as_slice() else {
-            return None;
-        };
+    fn shares_admission(&self, (at, event): &(Instant, Event)) -> bool {
         // An inventory's first hint must set the dirty checkpoint before
         // durable admission. Leave it on the ordinary single-event route.
-        if self.staged.is_some()
-            || (self.index.is_some() && !self.checkpoint_open)
-            || self.ignore_before.is_some_and(|cut| *at < cut)
-            || !matches!(
+        event.paths.len() == 1
+            && !event.need_rescan()
+            && self.staged.is_none()
+            && (self.index.is_none() || self.checkpoint_open)
+            && self.ignore_before.is_none_or(|cut| *at >= cut)
+            && matches!(
                 event.kind,
                 EventKind::Create(_)
+                    | EventKind::Remove(_)
                     | EventKind::Modify(
-                        ModifyKind::Any | ModifyKind::Data(_) | ModifyKind::Metadata(_)
+                        ModifyKind::Any
+                            | ModifyKind::Data(_)
+                            | ModifyKind::Metadata(_)
+                            | ModifyKind::Name(RenameMode::From | RenameMode::To)
                     )
             )
-            || !eligible(path)
-        {
-            return None;
-        }
-        self.scope.approved(path).ok()?.to_str()
+    }
+    /// The document of such a notice, and whether it is to be looked at or
+    /// has left its name.
+    #[cfg(windows)]
+    fn admits<'a>(&self, (_, event): &'a (Instant, Event)) -> Option<(&'a str, bool)> {
+        let path = event.paths.first().filter(|path| eligible(path))?;
+        let left = matches!(
+            event.kind,
+            EventKind::Remove(_) | EventKind::Modify(ModifyKind::Name(RenameMode::From))
+        );
+        Some((self.scope.approved(path).ok()?.to_str()?, !left))
     }
 
     // Only take events already waiting in this observer's inbox, as many as
     // this tick may handle: each further sync delays the first look at every
-    // file of the burst. A move, removal or other boundary is delivered in
-    // order, never pre-admitted.
+    // file of the burst. A ticket only asks for a look at one name, so it can
+    // be durable before the removals and renames ahead of it are read. They
+    // are still handled in order, and each ends the tickets it always ended.
     #[cfg(windows)]
     fn notice_group(&mut self, first: (Instant, Event), remaining: usize) -> Result<usize> {
-        if self.direct_notice(&first).is_none() {
+        if !self.shares_admission(&first) {
             self.event(first)?;
             return Ok(1);
         }
@@ -1606,22 +1667,42 @@ impl Tracker {
         let mut boundary = None;
         while group.len() < remaining {
             let Ok(next) = self.rx.try_recv() else { break };
-            if self.direct_notice(&next).is_none() {
+            if !self.shares_admission(&next) {
                 boundary = Some(next);
                 break;
             }
             group.push(next);
         }
         let count = group.len() + usize::from(boundary.is_some());
-        let names = group
-            .iter()
-            .map(|e| self.direct_notice(e).ok_or("path"))
-            .collect::<Result<Vec<_>>>()?;
-        let ids = self.store.admit_notices(self.epoch, &names);
+        let mut names: Vec<_> = group.iter().map(|e| self.admits(e)).collect();
+        // Only a waiting save loses its ticket at once. One that is being
+        // committed right now still has to find out for itself.
+        let mut seen = std::collections::HashSet::new();
+        for (name, (_, event)) in names.iter_mut().zip(&group) {
+            let path = &event.paths[0];
+            match name {
+                Some((_, true)) => drop(seen.insert(path)),
+                Some(_) if !seen.contains(path) && !self.pending.jobs.contains_key(path) => {
+                    *name = None;
+                }
+                _ => {}
+            }
+        }
+        let wanted: Vec<_> = names.iter().copied().flatten().collect();
+        let ids = if wanted.is_empty() {
+            Ok(vec![])
+        } else {
+            self.store.admit_notices(self.epoch, &wanted)
+        };
         match ids {
             Ok(ids) => {
+                let mut ids = ids.into_iter();
+                let ids: Vec<_> = names
+                    .iter()
+                    .map(|name| name.filter(|(_, look)| *look).and_then(|_| ids.next()))
+                    .collect();
                 for (notice, id) in group.into_iter().zip(ids) {
-                    self.admitted_event(notice, Some(id))?;
+                    self.admitted_event(notice, id)?;
                 }
             }
             Err("rescan") => self.lost.store(true, Ordering::Release),
@@ -1719,7 +1800,9 @@ impl Tracker {
                         .get(&path)
                         .and_then(Option::as_ref)
                         .is_some_and(|old| {
-                            self.scope.open(&path).is_ok_and(|new| !old.same_file(&new))
+                            self.scope
+                                .stamp(&path)
+                                .is_ok_and(|new| new.identity() != old.identity())
                         });
                 #[cfg(not(windows))]
                 let replaced = false;
@@ -2365,6 +2448,8 @@ impl Tracker {
         self.step(wait)
     }
     fn step(&mut self, wait: Duration) -> Result<()> {
+        #[cfg(windows)]
+        self.refilled.clear();
         self.drain(None)?;
         if self.backlog {
             return Ok(());
@@ -2477,6 +2562,10 @@ impl Tracker {
                 }
                 _ => Ok(()),
             };
+        }
+        #[cfg(windows)]
+        if let Some(proof) = &mut job.replace {
+            proof.remember(&self.refilled);
         }
         match outcome {
             Err("verified") => {
@@ -2916,14 +3005,19 @@ impl Tracker {
         let staged = self.staged.is_some();
         let source = if staged { Source::Recovery } else { job.source };
         version.extra.policy = self.store.detail_policy();
-        let selected = crate::registry::version_only(version.format)
-            && crate::store::catalog::optional_versions(&self.ledger_path, &key)
-                .is_ok_and(|formats| formats.contains(&version.format));
+        // That list can be locked by a commit of its own thread. Only the
+        // analysis of this file may wait for it, never the observer.
+        let choices =
+            crate::registry::version_only(version.format).then(|| self.ledger_path.clone());
         let capture = match crate::registry::format(path).filter(|_| self.staged.is_none()) {
             Some(ext @ ("kra" | "psd")) => self.store.capture()?.map(|token| (ext, token)),
             _ => None,
         };
         worker.verify(opened, move |opened, stop, slot| {
+            let selected = choices.is_some_and(|path| {
+                crate::store::catalog::optional_versions(&path, &key)
+                    .is_ok_and(|formats| formats.contains(&version.format))
+            });
             if selected && version.extra.policy.is_some() {
                 version.extra.optional = Some(
                     if opened.size > crate::reader::details::input_limit(version.format) {
@@ -3165,7 +3259,7 @@ mod callback_tests {
 
     #[cfg(windows)]
     #[test]
-    fn adjacent_notices_stop_at_removal_and_keep_the_following_write_separate() {
+    fn a_removal_among_adjacent_notices_ends_only_its_own_ticket() {
         let tmp = tempfile::tempdir().unwrap();
         let root = tmp.path().canonicalize().unwrap().join("root");
         std::fs::create_dir(&root).unwrap();
@@ -3184,11 +3278,7 @@ mod callback_tests {
         ))
         .unwrap();
         tx.send(hint(write, &next)).unwrap();
-        assert_eq!(t.notice_group(first, 64).unwrap(), 3);
-        assert_eq!(t.pending(), 0);
-        assert_eq!(t.store.queue_status().unwrap().pending, 0);
-        let following = t.rx.try_recv().unwrap();
-        assert_eq!(t.notice_group(following, 64).unwrap(), 1);
+        assert_eq!(t.notice_group(first, 64).unwrap(), 4);
         assert_eq!(t.pending(), 1);
         assert!(t.pending.jobs[&next].intent.is_some());
         assert_eq!(t.store.queue_status().unwrap().pending, 1);
@@ -3217,6 +3307,77 @@ mod callback_tests {
         assert_eq!(next.1.paths, [root.join("64.tscn")]);
         assert_eq!(t.notice_group(next, 64).unwrap(), 6);
         assert_eq!(t.store.queue_status().unwrap().pending, 70);
+    }
+
+    /// Every save through a temporary name has a removal or a rename between
+    /// two documents. One disk sync each would hold up the whole burst.
+    #[cfg(windows)]
+    #[test]
+    fn documents_replaced_together_share_one_admission_too() {
+        use notify::event::{CreateKind, RemoveKind};
+        const FILES: usize = 12;
+        let tmp = tempfile::tempdir().unwrap();
+        let base = tmp.path().canonicalize().unwrap();
+        let root = base.join("root");
+        std::fs::create_dir(&root).unwrap();
+        let doc = |n: usize| root.join(format!("{n}.tscn"));
+        let scene = |n: usize| format!("[gd_scene format=3]\n[node name=\"{n}\"]\n");
+        (0..FILES).for_each(|n| std::fs::write(doc(n), scene(0)).unwrap());
+        let db = base.join("db");
+        let mut t = Tracker::with_key(&root, &db, &[], [37; 32]).unwrap();
+        t.reconcile().unwrap();
+        // Only the notices below count, not the ones Windows sends.
+        notify::Watcher::unwatch(&mut t._watcher, &root).unwrap();
+        let (tx, rx) = mpsc::sync_channel(80);
+        t.rx = rx;
+        let name = |mode| EventKind::Modify(ModifyKind::Name(mode));
+        for n in 0..FILES {
+            let new = root.join(format!("{n}.tmp"));
+            std::fs::write(&new, scene(1)).unwrap();
+            std::fs::rename(&new, doc(n)).unwrap();
+            for (kind, path) in [
+                (EventKind::Create(CreateKind::Any), new.clone()),
+                (EventKind::Modify(ModifyKind::Any), new.clone()),
+                (EventKind::Remove(RemoveKind::Any), doc(n)),
+                (name(RenameMode::From), new),
+                (name(RenameMode::To), doc(n)),
+            ] {
+                tx.send((Instant::now(), Event::new(kind).add_path(path)))
+                    .unwrap();
+            }
+        }
+        // Frames of the write-ahead log that end a transaction.
+        let commits = || {
+            let log = std::fs::read(base.join("db-wal")).unwrap();
+            let page = u32::from_be_bytes(log[8..12].try_into().unwrap()) as usize;
+            log[32..]
+                .chunks_exact(24 + page)
+                .filter(|frame| frame[4..8] != [0; 4])
+                .count()
+        };
+        let before = commits();
+        while t.pending() < FILES {
+            t.drain(None).unwrap();
+        }
+        let used = commits() - before;
+        assert!(used <= 2, "{used} disk syncs for {FILES} saves");
+        assert_eq!(t.store.queue_status().unwrap().pending, FILES as u64);
+        for n in 0..FILES {
+            let job = &t.pending.jobs[&doc(n)];
+            assert!(job.intent.is_some() && job.replace.is_some(), "{n}");
+        }
+        // Deleting them all is one more, not one for each.
+        let before = commits();
+        for n in 0..FILES {
+            std::fs::remove_file(doc(n)).unwrap();
+            let gone = Event::new(EventKind::Remove(RemoveKind::Any)).add_path(doc(n));
+            tx.send((Instant::now(), gone)).unwrap();
+        }
+        while t.pending() > 0 {
+            t.drain(None).unwrap();
+        }
+        assert!(commits() - before <= 2);
+        assert_eq!(t.store.queue_status().unwrap().pending, 0);
     }
 
     #[cfg(any(windows, target_os = "macos"))]
