@@ -1518,6 +1518,7 @@
     "recordingIndex.deleteMaps": "Elimina mappe",
     "recordingIndex.mapsDeleted": "Mappe cancellate",
     "recordingIndex.retry2": "Riprova",
+    "log.structureUnverified": "Struttura interna non verificata",
     "log.formatUnknown": "Formato sconosciuto",
     "log.damagedFile": "File danneggiato",
     "log.analysisLimitExceeded": "Limite di analisi superato",

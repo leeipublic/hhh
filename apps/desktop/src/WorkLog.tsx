@@ -16,6 +16,7 @@ import {
 } from "./log";
 import {
   localDetailText,
+  localVersionDetail,
   createSummaryReader,
   formatChange,
   rowTime,
@@ -858,25 +859,29 @@ function Entries({
     const previous =
       group.total && row.previous ? byId.get(row.previous) : undefined;
     const changed = group.status === "modified";
+    const version = !reference && !historical && localVersionDetail(row);
     const local =
-      !reference &&
-      !historical &&
-      (group.total ||
-        row.detail_v2?.facts?.["optional_format_" + group.format] === 1) &&
-      localDetailText(row);
+      version ||
+      (!reference &&
+        !historical &&
+        (group.total ||
+          row.detail_v2?.facts?.["optional_format_" + group.format] === 1) &&
+        localDetailText(row));
     const match = previous && matchingSave(row, displayed);
     const back = origin ? displayed.get(origin) : undefined;
     const warning = analysisWarning(r.observation.limits);
     const detail = reference
       ? localize("workLog.movedNoNewSave")
-      : summaryDetail(
-          row,
-          group.status === "initial"
-            ? "initial"
-            : changed
-              ? "modified"
-              : undefined,
-        );
+      : version && (group.status === "initial" || changed)
+        ? ""
+        : summaryDetail(
+            row,
+            group.status === "initial"
+              ? "initial"
+              : changed
+                ? "modified"
+                : undefined,
+          );
     const label = reference
       ? ""
       : historical
@@ -989,13 +994,16 @@ function Entries({
             </button>
           )}
           {!reference && parts.note?.(row)}
-          {!reference && warning && (
-            <Recovery
-              limits={r.observation.limits!}
-              historical={historical}
-              tracking={project.tracking}
-            />
-          )}
+          {!reference &&
+            !version &&
+            warning &&
+            !r.observation.limits?.includes("encrypted") && (
+              <Recovery
+                limits={r.observation.limits!}
+                historical={historical}
+                tracking={project.tracking}
+              />
+            )}
           {reference && (
             <small className={s.location}>
               {localize("workLog.atSave2")} {row.relative}

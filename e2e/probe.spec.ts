@@ -37,7 +37,7 @@ async function serve(page: Page, project: () => object) {
 
 const observed = "2026-12-14T11:00:00Z";
 
-test("formats that are only detected carry an unconfirmed label on every save", async ({
+test("version-only first saves explain the analysis limit", async ({
   page,
 }) => {
   const rows: Probe[] = [];
@@ -66,10 +66,15 @@ test("formats that are only detected carry an unconfirmed label on every save", 
     error: null,
     rows,
   }));
-  await expect(history.getByText("형식 미확인", { exact: true })).toHaveCount(
-    rows.length,
-  );
-  await expect(history).not.toContainText("첫 저장본");
+  await expect(
+    history.getByText("내부 구조 미확인", { exact: true }),
+  ).toHaveCount(rows.length);
+  await expect(
+    history
+      .locator("[data-observation] strong")
+      .filter({ hasText: "최초 등록" }),
+  ).toHaveCount(rows.length);
+  await expect(history).not.toContainText("기준 저장");
 });
 
 test("a damaged or limited save hides its old metrics until a clean recheck", async ({

@@ -151,3 +151,39 @@ test("a text change is one localized message with three independent measurements
     selectLanguage(old);
   }
 });
+
+test("a saved version and its analysis limits are independent", () => {
+  for (const format of [
+    "dwg",
+    "blend",
+    "rpp",
+    "ai",
+    "clip",
+    "prproj",
+    "docx",
+    "xlsx",
+    "pptx",
+    "hwpx",
+    "kra",
+  ]) {
+    const limits = ["unsupported", "format_unconfirmed"];
+    expect(summary(scene("baseline", [...limits, "baseline"], format))).toBe(
+      "첫 저장본 · 내부 구조 미확인",
+    );
+    expect(summary(scene("changed", limits, format))).toBe(
+      "파일 변경 · 내부 구조 미확인",
+    );
+    expect(summaryDetail(scene("baseline", limits, format), "initial")).toBe(
+      "내부 구조 미확인",
+    );
+    expect(
+      summary(
+        scene(
+          "baseline",
+          ["encrypted", "format_unconfirmed", "baseline"],
+          format,
+        ),
+      ),
+    ).toBe("첫 저장본 · 암호화된 파일");
+  }
+});

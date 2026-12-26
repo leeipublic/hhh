@@ -1512,6 +1512,7 @@
     "recordingIndex.deleteMaps": "지도 삭제",
     "recordingIndex.mapsDeleted": "지도를 삭제했어요",
     "recordingIndex.retry2": "다시 확인",
+    "log.structureUnverified": "내부 구조 미확인",
     "log.formatUnknown": "형식 미확인",
     "log.damagedFile": "파일 손상",
     "log.analysisLimitExceeded": "분석 한도 초과",

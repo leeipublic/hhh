@@ -921,3 +921,97 @@ test("unreadable files list at most three paths and count the rest", async ({
     ],
   ]);
 });
+
+for (const condition of ["hidden", "invalid", "stalled", "superseded"]) {
+  test(
+    "additional files recover from " + condition + " initial read",
+    async ({ page, host }) => {
+      await host();
+      await page.clock.install();
+      await page.addInitScript((condition) => {
+        if (condition === "hidden")
+          Object.defineProperty(document, "hidden", {
+            value: true,
+            configurable: true,
+          });
+        const ipc = Reflect.get(window, "__TAURI_INTERNALS__");
+        const original = ipc.invoke;
+        let reads = 0;
+        ipc.invoke = async (cmd: string, args: any = {}) => {
+          if (cmd === "state" && condition === "hidden") {
+            const data = await original(cmd, args);
+            data.projects[0].tracking = true;
+            return data;
+          }
+          if (cmd !== "index_report") return original(cmd, args);
+          const data = {
+            policy: { enabled: true, skip: true },
+            totals: {},
+            rows: [],
+            net: "0",
+            plus: "0",
+            minus: "0",
+          };
+          if (args.query?.localCandidates) return data;
+          Reflect.set(window, "reads", ++reads);
+          if (reads === 1 && condition === "invalid") return {};
+          if (
+            reads === 1 &&
+            (condition === "stalled" || condition === "superseded")
+          )
+            return new Promise((resolve) =>
+              Reflect.set(window, "late", () =>
+                resolve({ ...data, policy: { enabled: false, skip: true } }),
+              ),
+            );
+          return data;
+        };
+      }, condition);
+      await page.goto("/");
+      const box = page.locator(".otherFiles").first();
+      await expect(box).toBeVisible();
+      const toggle = box.locator(".byteChoice [role=switch]");
+      const open = box.getByText("변경 내역과 제외 폴더", { exact: true });
+      if (condition === "superseded") {
+        await expect
+          .poll(() => page.evaluate(() => Reflect.get(window, "reads")))
+          .toBe(1);
+        await open.click();
+      } else if (condition !== "hidden") {
+        await expect
+          .poll(() => page.evaluate(() => Reflect.get(window, "reads")))
+          .toBe(1);
+        if (condition === "stalled") await page.clock.fastForward(16000);
+        await box
+          .getByRole("alert")
+          .getByRole("button")
+          .click({ timeout: 3000 });
+      }
+      await expect(toggle).toHaveAttribute("aria-checked", "true");
+      if (condition === "stalled" || condition === "superseded") {
+        await page.evaluate(() => Reflect.get(window, "late")());
+        await page.clock.fastForward(100);
+        await expect(toggle).toHaveAttribute("aria-checked", "true");
+      }
+      if (condition === "hidden") {
+        await open.click();
+        await expect
+          .poll(() => page.evaluate(() => Reflect.get(window, "reads")))
+          .toBe(2);
+        await page.clock.fastForward(10000);
+        expect(await page.evaluate(() => Reflect.get(window, "reads"))).toBe(2);
+        await page.evaluate(() => {
+          Reflect.deleteProperty(document, "hidden");
+          document.dispatchEvent(new Event("visibilitychange"));
+        });
+        await expect
+          .poll(() => page.evaluate(() => Reflect.get(window, "reads")))
+          .toBe(3);
+        await page.clock.fastForward(3100);
+        await expect
+          .poll(() => page.evaluate(() => Reflect.get(window, "reads")))
+          .toBe(4);
+      }
+    },
+  );
+}

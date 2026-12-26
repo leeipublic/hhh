@@ -372,6 +372,32 @@ const LOCAL_FORMATS = [
   "sketch",
 ];
 type Detailed = Report & { local?: LocalChoice };
+// A superseded or unresponsive read must not hold the per-project queue.
+// The native operation can finish later. Only the winning response is used.
+// Never time out and replay a mutation: its result could already be committed.
+async function readReport(request: Promise<Detailed>, signal: AbortSignal) {
+  let timeout: number | undefined;
+  let cancel: () => void = () => {};
+  const deadline = new Promise<never>((_, reject) => {
+    cancel = () => reject(new Error("index_report"));
+    signal.addEventListener("abort", cancel);
+    timeout = window.setTimeout(cancel, 15000);
+  });
+  try {
+    const report = await Promise.race([request, deadline]);
+    if (
+      typeof report?.policy?.enabled !== "boolean" ||
+      typeof report.policy.skip !== "boolean" ||
+      !Array.isArray(report.rows) ||
+      !report.totals
+    )
+      throw new Error("index_report");
+    return report;
+  } finally {
+    clearTimeout(timeout);
+    signal.removeEventListener("abort", cancel);
+  }
+}
 export function OtherFiles({
   p,
   active,
@@ -385,9 +411,11 @@ export function OtherFiles({
 }) {
   const latest = useRef<{ key: string; data: Report } | undefined>(undefined);
   const queue = useRef(Promise.resolve());
-  const [visible, visibility] = useState(!document.hidden);
+  const [resumed, resume] = useState(0);
   useEffect(() => {
-    const change = () => visibility(!document.hidden);
+    const change = () => {
+      if (!document.hidden) resume((n) => n + 1);
+    };
     document.addEventListener("visibilitychange", change);
     return () => document.removeEventListener("visibilitychange", change);
   }, []);
@@ -423,7 +451,7 @@ export function OtherFiles({
       ? undefined
       : checked;
   useEffect(() => {
-    if (!open || !visible) return;
+    if (!open || document.hidden) return;
     let disposed = false;
     void invoke<Session[]>("work_history", { id: p.id })
       .then((h) => {
@@ -434,9 +462,10 @@ export function OtherFiles({
     return () => {
       disposed = true;
     };
-  }, [p.id, open, active?.id, visible]);
+  }, [p.id, open, active?.id, resumed]);
   useEffect(() => {
-    if (!visible || busy) return;
+    if (busy) return;
+    const controller = new AbortController();
     const key = JSON.stringify([
       p.id,
       p.scopeRevision,
@@ -447,34 +476,39 @@ export function OtherFiles({
     ]);
     let disposed = false,
       timer: number;
-    const load = () => {
+    // WebKit may already be hidden on mount. Only background polling
+    // depends on visibility, never an initial read, filter, or retry.
+    const load = (poll = false) => {
       queue.current = queue.current.then(async () => {
-        if (disposed || document.hidden) return;
+        if (disposed || (poll && document.hidden)) return;
         const base =
           latest.current?.key === key ? latest.current.data : undefined;
         const cursor = base?.through;
         const past = pages.length > 0;
         const start = new Date(day + "T00:00:00");
         try {
-          const v = await invoke<Report>("index_report", {
-            ...args,
-            query: {
-              summaryOnly: !open,
-              ...(open && cursor !== undefined
-                ? past
-                  ? { pageOnly: true, through: cursor }
-                  : { after: cursor }
-                : {}),
-              kind: kind || null,
-              session: sid || null,
-              before: pages.at(-1),
-              ...(day && {
-                from: start.getTime(),
-                until: start.setDate(start.getDate() + 1),
-              }),
-            },
-          });
-          if (!disposed && v?.policy) {
+          const v = await readReport(
+            invoke<Detailed>("index_report", {
+              ...args,
+              query: {
+                summaryOnly: !open,
+                ...(open && cursor !== undefined
+                  ? past
+                    ? { pageOnly: true, through: cursor }
+                    : { after: cursor }
+                  : {}),
+                kind: kind || null,
+                session: sid || null,
+                before: pages.at(-1),
+                ...(day && {
+                  from: start.getTime(),
+                  until: start.setDate(start.getDate() + 1),
+                }),
+              },
+            }),
+            controller.signal,
+          );
+          if (!disposed) {
             const result = open && base ? mergeReport(base, v) : v;
             if (open && !past) latest.current = { key, data: result };
             if (past && cursor !== undefined && v.mode === "full") {
@@ -486,19 +520,21 @@ export function OtherFiles({
           }
         } catch {
           if (!disposed) fail(true);
+          return;
         }
         if (!disposed && !document.hidden && p.tracking && open && !past)
-          timer = window.setTimeout(load, 3000);
+          timer = window.setTimeout(() => load(true), 3000);
       });
     };
     void load();
     return () => {
       disposed = true;
+      controller.abort();
       clearTimeout(timer);
     };
   }, [
     open,
-    visible,
+    resumed,
     busy,
     p.id,
     p.scopeRevision,

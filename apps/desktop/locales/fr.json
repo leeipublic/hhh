@@ -1520,6 +1520,7 @@
     "recordingIndex.deleteMaps": "Supprimer les cartes",
     "recordingIndex.mapsDeleted": "Cartes supprimées",
     "recordingIndex.retry2": "Réessayer",
+    "log.structureUnverified": "Structure interne non vérifiée",
     "log.formatUnknown": "Format inconnu",
     "log.damagedFile": "Fichier endommagé",
     "log.analysisLimitExceeded": "Limite d'analyse dépassée",

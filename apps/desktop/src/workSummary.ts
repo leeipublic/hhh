@@ -754,6 +754,32 @@ function optionalText(
   if (saved && !parts.length && measured) return localize("formats.noDelta");
   return parts.join(" · ");
 }
+// Optional analysis belongs to this device. It can qualify a version-only
+// row in local views, never the public observation or an unrelated warning.
+function versionOnly(row: Row) {
+  const { source, state, limits } = row.record.observation;
+  return (
+    source === "local_snapshot" &&
+    (state === "baseline" || state === "changed") &&
+    limits?.includes("format_unconfirmed") &&
+    limits.includes("unsupported") &&
+    limits.every(
+      (limit) =>
+        limit === "unsupported" ||
+        limit === "format_unconfirmed" ||
+        (limit === "baseline" && state === "baseline"),
+    )
+  );
+}
+export function localVersionDetail(row: Row) {
+  const v = row.detail_v2;
+  return versionOnly(row) &&
+    v?.facts?.["optional_format_" + row.record.observation.format] === 1 &&
+    !v.facts.optional_unavailable
+    ? localDetailText(row)
+    : "";
+}
+
 export function localDetailText(row: Row) {
   const v = row.detail_v2;
   const format = row.record.observation.format;
@@ -765,8 +791,21 @@ export function localDetailText(row: Row) {
   ) {
     if (v.facts.optional_unavailable === 1)
       return localize("workSummary.containsUnsupportedContent");
+    if (
+      row.record.observation.limits?.includes("format_unconfirmed") &&
+      !versionOnly(row)
+    )
+      return "";
     const baseline = v.facts.optional_baseline === 1;
-    if (!baseline && (!row.previous || v.state !== "compared")) return "";
+    const state = row.record.observation.state;
+    if (
+      baseline
+        ? row.previous != null || v.state !== "baseline" || state !== "baseline"
+        : !row.previous ||
+          v.state !== "compared" ||
+          (state && state !== "changed")
+    )
+      return "";
     const metrics = Object.fromEntries(
       Object.entries(v.facts)
         .filter(([k]) => k.startsWith("optional_"))

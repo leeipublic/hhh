@@ -184,7 +184,7 @@ test("13 formats with two revisions each distinguish saved, changed and measured
     saves: 3,
     modified: 2,
     changes: 0,
-    limits: ["형식 미확인"],
+    limits: ["내부 구조 미확인"],
   });
   expect(result.bars.at(-1)).toMatchObject({ saves: 39, changes: 8 });
 });

@@ -1512,6 +1512,7 @@
     "recordingIndex.deleteMaps": "删除变化图",
     "recordingIndex.mapsDeleted": "已删除变化图",
     "recordingIndex.retry2": "重试",
+    "log.structureUnverified": "未确认内部结构",
     "log.formatUnknown": "格式未知",
     "log.damagedFile": "损坏的文件",
     "log.analysisLimitExceeded": "超过分析限制",

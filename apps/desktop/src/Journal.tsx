@@ -19,7 +19,7 @@ import {
   type Project,
   type Live,
 } from "./log";
-import { localDetailText, rowTime } from "./workSummary";
+import { localDetailText, localVersionDetail, rowTime } from "./workSummary";
 import { importResult } from "./Import";
 import { ProjectReport } from "./ProjectReport";
 import { WorkTimeline } from "./WorkTimeline";
@@ -436,22 +436,9 @@ function Chips({ r, inList = false }: { r: Row; inList?: boolean }) {
     add = c?.characters_added,
     del = c?.characters_removed;
   const safe = !r.correction && !analysisLimit(o.limits);
+  const version = localVersionDetail(r);
   const local =
-    !r.correction && r.previous && o.state === "changed"
-      ? localDetailText(r)
-      : "";
-  // A version-only public observation may have a verified local comparison.
-  // Preserve all other limitations, including failed and stale local reads.
-  const detail = r.detail_v2;
-  const confirmed =
-    local &&
-    detail?.state === "compared" &&
-    detail.basis === r.previous &&
-    detail.facts["optional_format_" + o.format] === 1 &&
-    !detail.facts.optional_unavailable &&
-    !detail.facts.optional_baseline &&
-    o.limits?.includes("format_unconfirmed") &&
-    o.limits.every((v) => v === "unsupported" || v === "format_unconfirmed");
+    version || (r.previous && o.state === "changed" ? localDetailText(r) : "");
   const net = safe && o.state === "changed" ? netChange(r) : undefined;
   return (
     <div className="chips">
@@ -491,7 +478,11 @@ function Chips({ r, inList = false }: { r: Row; inList?: boolean }) {
       ) : (
         <span data-tone="gray">
           <Icon name={o.state === "changed" ? "pencil" : "doc"} />
-          {confirmed ? t("log.fileChanged2") : summary(r)}
+          {version
+            ? o.state === "baseline"
+              ? t("journal.firstSave")
+              : t("log.fileChanged2")
+            : summary(r)}
         </span>
       )}
       {local && (

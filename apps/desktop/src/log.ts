@@ -324,7 +324,12 @@ export function visible(rows: Row[], path: string, past = false) {
 }
 export function analysisWarning(limits: readonly string[] = []) {
   return [
-    limits.includes("format_unconfirmed") && localize("log.formatUnknown"),
+    limits.includes("format_unconfirmed") &&
+      (limits.includes("encrypted")
+        ? localize("log.encryptedFile")
+        : limits.includes("unsupported")
+          ? localize("log.structureUnverified")
+          : localize("log.formatUnknown")),
     limits.includes("damaged") && localize("log.damagedFile"),
     limits.includes("limited") && localize("log.analysisLimitExceeded"),
   ]
@@ -349,7 +354,7 @@ export function summary(row: Row) {
   return summaryDetail(row);
 }
 export function summaryDetail(
-  { correction, record: { observation: o } }: Row,
+  { correction, previous, record: { observation: o } }: Row,
   badge?: "initial" | "modified" | "recording",
 ) {
   const warning = analysisLimit(o.limits);
@@ -363,6 +368,18 @@ export function summaryDetail(
     ]
       .filter(Boolean)
       .join(" · ");
+  // Saving a local version succeeds independently of content analysis.
+  // Imported rows and corrected links cannot establish a first save.
+  if (
+    warning &&
+    badge !== "initial" &&
+    previous == null &&
+    o.source === "local_snapshot" &&
+    o.state === "baseline" &&
+    o.limits?.includes("format_unconfirmed") &&
+    (o.limits.includes("unsupported") || o.limits.includes("encrypted"))
+  )
+    return localize("log.firstSave") + " · " + warning;
   if (warning)
     return o.state === "changed" && badge !== "modified"
       ? localize("log.fileChanged") + warning

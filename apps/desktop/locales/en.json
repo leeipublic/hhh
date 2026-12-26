@@ -1520,6 +1520,7 @@
     "recordingIndex.deleteMaps": "Delete maps",
     "recordingIndex.mapsDeleted": "Maps deleted",
     "recordingIndex.retry2": "Retry",
+    "log.structureUnverified": "Internal structure unverified",
     "log.formatUnknown": "Format unknown",
     "log.damagedFile": "Damaged file",
     "log.analysisLimitExceeded": "Analysis limit exceeded",

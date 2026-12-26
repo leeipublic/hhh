@@ -1,6 +1,7 @@
 import { expect, test } from "vitest";
 import {
   localDetailText,
+  localVersionDetail,
   projectInspectionText,
   localFileText,
   summarize,
@@ -509,4 +510,58 @@ test("show local style and scene changes without counting cell or node additions
   );
   expect(detail("tscn", { nodes_repositioned: 1 })).toContain("노드 이동");
   expect(detail("tscn", { nodes_repositioned: 0 })).toBe("");
+});
+
+test("only a matching successful local baseline qualifies a version-only save", () => {
+  const limits = ["baseline", "unsupported", "format_unconfirmed"];
+  const observation = {
+    format: "dwg",
+    state: "baseline",
+    source: "local_snapshot",
+    limits,
+  };
+  const facts = {
+    optional_format_dwg: 1,
+    optional_baseline: 1,
+    optional_cad_lines: 4,
+  };
+  const detail = {
+    basis: null,
+    source: "live" as const,
+    state: "baseline" as const,
+    revision: 0,
+    facts,
+  };
+  const row: Row = {
+    id: 1,
+    relative: "scene.dwg",
+    record: { observation },
+    detail_v2: detail,
+  };
+  expect(localVersionDetail(row)).toBe("기준 저장 · 선 4");
+  const invalid: Row[] = [
+    { ...row, previous: 1 },
+    { ...row, correction: "linked" },
+    { ...row, detail_v2: undefined },
+    { ...row, detail_v2: { ...detail, basis: 2 } },
+    { ...row, detail_v2: { ...detail, state: "partial" } },
+    {
+      ...row,
+      detail_v2: { ...detail, facts: { ...facts, optional_format_dwg: 0 } },
+    },
+    {
+      ...row,
+      detail_v2: { ...detail, facts: { ...facts, optional_unavailable: 1 } },
+    },
+    { ...row, record: { observation: { ...observation, state: "changed" } } },
+    {
+      ...row,
+      record: { observation: { ...observation, source: "historical_import" } },
+    },
+    ...["limited", "damaged", "encrypted", "gap"].map((limit) => ({
+      ...row,
+      record: { observation: { ...observation, limits: [...limits, limit] } },
+    })),
+  ];
+  for (const other of invalid) expect(localVersionDetail(other)).toBe("");
 });
