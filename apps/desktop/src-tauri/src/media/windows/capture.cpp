@@ -807,6 +807,7 @@ struct Pipeline {
 
 #ifdef HHH_CAPTURE_TEST
 void (*beforeSession)() = nullptr;
+std::atomic_int capturesStarted{0};
 #endif
 // No caller or Rust context is held in the pool callback. At most the two
 // WGC buffers, one mapped output and one smart candidate can be pending.
@@ -815,7 +816,7 @@ struct Source {
     GraphicsCaptureSession session{nullptr};
     Direct3D11CaptureFramePool::FrameArrived_revoker arrival;
     static constexpr auto format = DirectXPixelFormat::B8G8R8A8UIntNormalized;
-    Source(Graphics &g, SizeInt32 size, Track &track) {
+    Source(Graphics &g, SizeInt32 size, Track &track, bool live) {
         pool = Direct3D11CaptureFramePool::CreateFreeThreaded(g.direct, format, 2, size);
         arrival = pool.FrameArrived(winrt::auto_revoke, [wake = track.wake](auto&&, auto&&) {
             SetEvent(wake->get());
@@ -824,6 +825,9 @@ struct Source {
         if (beforeSession) beforeSession();
 #endif
         session = pool.CreateCaptureSession(track.target->item);
+        // The answer can come after the caller gave up and the person was
+        // told that this window is not recorded. Never start capturing it.
+        if (track.stop || (!live && track.settled)) throw Paused;
         if (auto pointer = session.try_as<IGraphicsCaptureSession2>()) pointer.IsCursorCaptureEnabled(false);
         if (auto extra = session.try_as<IGraphicsCaptureSession6>()) extra.IncludeSecondaryWindows(false);
         if (auto timing = session.try_as<IGraphicsCaptureSession5>()) {
@@ -833,6 +837,9 @@ struct Source {
             auto interval = std::min<int64_t>(track.config.frame_interval_us / 2, 125000);
             timing.MinUpdateInterval(std::chrono::microseconds(interval));
         }
+#ifdef HHH_CAPTURE_TEST
+        ++capturesStarted;
+#endif
         session.StartCapture();
     }
     ~Source() {
@@ -874,7 +881,7 @@ void Track::run() {
                 if (stop) break;
                 if (!guard.valid()) throw Paused;
                 if (!target->ready()) throw TargetGone;
-                Source source(graphics, size, *this);
+                Source source(graphics, size, *this, live);
                 bool lost = false;
                 int64_t after = 0, lastFrame = hhh_media_tick();
                 while (!stop) {

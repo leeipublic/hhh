@@ -404,6 +404,9 @@ int blockedChecks(Child &child, HWND first, HWND second) {
         printf("Windows capture itself does not answer: recovery not checked\n");
         return 35;
     }
+    // The person was told this window is not recorded: a late answer must
+    // not make Windows capture it, however briefly.
+    if (capturesStarted) return 38;
     Sleep(200);
     auto c = start(first, child.info.dwProcessId, again);
     if (!c) return 36;
