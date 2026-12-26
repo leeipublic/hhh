@@ -404,7 +404,10 @@ mod waiting {
         let file = file.open(t.root.join("y.wav")).unwrap();
         t.hint("x.wav", EventKind::Remove(RemoveKind::Any));
         t.hint("y.wav", EventKind::Create(CreateKind::Any));
-        pause(600);
+        // Nor after a new notice of that name.
+        pause(350);
+        t.hint("y.wav", EventKind::Modify(ModifyKind::Any));
+        pause(250);
         drop(file);
         let row = t.wait("y.wav", 1).remove(0);
         assert_eq!(row["kind"], "moved", "{row}");

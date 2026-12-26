@@ -243,7 +243,8 @@ struct Change {
     first: Instant,
     at: u64,
     attempt: u8,
-    // Due, but an earlier save of it is still being compared.
+    // Could not be read when it was due, or an earlier save of it is still
+    // being compared.
     busy: bool,
 }
 impl Change {
@@ -277,7 +278,7 @@ impl State {
             .filter(|e| !e.remove)
             .map(|e| (e, (e.busy || e.attempt > 0) && now - e.first < UNREAD))
             .filter(|(e, unread)| *unread || e.due <= now)
-            .any(|(e, unread)| e.first <= removal || unread && e.arrival)
+            .any(|(e, unread)| e.first <= removal || unread && e.arrival && now - removal < UNREAD)
     }
     /// Whether the removal that fell due first can be judged.
     fn removable(queue: &BTreeMap<PathBuf, Change>, now: Instant) -> bool {
@@ -667,7 +668,7 @@ impl State {
                                 EventKind::Modify(ModifyKind::Name(RenameMode::To))
                             ) || queue.get(&p).is_some_and(|e| e.replaced));
                         let first = queue.get(&p).map_or(received, |e| e.first);
-                        let busy = queue.get(&p).is_some_and(|e| e.busy);
+                        let busy = queue.get(&p).is_some_and(|e| e.busy || e.attempt > 0);
                         let unlinked = unlinked || queue.get(&p).is_some_and(|e| e.unlinked);
                         let create = create || queue.get(&p).is_some_and(|e| e.create);
                         queue.insert(
