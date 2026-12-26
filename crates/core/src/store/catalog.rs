@@ -519,18 +519,17 @@ pub(crate) fn suggested(path: &Path) -> bool {
             .any(|v| c.as_os_str().eq_ignore_ascii_case(v))
     })
 }
-// A short burst of document jobs must not erase a live local comparison
+// Contention must never look like an unsupported file or erase a live
 // basis. Keep the checked handle, the global admission limits and the final
-// stamp check. Inventory scans continue to use nonblocking admission.
-fn admit_detail<T>(live: bool, cancel: &AtomicBool, reserve: impl Fn() -> Result<T>) -> Result<T> {
-    use std::time::{Duration, Instant};
-    let start = Instant::now();
+// stamp check. Both live edits and the initial inventory need a valid basis.
+fn admit_detail<T>(cancel: &AtomicBool, reserve: impl Fn() -> Result<T>) -> Result<T> {
+    use std::time::Duration;
     loop {
         if cancel.load(Ordering::Acquire) {
             return Err("cancelled");
         }
         match reserve() {
-            Err("reader_busy") if live && start.elapsed() < Duration::from_millis(500) => {
+            Err("reader_busy") => {
                 std::thread::sleep(Duration::from_millis(10));
             }
             result => return result,
@@ -731,18 +730,15 @@ impl Catalog {
                     )
                     .is_ok())
         {
+            let reserve = if live {
+                crate::reader::Slot::detail
+            } else {
+                crate::reader::Slot::inventory
+            };
             let permit = if file.size >= crate::watch::hashing::THRESHOLD {
-                match admit_detail(live && complex, cancel, || {
-                    crate::watch::hashing::Permit::reserve(true)
-                }) {
-                    Ok(p) => Some(p),
-                    Err("cancelled") => return Err("cancelled"),
-                    Err(_) => {
-                        return Self::entry(
-                            budget, scope, path, file, live, false, directory, local, cancel,
-                        );
-                    }
-                }
+                Some(admit_detail(cancel, || {
+                    crate::watch::hashing::Permit::admit(reserve()?, true)
+                })?)
             } else {
                 None
             };
@@ -779,7 +775,7 @@ impl Catalog {
                 detail = Some((|| {
                     let _slot = permit
                         .is_none()
-                        .then(|| admit_detail(live, cancel, crate::reader::Slot::reserve))
+                        .then(|| admit_detail(cancel, reserve))
                         .transpose()?;
                     let mut sample = crate::reader::optional_sample(format, &file.file, cancel)?;
                     sample.protect(&local.key);
@@ -2436,7 +2432,10 @@ fn live_detail_survives_reader_contention() {
                 skip: true,
             }),
             local: Some(LocalPolicy {
-                formats: vec!["gd".into()],
+                formats: crate::registry::local_formats()
+                    .iter()
+                    .map(|&f| f.to_owned())
+                    .collect(),
             }),
             ..Default::default()
         },
@@ -2446,12 +2445,33 @@ fn live_detail_survives_reader_contention() {
     let path = root.join("scene.gd");
     std::fs::write(&path, b"extends Node\n@export var score = 42\n").unwrap();
     let _first = crate::reader::Slot::reserve().unwrap();
-    let second = crate::reader::Slot::reserve().unwrap();
-    let release = std::thread::spawn(move || {
-        std::thread::sleep(std::time::Duration::from_millis(60));
-        drop(second);
-    });
+    let _second = crate::reader::Slot::reserve().unwrap();
     let sample = cat.sample(&scope, &path, true).unwrap();
-    release.join().unwrap();
+    sample.local.unwrap().map(|_| ()).unwrap();
+    let mut png = Vec::new();
+    let mut encoder = png::Encoder::new(&mut png, 1, 1);
+    encoder.set_color(png::ColorType::Rgba);
+    let mut writer = encoder.write_header().unwrap();
+    writer.write_image_data(&[1, 2, 3, 255]).unwrap();
+    writer.finish().unwrap();
+    for (name, data) in [
+        ("small.txt", b"text".as_slice()),
+        ("small.md", b"# title"),
+        ("small.png", png.as_slice()),
+    ] {
+        let path = root.join(name);
+        std::fs::write(&path, data).unwrap();
+        cat.sample(&scope, &path, true)
+            .unwrap()
+            .local
+            .unwrap()
+            .map(|_| ())
+            .unwrap();
+    }
+    let path = root.join("large.svg");
+    let mut bytes = b"<svg xmlns='http://www.w3.org/2000/svg'/>".to_vec();
+    bytes.resize(crate::watch::hashing::THRESHOLD as usize, b' ');
+    std::fs::write(&path, bytes).unwrap();
+    let sample = cat.sample(&scope, &path, true).unwrap();
     sample.local.unwrap().map(|_| ()).unwrap();
 }

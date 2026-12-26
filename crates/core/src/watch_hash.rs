@@ -24,7 +24,9 @@ pub(crate) struct Permit {
 }
 impl Permit {
     pub(crate) fn reserve(big: bool) -> Result<Arc<Self>> {
-        let slot = Slot::reserve()?;
+        Self::admit(Slot::reserve()?, big)
+    }
+    pub(crate) fn admit(slot: Slot, big: bool) -> Result<Arc<Self>> {
         if big {
             BIG.compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
                 .map_err(|_| "reader_busy")?;
@@ -32,7 +34,7 @@ impl Permit {
         Ok(Arc::new(Self { slot, big }))
     }
     pub(super) fn available(big: bool) -> bool {
-        reader::ReaderJob::available() && (!big || !BIG.load(Ordering::Acquire))
+        Slot::recording_available() && (!big || !BIG.load(Ordering::Acquire))
     }
 }
 impl Drop for Permit {
@@ -227,7 +229,7 @@ fn empty_end(mut file: &std::fs::File) -> Result<bool> {
 }
 impl Worker {
     pub(super) fn start(path: PathBuf, opened: Opened, large: bool) -> Result<Self> {
-        Self::launch(Permit::reserve(large)?, move |stop, _| {
+        Self::launch(Permit::admit(Slot::recording()?, large)?, move |stop, _| {
             #[allow(unused_mut)]
             let mut version = Version::inspect(&path, &opened.file).map_err(|e| match e {
                 "damaged" | "limited" | "mismatch" => e,

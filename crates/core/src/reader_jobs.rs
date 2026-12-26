@@ -1,4 +1,4 @@
-//! A process-wide admission limit only. Each result and cancellation flag
+//! Bound queued work separately from active decoders. Each result and cancellation flag
 //! belongs exclusively to its originating observer job or import item.
 use super::{Basis, Result, analyze_reserved, with_cancellation};
 use std::{
@@ -11,22 +11,87 @@ use std::{
 };
 
 static ACTIVE: AtomicUsize = AtomicUsize::new(0);
-pub(crate) struct Slot(());
+// Completed but uncollected jobs count against their own lane only.
+// No lane must wait for a consumer on another observer's event loop.
+static RECORDING: AtomicUsize = AtomicUsize::new(0);
+static INVENTORY: AtomicUsize = AtomicUsize::new(0);
+static DETAIL: AtomicUsize = AtomicUsize::new(0);
+pub(crate) struct Slot(&'static AtomicUsize);
 
 impl Slot {
     pub(crate) fn reserve() -> Result<Self> {
-        ACTIVE
-            .try_update(Ordering::AcqRel, Ordering::Acquire, |n| {
-                (n < 2).then_some(n + 1)
-            })
-            .map_err(|_| "reader_busy")?;
-        Ok(Self(()))
+        Self::claim(&ACTIVE, 2)
+    }
+    pub(crate) fn recording() -> Result<Self> {
+        Self::claim(&RECORDING, 2)
+    }
+    pub(crate) fn recording_available() -> bool {
+        RECORDING.load(Ordering::Acquire) < 2
+    }
+    pub(crate) fn inventory() -> Result<Self> {
+        Self::claim(&INVENTORY, 2)
+    }
+    pub(crate) fn detail() -> Result<Self> {
+        Self::claim(&DETAIL, 1)
+    }
+    fn claim(pool: &'static AtomicUsize, limit: usize) -> Result<Self> {
+        pool.try_update(Ordering::AcqRel, Ordering::Acquire, |n| {
+            (n < limit).then_some(n + 1)
+        })
+        .map_err(|_| "reader_busy")?;
+        Ok(Self(pool))
     }
 }
 
 impl Drop for Slot {
     fn drop(&mut self) {
-        ACTIVE.fetch_sub(1, Ordering::AcqRel);
+        self.0.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+// Only admitted workers enter this queue. Never hold an execution permit
+// across a join, a second admission, or delivery of a completed result.
+#[derive(Default)]
+struct Queue {
+    running: usize,
+    next: usize,
+    waiting: std::collections::VecDeque<usize>,
+}
+static QUEUE: std::sync::LazyLock<std::sync::Mutex<Queue>> =
+    std::sync::LazyLock::new(Default::default);
+static READY: std::sync::Condvar = std::sync::Condvar::new();
+
+pub(super) struct Execution(());
+impl Execution {
+    pub(super) fn acquire(stop: &AtomicBool) -> Result<Self> {
+        let mut q = QUEUE.lock().unwrap();
+        let ticket = q.next;
+        q.next = ticket.wrapping_add(1);
+        q.waiting.push_back(ticket);
+        loop {
+            if stop.load(Ordering::Acquire) {
+                q.waiting.retain(|&id| id != ticket);
+                READY.notify_all();
+                return Err("cancelled");
+            }
+            if q.running < 2 && q.waiting.front() == Some(&ticket) {
+                q.waiting.pop_front();
+                q.running += 1;
+                READY.notify_all();
+                return Ok(Self(()));
+            }
+            // Cancellation flags may be raised without a wake-up.
+            q = READY
+                .wait_timeout(q, std::time::Duration::from_millis(10))
+                .unwrap()
+                .0;
+        }
+    }
+}
+impl Drop for Execution {
+    fn drop(&mut self) {
+        QUEUE.lock().unwrap().running -= 1;
+        READY.notify_all();
     }
 }
 
@@ -117,6 +182,7 @@ mod tests {
             assert!(String::from_utf8_lossy(&result.stdout).contains("1 passed"));
             return;
         }
+        check_execution_limit();
         let (tx, rx) = mpsc::channel();
         let hold = move |stop: &AtomicBool, _: &Slot| {
             while !stop.load(Ordering::Acquire) {
@@ -166,6 +232,26 @@ mod tests {
         drop((recovered, held));
         assert_eq!(ACTIVE.load(Ordering::Acquire), 0);
     }
+    fn check_execution_limit() {
+        let stop = Arc::new(AtomicBool::new(false));
+        let running = [
+            Execution::acquire(&stop).unwrap(),
+            Execution::acquire(&stop).unwrap(),
+        ];
+        let flag = stop.clone();
+        let waiting = thread::spawn(move || Execution::acquire(&flag));
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while QUEUE.lock().unwrap().waiting.is_empty() {
+            assert!(Instant::now() < deadline);
+            thread::yield_now();
+        }
+        stop.store(true, Ordering::Release);
+        assert!(matches!(waiting.join().unwrap(), Err("cancelled")));
+        assert!(QUEUE.lock().unwrap().waiting.is_empty());
+        drop(running);
+        assert_eq!(QUEUE.lock().unwrap().running, 0);
+    }
+
     #[test]
     fn supervisor_cancels_a_real_child_and_closes_its_pipe() {
         // Run this single test in a child, with no shell or external helper.

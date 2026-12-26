@@ -3718,3 +3718,7 @@ mod unreadable_tests {
         assert_eq!(t.unreadable().total, 0);
     }
 }
+
+#[cfg(all(test, any(windows, target_os = "macos")))]
+#[path = "watch_preservation.rs"]
+mod preservation;

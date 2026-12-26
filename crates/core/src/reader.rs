@@ -363,6 +363,7 @@ pub(crate) fn analyze_reserved(
     if stop.load(Ordering::Acquire) {
         return Err("cancelled");
     }
+    let _running = jobs::Execution::acquire(stop)?;
     let basis = if HOST.get().is_none() {
         Basis::parse(format, file)?
     } else {
@@ -405,6 +406,7 @@ pub(crate) fn optional_sample(
     file: &File,
     stop: &AtomicBool,
 ) -> Result<details::experimental::Sample> {
+    let _running = jobs::Execution::acquire(stop)?;
     if HOST.get().is_none() {
         return details::experimental::capture(file, format);
     }
@@ -455,6 +457,7 @@ pub(crate) fn inspect_handle(
         return Err("cancelled");
     }
     let _slot = jobs::Slot::reserve()?;
+    let _running = jobs::Execution::acquire(stop)?;
     let size = file.metadata().map_err(|_| "unavailable")?.len();
     if let Some(index) = index {
         let (report, declarations): (diagnostic::Report, Option<asset_refs::Declarations>) =
