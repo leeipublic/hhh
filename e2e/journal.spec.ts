@@ -311,3 +311,39 @@ test("the same steps render the same details, paused state and settings in two w
     JSON.stringify(match),
   ).toBeGreaterThan(0.999);
 });
+
+test("local changes survive a neutral public summary in session and file views", async ({
+  page: p,
+  sharing,
+}) => {
+  await p.setViewportSize({ width: 1100, height: 740 });
+  await installHost(p, { sharing });
+  await p.goto("/?regions");
+  await button(p, "탐색").click();
+  await p.locator(".sessionRow").first().click();
+  await button(p, "파일").click();
+  const changes = p
+    .locator(".trace .chips")
+    .filter({ hasText: "4개 구역 중 1개 변경" });
+  await expect(changes).toBeVisible();
+  await changes.click();
+  await expect(
+    p.locator(".versionRow .chips").filter({ hasText: "4개 구역 중 1개 변경" }),
+  ).toBeVisible();
+});
+
+test("verified optional changes qualify only the row with a matching basis", async ({
+  page: p,
+  sharing,
+}) => {
+  await installHost(p, { sharing });
+  await p.goto("/?optional");
+  await button(p, "탐색").click();
+  await p.locator(".sessionRow").first().click();
+  await button(p, "파일").click();
+  const chips = p.locator(".trace .chips");
+  await expect(
+    chips.filter({ hasText: "기기 전용 · 내부 블록 데이터 변경" }),
+  ).toBeVisible();
+  await expect(chips.filter({ hasText: "형식 미확인" })).toHaveCount(1);
+});

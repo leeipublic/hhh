@@ -32,6 +32,51 @@
       },
     };
   });
+  if (location.search === "?regions") {
+    rows[3] = {
+      ...rows[3],
+      relative: rows[1].relative,
+      previous: 2,
+      local_changes: {
+        composite_changed: true,
+        tiles_changed: 1,
+        tiles_total: 4,
+      },
+      record: {
+        ...rows[3].record,
+        observation: {
+          ...rows[1].record.observation,
+          state: "changed",
+          changes: { layers_net_change: 0, mask_changed: false },
+        },
+      },
+    };
+  }
+  if (location.search === "?optional") {
+    for (const index of [1, 3]) {
+      rows[index] = {
+        ...rows[index],
+        previous: index === 3 ? 2 : null,
+        relative: "봄.blend",
+        record: {
+          ...rows[index].record,
+          observation: {
+            source: "local_snapshot",
+            format: "blend",
+            state: index === 3 ? "changed" : "baseline",
+            limits: ["unsupported", "format_unconfirmed"],
+          },
+        },
+      };
+    }
+    rows[3].detail_v2 = {
+      state: "compared",
+      basis: 2,
+      revision: 0,
+      source: "live",
+      facts: { optional_format_blend: 1, optional_block_data_changed: 1 },
+    };
+  }
   const history = Array.from({ length: large ? 1000 : 11 }, (_, i) => {
     const at = base - 3600000 - 86400000 * i;
     return {

@@ -74,12 +74,25 @@ fn check(case: Case, row: &Value, source: &str) {
     ] {
         assert!(!published.to_string().contains(field));
     }
-    if matches!(case, Position | Insert | Deep) {
+    if case == Deep {
+        for field in ["metrics", "changes"] {
+            if let Some(fields) = obs[field].as_object() {
+                for (name, value) in fields {
+                    assert!(
+                        (name == "mask_changed" && value == false)
+                            || (name == "layers_net_change" && value == 0),
+                        "{name}"
+                    );
+                }
+            }
+        }
+    }
+    if matches!(case, Position | Insert) {
         assert!(obs.get("metrics").is_none() && obs.get("changes").is_none());
     }
     if source != "historical_import" {
         match case {
-            Raw | Rle => assert_eq!(row["local_changes"]["tiles_changed"], 1),
+            Raw | Rle | Deep => assert_eq!(row["local_changes"]["tiles_changed"], 1),
             Move | Blank => assert_eq!(row["detail_v2"]["facts"]["paragraph_moves"], 1),
             _ => (),
         }
@@ -87,12 +100,11 @@ fn check(case: Case, row: &Value, source: &str) {
 }
 
 #[test]
-#[ignore = "native saves, offline restart, manually linked imports and public projections"]
 fn replay_eight_pairs() {
     for (case, ext, field) in [
         (Raw, "psd", "changed_pixels"),
         (Rle, "psd", "changed_pixels"),
-        (Deep, "psd", ""),
+        (Deep, "psd", "changed_pixels"),
         (Move, "docx", "paragraph_moves"),
         (Blank, "docx", "paragraph_moves"),
         (Position, "rpp", "items_moved"),
@@ -111,11 +123,7 @@ fn replay_eight_pairs() {
         fs::write(root.join(&old), &a).unwrap();
         fs::write(root.join(&new), &b).unwrap();
         let result = inspect(&scope, new.as_ref(), Some(old.as_ref()));
-        if case == Deep {
-            assert_eq!(result, Err("unsupported"));
-        } else {
-            assert_eq!(result.unwrap()["changes"][field], 1);
-        }
+        assert_eq!(result.unwrap()["changes"][field], 1);
         let db = base.join("history.sqlite");
         let mut batch =
             ImportBatch::open(&root, &db, [5; 32], &[], &scope.root_identity().unwrap()).unwrap();
