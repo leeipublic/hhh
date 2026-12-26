@@ -98,7 +98,7 @@ for (const journal of [false, true]) {
           page.getByText("작업 기록은 이 기기에만 저장돼요."),
         ).toBeVisible();
         await button("앱 정보").click();
-        await expect(page.getByText("오프라인 · v0.1.6")).toBeVisible();
+        await expect(page.getByText("오프라인 · v0.1.7")).toBeVisible();
         await button("설정 닫기").click();
         await button("탐색").click();
         await button("장면").click();
