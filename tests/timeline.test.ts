@@ -112,6 +112,11 @@ test("union, subtraction and usable footage keep each window's own gaps", () => 
   expect(covering([a, b], 10_000)).toEqual([]);
   expect(nextScene([a], 3_000)).toBe(6_000);
   expect(nextScene([a], 7_000)).toBeUndefined();
+  // A timelapse starts at the first picture, a moment after the recording.
+  expect(nextScene([a], -1, [{ start: 448, end: 9_000 }])).toBe(448);
+  // One that leaves this scene out does not move the person past it.
+  expect(nextScene([a], -1, [{ start: 7_000, end: 9_000 }])).toBe(0);
+  expect(nextScene([a], 3_000, [{ start: 0, end: 10_000 }])).toBe(6_000);
 });
 
 test("two windows recorded for thirty minutes are still thirty minutes of work", () => {

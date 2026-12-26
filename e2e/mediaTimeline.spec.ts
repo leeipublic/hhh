@@ -140,7 +140,7 @@ async function mediaHost(
               version: "17",
               frames: [0, 30000, 60000, 90000, 600000, 630000].map((d, i) => ({
                 output: i * 300,
-                at: at + d,
+                at: at + d + (media.lead ?? 0),
                 track: j.track,
               })),
             }),
@@ -607,6 +607,39 @@ test("an automatic timelapse becomes available on the open timeline without rebu
   expect(
     await page.evaluate(() => Reflect.get(window, "__media").build),
   ).toBeUndefined();
+});
+
+test("the first scene of the split view plays the timelapse, not one window", async ({
+  page,
+  host,
+}) => {
+  await host();
+  await mediaHost(page, { built: true, available: true });
+  await page.goto("/");
+  await openSession(page);
+  // A recording starts a moment before Windows delivers its first picture.
+  await page.evaluate(() => {
+    const m = Reflect.get(window, "__media");
+    m.lead = 448;
+    m.jobs.push({
+      job: "automatic",
+      state: "ready",
+      layout: "split",
+      progress: 1,
+      track: "t1",
+    });
+  });
+  await page.getByRole("button", { name: /작업 타임라인/ }).click();
+  const viewer = page
+    .locator(".workTimeline")
+    .getByRole("group", { name: "녹화 보기" });
+  await viewer.getByRole("button", { name: "첫 장면 보기" }).click();
+  await expect(viewer).toContainText("타임랩스 · 분할");
+  await expect
+    .poll(() =>
+      page.evaluate(() => Reflect.get(window, "__media").viewer?.target),
+    )
+    .toEqual({ render: "automatic" });
 });
 
 test("the work timeline links saves and windows and builds a timelapse", async ({
