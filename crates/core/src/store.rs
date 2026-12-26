@@ -18,7 +18,7 @@ pub(crate) mod detail;
 mod folders;
 pub mod scenes;
 pub use corrections::Correction;
-#[cfg(target_os = "macos")]
+#[cfg(any(windows, target_os = "macos"))]
 pub(crate) use folders::PendingFolder;
 #[path = "lineage.rs"]
 mod lineage;

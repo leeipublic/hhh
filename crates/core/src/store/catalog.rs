@@ -176,6 +176,9 @@ impl Creation {
 
 pub(crate) struct Catalog {
     pub quiet: bool,
+    /// Some folder could not be listed, so a file missing together with its
+    /// folder is not known to be deleted.
+    pub unlisted: bool,
     pub cancel: Arc<AtomicBool>,
     selection: u64,
     db: Connection,
@@ -191,6 +194,9 @@ pub(crate) struct Catalog {
     pub suggested: u64,
     pub bytes: u128,
     local: Option<Local>,
+    // Folders looked up during the current transaction only.
+    #[cfg(windows)]
+    absent: std::cell::RefCell<std::collections::HashMap<PathBuf, bool>>,
 }
 /// The catalog version a local basis belongs to: identity, size and time.
 fn version(e: &Entry) -> [u8; 32] {
@@ -597,7 +603,10 @@ impl Catalog {
             db,
             generation,
             provisional: Default::default(),
+            #[cfg(windows)]
+            absent: Default::default(),
             quiet: false,
+            unlisted: false,
             selection,
             cancel: Arc::default(),
             warm: Vec::new(),
@@ -899,6 +908,8 @@ impl Catalog {
     }
     pub fn transaction<T>(&mut self, f: impl FnOnce(&mut Self) -> Result<T>) -> Result<T> {
         self.db.execute_batch("BEGIN IMMEDIATE").map_err(storage)?;
+        #[cfg(windows)]
+        self.absent.borrow_mut().clear();
         let result = (|| {
             if self.cancel.load(Ordering::Acquire)
                 || (self.local.is_some() && self.selection != selection(&self.db, &self.key)?)
@@ -1171,7 +1182,73 @@ impl Catalog {
                 return Ok(());
             }
         }
+        if cfg!(windows) && self.quiet {
+            // Nothing is logged now, so no notice will settle this. An entry
+            // left at an earlier name would later pass for its last place.
+            for (other, _) in self.earlier_names(scope, &k, &e.id)? {
+                self.db
+                    .execute("DELETE FROM idx.files WHERE k=?", [&other])
+                    .map_err(storage)?;
+                local_formats::forget(&self.db, &other)?;
+            }
+        }
         self.save(&k, &e)
+    }
+    /// Proven that the name, or the folder that held it, is gone.
+    fn left(&self, scope: &Scope, path: &Path, parent: &str) -> bool {
+        // Windows names a moved folder, never the files in it.
+        #[cfg(windows)]
+        if let Some(folder) = path.parent() {
+            // Outside a transaction the answer may be old by the next call.
+            let kept = !self.db.is_autocommit();
+            let known = self.absent.borrow().get(folder).copied().filter(|_| kept);
+            let gone = known.unwrap_or_else(|| scope.folder_absent(folder) == Ok(true));
+            if kept && known.is_none() {
+                self.absent.borrow_mut().insert(folder.to_owned(), gone);
+            }
+            if gone {
+                return true;
+            }
+        }
+        scope.confirmed_absent(path, parent) == Ok(true)
+    }
+    /// Entries of the same file under names it no longer has.
+    fn earlier_names(&self, scope: &Scope, k: &[u8], id: &str) -> Result<Vec<(Vec<u8>, Entry)>> {
+        let mut stmt = self
+            .db
+            .prepare_cached(
+                "SELECT f.k,f.v FROM idx.files f LEFT JOIN temp.verified t ON t.r=f.rowid AND t.g=f.g
+                 WHERE f.identity=? AND (f.g=? OR t.r IS NOT NULL)",
+            )
+            .map_err(storage)?;
+        let rows = stmt
+            .query_map(
+                params![mac(&self.scope_id, id.as_bytes()), self.generation],
+                |r| Ok((r.get::<_, Vec<u8>>(0)?, r.get::<_, Vec<u8>>(1)?)),
+            )
+            .map_err(storage)?;
+        let mut found = Vec::new();
+        for row in rows.take(if cfg!(windows) { usize::MAX } else { 1 }) {
+            let (other, data) = row.map_err(storage)?;
+            if other == k {
+                continue;
+            }
+            let e: Entry = decode(&self.key, &other, &data)?;
+            if self.left(scope, &scope.root().join(&e.path), &e.parent) {
+                found.push((other, e));
+            }
+        }
+        Ok(found)
+    }
+    /// This file had its own entry under a name it no longer has.
+    pub(crate) fn recorded_elsewhere(
+        &self,
+        scope: &Scope,
+        path: &Path,
+        file: &Entry,
+    ) -> Result<bool> {
+        let k = self.token(scope.approved(path)?)?;
+        Ok(!self.earlier_names(scope, &k, &file.id)?.is_empty())
     }
     pub(crate) fn promote_skipped(
         &mut self,
@@ -1273,7 +1350,11 @@ impl Catalog {
             Err(_) if scope.folder_id(path).is_ok() => return Ok(()),
             Err(_) => {
                 if let Some(e) = old.as_ref()
-                    && scope.confirmed_absent(path, &e.parent) == Ok(true)
+                    && if self.unlisted {
+                        scope.confirmed_absent(path, &e.parent) == Ok(true)
+                    } else {
+                        self.left(scope, path, &e.parent)
+                    }
                 {
                     self.db
                         .execute("DELETE FROM idx.files WHERE k=?", [k])
@@ -1366,26 +1447,22 @@ impl Catalog {
         let mut moved = false;
         let mut moved_from = None;
         if old.is_none() {
-            let found = self
-                .db
-                .query_row(
-                    "SELECT f.k,f.v FROM idx.files f LEFT JOIN temp.verified t ON t.r=f.rowid AND t.g=f.g
-                     WHERE f.identity=? AND (f.g=? OR t.r IS NOT NULL)",
-                    params![mac(&self.scope_id, new.id.as_bytes()), self.generation],
-                    |r| Ok((r.get::<_, Vec<u8>>(0)?, r.get::<_, Vec<u8>>(1)?)),
-                )
-                .optional()
-                .map_err(storage)?;
-            if let Some((other, data)) = found {
-                let e: Entry = decode(&self.key, &other, &data)?;
-                if scope.confirmed_absent(&scope.root().join(&e.path), &e.parent) == Ok(true) {
-                    self.db
-                        .execute("DELETE FROM idx.files WHERE k=?", [&other])
-                        .map_err(storage)?;
-                    old = Some(e);
-                    moved = true;
-                    moved_from = Some(other);
-                }
+            let mut found = self.earlier_names(scope, &k, &new.id)?;
+            for (other, _) in &found {
+                self.db
+                    .execute("DELETE FROM idx.files WHERE k=?", [other])
+                    .map_err(storage)?;
+            }
+            // Two earlier names do not tell which one it moved from.
+            if found.len() == 1
+                && let Some((other, e)) = found.pop()
+            {
+                old = Some(e);
+                moved = true;
+                moved_from = Some(other);
+            }
+            for (other, _) in &found {
+                local_formats::forget(&self.db, other)?;
             }
         }
         // Compare with the basis of the version this save replaces.

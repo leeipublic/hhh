@@ -382,8 +382,9 @@ fn a_new_name_filled_later_still_waits_for_quiet() {
 }
 
 /// Without a proof the contents are kept, but never linked to the file that
-/// held the name before: the old file set aside first, or one recorded
-/// document renamed onto another.
+/// held the name before: an older file put where the document was set aside,
+/// or one recorded document renamed onto another. A file written for the save
+/// is covered in windows_live_rename.rs.
 #[cfg(windows)]
 #[test]
 fn an_unproven_replacement_is_kept_without_a_link() {
@@ -394,9 +395,9 @@ fn an_unproven_replacement_is_kept_without_a_link() {
     for name in ["a.tscn", "b.tscn", "c.tscn"] {
         trial.write(name, &scene(name));
     }
-    trial.finish(&mut t, &store);
     let bytes = scene("set aside and replaced");
     fs::write(trial.path("new.tmp"), &bytes).unwrap();
+    trial.finish(&mut t, &store);
     fs::rename(trial.path("c.tscn"), trial.path("old.tmp")).unwrap();
     fs::rename(trial.path("new.tmp"), trial.path("c.tscn")).unwrap();
     fs::remove_file(trial.path("old.tmp")).unwrap();

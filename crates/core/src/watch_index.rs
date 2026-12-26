@@ -202,6 +202,11 @@ struct Change {
     create: bool,
     remove: bool,
     unlinked: bool,
+    // Another file was renamed onto the name (Windows).
+    replaced: bool,
+    // Its folder is gone and no scan found the file elsewhere (Windows).
+    #[cfg(windows)]
+    settled: bool,
     at: u64,
     attempt: u8,
 }
@@ -252,6 +257,9 @@ impl State {
                 .map_err(|_| "cancelled")?;
         }
         let mut directories = BTreeSet::new();
+        // Changed files whose folder is gone from its name.
+        #[cfg(windows)]
+        let mut gone = std::collections::BTreeMap::<PathBuf, Change>::new();
         while !self.cancel.load(Ordering::Acquire) {
             let delay = if pass.is_some() {
                 Duration::ZERO
@@ -364,12 +372,27 @@ impl State {
                                 kind,
                                 EventKind::Modify(ModifyKind::Name(RenameMode::From))
                             );
+                        // Continue what is already known about this name.
+                        #[cfg(windows)]
+                        if let Some(e) = gone.remove(&p) {
+                            queue.entry(p.clone()).or_insert(e);
+                        }
                         let arrival = arrival || queue.get(&p).is_some_and(|e| e.arrival);
                         if queue.len() >= 4096 {
                             self.tx.send(Err("overflow")).map_err(|_| "cancelled")?;
                             return Ok(());
                         }
                         let at = queue.get(&p).map_or(at, |e| e.at);
+                        // Windows reports a rename over an existing file as the
+                        // removal of that file, then the rename. That is a save,
+                        // unless the file was recorded under its earlier name.
+                        // A file from another folder arrives as a creation.
+                        let replaced = cfg!(windows)
+                            && !unlinked
+                            && (matches!(
+                                kind,
+                                EventKind::Modify(ModifyKind::Name(RenameMode::To))
+                            ) || queue.get(&p).is_some_and(|e| e.replaced));
                         let unlinked = unlinked || queue.get(&p).is_some_and(|e| e.unlinked);
                         let create = create || queue.get(&p).is_some_and(|e| e.create);
                         queue.insert(
@@ -381,6 +404,9 @@ impl State {
                                 create,
                                 remove,
                                 unlinked,
+                                replaced,
+                                #[cfg(windows)]
+                                settled: false,
                                 at,
                                 attempt: 0,
                             },
@@ -404,9 +430,13 @@ impl State {
                     return Ok(());
                 }
                 if !e.remove && scope.folder_id(&p).is_ok() {
-                    if e.arrival {
+                    // A listed folder covers those below it.
+                    if e.arrival
+                        && !(cfg!(windows)
+                            && p.ancestors().skip(1).any(|a| directories.contains(a)))
+                    {
                         directories.insert(p);
-                        if directories.len() > 256 {
+                        if directories.len() > if cfg!(windows) { 4096 } else { 256 } {
                             self.tx.send(Err("overflow")).map_err(|_| "cancelled")?;
                             return Ok(());
                         }
@@ -431,6 +461,26 @@ impl State {
                 // An undirected rename can deliver the missing source first.
                 // Give the destination the same head start as a paired rename.
                 // observe() still verifies identity and absence before logging.
+                // A folder can be renamed right after a save in it. Its scan
+                // finds the file again and retires this name. Only when no
+                // scan or arrival is left to do that was the folder deleted.
+                #[cfg(windows)]
+                if sample.is_err()
+                    && !e.settled
+                    && p.parent()
+                        .is_some_and(|folder| scope.folder_absent(folder) == Ok(true))
+                {
+                    if gone.len() >= 65536 {
+                        self.tx.send(Err("overflow")).map_err(|_| "cancelled")?;
+                        return Ok(());
+                    }
+                    e.remove = true;
+                    // Whatever takes the name in a new folder is no save of it.
+                    e.replaced = false;
+                    e.due = Instant::now() + Duration::from_secs(1);
+                    gone.insert(p, e);
+                    continue;
+                }
                 if !e.remove
                     && sample.is_err()
                     && scope
@@ -442,6 +492,11 @@ impl State {
                     queue.insert(p, e);
                     continue;
                 }
+                let replaced = e.replaced
+                    && match &sample {
+                        Ok(file) => !cat.recorded_elsewhere(scope, &p, file)?,
+                        Err(_) => false,
+                    };
                 let denied = matches!(sample, Err("outside_scope"));
                 let readable = sample.is_ok();
                 let observed = cat.transaction(|cat| {
@@ -449,7 +504,7 @@ impl State {
                         scope,
                         &p,
                         self.session.as_deref(),
-                        if e.unlinked {
+                        if e.unlinked && !replaced {
                             Creation::AfterRemoval
                         } else if e.arrival && creation == Creation::None {
                             Creation::Arrival
@@ -500,6 +555,33 @@ impl State {
                     }
                 }
             }
+            #[cfg(windows)]
+            if !gone.is_empty() && pass.is_none() && directories.is_empty() && queue.len() < 1024 {
+                // A renamed folder waits here before it is listed, and its
+                // files under their new place before they are compared.
+                let arriving: BTreeSet<_> = queue
+                    .iter()
+                    .filter(|(_, e)| e.arrival && !e.remove)
+                    .filter_map(|(p, _)| p.file_name())
+                    .collect();
+                // A project that never stops adding files must not keep the
+                // others waiting.
+                let extra = Duration::from_secs(if arriving.is_empty() { 0 } else { 30 });
+                let now = Instant::now();
+                let due: Vec<_> = gone
+                    .iter()
+                    .filter(|(_, e)| e.due + extra <= now)
+                    .filter(|(p, _)| p.file_name().is_none_or(|n| !arriving.contains(n)))
+                    .take(64)
+                    .map(|(p, _)| p.clone())
+                    .collect();
+                for p in due {
+                    if let Some(mut e) = gone.remove(&p) {
+                        e.settled = true;
+                        queue.insert(p, e);
+                    }
+                }
+            }
             if !removals.is_empty() {
                 let now = Instant::now();
                 let expired: Vec<_> = removals
@@ -516,8 +598,13 @@ impl State {
                 self.tracked.store(tracked.len(), Ordering::Release);
             }
             self.untracked.store(unavailable.len(), Ordering::Release);
+            #[cfg(windows)]
+            let waiting = !gone.is_empty();
+            #[cfg(not(windows))]
+            let waiting = false;
             self.pending.store(
-                !removals.is_empty()
+                waiting
+                    || !removals.is_empty()
                     || !queue.is_empty()
                     || !directories.is_empty()
                     || pass.is_some() && periodic,
@@ -589,6 +676,45 @@ impl State {
                         if queued || retired.contains(&p) {
                             continue;
                         }
+                        // The name is in use again before it was settled.
+                        #[cfg(windows)]
+                        if let Some(mut e) = gone.remove(&p) {
+                            e.remove = false;
+                            e.arrival |= live;
+                            e.due = Instant::now() + Duration::from_millis(200);
+                            self.pending.store(true, Ordering::Release);
+                            queue.insert(p, e);
+                            continue;
+                        }
+                        // Still being written. Give it the quiet period of a
+                        // change notice, which can also prove a new file.
+                        if cfg!(windows)
+                            && live
+                            && queue.len() < 4096
+                            && scope.open_other(&p).is_ok_and(|f| {
+                                f.modified
+                                    .elapsed()
+                                    .is_ok_and(|age| age < Duration::from_millis(200))
+                            })
+                        {
+                            self.pending.store(true, Ordering::Release);
+                            queue.insert(
+                                p,
+                                Change {
+                                    due: Instant::now() + Duration::from_millis(200),
+                                    arrival: true,
+                                    create: false,
+                                    remove: false,
+                                    unlinked: false,
+                                    replaced: false,
+                                    #[cfg(windows)]
+                                    settled: false,
+                                    at: crate::store::catalog::now(),
+                                    attempt: 0,
+                                },
+                            );
+                            continue;
+                        }
                         // Suggested directories still report readable sizes. Reuse
                         // the checked parent, and never read contents just for counts.
                         if (cat.policy.skip || periodic) && suggested(scope.approved(&p)?) {
@@ -635,17 +761,27 @@ impl State {
                                 // failures a bounded retry without stalling other pages.
                                 unavailable.insert(codes.hash_one(&p));
                                 missed.insert(codes.hash_one(&p));
-                                if reason != "outside_scope" && queue.len() < 256 {
+                                // More only for the files of a moved folder, and
+                                // never so many that a notice finds no room.
+                                let room = if cfg!(windows) && live { 3072 } else { 256 };
+                                if reason != "outside_scope" && queue.len() < room {
                                     self.pending.store(true, Ordering::Release);
                                     queue.insert(
                                         p,
                                         Change {
                                             due: Instant::now() + Duration::from_millis(250),
-                                            arrival: false,
+                                            arrival: cfg!(windows) && live,
                                             create: false,
                                             remove: false,
                                             unlinked: false,
-                                            at: 0,
+                                            replaced: false,
+                                            #[cfg(windows)]
+                                            settled: false,
+                                            at: if cfg!(windows) {
+                                                crate::store::catalog::now()
+                                            } else {
+                                                0
+                                            },
                                             attempt: 1,
                                         },
                                     );
@@ -733,6 +869,8 @@ impl State {
                 }))
                 .map_err(|_| "cancelled")?;
             if done {
+                // A folder that could not be listed may hold what is missing.
+                cat.unlisted = page.incomplete || partial && cat.unlisted;
                 pass = None;
                 retired.clear();
             }
@@ -821,6 +959,15 @@ impl Tracker {
                         .is_some_and(|(a, b)| a == b)
                 {
                     continue;
+                }
+                // Another file is at the name and no notice said so.
+                #[cfg(windows)]
+                if let Some(Some(old)) = self.present.get(&p)
+                    && stamp
+                        .as_ref()
+                        .is_some_and(|now| now.identity() != old.identity())
+                {
+                    self.foreign.insert(p.clone());
                 }
                 if source == Source::Recovery
                     && let Some(stamp) = stamp

@@ -202,6 +202,9 @@ pub(crate) struct InventoryPage {
     pub(crate) unreadable: Vec<PathBuf>,
     // Failed opens in the folder being listed. Settled when its listing ends.
     suspects: Vec<PathBuf>,
+    // Only folders named by notices, not the whole project.
+    #[cfg(windows)]
+    arrivals: bool,
 }
 #[cfg(target_os = "macos")]
 use platform::Listing;
@@ -253,10 +256,16 @@ impl InventoryPage {
             network: false,
             unreadable: Vec::new(),
             suspects: Vec::new(),
+            #[cfg(windows)]
+            arrivals: false,
         }
     }
     pub(crate) fn subtrees(scope: &Scope, roots: std::collections::BTreeSet<PathBuf>) -> Self {
         let mut page = Self::start(scope);
+        #[cfg(windows)]
+        {
+            page.arrivals = true;
+        }
         page.todo = roots
             .iter()
             .filter(|p| !p.ancestors().skip(1).any(|a| roots.contains(a)))
@@ -306,6 +315,10 @@ impl InventoryPage {
                     Ok((dir, list))
                 }) {
                     Ok(opened) => opened,
+                    // An arriving folder can be renamed or deleted before its
+                    // turn. Its next notice covers it, so nothing is missed.
+                    #[cfg(windows)]
+                    Err(_) if self.arrivals && scope.folder_absent(&path) == Ok(true) => continue,
                     Err(e) => {
                         self.network |= e == NETWORK;
                         self.incomplete = true;
@@ -601,7 +614,7 @@ impl Scope {
         platform::verify(&dir, path, true)?;
         platform::identity(&dir)
     }
-    #[cfg(target_os = "macos")]
+    #[cfg(any(windows, target_os = "macos"))]
     pub(crate) fn remember_parents(
         &self,
         file: &Path,
@@ -622,11 +635,11 @@ impl Scope {
 
     /// Re-enumerate an approved destination without traversing descendants
     /// excluded at either endpoint. Never apply a truncated list as a move.
-    #[cfg(target_os = "macos")]
+    #[cfg(any(windows, target_os = "macos"))]
     pub(crate) fn moved_children(&self, from: &Path, to: &Path) -> Checked<Vec<PathBuf>> {
         self.inventory_under(from, to, MAX_FOLDER_FILES)
     }
-    #[cfg(target_os = "macos")]
+    #[cfg(any(windows, target_os = "macos"))]
     fn inventory_under(&self, from: &Path, to: &Path, limit: usize) -> Checked<Vec<PathBuf>> {
         self.approved(from)?;
         self.approved(to)?;
@@ -782,7 +795,7 @@ impl Scope {
         let name = path.file_name().ok_or(DENIED)?;
         let key = relative_key(Path::new(name))?;
         #[cfg(windows)]
-        if name.to_str().is_none_or(|name| name.contains('~')) {
+        if short_alias(name) {
             return Ok(false);
         }
         // Every entry counts, whatever its type: a link or special file with
@@ -793,6 +806,48 @@ impl Scope {
             }
         }
         Ok(self.parent_identity(path)? == parent_id)
+    }
+}
+
+/// Could be the generated 8.3 alias of an entry listed under a longer name.
+/// Windows always puts a digit after the tilde of an alias.
+#[cfg(windows)]
+fn short_alias(name: &OsStr) -> bool {
+    name.to_str().is_none_or(|name| {
+        name.split('~')
+            .skip(1)
+            .any(|rest| rest.starts_with(|c: char| c.is_ascii_digit()))
+    })
+}
+
+#[cfg(windows)]
+impl Scope {
+    /// This folder or one above it is gone: a complete listing of the closest
+    /// folder that still exists does not have the next name. Links, other
+    /// entries under that name and failed listings prove nothing.
+    pub(crate) fn folder_absent(&self, folder: &Path) -> Checked<bool> {
+        let relative = self.approved(folder)?;
+        let mut dir = self.directory()?;
+        let mut at = self.root.clone();
+        for name in relative {
+            if let Ok(next) = platform::child(&dir, name, true) {
+                dir = next;
+                at.push(name);
+                continue;
+            }
+            let key = relative_key(Path::new(name))?;
+            if short_alias(name) {
+                return Ok(false);
+            }
+            for entry in platform::names(&dir)? {
+                if relative_key(Path::new(&entry))? == key {
+                    return Ok(false);
+                }
+            }
+            platform::verify(&dir, &at, true)?;
+            return Ok(true);
+        }
+        Ok(false)
     }
 }
 
@@ -1077,6 +1132,17 @@ mod platform {
     // a folder holding one cannot prove a name absent.
     pub(super) fn names(dir: &File) -> Checked<Vec<String>> {
         Ok(entries(dir, true)?.into_iter().map(|(n, _)| n).collect())
+    }
+    pub(super) fn bounded_entries(
+        dir: &File,
+        require_complete: bool,
+        limit: usize,
+    ) -> Checked<Vec<(String, bool)>> {
+        let list = entries(dir, require_complete)?;
+        if list.len() > limit {
+            return Err("limited");
+        }
+        Ok(list)
     }
     pub(super) fn sized_entries(
         dir: &File,
@@ -1845,7 +1911,7 @@ mod tests {
     }
 }
 
-#[cfg(all(test, target_os = "macos"))]
+#[cfg(all(test, any(windows, target_os = "macos")))]
 mod directory_tests {
     use super::Scope;
     use std::fs;
@@ -1911,5 +1977,59 @@ mod folder_tests {
             (4, 2, 1, 1, 1)
         );
         assert!(scope.survey(|_| true).is_err());
+    }
+}
+
+#[cfg(all(test, windows))]
+mod folder_absence_tests {
+    use super::{InventoryPage, Scope};
+    use std::{collections::BTreeSet, fs, os::windows::fs::symlink_dir, path::Path};
+
+    #[test]
+    fn only_a_complete_listing_proves_that_a_folder_is_gone() {
+        let tmp = tempfile::tempdir().unwrap();
+        let base = tmp.path().canonicalize().unwrap();
+        let root = base.join("root");
+        fs::create_dir_all(root.join("a/b")).unwrap();
+        fs::write(root.join("file"), []).unwrap();
+        let scope = Scope::new(&root, &["private".into()]).unwrap();
+        let gone = |name: &str| scope.folder_absent(&root.join(name));
+        assert_eq!(gone("a/b"), Ok(false));
+        assert_eq!(gone("A/B"), Ok(false));
+        assert_eq!(gone("x"), Ok(true));
+        assert_eq!(gone("a/x"), Ok(true));
+        assert_eq!(gone("x/b/c"), Ok(true));
+        // Another kind of entry holds the name, or the name may be an alias.
+        assert_eq!(gone("file"), Ok(false));
+        assert_eq!(gone("LONGNA~1/b"), Ok(false));
+        assert_eq!(gone("~x/b"), Ok(true));
+        assert!(gone("private/x").is_err());
+        // A link beside the name leaves the listing incomplete. Creating one
+        // needs a privilege some systems do not grant.
+        if symlink_dir(base.join("elsewhere"), root.join("a/link")).is_ok() {
+            assert!(gone("a/x").is_err());
+            assert_ne!(gone("a/link/x"), Ok(true));
+        }
+        fs::rename(&root, base.join("old")).unwrap();
+        fs::create_dir(&root).unwrap();
+        assert!(gone("x").is_err());
+    }
+
+    #[test]
+    fn an_arrived_folder_that_left_again_is_not_a_gap() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().canonicalize().unwrap();
+        fs::write(root.join("file"), []).unwrap();
+        let scope = Scope::new(&root, &[]).unwrap();
+        let scan = |folder: &Path| {
+            let mut page = InventoryPage::subtrees(&scope, BTreeSet::from([folder.to_owned()]));
+            while page.more() {
+                page.step(&scope, |_, _| ()).unwrap();
+            }
+            page.incomplete
+        };
+        assert!(!scan(&root.join("left")));
+        assert!(!scan(&root.join("left/inner")));
+        assert!(scan(&root.join("file")));
     }
 }

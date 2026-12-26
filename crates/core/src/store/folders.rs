@@ -5,9 +5,9 @@ use crate::scope::{Scope, eligible};
 use std::collections::HashSet;
 use unicode_normalization::UnicodeNormalization;
 
-#[cfg(target_os = "macos")]
+#[cfg(any(windows, target_os = "macos"))]
 mod pending;
-#[cfg(target_os = "macos")]
+#[cfg(any(windows, target_os = "macos"))]
 pub(crate) use pending::PendingFolder;
 
 pub(super) fn has_pending(db: &Connection) -> Result<bool> {
@@ -157,7 +157,7 @@ fn folded(name: &str) -> PathBuf {
 impl Store {
     /// The observer supplies one proven directory pair and the complete set
     /// of tracked children. Revalidate the physical tree just before commit.
-    #[cfg(target_os = "macos")]
+    #[cfg(any(windows, target_os = "macos"))]
     pub(crate) fn finish_folder(
         &mut self,
         epoch: u64,
@@ -189,20 +189,20 @@ impl Store {
             from,
             to,
             moves,
-            #[cfg(target_os = "macos")]
+            #[cfg(any(windows, target_os = "macos"))]
             None,
             validate,
         )
     }
 
-    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+    #[cfg_attr(not(any(windows, target_os = "macos")), allow(dead_code))]
     fn apply_folder(
         &mut self,
         epoch: u64,
         from: &str,
         to: &str,
         moves: &[(String, String, String)],
-        #[cfg(target_os = "macos")] pending: Option<&PendingFolder>,
+        #[cfg(any(windows, target_os = "macos"))] pending: Option<&PendingFolder>,
         validate: impl FnOnce() -> Result<()>,
     ) -> Result<usize> {
         if moves.is_empty() || moves.len() > LIMIT {
@@ -215,7 +215,7 @@ impl Store {
         if epoch == 0 || current_epoch(&tx)? != epoch {
             return Err("stale");
         }
-        #[cfg(target_os = "macos")]
+        #[cfg(any(windows, target_os = "macos"))]
         if let Some(ticket) = pending {
             ticket.verify(&tx, &self.cipher, &self.path_mac)?;
             // A failed validation or crash rolls this deletion back with every location.
@@ -246,8 +246,13 @@ impl Store {
             let previous = checked(&scope, old)?;
             let target = checked(&scope, new)?;
             let suffix = previous.strip_prefix(src).map_err(|_| "outside_scope")?;
+            // On Windows a folder inside can have been renamed before the
+            // notice of this move was read. The identity below proves the file.
+            let inner = cfg!(windows)
+                && target.starts_with(dst)
+                && target.file_name() == previous.file_name();
             if suffix.as_os_str().is_empty()
-                || dst.join(suffix) != target
+                || dst.join(suffix) != target && !inner
                 || !eligible(previous)
                 || !eligible(target)
             {

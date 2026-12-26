@@ -396,7 +396,15 @@ mod tests {
     fn a_large_reader_does_not_hold_back_a_shared_commit() {
         let tmp = tempfile::tempdir().unwrap();
         let (mut t, root) = held(&tmp);
-        t.ignore_before = Some(Instant::now() + Duration::from_secs(60));
+        let far = Instant::now() + Duration::from_secs(60);
+        t.ignore_before = Some(far);
+        // Preparing the files below can take longer than a burst waits. Only
+        // the readers may decide here, not that deadline.
+        for path in NAMES.map(|name| root.join(name)) {
+            let mut job = t.pending.remove(&path).unwrap();
+            job.due = far;
+            t.pending.insert_if_absent(path, job);
+        }
         for (name, size, waits) in [("big.blend", BYTES, false), ("small.blend", 4096, true)] {
             let path = root.join(name);
             let file = fs::File::create(&path).unwrap();
