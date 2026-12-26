@@ -735,13 +735,13 @@ impl Catalog {
             } else {
                 crate::reader::Slot::inventory
             };
-            let permit = if file.size >= crate::watch::hashing::THRESHOLD {
-                Some(admit_detail(cancel, || {
-                    crate::watch::hashing::Permit::admit(reserve()?, true)
-                })?)
-            } else {
-                None
-            };
+            let large = file.size >= crate::watch::hashing::THRESHOLD;
+            let _slot = (large || complex)
+                .then(|| admit_detail(cancel, reserve))
+                .transpose()?;
+            let _io = large
+                .then(|| crate::reader::Execution::large(cancel))
+                .transpose()?;
             let mut sha = Sha256::new();
             // Opted-in local formats are analysed from the same bytes.
 
@@ -773,11 +773,8 @@ impl Catalog {
             let digest: [u8; 32] = sha.finalize().into();
             if let Some((local, format)) = wanted.filter(|_| complex) {
                 detail = Some((|| {
-                    let _slot = permit
-                        .is_none()
-                        .then(|| admit_detail(cancel, reserve))
-                        .transpose()?;
-                    let mut sample = crate::reader::optional_sample(format, &file.file, cancel)?;
+                    let mut sample =
+                        crate::reader::optional_sample(format, &file.file, cancel, live)?;
                     sample.protect(&local.key);
                     let mut basis = crate::local::Basis::new(format);
                     basis.content = digest;
@@ -2444,7 +2441,13 @@ fn live_detail_survives_reader_contention() {
     let mut cat = Catalog::open(&db, &scope, key).unwrap();
     let path = root.join("scene.gd");
     std::fs::write(&path, b"extends Node\n@export var score = 42\n").unwrap();
-    let _first = crate::reader::Slot::reserve().unwrap();
+    // A completed large import may be collected by the same caller only
+    // after this sample returns. It must not retain the large I/O permit.
+    use crate::watch::hashing::{Permit, Task};
+    let import = Task::launch(Permit::reserve(true).unwrap(), |_, _| Ok(())).unwrap();
+    while !import.ready() {
+        std::thread::yield_now();
+    }
     let _second = crate::reader::Slot::reserve().unwrap();
     let sample = cat.sample(&scope, &path, true).unwrap();
     sample.local.unwrap().map(|_| ()).unwrap();
@@ -2472,6 +2475,15 @@ fn live_detail_survives_reader_contention() {
     let mut bytes = b"<svg xmlns='http://www.w3.org/2000/svg'/>".to_vec();
     bytes.resize(crate::watch::hashing::THRESHOLD as usize, b' ');
     std::fs::write(&path, bytes).unwrap();
-    let sample = cat.sample(&scope, &path, true).unwrap();
-    sample.local.unwrap().map(|_| ()).unwrap();
+    let cancel = cat.cancel.clone();
+    let (tx, rx) = std::sync::mpsc::channel();
+    let timeout = std::thread::spawn(move || {
+        if rx.recv_timeout(std::time::Duration::from_secs(5)).is_err() {
+            cancel.store(true, Ordering::Release);
+        }
+    });
+    let result = cat.sample(&scope, &path, true);
+    let _ = tx.send(());
+    timeout.join().unwrap();
+    result.unwrap().local.unwrap().map(|_| ()).unwrap();
 }

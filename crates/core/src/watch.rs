@@ -2591,12 +2591,11 @@ impl Tracker {
                     if opened.size > crate::reader::details::input_limit(version.format) {
                         Err("limited")
                     } else {
-                        crate::reader::optional_sample(version.format, &opened.file, stop).map(
-                            |mut s| {
+                        crate::reader::optional_sample(version.format, &opened.file, stop, true)
+                            .map(|mut s| {
                                 s.protect(&key);
                                 Box::new(s)
-                            },
-                        )
+                            })
                     },
                 );
             }

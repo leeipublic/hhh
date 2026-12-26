@@ -300,7 +300,7 @@ pub fn start() -> Option<ExitCode> {
 }
 #[path = "reader_jobs.rs"]
 mod jobs;
-pub(crate) use jobs::{ReaderJob, Slot};
+pub(crate) use jobs::{Execution, ReaderJob, Slot};
 
 thread_local! {
     static STOP: std::cell::RefCell<Option<Arc<AtomicBool>>> = const { std::cell::RefCell::new(None) };
@@ -357,13 +357,13 @@ pub(crate) fn analyze_reserved(
     format: &str,
     file: &File,
     stop: &AtomicBool,
-    _slot: &Slot,
+    slot: &Slot,
 ) -> Result<Basis> {
     let expected = child_reader(format).ok_or("unsupported")?;
     if stop.load(Ordering::Acquire) {
         return Err("cancelled");
     }
-    let _running = jobs::Execution::acquire(stop)?;
+    let _running = Execution::decode(stop, slot.is_recording())?;
     let basis = if HOST.get().is_none() {
         Basis::parse(format, file)?
     } else {
@@ -405,8 +405,9 @@ pub(crate) fn optional_sample(
     format: &str,
     file: &File,
     stop: &AtomicBool,
+    live: bool,
 ) -> Result<details::experimental::Sample> {
-    let _running = jobs::Execution::acquire(stop)?;
+    let _running = Execution::decode(stop, live)?;
     if HOST.get().is_none() {
         return details::experimental::capture(file, format);
     }
@@ -457,7 +458,7 @@ pub(crate) fn inspect_handle(
         return Err("cancelled");
     }
     let _slot = jobs::Slot::reserve()?;
-    let _running = jobs::Execution::acquire(stop)?;
+    let _running = Execution::decode(stop, false)?;
     let size = file.metadata().map_err(|_| "unavailable")?.len();
     if let Some(index) = index {
         let (report, declarations): (diagnostic::Report, Option<asset_refs::Declarations>) =

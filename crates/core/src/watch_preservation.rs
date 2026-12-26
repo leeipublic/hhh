@@ -40,6 +40,10 @@ fn foreground_saves_survive_busy_readers() {
     // Exercise inventory of already-present files followed by a real edit.
     // The optional suite checks the expected metric for each structured type.
     structured::automatic();
+    // Hold a real decoder permit across the entire series. The second
+    // background request is tested separately for waiting and cancellation.
+    let stop = std::sync::atomic::AtomicBool::new(false);
+    let _running = crate::reader::Execution::decode(&stop, false).unwrap();
     let mut heads = std::collections::BTreeMap::new();
     let count = crate::registry::supported_formats().len();
     for (stage, bytes) in ["first", "second longer", "first"].iter().enumerate() {

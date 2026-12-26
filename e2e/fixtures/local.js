@@ -69,12 +69,20 @@
         },
       };
     }
+    rows[3].previous = 3;
     rows[3].detail_v2 = {
       state: "compared",
-      basis: 2,
+      basis: 3,
       revision: 0,
       source: "live",
       facts: { optional_format_blend: 1, optional_block_data_changed: 1 },
+    };
+    rows[2] = {
+      ...rows[3],
+      id: 3,
+      previous: 2,
+      record: { ...rows[3].record, observed_at: rows[2].record.observed_at },
+      detail_v2: { ...rows[3].detail_v2, basis: 1 },
     };
   }
   const history = Array.from({ length: large ? 1000 : 11 }, (_, i) => {

@@ -16,7 +16,10 @@ use std::{
 };
 
 pub(crate) const THRESHOLD: u64 = 8 * 1024 * 1024;
-static BIG: AtomicBool = AtomicBool::new(false);
+// One outstanding large recording job leaves the other lane available
+// for small files. The actual I/O limit also covers imports and catalog
+// reads and is released between passes even if no one polls the result.
+static BIG_RECORDING: AtomicBool = AtomicBool::new(false);
 
 pub(crate) struct Permit {
     slot: Slot,
@@ -26,21 +29,22 @@ impl Permit {
     pub(crate) fn reserve(big: bool) -> Result<Arc<Self>> {
         Self::admit(Slot::reserve()?, big)
     }
-    pub(crate) fn admit(slot: Slot, big: bool) -> Result<Arc<Self>> {
-        if big {
-            BIG.compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+    fn admit(slot: Slot, big: bool) -> Result<Arc<Self>> {
+        if big && slot.is_recording() {
+            BIG_RECORDING
+                .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
                 .map_err(|_| "reader_busy")?;
         }
         Ok(Arc::new(Self { slot, big }))
     }
     pub(super) fn available(big: bool) -> bool {
-        Slot::recording_available() && (!big || !BIG.load(Ordering::Acquire))
+        Slot::recording_available() && (!big || !BIG_RECORDING.load(Ordering::Acquire))
     }
 }
 impl Drop for Permit {
     fn drop(&mut self) {
-        if self.big {
-            BIG.store(false, Ordering::Release);
+        if self.big && self.slot.is_recording() {
+            BIG_RECORDING.store(false, Ordering::Release);
         }
     }
 }
@@ -62,6 +66,10 @@ impl<T: Send + 'static> Task<T> {
             .name("hhh-analysis".into())
             .spawn(move || {
                 reader::with_cancellation(&stop, || {
+                    let _io = held
+                        .big
+                        .then(|| reader::Execution::large(&stop))
+                        .transpose()?;
                     let value = run(&stop, &held.slot)?;
                     if stop.load(Ordering::Acquire) {
                         return Err("cancelled");
@@ -170,6 +178,10 @@ mod windows {
                         if stop.load(Ordering::Acquire) {
                             return Err("cancelled");
                         }
+                        let _io = held
+                            .big
+                            .then(|| reader::Execution::large(&stop))
+                            .transpose()?;
                         let value = run(&stop, &held.slot)?;
                         if stop.load(Ordering::Acquire) {
                             return Err("cancelled");

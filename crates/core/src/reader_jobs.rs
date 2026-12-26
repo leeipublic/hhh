@@ -25,6 +25,9 @@ impl Slot {
     pub(crate) fn recording() -> Result<Self> {
         Self::claim(&RECORDING, 2)
     }
+    pub(crate) fn is_recording(&self) -> bool {
+        std::ptr::eq(self.0, &RECORDING)
+    }
     pub(crate) fn recording_available() -> bool {
         RECORDING.load(Ordering::Acquire) < 2
     }
@@ -49,39 +52,69 @@ impl Drop for Slot {
     }
 }
 
-// Only admitted workers enter this queue. Never hold an execution permit
-// across a join, a second admission, or delivery of a completed result.
+// Only admitted workers enter these queues. Large I/O always precedes
+// decoding. Neither permission crosses a join or result delivery.
 #[derive(Default)]
 struct Queue {
     running: usize,
+    background: bool,
     next: usize,
-    waiting: std::collections::VecDeque<usize>,
+    waiting: std::collections::VecDeque<(usize, bool)>,
 }
-static QUEUE: std::sync::LazyLock<std::sync::Mutex<Queue>> =
-    std::sync::LazyLock::new(Default::default);
-static READY: std::sync::Condvar = std::sync::Condvar::new();
+#[derive(Default)]
+struct Gate {
+    queue: std::sync::Mutex<Queue>,
+    ready: std::sync::Condvar,
+}
+pub(crate) struct Execution {
+    gate: &'static Gate,
+    background: bool,
+}
+static DECODERS: std::sync::LazyLock<Gate> = std::sync::LazyLock::new(Default::default);
+static LARGE_IO: std::sync::LazyLock<Gate> = std::sync::LazyLock::new(Default::default);
 
-pub(super) struct Execution(());
 impl Execution {
-    pub(super) fn acquire(stop: &AtomicBool) -> Result<Self> {
-        let mut q = QUEUE.lock().unwrap();
+    pub(crate) fn large(stop: &AtomicBool) -> Result<Self> {
+        LARGE_IO.acquire(stop, 1, false)
+    }
+    pub(crate) fn decode(stop: &AtomicBool, live: bool) -> Result<Self> {
+        DECODERS.acquire(stop, 2, !live)
+    }
+}
+impl Gate {
+    fn acquire(
+        &'static self,
+        stop: &AtomicBool,
+        limit: usize,
+        background: bool,
+    ) -> Result<Execution> {
+        let mut q = self.queue.lock().unwrap();
         let ticket = q.next;
         q.next = ticket.wrapping_add(1);
-        q.waiting.push_back(ticket);
+        q.waiting.push_back((ticket, background));
         loop {
             if stop.load(Ordering::Acquire) {
-                q.waiting.retain(|&id| id != ticket);
-                READY.notify_all();
+                q.waiting.retain(|&(id, _)| id != ticket);
+                self.ready.notify_all();
                 return Err("cancelled");
             }
-            if q.running < 2 && q.waiting.front() == Some(&ticket) {
-                q.waiting.pop_front();
+            // FIFO among eligible workers. A long scan or import cannot
+            // occupy both decoders or prevent a live save from starting.
+            if q.running < limit
+                && let Some(i) = q.waiting.iter().position(|&(_, bg)| !bg || !q.background)
+                && q.waiting[i].0 == ticket
+            {
+                q.waiting.remove(i);
                 q.running += 1;
-                READY.notify_all();
-                return Ok(Self(()));
+                q.background |= background;
+                self.ready.notify_all();
+                return Ok(Execution {
+                    gate: self,
+                    background,
+                });
             }
-            // Cancellation flags may be raised without a wake-up.
-            q = READY
+            q = self
+                .ready
                 .wait_timeout(q, std::time::Duration::from_millis(10))
                 .unwrap()
                 .0;
@@ -90,8 +123,12 @@ impl Execution {
 }
 impl Drop for Execution {
     fn drop(&mut self) {
-        QUEUE.lock().unwrap().running -= 1;
-        READY.notify_all();
+        let mut q = self.gate.queue.lock().unwrap();
+        q.running -= 1;
+        if self.background {
+            q.background = false;
+        }
+        self.gate.ready.notify_all();
     }
 }
 
@@ -234,22 +271,32 @@ mod tests {
     }
     fn check_execution_limit() {
         let stop = Arc::new(AtomicBool::new(false));
-        let running = [
-            Execution::acquire(&stop).unwrap(),
-            Execution::acquire(&stop).unwrap(),
-        ];
+        let background = Execution::decode(&stop, false).unwrap();
         let flag = stop.clone();
-        let waiting = thread::spawn(move || Execution::acquire(&flag));
+        let waiting = thread::spawn(move || Execution::decode(&flag, false));
         let deadline = Instant::now() + Duration::from_secs(2);
-        while QUEUE.lock().unwrap().waiting.is_empty() {
+        while DECODERS.queue.lock().unwrap().waiting.is_empty() {
+            assert!(
+                !waiting.is_finished(),
+                "background readers took both decoders"
+            );
+            assert!(Instant::now() < deadline);
+            thread::yield_now();
+        }
+        let recording = Execution::decode(&stop, true).unwrap();
+        let flag = stop.clone();
+        let third = thread::spawn(move || Execution::decode(&flag, true));
+        while DECODERS.queue.lock().unwrap().waiting.len() < 2 {
+            assert!(!third.is_finished(), "more than two active decoders");
             assert!(Instant::now() < deadline);
             thread::yield_now();
         }
         stop.store(true, Ordering::Release);
+        assert!(matches!(third.join().unwrap(), Err("cancelled")));
         assert!(matches!(waiting.join().unwrap(), Err("cancelled")));
-        assert!(QUEUE.lock().unwrap().waiting.is_empty());
-        drop(running);
-        assert_eq!(QUEUE.lock().unwrap().running, 0);
+        assert!(DECODERS.queue.lock().unwrap().waiting.is_empty());
+        drop((background, recording));
+        assert_eq!(DECODERS.queue.lock().unwrap().running, 0);
     }
 
     #[test]

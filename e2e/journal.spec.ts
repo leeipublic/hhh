@@ -345,5 +345,5 @@ test("verified optional changes qualify only the row with a matching basis", asy
   await expect(
     chips.filter({ hasText: "기기 전용 · 내부 블록 데이터 변경" }),
   ).toBeVisible();
-  await expect(chips.filter({ hasText: "형식 미확인" })).toHaveCount(1);
+  await expect(chips.filter({ hasText: "형식 미확인" })).toHaveCount(2);
 });
