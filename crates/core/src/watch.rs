@@ -46,7 +46,7 @@ type Result<T> = std::result::Result<T, &'static str>;
 // with it. Never reprioritize the process, an explicitly tuned thread, or the
 // threads of an ordinary host that read whole files.
 #[cfg(windows)]
-mod dispatch {
+pub(crate) mod dispatch {
     use std::{cell::Cell, os::windows::io::AsRawHandle, thread::JoinHandle};
     use windows_sys::Win32::System::Threading::{
         BELOW_NORMAL_PRIORITY_CLASS, GetCurrentProcess, GetCurrentThread, GetPriorityClass,
@@ -114,7 +114,7 @@ mod dispatch {
     /// A shared reader takes on the adjustment of the observer it now works
     /// for, and keeps it while it waits for the next file. Raised only once
     /// it runs, it would first wait behind every busy program for its turn.
-    pub(super) fn reader(raise: bool) {
+    pub(crate) fn reader(raise: bool) {
         // SAFETY: only the calling thread, which this module's host created.
         unsafe {
             let raise =
@@ -3023,12 +3023,11 @@ impl Tracker {
                     if opened.size > crate::reader::details::input_limit(version.format) {
                         Err("limited")
                     } else {
-                        crate::reader::optional_sample(version.format, &opened.file, stop).map(
-                            |mut s| {
+                        crate::reader::optional_sample(version.format, &opened.file, stop, true)
+                            .map(|mut s| {
                                 s.protect(&key);
                                 Box::new(s)
-                            },
-                        )
+                            })
                     },
                 );
             }
@@ -4221,3 +4220,7 @@ mod unreadable_tests {
         assert_eq!(t.unreadable().total, 0);
     }
 }
+
+#[cfg(all(test, any(windows, target_os = "macos")))]
+#[path = "watch_preservation.rs"]
+mod preservation;

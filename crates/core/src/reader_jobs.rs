@@ -1,4 +1,4 @@
-//! A process-wide admission limit only. Each result and cancellation flag
+//! Bound queued work separately from active decoders. Each result and cancellation flag
 //! belongs exclusively to its originating observer job or import item.
 use super::{Basis, Result, analyze_reserved, with_cancellation};
 use std::{
@@ -11,22 +11,136 @@ use std::{
 };
 
 static ACTIVE: AtomicUsize = AtomicUsize::new(0);
-pub(crate) struct Slot(());
+// Completed but uncollected jobs count against their own lane only.
+// No lane must wait for a consumer on another observer's event loop.
+static RECORDING: AtomicUsize = AtomicUsize::new(0);
+static INVENTORY: AtomicUsize = AtomicUsize::new(0);
+static DETAIL: AtomicUsize = AtomicUsize::new(0);
+pub(crate) struct Slot(&'static AtomicUsize);
 
 impl Slot {
     pub(crate) fn reserve() -> Result<Self> {
-        ACTIVE
-            .try_update(Ordering::AcqRel, Ordering::Acquire, |n| {
-                (n < 2).then_some(n + 1)
-            })
-            .map_err(|_| "reader_busy")?;
-        Ok(Self(()))
+        Self::claim(&ACTIVE, 2)
+    }
+    pub(crate) fn recording() -> Result<Self> {
+        Self::claim(&RECORDING, 2)
+    }
+    pub(crate) fn is_recording(&self) -> bool {
+        std::ptr::eq(self.0, &RECORDING)
+    }
+    pub(crate) fn recording_available() -> bool {
+        RECORDING.load(Ordering::Acquire) < 2
+    }
+    pub(crate) fn inventory() -> Result<Self> {
+        Self::claim(&INVENTORY, 2)
+    }
+    pub(crate) fn detail() -> Result<Self> {
+        Self::claim(&DETAIL, 1)
+    }
+    fn claim(pool: &'static AtomicUsize, limit: usize) -> Result<Self> {
+        pool.try_update(Ordering::AcqRel, Ordering::Acquire, |n| {
+            (n < limit).then_some(n + 1)
+        })
+        .map_err(|_| "reader_busy")?;
+        Ok(Self(pool))
     }
 }
 
 impl Drop for Slot {
     fn drop(&mut self) {
-        ACTIVE.fetch_sub(1, Ordering::AcqRel);
+        self.0.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+// Only admitted workers enter these queues. Large I/O always precedes
+// decoding. Neither permission crosses a join or result delivery.
+#[derive(Default)]
+struct Queue {
+    running: usize,
+    background: bool,
+    next: usize,
+    waiting: std::collections::VecDeque<(usize, bool)>,
+}
+#[derive(Default)]
+struct Gate {
+    queue: std::sync::Mutex<Queue>,
+    ready: std::sync::Condvar,
+}
+pub(crate) struct Execution {
+    gate: &'static Gate,
+    background: bool,
+}
+static DECODERS: std::sync::LazyLock<Gate> = std::sync::LazyLock::new(Default::default);
+static LARGE_IO: std::sync::LazyLock<Gate> = std::sync::LazyLock::new(Default::default);
+
+impl Execution {
+    pub(crate) fn large(stop: &AtomicBool) -> Result<Self> {
+        LARGE_IO.acquire(stop, 1, false)
+    }
+    /// For a caller that has other files to read and can do without.
+    pub(crate) fn try_large() -> Result<Self> {
+        let mut q = LARGE_IO.queue.lock().unwrap();
+        if q.running != 0 {
+            return Err("reader_busy");
+        }
+        q.running += 1;
+        Ok(Self {
+            gate: &LARGE_IO,
+            background: false,
+        })
+    }
+    pub(crate) fn decode(stop: &AtomicBool, live: bool) -> Result<Self> {
+        DECODERS.acquire(stop, 2, !live)
+    }
+}
+impl Gate {
+    fn acquire(
+        &'static self,
+        stop: &AtomicBool,
+        limit: usize,
+        background: bool,
+    ) -> Result<Execution> {
+        let mut q = self.queue.lock().unwrap();
+        let ticket = q.next;
+        q.next = ticket.wrapping_add(1);
+        q.waiting.push_back((ticket, background));
+        loop {
+            if stop.load(Ordering::Acquire) {
+                q.waiting.retain(|&(id, _)| id != ticket);
+                self.ready.notify_all();
+                return Err("cancelled");
+            }
+            // FIFO among eligible workers. A long scan or import cannot
+            // occupy both decoders or prevent a live save from starting.
+            if q.running < limit
+                && let Some(i) = q.waiting.iter().position(|&(_, bg)| !bg || !q.background)
+                && q.waiting[i].0 == ticket
+            {
+                q.waiting.remove(i);
+                q.running += 1;
+                q.background |= background;
+                self.ready.notify_all();
+                return Ok(Execution {
+                    gate: self,
+                    background,
+                });
+            }
+            q = self
+                .ready
+                .wait_timeout(q, std::time::Duration::from_millis(10))
+                .unwrap()
+                .0;
+        }
+    }
+}
+impl Drop for Execution {
+    fn drop(&mut self) {
+        let mut q = self.gate.queue.lock().unwrap();
+        q.running -= 1;
+        if self.background {
+            q.background = false;
+        }
+        self.gate.ready.notify_all();
     }
 }
 
@@ -117,6 +231,7 @@ mod tests {
             assert!(String::from_utf8_lossy(&result.stdout).contains("1 passed"));
             return;
         }
+        check_execution_limit();
         let (tx, rx) = mpsc::channel();
         let hold = move |stop: &AtomicBool, _: &Slot| {
             while !stop.load(Ordering::Acquire) {
@@ -166,6 +281,36 @@ mod tests {
         drop((recovered, held));
         assert_eq!(ACTIVE.load(Ordering::Acquire), 0);
     }
+    fn check_execution_limit() {
+        let stop = Arc::new(AtomicBool::new(false));
+        let background = Execution::decode(&stop, false).unwrap();
+        let flag = stop.clone();
+        let waiting = thread::spawn(move || Execution::decode(&flag, false));
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while DECODERS.queue.lock().unwrap().waiting.is_empty() {
+            assert!(
+                !waiting.is_finished(),
+                "background readers took both decoders"
+            );
+            assert!(Instant::now() < deadline);
+            thread::yield_now();
+        }
+        let recording = Execution::decode(&stop, true).unwrap();
+        let flag = stop.clone();
+        let third = thread::spawn(move || Execution::decode(&flag, true));
+        while DECODERS.queue.lock().unwrap().waiting.len() < 2 {
+            assert!(!third.is_finished(), "more than two active decoders");
+            assert!(Instant::now() < deadline);
+            thread::yield_now();
+        }
+        stop.store(true, Ordering::Release);
+        assert!(matches!(third.join().unwrap(), Err("cancelled")));
+        assert!(matches!(waiting.join().unwrap(), Err("cancelled")));
+        assert!(DECODERS.queue.lock().unwrap().waiting.is_empty());
+        drop((background, recording));
+        assert_eq!(DECODERS.queue.lock().unwrap().running, 0);
+    }
+
     #[test]
     fn supervisor_cancels_a_real_child_and_closes_its_pipe() {
         // Run this single test in a child, with no shell or external helper.

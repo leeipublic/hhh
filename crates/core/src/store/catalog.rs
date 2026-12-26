@@ -35,6 +35,10 @@ impl Default for Policy {
         }
     }
 }
+#[path = "catalog_analysis.rs"]
+mod analysis;
+pub(crate) use analysis::Analysis;
+
 #[derive(Serialize, Deserialize)]
 pub(crate) struct Entry {
     baseline_at: Option<u64>,
@@ -48,6 +52,8 @@ pub(crate) struct Entry {
     /// Local detail read from the same bytes as `hash`. Never serialized.
     #[serde(skip)]
     local: Option<Result<crate::local::Basis>>,
+    #[serde(skip)]
+    pending: Option<analysis::Pending>,
 }
 /// File times before 1970 (old archives, FAT/ZIP defaults, time zone shifts)
 /// are valid on every supported file system. serde's own `SystemTime` format
@@ -525,18 +531,17 @@ pub(crate) fn suggested(path: &Path) -> bool {
             .any(|v| c.as_os_str().eq_ignore_ascii_case(v))
     })
 }
-// A short burst of document jobs must not erase a live local comparison
+// Contention must never look like an unsupported file or erase a live
 // basis. Keep the checked handle, the global admission limits and the final
-// stamp check. Inventory scans continue to use nonblocking admission.
-fn admit_detail<T>(live: bool, cancel: &AtomicBool, reserve: impl Fn() -> Result<T>) -> Result<T> {
-    use std::time::{Duration, Instant};
-    let start = Instant::now();
+// stamp check. Both live edits and the initial inventory need a valid basis.
+fn admit_detail<T>(cancel: &AtomicBool, reserve: impl Fn() -> Result<T>) -> Result<T> {
+    use std::time::Duration;
     loop {
         if cancel.load(Ordering::Acquire) {
             return Err("cancelled");
         }
         match reserve() {
-            Err("reader_busy") if live && start.elapsed() < Duration::from_millis(500) => {
+            Err("reader_busy") => {
                 std::thread::sleep(Duration::from_millis(10));
             }
             result => return result,
@@ -717,12 +722,31 @@ impl Catalog {
         mut directory: Option<&mut crate::scope::PageDirectory>,
         local: Option<&Local>,
         cancel: &AtomicBool,
+        analysis: Option<&mut Analysis>,
     ) -> Result<Entry> {
+        let mut deferred = None;
         let mut fingerprint = None;
         let mut detail = None;
         let wanted = local.and_then(|l| Some((l, l.wants(Path::new(&file.relative))?)));
         let complex = wanted.is_some_and(|(_, f)| crate::registry::structured(f));
+        let large = file.size >= crate::watch::hashing::THRESHOLD;
+        // The thread that records live changes does not wait to read a large
+        // file that is not going to be compared. Others would be overwritten
+        // meanwhile. It is recorded without a digest then, as an even larger
+        // one always is.
+        let compared = wanted.is_some() && (complex || file.size <= crate::local::MAX_BYTES);
+        let admission = (large && live && !compared).then(|| {
+            let slot = crate::reader::Slot::detail()?;
+            Ok((slot, crate::reader::Execution::try_large()?))
+        });
+        let crowded = matches!(admission, Some(Err("reader_busy")));
+        let admission = admission.filter(|_| !crowded).transpose()?;
+        let admitted = admission.is_some();
+        if crowded && wanted.is_some() {
+            detail = Some(Err("limited"));
+        }
         if hash
+            && !crowded
             && file.size
                 <= if complex {
                     128 * 1024 * 1024
@@ -740,21 +764,17 @@ impl Catalog {
                     )
                     .is_ok())
         {
-            let permit = if file.size >= crate::watch::hashing::THRESHOLD {
-                match admit_detail(live && complex, cancel, || {
-                    crate::watch::hashing::Permit::reserve(true)
-                }) {
-                    Ok(p) => Some(p),
-                    Err("cancelled") => return Err("cancelled"),
-                    Err(_) => {
-                        return Self::entry(
-                            budget, scope, path, file, live, false, directory, local, cancel,
-                        );
-                    }
-                }
+            let reserve = if live {
+                crate::reader::Slot::detail
             } else {
-                None
+                crate::reader::Slot::inventory
             };
+            let _slot = (!admitted && (large || complex))
+                .then(|| admit_detail(cancel, reserve))
+                .transpose()?;
+            let _io = (!admitted && large)
+                .then(|| crate::reader::Execution::large(cancel))
+                .transpose()?;
             let mut sha = Sha256::new();
             // Opted-in local formats are analysed from the same bytes.
 
@@ -786,11 +806,8 @@ impl Catalog {
             let digest: [u8; 32] = sha.finalize().into();
             if let Some((local, format)) = wanted.filter(|_| complex) {
                 detail = Some((|| {
-                    let _slot = permit
-                        .is_none()
-                        .then(|| admit_detail(live, cancel, crate::reader::Slot::reserve))
-                        .transpose()?;
-                    let mut sample = crate::reader::optional_sample(format, &file.file, cancel)?;
+                    let mut sample =
+                        crate::reader::optional_sample(format, &file.file, cancel, live)?;
                     sample.protect(&local.key);
                     let mut basis = crate::local::Basis::new(format);
                     basis.content = digest;
@@ -820,24 +837,36 @@ impl Catalog {
             }
             fingerprint = Some(digest);
             if let Some((l, format)) = wanted.filter(|_| !complex) {
-                detail = Some(match kept {
-                    Some(bytes) => crate::local::analyze(format, &bytes, &l.key),
-                    None => Err("limited"),
-                });
+                match (kept, analysis) {
+                    (Some(bytes), Some(worker)) => deferred = Some((worker, format, bytes, l.key)),
+                    (Some(bytes), None) => {
+                        detail = Some(crate::local::analyze(format, &bytes, &l.key))
+                    }
+                    (None, _) => detail = Some(Err("limited")),
+                }
+            }
+        }
+        let parent = match directory {
+            Some(d) => d.identity()?,
+            None => scope.parent_identity(path)?,
+        };
+        let mut pending = None;
+        if let Some((worker, format, bytes, key)) = deferred {
+            match worker.submit(format, bytes, key) {
+                Ok(rx) => pending = Some(rx),
+                Err(code) => detail = Some(Err(code)),
             }
         }
         Ok(Entry {
             baseline_at: (!live).then(now),
-            parent: match directory {
-                Some(d) => d.identity()?,
-                None => scope.parent_identity(path)?,
-            },
+            parent,
             path: file.relative,
             id: file.identity,
             size: file.size,
             modified: file.modified,
             hash: fingerprint,
             local: detail,
+            pending,
         })
     }
     fn save(&self, k: &[u8], e: &Entry) -> Result<()> {
@@ -903,6 +932,7 @@ impl Catalog {
             None,
             self.local.as_ref(),
             &self.cancel,
+            None,
         )?;
         self.save(&k, &e)
     }
@@ -1016,6 +1046,7 @@ impl Catalog {
             None,
             self.local.as_ref(),
             &self.cancel,
+            None,
         )
     }
     // A create notification may be delivered after enumeration, or refer
@@ -1027,16 +1058,27 @@ impl Catalog {
         path: &Path,
         create: bool,
         started: std::time::SystemTime,
+        analysis: &mut Analysis,
     ) -> (Result<Entry>, Creation) {
-        if !create {
-            return (self.sample(scope, path, true), Creation::None);
-        }
-        let file = match scope.open_other(path) {
+        let file = match Self::open_byte(scope, path) {
             Ok(file) => file,
-            Err(err) => return (Err(err), Creation::Hint),
+            Err(err) => {
+                return (
+                    Err(err),
+                    if create {
+                        Creation::Hint
+                    } else {
+                        Creation::None
+                    },
+                );
+            }
         };
-        let birth = file.file.metadata().and_then(|m| m.created()).ok();
-        let creation = Creation::of(birth, file.modified, started, std::time::SystemTime::now());
+        let creation = if create {
+            let birth = file.file.metadata().and_then(|m| m.created()).ok();
+            Creation::of(birth, file.modified, started, std::time::SystemTime::now())
+        } else {
+            Creation::None
+        };
         let sample = Self::entry(
             &self.budget,
             scope,
@@ -1047,8 +1089,17 @@ impl Catalog {
             None,
             self.local.as_ref(),
             &self.cancel,
+            Some(analysis),
         );
         (sample, creation)
+    }
+
+    /// Whether a live change of this file is compared on the analysis thread.
+    pub(crate) fn compares(&self, path: &Path) -> bool {
+        self.local
+            .as_ref()
+            .and_then(|l| l.wants(path))
+            .is_some_and(|format| !crate::registry::structured(format))
     }
 
     /// Sample only detached paths here. No SQLite connection, write
@@ -1096,6 +1147,7 @@ impl Catalog {
                                 Some(&mut directory),
                                 local,
                                 cancel,
+                                None,
                             )
                         }),
                 );
@@ -1339,6 +1391,7 @@ impl Catalog {
             None,
             self.local.as_ref(),
             &self.cancel,
+            None,
         )?;
         scope.verified_selection()?;
         if !live || action == Action::Detailed {
@@ -2191,6 +2244,7 @@ fn restart_preserves_unknown_content_without_retaining_a_stale_digest() {
             None,
             None,
             &cat.cancel,
+            None,
         )
         .unwrap();
         cat.transaction(|c| c.save_sample(&scope, &p, entry))
@@ -2291,6 +2345,7 @@ mod file_time_tests {
             modified,
             hash: None,
             local: None,
+            pending: None,
         }
     }
     fn round_trip(t: SystemTime) -> SystemTime {
@@ -2545,7 +2600,10 @@ fn live_detail_survives_reader_contention() {
                 skip: true,
             }),
             local: Some(LocalPolicy {
-                formats: vec!["gd".into()],
+                formats: crate::registry::local_formats()
+                    .iter()
+                    .map(|&f| f.to_owned())
+                    .collect(),
             }),
             ..Default::default()
         },
@@ -2554,13 +2612,49 @@ fn live_detail_survives_reader_contention() {
     let mut cat = Catalog::open(&db, &scope, key).unwrap();
     let path = root.join("scene.gd");
     std::fs::write(&path, b"extends Node\n@export var score = 42\n").unwrap();
-    let _first = crate::reader::Slot::reserve().unwrap();
-    let second = crate::reader::Slot::reserve().unwrap();
-    let release = std::thread::spawn(move || {
-        std::thread::sleep(std::time::Duration::from_millis(60));
-        drop(second);
-    });
+    // A completed large import may be collected by the same caller only
+    // after this sample returns. It must not retain the large I/O permit.
+    use crate::watch::hashing::{Permit, Task};
+    let import = Task::launch(Permit::reserve(true).unwrap(), |_, _| Ok(())).unwrap();
+    while !import.ready() {
+        std::thread::yield_now();
+    }
+    let _second = crate::reader::Slot::reserve().unwrap();
     let sample = cat.sample(&scope, &path, true).unwrap();
-    release.join().unwrap();
     sample.local.unwrap().map(|_| ()).unwrap();
+    let mut png = Vec::new();
+    let mut encoder = png::Encoder::new(&mut png, 1, 1);
+    encoder.set_color(png::ColorType::Rgba);
+    let mut writer = encoder.write_header().unwrap();
+    writer.write_image_data(&[1, 2, 3, 255]).unwrap();
+    writer.finish().unwrap();
+    for (name, data) in [
+        ("small.txt", b"text".as_slice()),
+        ("small.md", b"# title"),
+        ("small.png", png.as_slice()),
+    ] {
+        let path = root.join(name);
+        std::fs::write(&path, data).unwrap();
+        cat.sample(&scope, &path, true)
+            .unwrap()
+            .local
+            .unwrap()
+            .map(|_| ())
+            .unwrap();
+    }
+    let path = root.join("large.svg");
+    let mut bytes = b"<svg xmlns='http://www.w3.org/2000/svg'/>".to_vec();
+    bytes.resize(crate::watch::hashing::THRESHOLD as usize, b' ');
+    std::fs::write(&path, bytes).unwrap();
+    let cancel = cat.cancel.clone();
+    let (tx, rx) = std::sync::mpsc::channel();
+    let timeout = std::thread::spawn(move || {
+        if rx.recv_timeout(std::time::Duration::from_secs(5)).is_err() {
+            cancel.store(true, Ordering::Release);
+        }
+    });
+    let result = cat.sample(&scope, &path, true);
+    let _ = tx.send(());
+    timeout.join().unwrap();
+    result.unwrap().local.unwrap().map(|_| ()).unwrap();
 }
