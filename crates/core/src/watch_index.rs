@@ -1825,11 +1825,21 @@ mod arrival {
         }));
         let started = std::time::SystemTime::now();
         let mut w = Worker::start(&scope, &db, key, Some("live".into()), started).unwrap();
+        // One scan. It is split into pages when the machine is busy.
         let page = |w: &Worker| {
-            w.recv
-                .recv_timeout(Duration::from_secs(3))
-                .expect("missing inventory page")
-                .unwrap()
+            let mut files = Vec::new();
+            loop {
+                let mut page = w
+                    .recv
+                    .recv_timeout(Duration::from_secs(3))
+                    .expect("missing inventory page")
+                    .unwrap();
+                files.append(&mut page.files);
+                if page.done {
+                    page.files = files;
+                    return page;
+                }
+            }
         };
         assert!(page(&w).done);
         w.scanning = false;
