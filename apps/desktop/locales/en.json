@@ -1750,6 +1750,7 @@
     "report.empty": "This project has no exportable records.",
     "report.invalid": "Check the values or file you provided.",
     "report.stale": "Records or permissions changed. Review a new preview.",
+    "report.insideProject": "Reports can't be saved inside a project folder added to hhh. Preview again and choose another folder.",
     "report.limit": "Document exceeds the processing limit.",
     "report.timeout": "Operation timed out. Try again.",
     "report.failed": "Could not process the report. Try again.",

@@ -1748,6 +1748,7 @@
     "report.empty": "Il progetto non contiene dati esportabili.",
     "report.invalid": "Controlla i valori inseriti o il file.",
     "report.stale": "Dati o autorizzazioni modificati. Controlla una nuova anteprima.",
+    "report.insideProject": "Impossibile salvare in una cartella di progetto aggiunta a hhh. Apri una nuova anteprima e scegli un'altra cartella.",
     "report.limit": "Il documento supera il limite di elaborazione.",
     "report.timeout": "Tempo scaduto. Riprova.",
     "report.failed": "Impossibile elaborare il rapporto. Riprova.",

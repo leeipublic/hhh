@@ -1731,6 +1731,7 @@
     "report.empty": "此项目没有可导出的记录。",
     "report.invalid": "请检查输入值或文件。",
     "report.stale": "记录或权限已更改。请重新预览。",
+    "report.insideProject": "无法保存到已添加到 hhh 的项目文件夹中。请重新预览并选择其他文件夹。",
     "report.limit": "文档大小超出处理限制。",
     "report.timeout": "处理超时，请重试。",
     "report.failed": "无法处理报告。请重试。",

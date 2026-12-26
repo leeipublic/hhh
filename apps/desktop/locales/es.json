@@ -1750,6 +1750,7 @@
     "report.empty": "El proyecto no tiene registros exportables.",
     "report.invalid": "Comprueba los valores o el archivo.",
     "report.stale": "Han cambiado los registros o permisos. Genera otra vista previa.",
+    "report.insideProject": "No se puede guardar dentro de una carpeta de proyecto añadida a hhh. Abre otra vista previa y elige otra carpeta.",
     "report.limit": "El documento supera el límite de procesamiento.",
     "report.timeout": "Tiempo agotado. Vuelve a intentarlo.",
     "report.failed": "No se pudo procesar el informe. Inténtalo de nuevo.",

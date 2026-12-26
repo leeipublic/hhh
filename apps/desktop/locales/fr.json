@@ -1750,6 +1750,7 @@
     "report.empty": "Aucun enregistrement exportable dans ce projet.",
     "report.invalid": "Vérifiez les valeurs ou le fichier fourni.",
     "report.stale": "Les données ou autorisations ont changé. Vérifiez un nouvel aperçu.",
+    "report.insideProject": "Impossible d’enregistrer dans un dossier de projet ajouté à hhh. Ouvrez un nouvel aperçu et choisissez un autre dossier.",
     "report.limit": "Le document dépasse la limite de traitement.",
     "report.timeout": "Délai dépassé. Réessayez.",
     "report.failed": "Impossible de traiter le rapport. Réessayez.",

@@ -1731,6 +1731,7 @@
     "report.empty": "呢個專案冇可以匯出嘅紀錄。",
     "report.invalid": "請檢查輸入內容或檔案。",
     "report.stale": "紀錄或權限有變。請重新預覽。",
+    "report.insideProject": "唔可以儲存喺已加入 hhh 嘅專案目錄入面。請重新預覽,再選擇其他目錄。",
     "report.limit": "文件大小超出處理上限。",
     "report.timeout": "處理逾時，請再試。",
     "report.failed": "處理唔到報告。請再試。",
