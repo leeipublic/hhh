@@ -1276,6 +1276,7 @@
     "errorText.screenRecordingPermissionIsMissingAllowIt": "Screen recording permission is missing. Allow it in System Settings, then choose the window again.",
     "errorText.thisAppIsExcludedFromRecordingChoose": "This app is excluded from recording. Choose another window.",
     "errorText.theWindowSelectionExpiredChooseTheWindow": "The window selection expired. Choose the window again.",
+    "errorText.screenCaptureIsNotRespondingRestartThe": "Screen capture isn’t responding, so this window can’t be recorded. File recording continues. Restart the computer and choose the window again.",
     "errorText.tooManyWindowsAreRecordingStopOne": "Too many windows are recording. Stop one first.",
     "errorText.theWorkSessionChangedCheckRecordingStatus": "The work session changed. Check recording status and choose the window again.",
     "errorText.recordingStatusChangedCheckTheCurrentStatus2": "Recording status changed. Check the current status.",

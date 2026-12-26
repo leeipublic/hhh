@@ -756,6 +756,23 @@ fn an_emergency_stop_refuses_a_start_checked_before_it() {
 }
 
 #[test]
+fn an_unanswered_capture_start_is_named_and_leaves_the_service_working() {
+    let rig = rig();
+    rig.fake
+        .refusals
+        .lock()
+        .unwrap()
+        .push_back(CaptureError::Blocked);
+    let token = rig.pick(SESSION);
+    assert_eq!(rig.start(token, "held").unwrap_err(), "blocked");
+    assert_eq!(rig.status().state, "off");
+    // Another window can be chosen and recorded without restarting the app.
+    let started = rig.start(rig.pick(SESSION), "next").unwrap();
+    rig.frames(generation(&started), 10, 0, 5);
+    rig.wait(|s| s.state == "recording");
+}
+
+#[test]
 fn a_cancelled_tasks_late_note_does_not_end_the_next_one() {
     let rig = rig();
     let first = rig.start(rig.pick(SESSION), "r1").unwrap();

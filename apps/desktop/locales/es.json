@@ -1276,6 +1276,7 @@
     "errorText.screenRecordingPermissionIsMissingAllowIt": "Falta el permiso de grabación de pantalla. Permítelo en Configuración del sistema y luego elige la ventana de nuevo.",
     "errorText.thisAppIsExcludedFromRecordingChoose": "Esta aplicación está excluida de la grabación. Elija otra ventana.",
     "errorText.theWindowSelectionExpiredChooseTheWindow": "La selección de la ventana expiró. Elija la ventana de nuevo.",
+    "errorText.screenCaptureIsNotRespondingRestartThe": "La captura de pantalla no responde, así que no se puede grabar esta ventana. La grabación de archivos continúa. Reinicia el equipo y vuelve a elegir la ventana.",
     "errorText.tooManyWindowsAreRecordingStopOne": "Se están grabando demasiadas ventanas. Deja de grabar una primero.",
     "errorText.theWorkSessionChangedCheckRecordingStatus": "La sesión de trabajo cambió. Compruebe el estado de grabación y elija la ventana de nuevo.",
     "errorText.recordingStatusChangedCheckTheCurrentStatus2": "Estado de grabación cambiado. Compruebe el estado actual.",

@@ -1276,6 +1276,7 @@
     "errorText.screenRecordingPermissionIsMissingAllowIt": "La permission d'enregistrement d'écran est manquante. Autorisez-la dans Paramètres du système, puis choisissez à nouveau la fenêtre.",
     "errorText.thisAppIsExcludedFromRecordingChoose": "Cette application est exclue de l’enregistrement. Choisissez une autre fenêtre.",
     "errorText.theWindowSelectionExpiredChooseTheWindow": "La sélection de la fenêtre a expiré. Choisissez à nouveau la fenêtre.",
+    "errorText.screenCaptureIsNotRespondingRestartThe": "La capture d’écran ne répond pas, cette fenêtre ne peut donc pas être enregistrée. L’enregistrement des fichiers continue. Redémarrez l’ordinateur, puis choisissez à nouveau la fenêtre.",
     "errorText.tooManyWindowsAreRecordingStopOne": "Trop de fenêtres en cours d’enregistrement. Arrêtez d’abord l’enregistrement de l’une d’elles.",
     "errorText.theWorkSessionChangedCheckRecordingStatus": "La session de travail a changé. Vérifiez l'état d'enregistrement et choisissez à nouveau la fenêtre.",
     "errorText.recordingStatusChangedCheckTheCurrentStatus2": "L'état d'enregistrement a changé. Vérifiez l'état actuel.",

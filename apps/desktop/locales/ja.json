@@ -1268,6 +1268,7 @@
     "errorText.screenRecordingPermissionIsMissingAllowIt": "画面録画権限が欠落しています。システム設定で許可し、もう一度ウィンドウを選択します。",
     "errorText.thisAppIsExcludedFromRecordingChoose": "このアプリは記録から除外されます。別のウィンドウを選択します。",
     "errorText.theWindowSelectionExpiredChooseTheWindow": "ウィンドウの選択が期限切れになります。ウィンドウをもう一度選択してください。",
+    "errorText.screenCaptureIsNotRespondingRestartThe": "画面キャプチャが応答しないため、このウィンドウを録画できません。ファイルの記録は継続します。コンピューターを再起動してから、ウィンドウを選び直してください。",
     "errorText.tooManyWindowsAreRecordingStopOne": "録画中のウィンドウが多すぎます。先に1つ停止してください。",
     "errorText.theWorkSessionChangedCheckRecordingStatus": "作業セッションが変更されました。記録状況を確認し、もう一度ウィンドウを選択します。",
     "errorText.recordingStatusChangedCheckTheCurrentStatus2": "記録状態が変更されました。現在のステータスを確認してください。",

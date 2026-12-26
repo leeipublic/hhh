@@ -62,6 +62,9 @@ pub enum CaptureError {
     Permission,
     /// A mask or mode is out of range.
     Invalid,
+    /// The OS capture service does not answer. Other work goes on; the
+    /// service usually answers again only after a restart.
+    Blocked,
     /// Any other OS failure, with its code.
     Failed(i64),
 }
@@ -783,6 +786,8 @@ pub mod fake {
     pub struct Fake {
         /// Results the picker returns, in order.
         pub picks: Mutex<VecDeque<Result<(), CaptureError>>>,
+        /// Failures the next starts return, in order.
+        pub refusals: Mutex<VecDeque<CaptureError>>,
         issued: Mutex<Vec<Token>>,
         next: AtomicU64,
         /// Windows started, by track.
@@ -819,6 +824,9 @@ pub mod fake {
                 .ok_or(CaptureError::Expired)?;
             issued.remove(at);
             drop(issued);
+            if let Some(error) = self.refusals.lock().unwrap().pop_front() {
+                return Err(error);
+            }
             let track = config.track;
             let source = SourceClock::new(config.clock.now_us(), ANCHOR, TPS).unwrap();
             let stream = Arc::new(Stream::new(config, source, sink)?);

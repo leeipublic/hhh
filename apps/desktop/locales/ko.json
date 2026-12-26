@@ -1268,6 +1268,7 @@
     "errorText.screenRecordingPermissionIsMissingAllowIt": "화면 기록 권한이 없어요. 시스템 설정에서 권한을 허용한 뒤 창을 다시 선택하세요.",
     "errorText.thisAppIsExcludedFromRecordingChoose": "녹화에서 제외한 앱의 창이에요. 다른 창을 선택하세요.",
     "errorText.theWindowSelectionExpiredChooseTheWindow": "선택한 지 오래되어 창 선택이 만료됐어요. 창을 다시 선택하세요.",
+    "errorText.screenCaptureIsNotRespondingRestartThe": "화면 캡처가 응답하지 않아 이 창을 녹화할 수 없어요. 파일 기록은 계속돼요. 컴퓨터를 다시 시작한 뒤 창을 다시 선택하세요.",
     "errorText.tooManyWindowsAreRecordingStopOne": "동시에 녹화할 수 있는 창 수를 넘었어요. 다른 창을 먼저 중지하세요.",
     "errorText.theWorkSessionChangedCheckRecordingStatus": "작업 세션이 바뀌었어요. 기록 상태를 확인하고 창을 다시 선택하세요.",
     "errorText.recordingStatusChangedCheckTheCurrentStatus2": "녹화 상태가 바뀌었어요. 현재 상태를 확인해 주세요.",

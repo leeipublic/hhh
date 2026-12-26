@@ -653,6 +653,7 @@ fn capture_code(error: CaptureError) -> &'static str {
         CaptureError::Expired => "expired",
         CaptureError::Permission => "permission",
         CaptureError::Invalid => "invalid",
+        CaptureError::Blocked => "blocked",
         CaptureError::Failed(_) => "capture",
     }
 }

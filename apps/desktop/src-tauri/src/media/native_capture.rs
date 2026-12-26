@@ -146,6 +146,7 @@ fn status(status: i32, code: i64) -> Result<(), CaptureError> {
         3 => CaptureError::Refused,
         4 => CaptureError::Busy,
         6 => CaptureError::Expired,
+        8 => CaptureError::Blocked,
         _ => CaptureError::Failed(if code != 0 { code } else { -i64::from(status) }),
     })
 }
@@ -365,8 +366,14 @@ impl Capture for Platform {
         // native side owns the sink's Arc reference and releases it once.
         let handle = unsafe { hhh_media_start(token.0, &raw, &callbacks, &mut result, &mut code) };
         if handle.is_null() {
-            // SAFETY: on failure the reference stays with the caller.
-            drop(unsafe { Arc::from_raw(callbacks.ctx.cast::<Stream>()) });
+            // A worker that the OS still holds keeps the reference and
+            // releases it when that call returns. The service revokes the
+            // track's gate, so nothing it does later is admitted.
+            let held = result == 8 && code != 0;
+            if !held {
+                // SAFETY: on any other failure the reference stays with the caller.
+                drop(unsafe { Arc::from_raw(callbacks.ctx.cast::<Stream>()) });
+            }
             status(result, code)?;
             return Err(CaptureError::Failed(code));
         }

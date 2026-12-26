@@ -18,6 +18,7 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <chrono>
 #include <future>
 #include <map>
 #include <mutex>
@@ -83,7 +84,7 @@ struct Config {
 };
 enum { EmitHeld = 1, DropHeld = 2, Adopt = 4, Hold = 8, Key = 16 };
 enum { Boundary = 1, SignalLost, Stopped, EncoderFailure, Stale, Resize };
-enum { Ok, Cancelled, Unsupported, Refused, Busy, Unused, Expired, Failed };
+enum { Ok, Cancelled, Unsupported, Refused, Busy, Unused, Expired, Failed, Blocked };
 // Normalized stop codes understood by capture::stop_reason.
 enum StopCode { Permission = -3801, TargetGone = -3815, Paused = -3821, CodecError = -12900 };
 
@@ -606,6 +607,12 @@ struct Mapped {
     ~Mapped() { g.context->Unmap(g.staging.get(), 0); }
 };
 
+// Capture calls run in a Windows service that can stop answering, as seen
+// after a resume from standby. No caller may wait for it without a limit.
+// A worker still held in such a call then owns its Track and the sink.
+constexpr auto startLimit = std::chrono::seconds(10);
+std::atomic_int heldTracks{0};
+
 struct Track {
     Choice target;
     Config config;
@@ -615,6 +622,10 @@ struct Track {
     std::atomic_bool stop{false};
     std::thread worker;
     std::promise<int64_t> started;
+    std::atomic_bool settled{false};
+    // The start is settled once: by the worker's answer or by its caller's
+    // limit. The side that comes second must not touch the other's state.
+    bool settle() { return !settled.exchange(true); }
     explicit Track(Choice item, Config c, Sink callbacks)
         : target(std::move(item)), config(c), sink(callbacks) {
         if (!*wake) winrt::throw_last_error();
@@ -794,6 +805,9 @@ struct Pipeline {
     }
 };
 
+#ifdef HHH_CAPTURE_TEST
+void (*beforeSession)() = nullptr;
+#endif
 // No caller or Rust context is held in the pool callback. At most the two
 // WGC buffers, one mapped output and one smart candidate can be pending.
 struct Source {
@@ -806,6 +820,9 @@ struct Source {
         arrival = pool.FrameArrived(winrt::auto_revoke, [wake = track.wake](auto&&, auto&&) {
             SetEvent(wake->get());
         });
+#ifdef HHH_CAPTURE_TEST
+        if (beforeSession) beforeSession();
+#endif
         session = pool.CreateCaptureSession(track.target->item);
         if (auto pointer = session.try_as<IGraphicsCaptureSession2>()) pointer.IsCursorCaptureEnabled(false);
         if (auto extra = session.try_as<IGraphicsCaptureSession6>()) extra.IncludeSecondaryWindows(false);
@@ -913,6 +930,7 @@ void Track::run() {
                     pipe.process(graphics, frame, size);
                     // Never report a running track before one encoded sample.
                     if (!live && pipe.formatted) {
+                        if (!settle()) { stop = true; break; }
                         started.set_value(0);
                         live = true;
                     }
@@ -933,7 +951,13 @@ void Track::run() {
         outcome = E_FAIL;
     }
     if (!live) {
-        started.set_value(outcome ? outcome : E_FAIL);
+        if (settle()) {
+            started.set_value(outcome ? outcome : E_FAIL);
+        } else {
+            sink.release(sink.ctx);
+            delete this;
+            --heldTracks;
+        }
     } else {
         if (!stop) notify(Stopped, outcome);
         sink.release(sink.ctx);
@@ -1019,9 +1043,28 @@ extern "C" void *hhh_media_start(uint64_t token, const Config *config, const Sin
             }
             choice = std::move(entry.mapped());
         }
+        // Do not pile up workers while Windows still holds an earlier one.
+        if (heldTracks) {
+            *status = Blocked;
+            return nullptr;
+        }
         auto track = std::make_unique<Track>(std::move(choice), *config, *sink);
         auto started = track->started.get_future();
         track->worker = std::thread(&Track::run, track.get());
+        if (started.wait_for(startLimit) == std::future_status::timeout) {
+            // Take the thread first: a settled worker may delete the Track.
+            auto worker = std::move(track->worker);
+            ++heldTracks;
+            if (track->settle()) {
+                track.release();
+                worker.detach();
+                *status = Blocked;
+                *code = HRESULT_FROM_WIN32(ERROR_TIMEOUT); // the sink is still in use
+                return nullptr;
+            }
+            --heldTracks;
+            track->worker = std::move(worker);
+        }
         *code = started.get();
         if (*code) {
             track->worker.join();
