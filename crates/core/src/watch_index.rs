@@ -383,15 +383,23 @@ impl State {
         &self,
         cat: &mut Catalog,
         scope: &Scope,
-        group: Vec<Sampled>,
+        mut group: Vec<Sampled>,
     ) -> Result<Vec<Observed>> {
-        if group.is_empty() {
-            return Ok(vec![]);
-        }
+        self.write_group(cat, scope, &mut group, false)?
+            .ok_or("storage")
+    }
+
+    fn write_group(
+        &self,
+        cat: &mut Catalog,
+        scope: &Scope,
+        group: &mut Vec<Sampled>,
+        _can_defer: bool,
+    ) -> Result<Option<Vec<Observed>>> {
         let mut fatal = None;
-        let done = cat.transaction(|cat| {
+        let write = |cat: &mut Catalog| {
             let mut done = vec![];
-            for (p, e, sample, creation) in group {
+            for (p, e, sample, creation) in group.drain(..) {
                 let denied = matches!(sample, Err("outside_scope"));
                 let readable = sample.is_ok();
                 let observed = cat.part(|cat| {
@@ -430,8 +438,14 @@ impl State {
             }
             scope.verified_selection()?;
             Ok(done)
-        })?;
-        fatal.map_or(Ok(done), Err)
+        };
+        #[cfg(windows)]
+        if _can_defer {
+            let done = cat.try_capture(write)?;
+            return fatal.map_or(Ok(done), Err);
+        }
+        let done = cat.transaction(write)?;
+        fatal.map_or(Ok(Some(done)), Err)
     }
     fn run(&mut self, scope: &Scope, path: &Path, key: [u8; 32]) -> Result<()> {
         let mut cat = Catalog::open(path, scope, key)?;
@@ -496,6 +510,7 @@ impl State {
         #[cfg(not(windows))]
         let mut analysis = Analysis::default();
         let mut captured = std::collections::VecDeque::<Sampled>::new();
+        let mut blocked = None::<Instant>;
         // A directory notification can be the only event for its children.
         // Keep one bounded slice of names, never a second set of buffers.
         let mut arrivals = std::collections::VecDeque::<PathBuf>::new();
@@ -839,7 +854,9 @@ impl State {
                         cat.sample_hint(scope, &p, e.create, self.started, &mut analysis);
                     // An earlier save of it is still being compared. Look at it
                     // again soon, with all that is known then.
-                    if sample.is_err() && captured.iter().any(|(earlier, ..)| *earlier == p) {
+                    if sample.is_err()
+                        && (blocked.is_some() || captured.iter().any(|(earlier, ..)| *earlier == p))
+                    {
                         e.busy = true;
                         e.due = Instant::now() + Duration::from_millis(100);
                         queue.entry(p).or_insert(e);
@@ -939,7 +956,25 @@ impl State {
                     )?;
                     noted = Instant::now() + NOTES;
                 }
-                observed.extend(self.commit(&mut cat, scope, group)?);
+                if !group.is_empty() {
+                    if let Some(done) = self.write_group(&mut cat, scope, &mut group, true)? {
+                        blocked = None;
+                        observed.extend(done);
+                    } else {
+                        // The settings writer is still active. Keep every sample
+                        // in capture order, including earlier saves of the same
+                        // name, and continue sampling within the existing bound.
+                        if blocked.get_or_insert_with(Instant::now).elapsed()
+                            >= Catalog::WRITER_WAIT
+                        {
+                            return Err("storage");
+                        }
+                        for item in group.into_iter().rev() {
+                            captured.push_front(item);
+                        }
+                        break;
+                    }
+                }
             }
             for (p, mut e, observed, denied, readable) in observed {
                 // The files of a moved folder must leave room for notices.
@@ -2142,6 +2177,69 @@ mod per_file_failures {
         assert_eq!(t.unreadable().total, 0);
         assert!(!t.prepared());
         t.release_inventory();
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn settings_writer_cannot_commit_an_old_capture_after_revocation() {
+        let (_temp, scope, db) = project();
+        let mut cat = Catalog::open(&db, &scope, KEY).unwrap();
+        let writer = rusqlite::Connection::open(db.with_extension("activity-index")).unwrap();
+        writer.execute_batch("BEGIN EXCLUSIVE").unwrap();
+        let forbidden = |_: &mut Catalog| -> Result<()> { panic!("stale capture") };
+        assert_eq!(cat.try_capture(forbidden), Ok(None));
+        writer.execute_batch("ROLLBACK").unwrap();
+        report(
+            &db,
+            &scope,
+            KEY,
+            Query {
+                policy: Some(Policy {
+                    enabled: false,
+                    skip: true,
+                }),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(cat.try_capture(forbidden), Err("cancelled"));
+        let result = report(&db, &scope, KEY, Query::default()).unwrap();
+        assert_eq!(result["rows"], json!([]));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn settings_writer_does_not_hide_the_next_other_file_save() {
+        let (_temp, scope, db) = project();
+        let a = scope.root().join("before-lock.bin");
+        let b = scope.root().join("after-lock.bin");
+        fs::write(&a, b"0").unwrap();
+        fs::write(&b, b"0").unwrap();
+        let mut worker = start(&scope, &db);
+        finish(&mut worker);
+        settle(&worker);
+        let settings = rusqlite::Connection::open(db.with_extension("activity-index")).unwrap();
+        settings.execute_batch("BEGIN EXCLUSIVE").unwrap();
+        let lost = AtomicBool::new(false);
+        let change = EventKind::Modify(ModifyKind::Any);
+        fs::write(&a, b"1111").unwrap();
+        worker.hint(&a, change, Instant::now(), &lost);
+        // The first sample is due before the second file changes. Its
+        // transaction cannot start until this settings writer releases.
+        std::thread::sleep(Duration::from_millis(400));
+        fs::write(&b, b"222").unwrap();
+        worker.hint(&b, change, Instant::now(), &lost);
+        std::thread::sleep(Duration::from_millis(600));
+        assert!(worker.busy());
+        fs::write(&b, b"333333").unwrap();
+        worker.hint(&b, change, Instant::now(), &lost);
+        settings.execute_batch("ROLLBACK").unwrap();
+        settle(&worker);
+        alive(&worker);
+        assert!(!lost.load(Ordering::Acquire));
+        let result = report(&db, &scope, KEY, Query::default()).unwrap();
+        assert_eq!(result["totals"], json!({"changed":3}), "{result}");
+        assert_eq!(result["net"], "8");
     }
 
     #[test]
