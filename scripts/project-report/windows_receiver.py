@@ -41,14 +41,18 @@ def copy_runtime(source, target):
             shutil.copyfile(item, dest)
 
 
-def check(reply):
+def check(reply, *, unsigned_only):
     status = json.loads(reply.decode("ascii"))
     if set(status) != {"signature", "attachment", "trust", "reportId"}:
         raise ValueError()
-    if status["signature"] == "intact":
-        if status["attachment"] != "match" or status["trust"] != "self_signed":
+    # The parent chooses the expected result from its own command set.
+    # Matching an unsigned attachment never authenticates its publisher.
+    if status["attachment"] == "match":
+        expected = ("missing", "unknown") if unsigned_only else ("intact", "self_signed")
+        if (status["signature"], status["trust"]) != expected:
             raise ValueError()
-        if not re.fullmatch(r"[A-Za-z0-9_-]{22}", status["reportId"]):
+        ident = status["reportId"]
+        if not isinstance(ident, str) or not re.fullmatch(r"[A-Za-z0-9_-]{22}", ident):
             raise ValueError()
     elif (status["signature"] not in {"unreadable", "invalid", "unsupported", "changed", "missing"}
           or status["attachment"] not in {"unchecked", "mismatch"}
@@ -57,7 +61,7 @@ def check(reply):
     return status
 
 
-def broker():
+def broker(*, unsigned_only):
     api = native()
     name = "hhh.pdf." + secrets.token_hex(16)
     with open("signed.pdf", "rb") as pdf, tempfile.TemporaryDirectory(dir=".") as scratch:
@@ -69,7 +73,7 @@ def broker():
         buffer = ctypes.create_string_buffer(1024)
         if api.run_receiver(name, runtime, msvcrt.get_osfhandle(pdf.fileno()), buffer, len(buffer)):
             raise PermissionError()
-        return check(buffer.value)
+        return check(buffer.value, unsigned_only=unsigned_only)
 
 
 def receive():

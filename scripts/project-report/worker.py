@@ -58,15 +58,18 @@ def preview(pdf, page):
     return {"image": base64.b64encode(output.getvalue()).decode("ascii")}
 
 
+COMMANDS = frozenset({"render", "preview", "verify"})
+
+
 def run(command, request):
+    if command not in COMMANDS:
+        raise ValueError()
     if command == "verify" and sys.platform == "win32":
         from windows_receiver import broker
 
-        return broker()
+        return broker(unsigned_only="sign" not in COMMANDS)
     from validation import MAX_FILE, verify
 
-    if command not in {"render", "preview", "verify"}:
-        raise ValueError()
     if command == "render":
         from layout import render
 
@@ -98,7 +101,7 @@ if __name__ == "__main__":
 
             print(json.dumps(receive()))
             sys.exit(0)
-        if len(sys.argv) != 2 or sys.argv[1] not in {"render", "preview", "verify"}:
+        if len(sys.argv) != 2 or sys.argv[1] not in COMMANDS:
             raise ValueError()
         raw = sys.stdin.buffer.read(400 * 1024 * 1024 + 1)
         if len(raw) > 400 * 1024 * 1024:

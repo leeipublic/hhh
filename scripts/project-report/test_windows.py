@@ -9,6 +9,30 @@ import unittest
 
 @unittest.skipUnless(sys.platform == "win32", "Windows AppContainer")
 class ReceiverTest(unittest.TestCase):
+    def test_report_reply_is_scoped_to_the_exporter(self):
+        import json
+        from windows_receiver import check
+
+        record = dict(signature="missing", attachment="match", trust="unknown", reportId="A" * 22)
+
+        def reply(**fields):
+            return json.dumps({**record, **fields}).encode("ascii")
+
+        self.assertEqual(check(reply(), unsigned_only=True), record)
+        with self.assertRaises(ValueError):
+            check(reply(), unsigned_only=False)
+        signed = reply(signature="intact", trust="self_signed")
+        self.assertEqual(check(signed, unsigned_only=False)["signature"], "intact")
+        with self.assertRaises(ValueError):
+            check(signed, unsigned_only=True)
+        for bad in (reply(reportId=None), reply(reportId="x"), reply(trust="self_signed"),
+                    reply(signature="changed"), reply(extra=True), reply(attachment="mismatch")):
+            with self.assertRaises(ValueError):
+                check(bad, unsigned_only=True)
+        error = reply(signature="unsupported", attachment="unchecked", reportId=None)
+        for offline in (True, False):
+            self.assertIsNone(check(error, unsigned_only=offline)["reportId"])
+
     def test_untrusted_document_boundary(self):
         import ctypes
         import msvcrt
