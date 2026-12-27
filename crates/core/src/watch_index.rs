@@ -259,6 +259,9 @@ struct Change {
     // Its folder is gone and no scan found the file elsewhere (Windows).
     #[cfg(windows)]
     settled: bool,
+    // An editor may have only truncated its destination so far.
+    #[cfg(windows)]
+    confirm_empty: Option<Instant>,
     // First notice of this name that is still waiting.
     first: Instant,
     at: u64,
@@ -279,6 +282,8 @@ impl Change {
             replaced: false,
             #[cfg(windows)]
             settled: false,
+            #[cfg(windows)]
+            confirm_empty: None,
             first: Instant::now(),
             at: crate::store::catalog::now(),
             attempt: 0,
@@ -715,6 +720,12 @@ impl State {
                         } else {
                             Duration::from_millis(200)
                         };
+                        // Count the time a live Windows save waited for the
+                        // host to forward it. Starting its debounce over here
+                        // can read the next save instead. Removals and backups
+                        // still give their destination the full grace period.
+                        let live_save = cfg!(windows) && track && !remove && !reserved;
+                        let due = if live_save { received } else { Instant::now() } + delay;
                         // A new creation at a vacated name is unrelated.
                         // A rename over it still needs the identity check
                         // against other recorded names in commit().
@@ -726,7 +737,7 @@ impl State {
                         queue.insert(
                             p,
                             Change {
-                                due: Instant::now() + delay,
+                                due,
                                 arrival,
                                 create,
                                 remove,
@@ -734,6 +745,8 @@ impl State {
                                 replaced,
                                 #[cfg(windows)]
                                 settled: false,
+                                #[cfg(windows)]
+                                confirm_empty: live_save.then(|| received + QUIET),
                                 first,
                                 at,
                                 attempt: 0,
@@ -852,6 +865,18 @@ impl State {
                     scope.verified_selection()?;
                     let (sample, creation) =
                         cat.sample_hint(scope, &p, e.create, self.started, &mut analysis);
+                    // An empty write may be final, or just a preempted
+                    // truncate-and-write. Read it again after the quiet
+                    // period. A newer notice replaces this pending read.
+                    #[cfg(windows)]
+                    if sample.as_ref().is_ok_and(|value| value.size == 0)
+                        && let Some(until) = e.confirm_empty.take()
+                        && Instant::now() < until
+                    {
+                        e.due = until;
+                        queue.insert(p, e);
+                        continue;
+                    }
                     // An earlier save of it is still being compared. Look at it
                     // again soon, with all that is known then.
                     if sample.is_err()
@@ -1242,6 +1267,8 @@ impl State {
                                             replaced: false,
                                             #[cfg(windows)]
                                             settled: false,
+                                            #[cfg(windows)]
+                                            confirm_empty: None,
                                             first: Instant::now(),
                                             at: if cfg!(windows) {
                                                 crate::store::catalog::now()
@@ -2177,6 +2204,64 @@ mod per_file_failures {
         assert_eq!(t.unreadable().total, 0);
         assert!(!t.prepared());
         t.release_inventory();
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn delayed_other_file_notice_keeps_the_save_before_the_next_second() {
+        let (_temp, scope, db) = project();
+        let path = scope.root().join("late-change.ora");
+        fs::write(&path, b"0").unwrap();
+        let mut worker = start(&scope, &db);
+        finish(&mut worker);
+        settle(&worker);
+        let lost = AtomicBool::new(false);
+        let change = EventKind::Modify(ModifyKind::Any);
+        fs::write(&path, b"first").unwrap();
+        let received = Instant::now();
+        // The host was busy with other files before dispatching this notice.
+        std::thread::sleep(Duration::from_millis(850));
+        worker.hint(&path, change, received, &lost);
+        std::thread::sleep(Duration::from_millis(150));
+        fs::write(&path, b"second").unwrap();
+        worker.hint(&path, change, Instant::now(), &lost);
+        settle(&worker);
+        alive(&worker);
+        assert!(!lost.load(Ordering::Acquire));
+        let result = report(&db, &scope, KEY, Query::default()).unwrap();
+        assert_eq!(result["totals"], json!({"changed":2}), "{result}");
+        assert_eq!(result["rows"][1]["after"], "5");
+        assert_eq!(result["rows"][0]["after"], "6");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn direct_truncation_is_not_a_save_but_an_empty_file_is() {
+        use std::io::Write;
+        let (_temp, scope, db) = project();
+        let path = scope.root().join("temporary-empty.bin");
+        fs::write(&path, b"0").unwrap();
+        let mut worker = start(&scope, &db);
+        finish(&mut worker);
+        settle(&worker);
+        let lost = AtomicBool::new(false);
+        let change = EventKind::Modify(ModifyKind::Any);
+        let mut writer = fs::File::create(&path).unwrap();
+        worker.hint(&path, change, Instant::now(), &lost);
+        std::thread::sleep(Duration::from_millis(500));
+        writer.write_all(b"saved").unwrap();
+        drop(writer);
+        worker.hint(&path, change, Instant::now(), &lost);
+        settle(&worker);
+        fs::write(&path, b"").unwrap();
+        worker.hint(&path, change, Instant::now(), &lost);
+        settle(&worker);
+        alive(&worker);
+        assert!(!lost.load(Ordering::Acquire));
+        let result = report(&db, &scope, KEY, Query::default()).unwrap();
+        assert_eq!(result["totals"], json!({"changed":2}), "{result}");
+        assert_eq!(result["rows"][1]["after"], "5");
+        assert_eq!(result["rows"][0]["after"], "0");
     }
 
     #[cfg(windows)]
