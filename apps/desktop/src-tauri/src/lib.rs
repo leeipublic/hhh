@@ -58,6 +58,7 @@ type Result<T> = std::result::Result<T, &'static str>;
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 struct Snapshot {
+    app_version: String,
     journal: serde_json::Value,
     scenes: bool,
     inspection: bool,
@@ -186,6 +187,7 @@ async fn state(app: AppHandle, detail: Option<String>) -> Result<Snapshot> {
                 ))
             })?;
         Ok(Snapshot {
+            app_version: app.package_info().version.to_string(),
             journal,
             scenes: true,
             inspection: cfg!(feature = "local-inspection"),

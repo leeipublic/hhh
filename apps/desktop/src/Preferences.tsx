@@ -269,7 +269,7 @@ export function Preferences({
           {page === about && (
             <>
               <span className="logo" role="img" aria-label="hhh." />
-              <small>{aboutLabel()}</small>
+              <small>{aboutLabel(data.appVersion)}</small>
             </>
           )}
           {error && <p role="alert">{error}</p>}

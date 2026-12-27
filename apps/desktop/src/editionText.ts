@@ -11,6 +11,6 @@ export function appTitle(page?: string) {
 }
 
 /** The edition and version shown in About. */
-export function aboutLabel() {
-  return t("edition.name") + " · v" + config.version;
+export function aboutLabel(version = config.version) {
+  return t("edition.name") + " · v" + version;
 }

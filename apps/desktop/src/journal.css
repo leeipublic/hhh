@@ -380,7 +380,7 @@
   }
   .preflayout {
     display: grid;
-    grid-template-columns: 155px minmax(0, 1fr);
+    grid-template-columns: fit-content(40%) minmax(0, 1fr);
     gap: 22px;
     margin-top: 18px;
     align-items: start;

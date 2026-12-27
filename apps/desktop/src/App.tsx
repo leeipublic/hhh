@@ -553,6 +553,29 @@ export function App({ snapshot }: { snapshot?: Snapshot }) {
       {AppBody && <AppBody {...place} />}
       {(journal || area.shown) && (
         <div className="studio">
+          {journal && settings && (
+            <Preferences
+              scopePage={scopePage}
+              {...{
+                privacy,
+                act,
+                data,
+                journal,
+                busy,
+                current,
+                offline,
+              }}
+              error={error}
+              close={() => {
+                show(false);
+                openScope(false);
+              }}
+              value={current ? (excluded[current.id] ?? "") : ""}
+              onChange={(value) =>
+                current && exclude({ ...excluded, [current.id]: value })
+              }
+            />
+          )}
           <div className="layout">
             {
               <aside
@@ -590,29 +613,6 @@ export function App({ snapshot }: { snapshot?: Snapshot }) {
                   </button>
                 </div>
                 {RailTop && <RailTop {...place} />}
-                {journal && settings && (
-                  <Preferences
-                    scopePage={scopePage}
-                    {...{
-                      privacy,
-                      act,
-                      data,
-                      journal,
-                      busy,
-                      current,
-                      offline,
-                    }}
-                    error={error}
-                    close={() => {
-                      show(false);
-                      openScope(false);
-                    }}
-                    value={current ? (excluded[current.id] ?? "") : ""}
-                    onChange={(value) =>
-                      current && exclude({ ...excluded, [current.id]: value })
-                    }
-                  />
-                )}
                 <nav className="tree" aria-label={localize("app.projects")}>
                   <div className="projectHeading">
                     <h2>{localize("app.projects")}</h2>

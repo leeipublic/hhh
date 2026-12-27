@@ -24,6 +24,24 @@ for (const tag of locales) {
         exact: true,
       }),
     ).toHaveValue(tag);
+    // Let labels wrap at spaces without splitting words in the side menu.
+    const broken = await page
+      .locator(".preferences nav button")
+      .evaluateAll((buttons) =>
+        buttons.flatMap((button) => {
+          const text = button.lastChild;
+          if (!(text instanceof Text)) throw Error("missing settings label");
+          const range = new Range();
+          return Array.from(text.data.matchAll(/[\p{Script=Latin}]+/gu))
+            .filter(({ 0: word, index }) => {
+              range.setStart(text, index);
+              range.setEnd(text, index + word.length);
+              return range.getClientRects().length > 1;
+            })
+            .map(([word]) => word);
+        }),
+      );
+    expect(broken).toEqual([]);
     for (const reload of [false, true]) {
       if (reload) await page.reload();
       await expect(page.locator("html")).toHaveAttribute("lang", tag);

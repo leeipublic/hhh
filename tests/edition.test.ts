@@ -70,6 +70,7 @@ test("About shows the edition label and version in the chosen language", async (
   try {
     selectLanguage("en");
     expect(aboutLabel()).toBe(EDITION_LABEL.en + " · v" + version);
+    expect(aboutLabel("3.5.7")).toBe(EDITION_LABEL.en + " · v3.5.7");
     selectLanguage("ko");
     expect(aboutLabel()).toBe(EDITION_LABEL.ko + " · v" + version);
   } finally {

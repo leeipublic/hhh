@@ -48,3 +48,18 @@ test("switch language live without losing a search or translating user data", as
   ).click();
   await expect(button("Export record")).toHaveCount(4);
 });
+
+test("settings stay usable when resizing hides the rail", async ({
+  page,
+  boot,
+}) => {
+  await boot();
+  await openSettings(page, "Settings");
+  await page.setViewportSize({ width: 320, height: 480 });
+  const dialog = page.locator("dialog.preferences");
+  await expect(dialog).toBeVisible();
+  await dialog.getByRole("button", { name: "About", exact: true }).click();
+  await expect(dialog.locator(".prefBody small")).toContainText(" · v");
+  await page.keyboard.press("Escape");
+  await expect(dialog).toHaveCount(0);
+});
