@@ -846,6 +846,81 @@ fn three_due_replacements_can_use_two_readers_during_a_group_commit() {
 }
 
 #[test]
+fn a_queue_of_uncontended_admissions_does_not_cost_a_due_replacement() {
+    admissions(false);
+}
+
+#[test]
+fn a_reader_started_just_before_a_notice_burst_can_finish_both_passes() {
+    admissions(true);
+}
+
+fn admissions(started: bool) {
+    let mut d = desk();
+    let file = "waiting.rpp";
+    let path = d.path(file);
+    let song = |n| format!("<REAPER_PROJECT 0.1 \"7.0\"\n  TEMPO {n} 4 4\n>\n");
+    fs::write(&path, song(1)).unwrap();
+    d.tell(Instant::now(), CREATE, file);
+    assert_eq!(d.finish().len(), 1);
+    let replace = |d: &Desk, at, n| {
+        let tmp = "waiting.rpp.tmp";
+        fs::write(d.path(tmp), song(n)).unwrap();
+        d.tell(at, CREATE, tmp);
+        d.tell(at, MODIFY, tmp);
+        d.tell(at, REMOVE, file);
+        fs::rename(d.path(tmp), &path).unwrap();
+        d.tell(at, FROM, tmp);
+        d.tell(at, TO, file);
+    };
+    let at = Instant::now() - QUIET;
+    replace(&d, at, 2);
+    assert!(d.read().unwrap().is_empty());
+    let mut job = d.t.pending.remove(&path).unwrap();
+    d.t.claim(&path, &mut job).unwrap();
+    assert!(job.claimed && job.replace.is_some());
+    assert_eq!(d.t.prepare(&path, &mut job), Err("checking"));
+    job.queued = at;
+    job.due = job.verification_due(Instant::now());
+    assert!(job.due <= Instant::now());
+    d.t.pending.insert_if_absent(path.clone(), job);
+
+    // The observer can spend the rest of the interval draining unrelated
+    // groups even when every BEGIN succeeds immediately. It gets no step
+    // to poll the pending job before the next replacement.
+    let end = Instant::now() + Duration::from_secs(20);
+    while !hashing::Permit::available(false) {
+        assert!(Instant::now() < end);
+        std::thread::sleep(MS);
+    }
+    if started {
+        assert!(d.t.tick_batch(Duration::ZERO).unwrap().is_empty());
+        assert!(d.t.pending.jobs[&path].worker.is_some());
+    }
+    for i in 0..3 {
+        d.write("other.tscn", &i.to_string());
+        d.tell(Instant::now(), MODIFY, "other.tscn");
+        assert!(d.read().unwrap().is_empty());
+    }
+    #[cfg(debug_assertions)]
+    assert!(d.t.pending.jobs[&path].progress.stable.is_some());
+    if let Some(worker) = &d.t.pending.jobs[&path].worker {
+        while !worker.ready() {
+            assert!(Instant::now() < end);
+            std::thread::sleep(MS);
+        }
+    }
+    let second = d.hash(file);
+    assert_eq!(d.rows(file).len(), 1);
+    replace(&d, Instant::now(), 3);
+    assert_eq!(d.read().unwrap().len(), 1);
+    assert_eq!(d.head(file).unwrap().hash, second);
+    d.finish();
+    d.chain(file, 3);
+    d.chain("other.tscn", 1);
+}
+
+#[test]
 fn admission_lock_does_not_cost_a_claimed_sibling() {
     blocked_writer(false, true);
 }

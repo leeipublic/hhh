@@ -2914,6 +2914,10 @@ impl Tracker {
         #[cfg(any(windows, target_os = "macos"))]
         let replaced = job.replaced();
         let Some(worker) = job.worker.as_mut() else {
+            #[cfg(windows)]
+            if self.read_claimed_replacement(path, job).is_some() {
+                return Err("reader_busy");
+            }
             return self.prepare(path, job);
         };
         let Candidate {
