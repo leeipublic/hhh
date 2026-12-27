@@ -14,3 +14,8 @@ serde_json = "1"
 tempfile = "3"
 hhh-core = { path = "crates/core" }
 hhh-edition = { path = "crates/edition" }
+
+# Live recording hashes every large document twice before the next save.
+# Optimize only SHA-256 in development, retaining debug checks and reader limits.
+[profile.dev.package.sha2]
+opt-level = 3
