@@ -2,6 +2,8 @@ import { test, expect } from "./fixtures/test.js";
 import type { Page } from "@playwright/test";
 import { LANGUAGE_KEY } from "../apps/desktop/src/edition.js";
 
+const saveReport = "PDF 저장 · hhh offline 버전 생성";
+
 async function reportHost(page: Page, empty = false) {
   await page.addInitScript((empty) => {
     const api = Reflect.get(window, "__TAURI_INTERNALS__");
@@ -157,12 +159,12 @@ test("full project from filtered Explore, cancellation, stale preview, issue and
   await dialog.getByRole("combobox").selectOption("en");
   await click("미리보기");
   await page.evaluate(() => Reflect.set(window, "stale", true));
-  await click("PDF 저장 · hhh offline 버전 생성");
+  await click(saveReport);
   await expect(dialog.getByRole("alert")).toContainText("다시");
   await expect(dialog.getByRole("img")).toHaveCount(0);
   await page.evaluate(() => Reflect.set(window, "stale", false));
   await click("미리보기");
-  await click("PDF 저장 · hhh offline 버전 생성");
+  await click(saveReport);
   await expect(dialog.getByText("a".repeat(64))).toBeVisible();
   await click("닫기");
   await expect(page.getByLabel("기록 검색")).toHaveValue("원고");
@@ -233,20 +235,20 @@ test("cancel collection, revoke consent and retry a cancelled native save from a
     Reflect.set(window, "cancelSave", true);
   });
   await click("미리보기");
-  await click("PDF 저장 · hhh offline 버전 생성");
+  await click(saveReport);
   await expect(dialog.getByRole("img")).toBeVisible();
   await page.evaluate(() => {
     Reflect.set(window, "cancelSave", false);
     Reflect.set(window, "inside", true);
   });
   // A folder being recorded is refused by name, not as a full disk.
-  await click("PDF 저장 · hhh offline 버전 생성");
+  await click(saveReport);
   await expect(dialog).toContainText(
     "hhh에 추가한 프로젝트 폴더 안에는 저장할 수 없어요",
   );
   await page.evaluate(() => Reflect.set(window, "inside", false));
   await click("미리보기");
-  await click("PDF 저장 · hhh offline 버전 생성");
+  await click(saveReport);
   await expect(dialog.getByText("a".repeat(64))).toBeVisible();
   const actions = await calls(page);
   expect(actions.filter(([cmd]: string[]) => cmd === "report_issue")).toEqual([
