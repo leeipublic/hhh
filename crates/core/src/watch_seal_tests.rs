@@ -845,36 +845,51 @@ fn three_due_replacements_can_use_two_readers_during_a_group_commit() {
     d.chain("a.tscn", 2);
 }
 
+const SONG: &str = "waiting.rpp";
+const SCENE: &str = "waiting.tscn";
+
+fn generation(file: &str, n: u8) -> String {
+    match file {
+        SONG => format!("<REAPER_PROJECT 0.1 \"7.0\"\n  TEMPO {n} 4 4\n>\n"),
+        SCENE => text(&format!("scene {n}")),
+        _ => unreachable!(),
+    }
+}
+
+fn first_generation(file: &str) -> Desk {
+    let mut d = desk();
+    fs::write(d.path(file), generation(file, 1)).unwrap();
+    d.tell(Instant::now(), CREATE, file);
+    assert_eq!(d.finish().len(), 1);
+    d
+}
+
+fn replace_generation(d: &Desk, file: &str, at: Instant, n: u8) {
+    let tmp = format!("{file}.tmp");
+    fs::write(d.path(&tmp), generation(file, n)).unwrap();
+    d.tell(at, CREATE, &tmp);
+    d.tell(at, MODIFY, &tmp);
+    d.tell(at, REMOVE, file);
+    fs::rename(d.path(&tmp), d.path(file)).unwrap();
+    d.tell(at, FROM, &tmp);
+    d.tell(at, TO, file);
+}
+
 #[test]
 fn a_queue_of_uncontended_admissions_does_not_cost_a_due_replacement() {
-    admissions(false);
+    admissions(SONG, false);
 }
 
 #[test]
 fn a_reader_started_just_before_a_notice_burst_can_finish_both_passes() {
-    admissions(true);
+    admissions(SONG, true);
 }
 
-fn admissions(started: bool) {
-    let mut d = desk();
-    let file = "waiting.rpp";
+fn admissions(file: &str, started: bool) {
+    let mut d = first_generation(file);
     let path = d.path(file);
-    let song = |n| format!("<REAPER_PROJECT 0.1 \"7.0\"\n  TEMPO {n} 4 4\n>\n");
-    fs::write(&path, song(1)).unwrap();
-    d.tell(Instant::now(), CREATE, file);
-    assert_eq!(d.finish().len(), 1);
-    let replace = |d: &Desk, at, n| {
-        let tmp = "waiting.rpp.tmp";
-        fs::write(d.path(tmp), song(n)).unwrap();
-        d.tell(at, CREATE, tmp);
-        d.tell(at, MODIFY, tmp);
-        d.tell(at, REMOVE, file);
-        fs::rename(d.path(tmp), &path).unwrap();
-        d.tell(at, FROM, tmp);
-        d.tell(at, TO, file);
-    };
     let at = Instant::now() - QUIET;
-    replace(&d, at, 2);
+    replace_generation(&d, file, at, 2);
     assert!(d.read().unwrap().is_empty());
     let mut job = d.t.pending.remove(&path).unwrap();
     d.t.claim(&path, &mut job).unwrap();
@@ -912,7 +927,7 @@ fn admissions(started: bool) {
     }
     let second = d.hash(file);
     assert_eq!(d.rows(file).len(), 1);
-    replace(&d, Instant::now(), 3);
+    replace_generation(&d, file, Instant::now(), 3);
     assert_eq!(d.read().unwrap().len(), 1);
     assert_eq!(d.head(file).unwrap().hash, second);
     d.finish();
@@ -922,44 +937,29 @@ fn admissions(started: bool) {
 
 #[test]
 fn admission_lock_does_not_cost_a_claimed_sibling() {
-    blocked_writer(false, true);
+    blocked_writer(SONG, false, true);
 }
 
 #[test]
 fn commit_lock_does_not_cost_a_claimed_sibling() {
-    blocked_writer(true, true);
+    blocked_writer(SONG, true, true);
 }
 
 #[test]
 fn writer_timeout_is_still_a_gap_before_or_after_admission() {
     for commit in [false, true] {
-        blocked_writer(commit, false);
+        blocked_writer(SONG, commit, false);
     }
 }
 
-fn blocked_writer(commit: bool, release: bool) {
-    let mut d = desk();
-    let file = "waiting.rpp";
+fn blocked_writer(file: &str, commit: bool, release: bool) {
+    let mut d = first_generation(file);
     let path = d.path(file);
-    let song = |n| format!("<REAPER_PROJECT 0.1 \"7.0\"\n  TEMPO {n} 4 4\n>\n");
-    fs::write(&path, song(1)).unwrap();
-    d.tell(Instant::now(), CREATE, file);
-    assert_eq!(d.finish().len(), 1);
-    let replace = |d: &Desk, at, n| {
-        let tmp = "waiting.rpp.tmp";
-        fs::write(d.path(tmp), song(n)).unwrap();
-        d.tell(at, CREATE, tmp);
-        d.tell(at, MODIFY, tmp);
-        d.tell(at, REMOVE, file);
-        fs::rename(d.path(tmp), &path).unwrap();
-        d.tell(at, FROM, tmp);
-        d.tell(at, TO, file);
-    };
     if commit {
         d.save_and_hold(&["first.tscn"], "old");
     }
     let at = Instant::now() - QUIET;
-    replace(&d, at, 2);
+    replace_generation(&d, file, at, 2);
     assert!(d.read().unwrap().is_empty());
     let mut job = d.t.pending.remove(&path).unwrap();
     d.t.claim(&path, &mut job).unwrap();
@@ -1009,11 +1009,42 @@ fn blocked_writer(commit: bool, release: bool) {
             std::thread::sleep(MS);
         }
     }
-    replace(&d, Instant::now(), 3);
+    replace_generation(&d, file, Instant::now(), 3);
     d.read().unwrap();
     assert_eq!(d.head(file).unwrap().hash, second);
     d.finish();
     d.chain(file, 3);
+}
+
+/// A bounded reader can be due first when a sibling has to commit, or
+/// already running when unrelated notices occupy the next observer turn.
+#[test]
+fn a_scene_replacement_survives_a_busy_writer_and_unrelated_notices() {
+    // The assertions depend on a free recording lane. Run in a fresh
+    // process so unrelated tests cannot take it after the availability check.
+    const MARK: &str = "HHH_TEST_SCENE_REPLACEMENT";
+    if std::env::var_os(MARK).is_none() {
+        let child = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "watch::seal::tests::a_scene_replacement_survives_a_busy_writer_and_unrelated_notices",
+                "--nocapture",
+            ])
+            .env(MARK, "1")
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&child.stdout);
+        assert!(
+            child.status.success() && stdout.contains("1 passed"),
+            "{stdout}\n{}",
+            String::from_utf8_lossy(&child.stderr)
+        );
+        return;
+    }
+    blocked_writer(SCENE, true, true);
+    blocked_writer(SCENE, false, true);
+    blocked_writer(SCENE, true, false);
+    admissions(SCENE, true);
 }
 
 // The next burst can acquire SQLite's writer before the usual metadata

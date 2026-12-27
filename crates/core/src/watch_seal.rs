@@ -224,6 +224,11 @@ impl Tracker {
     }
 
     pub(super) fn small_version(job: &Job, path: &Path) -> bool {
+        Self::small_document(job)
+            && crate::registry::format(path).is_some_and(crate::registry::version_only)
+    }
+
+    fn small_document(job: &Job) -> bool {
         job.source == Source::Live
             && job.move_from.is_none()
             && job.interrupted.is_none()
@@ -233,7 +238,6 @@ impl Tracker {
                 .admission
                 .as_ref()
                 .is_some_and(|stamp| (1..hashing::THRESHOLD).contains(&stamp.len()))
-            && crate::registry::format(path).is_some_and(crate::registry::version_only)
     }
 
     /// A writer can be taken just before the normal metadata look. For a
@@ -294,12 +298,18 @@ impl Tracker {
             (Some(Early::Version), None) => true,
             _ => return None,
         };
+        let ext = crate::registry::format(path)?;
+        // A bounded reader can be first in line during a writer wait. Run
+        // both passes for a proven replacement so this file and its siblings
+        // can finish before the next save. Direct writes stay version-only.
+        let version_only = crate::registry::version_only(ext);
         if !self.grouping
             || self.staged.is_some()
             || self.lost.load(Ordering::Acquire)
             || !self.folder_moves.is_empty()
             || job.due > Instant::now()
-            || !Self::small_version(job, path)
+            || !Self::small_document(job)
+            || (direct && !version_only)
             || !job.claimed
             || job.admission.as_ref() != Some(stamp)
         {
@@ -321,12 +331,17 @@ impl Tracker {
             }
             prior.identity()
         };
-        let previous = self.store.head(&opened.relative).ok()??;
+        let mut previous = self.store.head(&opened.relative).ok()??;
         if previous.identity != identity {
             return None;
         }
         let seal = self.prepare_seal(path, Source::Live, &opened)?;
-        let choices = self.ledger_path.clone();
+        let choices = version_only.then(|| self.ledger_path.clone());
+        // Preserve the regular observation path's policy and capture token.
+        let capture = match ext {
+            "kra" | "psd" => self.store.capture().ok()?.map(|token| (ext, token)),
+            _ => None,
+        };
         let policy = self.store.detail_policy();
         let key = self.key;
         let epoch = self.epoch;
@@ -337,28 +352,31 @@ impl Tracker {
             opened,
             direct.then(|| previous.hash.clone()),
             move |opened, mut version, hash, stop, slot| {
-                let (record, tokens, local_changes) = if hash == previous.hash {
+                let (record, tokens, local_changes, scene) = if hash == previous.hash {
                     // As in observe(), just rebind the identity on equal bytes.
-                    (Value::Null, None, None)
+                    (Value::Null, None, None, None)
                 } else {
                     version.extra.policy = policy;
-                    optional_analysis(
-                        &mut version,
-                        opened,
-                        Some(choices),
-                        &key,
-                        Source::Live,
-                        stop,
-                    );
+                    optional_analysis(&mut version, opened, choices, &key, Source::Live, stop);
                     version.read_reserved(&opened.file, stop, slot);
                     let (record, tokens) =
                         measure(opened, &mut version, Some(&previous), Source::Live, &key)?;
-                    (record, tokens, Some(version.extra))
+                    if version.extra.paragraphs.is_some() {
+                        version.extra.prior_text = previous.tokens.take();
+                    }
+                    let scene = capture.map(|(ext, token)| {
+                        (
+                            token,
+                            crate::store::scenes::extract(&opened.file, ext),
+                            false,
+                        )
+                    });
+                    (record, tokens, Some(version.extra), scene)
                 };
                 Ok(Write {
                     seal: Some(seal),
                     local_changes,
-                    scene: None,
+                    scene,
                     #[cfg(debug_assertions)]
                     analyzed: Instant::now(),
                     expected: previous.revision,
