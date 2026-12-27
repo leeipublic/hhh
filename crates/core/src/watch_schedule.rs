@@ -165,6 +165,17 @@ impl Pending {
         (job.claimed && job.replace.is_some()).then_some(*due)
     }
     #[cfg(windows)]
+    pub(super) fn direct_due(&self, now: Instant) -> bool {
+        self.live.small.first().is_some_and(|(due, path)| {
+            let job = &self.jobs[path];
+            *due <= now
+                && job.claimed
+                && job.early == Some(super::Early::Version)
+                && job.replace.is_none()
+                && super::Tracker::small_version(job, path)
+        })
+    }
+    #[cfg(windows)]
     pub(super) fn another_replacement(&self, now: Instant, group: &[batch::Held]) -> bool {
         if !self
             .live

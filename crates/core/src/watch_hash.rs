@@ -282,12 +282,13 @@ impl Worker {
         })
     }
 
-    /// A proven small replacement already has a predecessor. Both passes can
-    /// run with the same permit without waiting for the owner in between.
+    /// A small version with a known predecessor can use the same permit for
+    /// both passes without waiting for the owner in between.
     #[cfg(windows)]
-    pub(super) fn replacement(
+    pub(super) fn linked(
         path: PathBuf,
         opened: Opened,
+        same_file_hash: Option<String>,
         build: impl FnOnce(&Opened, Version, String, &AtomicBool, &Slot) -> Result<Write>
         + Send
         + 'static,
@@ -295,11 +296,17 @@ impl Worker {
         Self::launch(
             Permit::admit(Slot::recording()?, false)?,
             move |stop, slot| {
+                let candidate = Self::initial(&path, opened, false, stop)?;
+                // Unchanged bytes in the same file are neither a new version
+                // nor an identity rebind. Leave any repair to the owner.
+                if same_file_hash.as_ref() == Some(&candidate.hash) {
+                    return Ok(Phase::Initial(candidate));
+                }
                 let Candidate {
                     opened,
                     hash,
                     version,
-                } = Self::initial(&path, opened, false, stop)?;
+                } = candidate;
                 opened.confirm_sample(&path).map_err(|_| "unstable")?;
                 if version.header_only {
                     return Err("incomplete_sample");

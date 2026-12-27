@@ -223,10 +223,8 @@ impl Tracker {
         }
     }
 
-    fn small_replacement(job: &Job, path: &Path) -> bool {
+    pub(super) fn small_version(job: &Job, path: &Path) -> bool {
         job.source == Source::Live
-            && job.early == Some(Early::Replaced)
-            && job.replace.is_some()
             && job.move_from.is_none()
             && job.interrupted.is_none()
             && job.retry == 0
@@ -245,11 +243,11 @@ impl Tracker {
     pub(super) fn advance_replacement_metadata(&mut self, path: &Path) {
         if self.grouping
             && self.staged.is_none()
-            && self
-                .pending
-                .jobs
-                .get(path)
-                .is_some_and(|job| Self::small_replacement(job, path))
+            && self.pending.jobs.get(path).is_some_and(|job| {
+                job.early == Some(Early::Replaced)
+                    && job.replace.is_some()
+                    && Self::small_version(job, path)
+            })
             && let Some(mut job) = self.pending.remove(path)
         {
             job.due = job.latest_notice + (QUIET - VERIFY - VERIFY);
@@ -274,37 +272,57 @@ impl Tracker {
             return None;
         }
         let mut job = self.pending.remove(&path)?;
-        let started = self.read_claimed_replacement(&path, &mut job);
+        // Only a proven replacement may start during another file's commit.
+        let started = if job.replace.is_some() {
+            self.read_claimed_version(&path, &mut job)
+        } else {
+            None
+        };
         self.pending.insert_if_absent(path, job);
         started
     }
 
     /// A notice burst can occupy the observer between the two digest passes.
-    /// For a proven replacement the reader already has every input to do
-    /// both. The ordinary path handles every other case, including a changed
-    /// admission stamp or a reader slot that was taken in the meantime.
-    pub(super) fn read_claimed_replacement(&self, path: &Path, job: &mut Job) -> Option<()> {
+    /// A proven replacement or another save of the very same file has a
+    /// known predecessor. Everything else still goes through observe().
+    pub(super) fn read_claimed_version(&self, path: &Path, job: &mut Job) -> Option<()> {
         let (stamp, false) = job.first.as_ref()? else {
             return None;
         };
-        let proof = job.replace.as_ref()?;
+        let direct = match (job.early, &job.replace) {
+            (Some(Early::Replaced), Some(_)) => false,
+            (Some(Early::Version), None) => true,
+            _ => return None,
+        };
         if !self.grouping
             || self.staged.is_some()
             || self.lost.load(Ordering::Acquire)
             || !self.folder_moves.is_empty()
             || job.due > Instant::now()
-            || !Self::small_replacement(job, path)
+            || !Self::small_version(job, path)
             || !job.claimed
             || job.admission.as_ref() != Some(stamp)
         {
             return None;
         }
         let opened = self.scope.open(path).ok()?;
-        if !stamp.matches(&opened) || !proof.valid(self, path, &opened) {
+        if !stamp.matches(&opened) {
             return None;
         }
+        let identity = if let Some(proof) = &job.replace {
+            if !proof.valid(self, path, &opened) {
+                return None;
+            }
+            proof.old()
+        } else {
+            let prior = self.present.get(path)?.as_ref()?;
+            if !prior.same_file(&opened) {
+                return None;
+            }
+            prior.identity()
+        };
         let previous = self.store.head(&opened.relative).ok()??;
-        if previous.identity != proof.old() {
+        if previous.identity != identity {
             return None;
         }
         let seal = self.prepare_seal(path, Source::Live, &opened)?;
@@ -314,9 +332,10 @@ impl Tracker {
         let epoch = self.epoch;
         #[cfg(debug_assertions)]
         let stable = Instant::now();
-        let worker = Worker::replacement(
+        let worker = Worker::linked(
             path.to_owned(),
             opened,
+            direct.then(|| previous.hash.clone()),
             move |opened, mut version, hash, stop, slot| {
                 let (record, tokens, local_changes) = if hash == previous.hash {
                     // As in observe(), just rebind the identity on equal bytes.
@@ -361,6 +380,42 @@ impl Tracker {
         job.worker = Some(worker);
         job.due = Instant::now();
         Some(())
+    }
+
+    /// A busy observer may get no further turn before the next burst.
+    /// Reuse the other slot only for direct writes already due this turn.
+    /// A ready first pass, a different lane or a full batch ends the turn.
+    pub(super) fn start_due_directs(&mut self) {
+        let now = Instant::now();
+        let end = now + batch::STALL / 2;
+        while self.pending.direct_due(now) && !self.backlog && Instant::now() < end {
+            if !hashing::Permit::available(false) {
+                self.pending
+                    .wait_for_reader(end.saturating_duration_since(Instant::now()));
+            }
+            self.collect_finished();
+            let check = Instant::now();
+            if check >= end || self.pending.commit_due(check, true) {
+                break;
+            }
+            let (_, Some(path)) = self
+                .pending
+                .next(now, self.live_turns >= 8, self.next_check())
+            else {
+                break;
+            };
+            let path = path.to_owned();
+            let Some(mut job) = self.pending.remove(&path) else {
+                break;
+            };
+            let started = job.early == Some(Early::Version)
+                && self.read_claimed_version(&path, &mut job).is_some();
+            self.pending.insert_if_absent(path, job);
+            if !started {
+                break;
+            }
+            self.live_turns = self.live_turns.saturating_add(1);
+        }
     }
 
     // A forced commit can stall for longer than the remaining lifetime of
