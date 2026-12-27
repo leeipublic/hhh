@@ -19,8 +19,14 @@ class ReceiverTest(unittest.TestCase):
             return json.dumps({**record, **fields}).encode("ascii")
 
         self.assertEqual(check(reply(), unsigned_only=True), record)
-        with self.assertRaises(ValueError):
-            check(reply(), unsigned_only=False)
+        # A signed-capable reader also imports unsigned reports. An
+        # attachment match is independent of publisher authentication.
+        self.assertEqual(check(reply(), unsigned_only=False), record)
+        for bad in (reply(signature="intact"), reply(trust="self_signed"),
+                    reply(signature="invalid"), reply(reportId="x"),
+                    reply(signature="intact", trust="self_signed", reportId=None)):
+            with self.assertRaises(ValueError):
+                check(bad, unsigned_only=False)
         signed = reply(signature="intact", trust="self_signed")
         self.assertEqual(check(signed, unsigned_only=False)["signature"], "intact")
         with self.assertRaises(ValueError):

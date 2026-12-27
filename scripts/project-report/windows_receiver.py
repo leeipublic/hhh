@@ -45,11 +45,11 @@ def check(reply, *, unsigned_only):
     status = json.loads(reply.decode("ascii"))
     if set(status) != {"signature", "attachment", "trust", "reportId"}:
         raise ValueError()
-    # The parent chooses the expected result from its own command set.
-    # Matching an unsigned attachment never authenticates its publisher.
+    # Both readers can compare an unsigned attachment without authenticating
+    # its publisher. Only a signature-aware reader can report an intact seal.
     if status["attachment"] == "match":
-        expected = ("missing", "unknown") if unsigned_only else ("intact", "self_signed")
-        if (status["signature"], status["trust"]) != expected:
+        pair = status["signature"], status["trust"]
+        if pair != ("missing", "unknown") and (unsigned_only or pair != ("intact", "self_signed")):
             raise ValueError()
         ident = status["reportId"]
         if not isinstance(ident, str) or not re.fullmatch(r"[A-Za-z0-9_-]{22}", ident):
