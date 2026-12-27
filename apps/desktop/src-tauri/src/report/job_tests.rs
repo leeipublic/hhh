@@ -49,12 +49,11 @@ fn real_packaged_worker() {
             .unwrap()
             .starts_with("iVBOR")
     );
-    assert_eq!(run("sign", json!({}))["ok"], true);
-    assert_eq!(run("verify", json!({}))["signature"], "intact");
     let path = dir.path().join("signed.pdf");
-    let mut bytes = read_pdf(&path).unwrap();
-    assert!(bytes.starts_with(&read_pdf(&dir.path().join("draft.pdf")).unwrap()));
+    let mut bytes = read_pdf(&dir.path().join("draft.pdf")).unwrap();
+    fs::write(&path, &bytes).unwrap();
+    assert_eq!(run("verify", json!({}))["attachment"], "match");
     bytes.push(32);
     fs::write(path, bytes).unwrap();
-    assert_ne!(run("verify", json!({}))["signature"], "intact");
+    assert_ne!(run("verify", json!({}))["attachment"], "match");
 }

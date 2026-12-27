@@ -64,6 +64,8 @@ def notices():
 
 
 def package():
+    if (HERE / "signing.py").exists():
+        raise RuntimeError("Unexpected helper module")
     from fonts.prepare import prepare
 
     static = prepare(CACHE / "fonts")
@@ -100,8 +102,10 @@ def package():
             f"{HERE}/fonts/OFL.txt:fonts",
             "--add-data",
             f"{notices()}:licenses",
-            "--collect-submodules",
-            "reportlab.graphics.barcode",
+            "--exclude-module",
+            "pyhanko.sign",
+            "--exclude-module",
+            "signing",
             "--collect-all",
             "pypdfium2_raw",
             "--collect-data",
@@ -127,7 +131,7 @@ def check(executable):
     from test_smoke import run_worker
 
     run_worker([str(Path(executable).resolve())])
-    print("Packaged render, preview, sign and verify passed.")
+    print("Packaged render, preview and attachment check passed.")
 
 
 if __name__ == "__main__":

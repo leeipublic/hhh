@@ -75,8 +75,12 @@ def run_worker(command):
             )
             return json.loads(reply.stdout)
 
-        if not invoke("qr", text="sample")["image"].startswith("iVBOR"):
-            raise AssertionError("QR failed")
+        for unsupported in ("sign", "qr"):
+            try:
+                invoke(unsupported, text="sample")
+            except subprocess.CalledProcessError:
+                continue
+            raise AssertionError("unsupported command accepted")
         model = sample(48)
         model["timeZone"] = "Asia/Seoul"
         result = invoke("render", report=model, images={})
@@ -85,13 +89,12 @@ def run_worker(command):
         png = base64.b64decode(invoke("preview", page=2)["image"])
         if not png.startswith(b"\x89PNG"):
             raise AssertionError("preview failed")
-        if not invoke("sign")["ok"]:
-            raise AssertionError("sign failed")
+        (Path(directory) / "draft.pdf").rename(Path(directory) / "signed.pdf")
         verified = invoke("verify")
         if verified != {
-            "signature": "intact",
+            "signature": "missing",
             "attachment": "match",
-            "trust": "self_signed",
+            "trust": "unknown",
             "reportId": "A" * 22,
         }:
             raise AssertionError(verified)
@@ -111,8 +114,6 @@ class SmokeTest(unittest.TestCase):
             self.assertEqual(document.count_attachments(), 1)
             self.assertEqual(document.get_attachment(0).get_name(), "record.json")
             raw = pdfium.raw
-            self.assertEqual(raw.FPDF_GetSignatureCount(document), 1)
-            signature = raw.FPDF_GetSignatureObject(document, 0)
-            self.assertEqual(raw.FPDFSignatureObj_GetDocMDPPermission(signature), 1)
+            self.assertEqual(raw.FPDF_GetSignatureCount(document), 0)
             self.assertIn(sample()["projectLabel"], document[0].get_textpage().get_text_bounded())
         self.assertIn(b"/Link", data)

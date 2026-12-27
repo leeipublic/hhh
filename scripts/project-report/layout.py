@@ -19,7 +19,7 @@ from reportlab.pdfbase.ttfonts import TTFont
 from reportlab.pdfgen.canvas import Canvas
 
 from sections import COLUMNS, LABELS, SECTIONS, display, rows
-from signing import attach
+from attachment import attach
 from validation import MAX_RECORD, PdfFileReader, attachment
 
 NAVY, TEAL, PALE, RULE = "#122D47", "#006C68", "#EDF6F6", "#CFDDE0"
@@ -261,6 +261,7 @@ def render(report, images):
     toc = list(dict.fromkeys(row.section for page in pages for row in page))
     for page_no, page in enumerate(pages, 1):
         text.put(canvas, "hhh   /   " + labels["title"], LEFT, 796, 10)
+        text.put(canvas, "hhh offline 버전 생성", 235, 39, 9)
         id_length = sum(text.glyph(ch)[1] * 8 for ch in report["reportId"])
         text.put(canvas, report["reportId"], LEFT + WIDTH - id_length, 796, 8)
         text.put(canvas, labels["overview"], LEFT, 39, 9, dest="overview")

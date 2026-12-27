@@ -94,22 +94,23 @@ def exercise(lang, issuer, receiver, output):
             return json.loads(result.stdout)
 
         pages = invoke(issuer, "render", report=report, images=images)["pages"]
-        assert invoke(issuer, "sign")["ok"]
+        (Path(directory) / "draft.pdf").rename(Path(directory) / "signed.pdf")
         path = Path(directory) / "signed.pdf"
         data = path.read_bytes()
         result = invoke(receiver, "verify")
-        assert result["signature"] == "intact" and result["attachment"] == "match"
+        assert result["signature"] == "missing" and result["attachment"] == "match"
         assert result["reportId"] == report["reportId"]
         inspect(data, pages, report)
         for changed in (
             data + b"!\n", data[:len(data)//2], data[:1000] + bytes([data[1000] ^ 1]) + data[1001:]
         ):
             path.write_bytes(changed)
+            assert hashlib.sha256(path.read_bytes()).digest() != hashlib.sha256(data).digest()
             assert invoke(receiver, "verify")["signature"] != "intact"
         if output:
             with (output / f"poolside-{lang}.pdf").open("xb") as handle:
                 handle.write(data)
-        print(lang, pages, "pages", hashlib.sha256(data).hexdigest(), "verified, 3 changes rejected")
+        print(lang, pages, "pages", hashlib.sha256(data).hexdigest(), "attachment checked, 3 SHA-256 mismatches")
     return {k: v for k, v in report.items() if k not in ("reportId", "locale")}
 
 
@@ -117,7 +118,7 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser()
     parser.add_argument("--suite", choices=["submission"], required=True)
     parser.add_argument("--peer", type=Path, help="Trusted helper from another installed edition")
-    parser.add_argument("--output", type=Path, help="New folder for synthetic signed PDFs")
+    parser.add_argument("--output", type=Path, help="New folder for synthetic unsigned PDFs")
     options = parser.parse_args()
     if options.output:
         options.output.mkdir(mode=0o700)

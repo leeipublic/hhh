@@ -30,14 +30,14 @@ LABELS = {
     "yue-Hant": "項目工作記錄|概覽|每日記錄|工作階段|區間|檔案|儲存|場景|應用程式|應用活動|錄影|限制|驗證",
 }
 GUIDE = {
-    "en": "Check the signature in hhh. Compare the PDF SHA-256 received separately to detect replacement. A local signature cannot establish identity, authorship, time or completeness. The attachment is readable by anyone with this PDF.",
-    "ko": "hhh에서 서명을 확인하세요. 파일 교체 여부는 별도로 받은 PDF 지문과 대조하세요. 자체 서명은 신원, 창작 사실, 기록 시점이나 누락 여부를 증명하지 않습니다. PDF를 받은 사람은 첨부 자료도 읽을 수 있습니다.",
-    "fr": "Vérifiez la signature dans hhh et comparez le SHA-256 du PDF reçu séparément. La signature locale ne garantit ni identité, ni auteur, ni date, ni exhaustivité. La pièce jointe est lisible par tous les destinataires.",
-    "it": "Verifica la firma in hhh e confronta il codice SHA-256 del PDF ricevuto separatamente. La firma locale non garantisce identità, paternità, data o completezza. Tutti i destinatari possono leggere l'allegato.",
-    "es": "Verifica la firma en hhh y compara el SHA-256 del PDF recibido por separado. La firma local no acredita identidad, autoría, fecha ni integridad del historial. Los destinatarios pueden leer el adjunto.",
-    "ja": "hhh で署名を確認し、別途受け取った PDF の SHA-256 と照合してください。自己署名は本人性、作者、時刻、記録の完全性を証明しません。受信者は添付ファイルを読めます。",
-    "zh-Hans": "在 hhh 中检查签名，并与单独收到的 PDF SHA-256 比对。自签名不能证明身份、作者、时间或记录完整性。收件人均可读取附件。",
-    "yue-Hant": "請在 hhh 檢查簽署，並與另行收到的 PDF SHA-256 比對。自簽署不能證明身分、作者、時間或記錄完整性。收件人均可讀取附件。",
+    "ko": "무서명 PDF입니다. 별도로 받은 SHA-256과 대조하세요. 수신자는 첨부 자료를 읽을 수 있습니다.",
+    "en": "Unsigned PDF. Compare SHA-256 separately. Anyone with the file can read the attachment.",
+    "es": "PDF sin firma. Compare SHA-256 por separado. El adjunto es legible por todos.",
+    "fr": "PDF non signé. Comparez le SHA-256 séparément. La pièce jointe est lisible par tous.",
+    "it": "PDF non firmato. Confronta SHA-256 separatamente. Tutti possono leggere l’allegato.",
+    "ja": "署名なし。別途 SHA-256 を照合してください。添付は誰でも読めます。",
+    "zh-Hans": "无签名。请另行核对 SHA-256。所有人均可读取附件。",
+    "yue-Hant": "無簽署。請另行核對 SHA-256。所有人均可讀取附件。",
 }
 # The public field codes are retained beside translated section names.
 COLUMNS = {

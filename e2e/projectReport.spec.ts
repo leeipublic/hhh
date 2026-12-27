@@ -156,12 +156,12 @@ test("full project from filtered Explore, cancellation, stale preview, issue and
   await dialog.getByRole("combobox").selectOption("en");
   await click("미리보기");
   await page.evaluate(() => Reflect.set(window, "stale", true));
-  await click("서명하고 저장");
+  await click("PDF 저장 · hhh offline 버전 생성");
   await expect(dialog.getByRole("alert")).toContainText("다시");
   await expect(dialog.getByRole("img")).toHaveCount(0);
   await page.evaluate(() => Reflect.set(window, "stale", false));
   await click("미리보기");
-  await click("서명하고 저장");
+  await click("PDF 저장 · hhh offline 버전 생성");
   await expect(dialog.getByText("a".repeat(64))).toBeVisible();
   await click("닫기");
   await expect(page.getByLabel("기록 검색")).toHaveValue("원고");
@@ -232,10 +232,10 @@ test("cancel collection, revoke consent and retry a cancelled native save from a
     Reflect.set(window, "cancelSave", true);
   });
   await click("미리보기");
-  await click("서명하고 저장");
+  await click("PDF 저장 · hhh offline 버전 생성");
   await expect(dialog.getByRole("img")).toBeVisible();
   await page.evaluate(() => Reflect.set(window, "cancelSave", false));
-  await click("서명하고 저장");
+  await click("PDF 저장 · hhh offline 버전 생성");
   await expect(dialog.getByText("a".repeat(64))).toBeVisible();
   const actions = await calls(page);
   expect(actions.filter(([cmd]: string[]) => cmd === "report_issue")).toEqual([

@@ -10,16 +10,8 @@ from pathlib import Path
 
 import fastjsonschema
 import pypdfium2 as pdfium
-from cryptography import x509
 from pyhanko.pdf_utils import generic
 from pyhanko.pdf_utils.reader import PdfFileReader
-from pyhanko.sign.fields import MDPPerm
-from pyhanko.sign.validation import validate_pdf_signature
-from pyhanko_certvalidator import ValidationContext
-
-# A missing trusted issuer is expected for every issuance. Do not log certificate fields.
-logging.getLogger("pyhanko").disabled = True
-logging.getLogger("pyhanko.sign.validation.generic_cms").disabled = True
 MAX_FILE = 512 * 1024 * 1024
 MAX_RECORD = 64 * 1024 * 1024
 ASSETS = Path(sys._MEIPASS) if getattr(sys, "frozen", False) else Path(__file__).resolve().parents[2]
@@ -124,40 +116,10 @@ def verify(data):
         reader = PdfFileReader(BytesIO(data), strict=True)
         if reader.encrypted:
             return result("unsupported")
-        signatures = reader.embedded_signatures
-    except Exception:  # noqa: BLE001 - keep parser and path details inside the child
-        return result("unreadable")
-    if not signatures:
-        return result("missing")
-    if len(signatures) != 1:
-        return result("unsupported")
-    sig = signatures[0]
-    try:
-        if (
-            sig.signed_revision != reader.xrefs.total_revisions - 1
-            or sig.evaluate_signature_coverage().name != "ENTIRE_FILE"
-        ):
-            return result("changed")
-        if (
-            sig.docmdp_level != MDPPerm.NO_CHANGES
-            or sig.md_algorithm != "sha256"
-            or reader.root["/Perms"].raw_get("/DocMDP") != sig.sig_field.raw_get("/V")
-        ):
+        if "/AcroForm" in reader.root or "/Perms" in reader.root:
             return result("unsupported")
-        # No OS trust store, network fetches, or user-supplied trust anchors.
-        context = ValidationContext(trust_roots=[], allow_fetching=False)
-        status = validate_pdf_signature(
-            sig, signer_validation_context=context, ts_validation_context=context
-        )
-        if not status.intact:
+        if not data.endswith(b"%%EOF\n"):
             return result("changed")
-        if not status.valid or not status.docmdp_ok:
-            return result("invalid")
-        cert = x509.load_der_x509_certificate(sig.signer_cert.dump())
-        cert.verify_directly_issued_by(cert)
-    except Exception:  # noqa: BLE001 - keep parser and path details inside the child
-        return result("invalid")
-    try:
         if not check_objects(reader.root):
             return result("unsupported")
         raw = attachment(reader)
@@ -171,6 +133,6 @@ def verify(data):
             "/Subject"
         ] != f"record.json {report_id} {digest}" or not visible_report(data, report_id, digest):
             return result("invalid", "mismatch")
-        return result("intact", "match", "self_signed", report_id)
+        return result("missing", "match", "unknown", report_id)
     except Exception:  # noqa: BLE001 - keep parser and path details inside the child
         return result("unsupported")

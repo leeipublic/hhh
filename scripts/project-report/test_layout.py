@@ -8,7 +8,6 @@ import pypdfium2 as pdfium
 from PIL import Image
 
 from layout import HEIGHT, LABELS, Row, check_coverage, heading, paginate, render
-from signing import sign
 from test_smoke import sample
 from validation import PdfFileReader, attachment, verify
 
@@ -48,7 +47,7 @@ class LayoutTest(unittest.TestCase):
         draft, _ = render(report, images)
         record = attachment(PdfFileReader(io.BytesIO(draft)))
         self.assertEqual(record, json.dumps(report, ensure_ascii=False, separators=(",", ":")).encode())
-        self.assertEqual(verify(sign(draft))["signature"], "intact")
+        self.assertEqual(verify(draft)["attachment"], "match")
 
     def test_min_pages_against_exhaustive_breaks(self):
         for lengths in [(195, 140, 65, 260, 400, 190), (245, 400, 320, 80, 47)]:
@@ -251,13 +250,6 @@ class CalendarAndCoverageTest(unittest.TestCase):
         self.assertIn("2025-03-09 UTC", table["scenes"][0])
         self.assertTrue(any(d[1] == "23:00:00" for d in table["days"]))
         self.assertTrue(any("00:00:00.002600" in d[0] for d in table["overview"]))
-
-    def test_local_qr(self):
-        from worker import run
-
-        result = run("qr", {"text": "https://example.org/" + "A"*22})
-        self.assertTrue(result["image"].startswith("iVBOR"))
-
 
 class SubmissionTimeTest(unittest.TestCase):
     def test_elapsed_time_preserves_subseconds_and_long_hours(self):

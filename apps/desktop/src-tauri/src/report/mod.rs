@@ -1,5 +1,5 @@
 //! Issuance is scoped to one immutable preview. Keep all paths, originals,
-//! images and the signing process out of the webview.
+//! images and document processing out of the webview.
 #[cfg(test)]
 mod job_tests;
 mod snapshot;
@@ -261,24 +261,8 @@ fn issue(app: AppHandle, job_id: String) -> Result<Option<Value>> {
     if job.draft.get() != Some(&hash(&draft)) {
         return Err(STALE);
     }
-    let signed = job.dir.path().join("signed.pdf");
-    if !signed.exists() && job.run("sign", b"{}".to_vec())?["ok"] != true {
-        return Err(FAILED);
-    }
-    let data = read_pdf(&signed)?;
-    if !data.starts_with(&draft) {
-        return Err(STALE);
-    }
-    drop(draft);
+    let data = draft;
     let digest = hash(&data);
-    let checked = job.run("verify", b"{}".to_vec())?;
-    if checked["signature"] != "intact"
-        || checked["attachment"] != "match"
-        || checked["reportId"] != job.id
-        || hash(&read_pdf(&signed)?) != digest
-    {
-        return Err(FAILED);
-    }
     let check = (job.project.clone(), parent.clone());
     app.state::<Host>()
         .call(move |p| p.report_check(&check.0, Some(&check.1)))?;
@@ -368,10 +352,6 @@ fn read_pdf(path: &Path) -> Result<Vec<u8>> {
     }
     Ok(data)
 }
-#[cfg(hhh_online)] #[rustfmt::skip] #[path = "../online/report_qr.rs"] mod online_ext;
-#[cfg(hhh_online)]
-pub use online_ext::qr;
-
 pub(crate) fn verify_selected(app: &AppHandle, expected: Option<String>) -> Result<Option<Value>> {
     let expected = reference(expected)?;
     let Some(selected) = app

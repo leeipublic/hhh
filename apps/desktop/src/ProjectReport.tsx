@@ -295,7 +295,7 @@ function Draft({
           disabled={!src || loaded !== page}
           onClick={issue}
         >
-          {t("report.issue")}
+          {t("report.issue")} · hhh offline 버전 생성
         </button>
       </div>
     </>
