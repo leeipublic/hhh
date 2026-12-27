@@ -130,7 +130,7 @@ void begin(IMFTransform *t) {
 uint8_t clip(int n) { return static_cast<uint8_t>(std::clamp(n, 0, 255)); }
 
 #ifdef _M_X64
-// Four visible BGRA pixels at a time, using only the x64 SSE2 baseline.
+// Eight visible BGRA pixels at a time, using only the x64 SSE2 baseline.
 // Pair blue and red so the multiply-add evaluates two terms per lane.
 struct Channels {
     __m128i br, ga;
@@ -143,27 +143,36 @@ struct Channels {
         return _mm_add_epi32(_mm_madd_epi16(br, _mm_setr_epi16(b,r,b,r,b,r,b,r)),
                              _mm_madd_epi16(ga, _mm_setr_epi16(g,0,g,0,g,0,g,0)));
     }
-    void writeY(uint8_t *dst) const {
-        auto y = _mm_srli_epi32(_mm_add_epi32(weighted(25,129,66),
-                                               _mm_set1_epi32(128 + 16 * 256)), 8);
-        auto packed = _mm_packs_epi32(y,y);
-        auto four = _mm_cvtsi128_si32(_mm_packus_epi16(packed,packed));
-        memcpy(dst, &four, 4);
-    }
     static __m128i blocks(__m128i top, __m128i bottom) {
         auto v = _mm_add_epi16(top, bottom);
         return _mm_add_epi16(v, _mm_srli_si128(v, 4));
     }
-    void writeUV(const Channels &bottom, uint8_t *dst) const {
-        Channels sums{blocks(br, bottom.br), blocks(ga, bottom.ga)};
-        auto u = sums.weighted(112,-74,-38);
-        auto v = sums.weighted(-18,-94,112);
-        auto uv = _mm_unpacklo_epi32(_mm_shuffle_epi32(u, _MM_SHUFFLE(0,0,2,0)),
-                                     _mm_shuffle_epi32(v, _MM_SHUFFLE(0,0,2,0)));
-        auto values = _mm_srli_epi32(_mm_add_epi32(uv, _mm_set1_epi32(512 + 128 * 1024)), 10);
-        auto packed = _mm_packs_epi32(values, values);
-        auto four = _mm_cvtsi128_si32(_mm_packus_epi16(packed, packed));
-        memcpy(dst, &four, 4);
+    __m128i luma() const {
+        return _mm_srli_epi32(_mm_add_epi32(weighted(25,129,66),
+                                              _mm_set1_epi32(128 + 16 * 256)), 8);
+    }
+    static void store8(uint8_t *dst, __m128i first, __m128i second) {
+        auto words = _mm_packs_epi32(first, second);
+        _mm_storel_epi64(reinterpret_cast<__m128i *>(dst), _mm_packus_epi16(words, words));
+    }
+    static __m128i cells(__m128i a, __m128i b, __m128i c, __m128i d) {
+        // Pick lanes 0 and 2 of both sums. Each represents a 2x2 cell.
+        return _mm_castps_si128(_mm_shuffle_ps(_mm_castsi128_ps(blocks(a,b)),
+                _mm_castsi128_ps(blocks(c,d)), _MM_SHUFFLE(2,0,2,0)));
+    }
+    static void write8(const uint8_t *src, size_t stride, uint8_t *y, uint32_t w, uint8_t *uv) {
+        auto top = load(src), top2 = load(src + 16);
+        auto bottom = load(src + stride), bottom2 = load(src + stride + 16);
+        store8(y, top.luma(), top2.luma());
+        store8(y + w, bottom.luma(), bottom2.luma());
+        Channels sums{cells(top.br,bottom.br,top2.br,bottom2.br),
+                      cells(top.ga,bottom.ga,top2.ga,bottom2.ga)};
+        auto chroma = [](__m128i v) {
+            return _mm_srli_epi32(_mm_add_epi32(v, _mm_set1_epi32(512 + 128 * 1024)), 10);
+        };
+        auto u = chroma(sums.weighted(112,-74,-38));
+        auto v = chroma(sums.weighted(-18,-94,112));
+        store8(uv, _mm_unpacklo_epi32(u,v), _mm_unpackhi_epi32(u,v));
     }
 };
 
@@ -176,13 +185,8 @@ void toNv12(const uint8_t *bgra, size_t stride, uint8_t *y, uint32_t w, uint32_t
     for (uint32_t row = 0; row < h; row += 2) {
         uint32_t x = 0;
 #ifdef _M_X64
-        for (; x + 4 <= w; x += 4) {
-            auto top = Channels::load(bgra + 4*x);
-            auto bottom = Channels::load(bgra + stride + 4*x);
-            top.writeY(y + x);
-            bottom.writeY(y + w + x);
-            top.writeUV(bottom, uv + x);
-        }
+        for (; x + 8 <= w; x += 8)
+            Channels::write8(bgra + 4*x, stride, y + x, w, uv + x);
 #endif
         for (; x < w; x += 2) {
             int b = 0, g = 0, r = 0;

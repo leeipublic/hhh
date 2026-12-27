@@ -9,6 +9,7 @@
 // "coverage 3" tests refusal and per-track stop. It never counts as a UHD run.
 // "blocked" holds the call that connects to Windows capture, as seen after a
 // resume from standby. It needs no working capture service.
+// "slow-start 3" delays setup past the first-frame limit.
 // No screenshots, video files or desktop contents are exported.
 #define HHH_CAPTURE_TEST
 #include "capture.cpp"
@@ -370,6 +371,20 @@ uint64_t cpu() {
     auto ticks = [](FILETIME f){return (uint64_t(f.dwHighDateTime)<<32) | f.dwLowDateTime;};
     return (ticks(kernel) + ticks(user)) / 10;
 }
+// Reproduce a slow setup that returns after the first-frame deadline but
+// before the outer worker limit. This is a failed start, not a held worker.
+int slowStartChecks(Child &child, HWND first) {
+    static Stats red{1};
+    beforeSession = [] { Sleep(5100); };
+    auto a = start(first, child.info.dwProcessId, red);
+    printf("late setup status=%d code=%lld sessions=%d samples=%d\n",
+           red.startStatus, red.startCode, capturesStarted.load(), red.samples.load());
+    if (a || red.startStatus != Failed || red.startCode != HRESULT_FROM_WIN32(ERROR_TIMEOUT))
+        return 39;
+    if (capturesStarted || red.samples || red.thumbs || red.bytes || red.releases) return 40;
+    return 0;
+}
+
 // Windows never answers the first window. The caller must get its thread back,
 // a second window must be refused at once, and nothing may be released while
 // the held worker can still use it.
@@ -444,6 +459,7 @@ int wmain(int argc, wchar_t **argv) try {
         int result = samplerChecks();
         return result ? result : guardChecks();
     }
+    bool slowStart = false;
     bool childMode = argc==4 && !wcscmp(argv[3], L"child");
     const wchar_t *mode = argc==1 ? L"normal" : argv[1];
     if (argc==3 || childMode) {
@@ -455,7 +471,9 @@ int wmain(int argc, wchar_t **argv) try {
         uhd = layered || !wcscmp(mode, L"4k");
         coverage = !wcscmp(mode, L"coverage");
         blocked = !wcscmp(mode, L"blocked");
-        if (!stills && !four && !uhd && !coverage && !blocked && wcscmp(mode, L"normal")) return 9;
+        slowStart = !wcscmp(mode, L"slow-start");
+        if (!stills && !four && !uhd && !coverage && !blocked && !slowStart &&
+            wcscmp(mode, L"normal")) return 9;
         if (childMode) return windows();
     } else if (argc != 1) return 9;
     printf("support %d unlocked %d\n",hhh_media_supported(),unlocked());
@@ -479,6 +497,7 @@ int wmain(int argc, wchar_t **argv) try {
     if (!first || !second || !cover) return 4;
     if (coverage) return coverageChecks(child, first, second);
     if (blocked) return blockedChecks(child, first, second);
+    if (slowStart) return slowStartChecks(child, first);
     Stats red{1}, green{2};
     auto a = start(first,child.info.dwProcessId,red);
     if (!a) return 5;
