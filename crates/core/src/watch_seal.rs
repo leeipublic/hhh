@@ -301,6 +301,25 @@ impl Tracker {
         Some(())
     }
 
+    // A forced commit can stall for longer than the remaining lifetime of
+    // several siblings. Fill the existing reader slots and reuse the ones
+    // that finish promptly. Only the current turn's due replacements may
+    // join. Never wait for a future deadline or for another project's slot.
+    fn start_due_replacements(&mut self, notices: &[(Instant, Event)], group: &[batch::Held]) {
+        let now = Instant::now();
+        let end = now + batch::STALL / 2;
+        while self.start_due_replacement(notices).is_some() {
+            if Instant::now() >= end || !self.pending.another_replacement(now, group) {
+                break;
+            }
+            if !hashing::Permit::available(false) {
+                self.pending
+                    .wait_for_reader(end.saturating_duration_since(Instant::now()));
+            }
+            self.collect_finished();
+        }
+    }
+
     /// Commit every version sealed before the first of these notices was
     /// received. One that was sealed later stays: an unread notice might be
     /// about it. Never drains the inbox, and what is refused goes back to the
@@ -360,7 +379,7 @@ impl Tracker {
             });
         }
         if !group.is_empty() {
-            self.start_due_replacement(notices);
+            self.start_due_replacements(notices, &group);
         }
         let outcome = self.store_group(group);
         let mut result = outcome.fatal;

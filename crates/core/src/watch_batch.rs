@@ -54,7 +54,16 @@ fn weight(opened: &crate::scope::Kept, write: &Write) -> u64 {
     opened.size + write.tokens.as_ref().map_or(0, |t| t.len() as u64 * 32)
 }
 pub(super) fn full(held: &[&Ready]) -> bool {
-    held.len() >= FILES || held.iter().map(|r| r.bytes()).sum::<u64>() >= HELD_BYTES
+    full_with_group(held, &[])
+}
+pub(super) fn full_with_group(held: &[&Ready], group: &[Held]) -> bool {
+    held.len() + group.len() >= FILES
+        || held
+            .iter()
+            .map(|r| r.bytes())
+            .chain(group.iter().map(|h| weight(&h.opened, &h.write)))
+            .sum::<u64>()
+            >= HELD_BYTES
 }
 
 /// A verified result on its way into a shared transaction.

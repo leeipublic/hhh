@@ -776,3 +776,71 @@ fn a_due_replacement_can_finish_while_another_group_is_written() {
     d.chain(file, 3);
     d.chain("a.tscn", 2);
 }
+
+#[test]
+fn three_due_replacements_can_use_two_readers_during_a_group_commit() {
+    let mut d = desk();
+    let files = ["a.rpp", "b.rpp", "c.rpp"];
+    let song = |n| format!("<REAPER_PROJECT 0.1 \"7.0\"\n  TEMPO {n} 4 4\n>\n");
+    for file in files {
+        fs::write(d.path(file), song(1)).unwrap();
+        d.tell(Instant::now(), CREATE, file);
+    }
+    assert_eq!(d.finish().len(), files.len());
+    let replace = |d: &Desk, at, n| {
+        for file in files {
+            let tmp = format!("{file}.tmp");
+            fs::write(d.path(&tmp), song(n)).unwrap();
+            d.tell(at, CREATE, &tmp);
+            d.tell(at, MODIFY, &tmp);
+            d.tell(at, REMOVE, file);
+            fs::rename(d.path(&tmp), d.path(file)).unwrap();
+            d.tell(at, FROM, &tmp);
+            d.tell(at, TO, file);
+        }
+    };
+    d.save_and_hold(&["a.tscn"], "first");
+    let at = Instant::now() - QUIET;
+    replace(&d, at, 2);
+    assert!(d.read().unwrap().is_empty());
+    for file in files {
+        let path = d.path(file);
+        let mut job = d.t.pending.remove(&path).unwrap();
+        d.t.claim(&path, &mut job).unwrap();
+        assert!(job.replace.is_some());
+        assert_eq!(d.t.prepare(&path, &mut job), Err("checking"));
+        job.queued = at;
+        job.due = job.verification_due(Instant::now());
+        d.t.pending.insert_if_absent(path, job);
+    }
+    let second = d.hash(files[0]);
+    let end = Instant::now() + Duration::from_secs(20);
+    while !hashing::Permit::available(false) {
+        assert!(Instant::now() < end);
+        std::thread::sleep(MS);
+    }
+    d.write("a.tscn", "second");
+    d.tell(Instant::now(), MODIFY, "a.tscn");
+    assert_eq!(d.read().unwrap().len(), 1);
+    // Neither the third path nor the second can rely on another tick
+    // between the forced commit and the following overwrite.
+    for file in files {
+        let job = &d.t.pending.jobs[&d.path(file)];
+        if let Some(worker) = &job.worker {
+            while !worker.ready() {
+                assert!(Instant::now() < end);
+                std::thread::sleep(MS);
+            }
+        }
+    }
+    replace(&d, Instant::now(), 3);
+    assert_eq!(d.read().unwrap().len(), files.len());
+    for file in files {
+        assert_eq!(d.head(file).unwrap().hash, second);
+    }
+    d.finish();
+    for file in files {
+        d.chain(file, 3);
+    }
+    d.chain("a.tscn", 2);
+}

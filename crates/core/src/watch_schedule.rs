@@ -159,6 +159,23 @@ impl Pending {
         !self.ready.is_empty()
     }
     #[cfg(windows)]
+    pub(super) fn another_replacement(&self, now: Instant, group: &[batch::Held]) -> bool {
+        if !self
+            .live
+            .small
+            .first()
+            .is_some_and(|(due, path)| *due <= now && self.jobs[path].replace.is_some())
+        {
+            return false;
+        }
+        let held: Vec<_> = self
+            .ready
+            .iter()
+            .filter_map(|(_, path)| self.jobs[path].ready.as_deref())
+            .collect();
+        !batch::full_with_group(&held, group)
+    }
+    #[cfg(windows)]
     pub(super) fn being_read(&self) -> Vec<PathBuf> {
         self.reading.iter().map(|(_, path)| path.clone()).collect()
     }
