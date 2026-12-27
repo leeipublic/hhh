@@ -220,6 +220,23 @@ fn busy_optional_settings_do_not_cost_an_intermediate_save() {
     fs::create_dir(&root).unwrap();
     let db = base.join("history.sqlite");
     list_other_files(&db, &root);
+    // A previously selected format might have been revoked. If the list
+    // cannot be checked now, its earlier answer must not be reused.
+    catalog::report(
+        &db,
+        &Scope::new(&root, &[]).unwrap(),
+        KEY,
+        Query {
+            local: Some(catalog::LocalPolicy {
+                formats: ["ai", "clip", "dwg", "blend", "prproj", "rpp"]
+                    .into_iter()
+                    .map(String::from)
+                    .collect(),
+            }),
+            ..Default::default()
+        },
+    )
+    .unwrap();
     let mut t = record(&db, &root);
     let idle = |t: &mut Tracker| {
         let end = Instant::now() + Duration::from_secs(30);
@@ -255,6 +272,9 @@ fn busy_optional_settings_do_not_cost_an_intermediate_save() {
     while start.elapsed() < Duration::from_secs(2) {
         delivered.extend(t.tick_batch(Duration::from_millis(10)).unwrap());
     }
+    let first = t.rows().unwrap();
+    assert_eq!(first.len(), 6);
+    assert!(first.iter().all(|row| row.get("detail_v2").is_none()));
     save(2);
     drop(busy);
     while start.elapsed() < Duration::from_secs(3) || t.pending() > 0 {

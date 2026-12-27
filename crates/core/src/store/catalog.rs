@@ -381,11 +381,11 @@ pub(crate) fn optional_versions(
     )
     .map_err(storage)?;
     // The other-file inventory holds an exclusive lock while syncing. The
-    // default five-second wait here can occupy both live readers past the
-    // next save. Bound only this read-only check, never a ledger write or a
-    // recovery scan. An unavailable choice cannot authorize extra analysis.
+    // default wait can occupy both live readers past the next save. Even
+    // short retries add up across a burst. Never wait on this optional
+    // check. No choice means no extra analysis. Recovery still waits.
     if cfg!(windows) && live {
-        db.busy_timeout(std::time::Duration::from_millis(15))
+        db.busy_timeout(std::time::Duration::ZERO)
             .map_err(storage)?;
     }
     db.execute_batch("PRAGMA trusted_schema=OFF")
