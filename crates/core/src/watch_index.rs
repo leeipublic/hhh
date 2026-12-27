@@ -799,6 +799,9 @@ impl State {
             }
             if done && !partial && !self.cancel.load(Ordering::Acquire) {
                 cat.summary(&page.counts, !page.incomplete, missed.len())?;
+                if !page.incomplete && missed.is_empty() && self.session.is_none() {
+                    cat.finish_recovery()?;
+                }
             }
             let result = Page {
                 files: candidates,
@@ -841,7 +844,17 @@ impl Tracker {
             .try_send(Command::Prepare)
             .map_err(|_| "index")
     }
+    pub(super) fn recording_marker(&self, active: bool) -> Result<()> {
+        if let (Some(db), Some(w)) = (&self.streaming, &self.index)
+            && w.enabled.load(Ordering::Acquire)
+            && (!active || !w.scanning)
+        {
+            crate::store::catalog::recording(db, &self.scope, &self.key, active)?;
+        }
+        Ok(())
+    }
     pub fn bind_session(&mut self, s: &str) -> Result<()> {
+        self.recording_marker(true)?;
         if let Some(w) = &self.index {
             w.send
                 .try_send(Command::Bind(s.to_owned(), std::time::SystemTime::now()))

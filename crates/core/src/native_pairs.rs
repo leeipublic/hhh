@@ -1,6 +1,25 @@
 //! File-level FSEvents supply an inode and a global event ID. Only accept
 //! consecutive rename endpoints. Never infer a pair from delivery time.
 use super::*;
+use unicode_normalization::UnicodeNormalization;
+
+// FSEvents can spell an APFS name in decomposed form. Compare only
+// canonical equivalents, never case-fold and never change a stored path.
+pub(super) fn same(a: &Path, b: &Path) -> bool {
+    a == b || matches!((a.to_str(), b.to_str()), (Some(x), Some(y)) if x.nfc().eq(y.nfc()))
+}
+
+pub(super) fn known<T>(paths: &BTreeMap<PathBuf, T>, event: &Path) -> Option<PathBuf> {
+    if paths.contains_key(event) {
+        return Some(event.to_owned());
+    }
+    if event.to_str()?.is_ascii() {
+        return None;
+    }
+    let mut matches = paths.keys().filter(|p| same(p, event));
+    let path = matches.next()?;
+    matches.next().is_none().then(|| path.clone())
+}
 use crate::scope::Opened;
 use std::{
     collections::VecDeque,
@@ -83,6 +102,23 @@ unsafe extern "C" fn receive(
         return;
     };
     let path = Path::new(raw);
+    let resolved;
+    let root = sink.scope.root();
+    let path = if path.starts_with(root) {
+        path
+    } else {
+        // The selected root itself may contain composed characters.
+        let mut parts = path.components();
+        if !root.components().all(|c| {
+            parts
+                .next()
+                .is_some_and(|v| same(c.as_os_str().as_ref(), v.as_os_str().as_ref()))
+        }) {
+            return;
+        }
+        resolved = root.join(parts.as_path());
+        &resolved
+    };
     if sink.scope.approved(path).is_err() {
         return;
     }
@@ -170,7 +206,12 @@ fn temporary(path: &Path, target: Option<&Path>) -> bool {
                 .rsplit_once('.')
                 .map(|(n, _)| n)
         });
-    base.is_some_and(|s| target.is_none_or(|t| t.file_name().is_some_and(|n| n == s)))
+    base.is_some_and(|s| {
+        target.is_none_or(|t| {
+            t.file_name()
+                .is_some_and(|n| same(Path::new(n), Path::new(s)))
+        })
+    })
 }
 
 // Blender moves the old generation to <name>.blend1 before installing
@@ -287,16 +328,16 @@ impl Pairs {
         let Ok(mut events) = self.sink.events.lock() else {
             return;
         };
-        let mut target = events
-            .iter()
-            .filter(|e| !e.temp && e.path == to && e.inode == md.ino() && e.flags & RENAME != 0);
+        let mut target = events.iter().filter(|e| {
+            !e.temp && same(&e.path, to) && e.inode == md.ino() && e.flags & RENAME != 0
+        });
         let Some(seq) = target.next().map(|e| e.seq) else {
             return;
         };
         if target.next().is_none()
             && events.iter().any(|e| {
                 !e.temp
-                    && e.path == from
+                    && same(&e.path, from)
                     && e.inode == md.ino()
                     && e.seq.checked_add(1) == Some(seq)
             })
@@ -314,9 +355,9 @@ impl Pairs {
         let md = opened.file.metadata().ok()?;
         let mut events = self.sink.events.lock().ok()?;
         events.retain(|e| e.at.elapsed() < RETENTION);
-        let mut arrivals = events
-            .iter()
-            .filter(|e| !e.temp && e.path == path && e.inode == md.ino() && e.flags & RENAME != 0);
+        let mut arrivals = events.iter().filter(|e| {
+            !e.temp && same(&e.path, path) && e.inode == md.ino() && e.flags & RENAME != 0
+        });
         let to = arrivals.next()?;
         if !near_queue(queued, to.at) || arrivals.next().is_some() {
             return None;
@@ -329,7 +370,11 @@ impl Pairs {
         }
         if from.temp {
             let old = old?;
-            if from.path.parent() != path.parent()
+            if !from
+                .path
+                .parent()
+                .zip(path.parent())
+                .is_some_and(|(a, b)| same(a, b))
                 || !temporary(&from.path, Some(path))
                 || old == opened.identity
             {
@@ -342,13 +387,13 @@ impl Pairs {
             // after the pair. A prior unlink then create has no such proof.
             let displaced = events.iter().find(|e| {
                 to.seq.checked_add(1) == Some(e.seq)
-                    && e.path == path
+                    && same(&e.path, path)
                     && !e.temp
                     && e.flags & RENAME != 0
                     && old == format!("{}:{}", md.dev(), e.inode)
             })?;
             if events.iter().any(|e| {
-                e.path == path
+                same(&e.path, path)
                     && e.seq < to.seq
                     && e.inode == displaced.inode
                     && e.flags & REMOVED != 0
@@ -357,21 +402,21 @@ impl Pairs {
             }
             if events
                 .iter()
-                .any(|e| !e.temp && e.path == path && e.seq > displaced.seq)
+                .any(|e| !e.temp && same(&e.path, path) && e.seq > displaced.seq)
             {
                 return None;
             }
             Some(path.to_owned())
         } else {
             if old.is_some()
-                || from.path == path
+                || same(&from.path, path)
                 || crate::registry::format(&from.path) != crate::registry::format(path)
             {
                 return None;
             }
             if events
                 .iter()
-                .any(|e| !e.temp && (e.path == path || e.path == from.path) && e.seq > to.seq)
+                .any(|e| !e.temp && (same(&e.path, path) || e.path == from.path) && e.seq > to.seq)
             {
                 return None;
             }
@@ -390,7 +435,7 @@ fn isolated_displacement(
 ) -> bool {
     let mut matches = events
         .iter()
-        .filter(|e| !e.temp && e.path == path && e.at.elapsed() < RETENTION);
+        .filter(|e| !e.temp && same(&e.path, path) && e.at.elapsed() < RETENTION);
     let (Some(to), Some(prior), None) = (matches.next(), matches.next(), matches.next()) else {
         return false;
     };
@@ -408,6 +453,12 @@ fn isolated_displacement(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn temporary_name_compares_canonical_spellings_but_not_case() {
+        let target = Some(Path::new("한A.docx"));
+        assert!(temporary(Path::new("한A.docx~"), target));
+        assert!(!temporary(Path::new("한a.docx~"), target));
+    }
     #[test]
     fn coalesced_temporary_name_requires_a_unique_arrival_and_displacement() {
         let now = Instant::now();

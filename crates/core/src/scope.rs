@@ -441,6 +441,30 @@ impl Scope {
             .map(|(name, _)| name)
             .collect())
     }
+    /// Use the spelling enumerated by the same verified handles as the
+    /// inventory. Directory rename hints may have decomposed components.
+    #[cfg(target_os = "macos")]
+    pub(crate) fn directory_spelling(&self, path: &Path) -> Checked<PathBuf> {
+        let mut actual = self.root.clone();
+        for part in self.approved(path)? {
+            let name = part.to_str().ok_or(DENIED)?;
+            if name.is_ascii() {
+                actual.push(name);
+            } else {
+                let mut names = self
+                    .names(&actual)?
+                    .into_iter()
+                    .filter(|s| s.nfc().eq(name.nfc()));
+                actual.push(names.next().ok_or(DENIED)?);
+                if names.next().is_some() {
+                    return Err(DENIED);
+                }
+            }
+        }
+        self.approved(&actual)?;
+        Ok(actual)
+    }
+
     /// The file's folder still lists its name. An open can fail for a name
     /// that was renamed or deleted, which is not an unreadable file.
     pub(crate) fn listed(&self, path: &Path) -> Checked<bool> {

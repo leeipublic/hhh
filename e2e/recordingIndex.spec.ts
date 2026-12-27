@@ -1015,3 +1015,77 @@ for (const condition of ["hidden", "invalid", "stalled", "superseded"]) {
     },
   );
 }
+
+test("failed lookups retry independently and a lost write is reconciled once", async ({
+  page,
+  host,
+}) => {
+  await host();
+  await page.clock.install();
+  await page.addInitScript(() => {
+    const ipc = Reflect.get(window, "__TAURI_INTERNALS__");
+    const orig = ipc.invoke;
+    let enabled = true,
+      writes = 0,
+      folders = 0,
+      opened = false,
+      history = 0;
+    Reflect.set(window, "startFaults", () => {
+      opened = true;
+    });
+    ipc.invoke = async (cmd: string, args: any = {}) => {
+      if (cmd === "work_history" && opened) {
+        if (++history === 1) return [null];
+        return [
+          {
+            project: args.id,
+            id: "restored",
+            title: "Recovered",
+            parts: [{ at: 0 }],
+          },
+        ];
+      }
+      if (cmd !== "index_report") return orig(cmd, args);
+      if (args.query.policy) {
+        Reflect.set(window, "writes", ++writes);
+        enabled = args.query.policy.enabled;
+        return new Promise(() => {});
+      }
+      if (args.query.localCandidates && ++folders === 1) throw Error("offline");
+      return {
+        policy: { enabled, skip: true },
+        local: { formats: [], candidates: [] },
+        totals: {},
+        rows: [],
+        plus: "0",
+        minus: "0",
+        net: "0",
+      };
+    };
+  });
+  await page.goto("/");
+  const box = page.locator(".otherFiles").first();
+  const toggle = box.locator(".byteChoice [role=switch]");
+  await expect(toggle).toBeEnabled();
+  await page.evaluate(() => Reflect.get(window, "startFaults")());
+  await box.getByText("변경 내역과 제외 폴더", { exact: true }).click();
+  const alerts = box.getByRole("alert");
+  await expect(alerts).toHaveCount(2);
+  await alerts.first().getByRole("button").click();
+  await expect(alerts).toHaveCount(1);
+  await alerts.getByRole("button").click();
+  await expect(alerts).toHaveCount(0);
+  await expect(box.locator("option[value=restored]")).toHaveCount(1);
+  await toggle.click();
+  await expect(toggle).toBeDisabled();
+  await expect
+    .poll(() => page.evaluate(() => Reflect.get(window, "writes")))
+    .toBe(1);
+  await page.clock.fastForward(16000);
+  await expect(toggle).toBeEnabled();
+  await expect(toggle).toHaveAttribute("aria-checked", "false");
+  await expect(alerts).toHaveCount(1);
+  await alerts.getByRole("button").click();
+  await expect(alerts).toHaveCount(0);
+  expect(await page.evaluate(() => Reflect.get(window, "writes"))).toBe(1);
+});

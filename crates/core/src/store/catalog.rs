@@ -182,6 +182,7 @@ impl Creation {
 
 pub(crate) struct Catalog {
     pub quiet: bool,
+    recovering: bool,
     pub cancel: Arc<AtomicBool>,
     selection: u64,
     db: Connection,
@@ -276,6 +277,32 @@ fn put(db: &Connection, key: &[u8; 32], name: &str, value: &impl Serialize) -> R
         params![name, encode(key, name.as_bytes(), value)?],
     )
     .map_err(storage)?;
+    Ok(())
+}
+// The marker lives with the disposable inventory, never in a project file.
+// It authorizes comparison only against the same scope and consent revision.
+fn recording_tag(scope_id: &[u8; 32], revision: u64) -> [u8; 32] {
+    mac(scope_id, &revision.to_le_bytes())
+}
+pub(crate) fn recording(path: &Path, scope: &Scope, key: &[u8; 32], active: bool) -> Result<()> {
+    let path = resolved(path)?;
+    let db = connection(&path.with_extension("activity-index"))?;
+    db.execute(
+        "ATTACH DATABASE ? AS idx",
+        [path.with_extension("inventory").to_str().ok_or("index")?],
+    )
+    .map_err(storage)?;
+    if active {
+        let policy = get::<Policy>(&db, key, "policy")?.unwrap_or_default();
+        if policy.enabled {
+            let tag = recording_tag(&scope_key(scope, key, &policy)?, selection(&db, key)?);
+            db.execute("INSERT OR REPLACE INTO idx.recording VALUES(1,?)", [tag])
+                .map_err(storage)?;
+        }
+    } else {
+        db.execute("DELETE FROM idx.recording", [])
+            .map_err(storage)?;
+    }
     Ok(())
 }
 fn scope_key(scope: &Scope, key: &[u8; 32], policy: &Policy) -> Result<[u8; 32]> {
@@ -515,7 +542,7 @@ pub fn report(path: &Path, scope: &Scope, key: [u8; 32], q: Query) -> Result<Val
         }
     }
     Ok(
-        json!({"through":through,"mode":mode,"policy":policy,"local":local,"summary":summary,"rows":rows,"totals":totals,"plus":plus.to_string(),"minus":minus.to_string(),"net":(plus-minus).to_string()}),
+        json!({"through":through,"after":after,"mode":mode,"policy":policy,"local":local,"summary":summary,"rows":rows,"totals":totals,"plus":plus.to_string(),"minus":minus.to_string(),"net":(plus-minus).to_string()}),
     )
 }
 pub(crate) fn suggested(path: &Path) -> bool {
@@ -581,6 +608,18 @@ impl Catalog {
         )
         .map_err(storage)?;
         db.execute_batch("CREATE TABLE IF NOT EXISTS idx.files(k BLOB PRIMARY KEY,identity BLOB,g INTEGER,v BLOB); CREATE INDEX IF NOT EXISTS idx.by_file ON files(identity,g); CREATE TABLE IF NOT EXISTS idx.pass(n INTEGER PRIMARY KEY AUTOINCREMENT);").map_err(storage)?;
+        db.execute_batch(
+            "CREATE TABLE IF NOT EXISTS idx.recording(id INTEGER PRIMARY KEY,tag BLOB NOT NULL)",
+        )
+        .map_err(storage)?;
+        let recovering = policy.enabled
+            && db
+                .query_row(
+                    "SELECT EXISTS(SELECT 1 FROM idx.recording WHERE id=1 AND tag=?)",
+                    [recording_tag(&scope_id, selection)],
+                    |r| r.get::<_, bool>(0),
+                )
+                .map_err(storage)?;
         // A bounded page cache keeps random key inserts from repeatedly spilling
         // mid-batch. Keep rollback journals and synchronous commits on both DBs.
         db.execute_batch("PRAGMA idx.cache_size=-8192")
@@ -603,6 +642,7 @@ impl Catalog {
             generation,
             provisional: Default::default(),
             quiet: false,
+            recovering,
             selection,
             cancel: Arc::default(),
             warm: Vec::new(),
@@ -844,6 +884,17 @@ impl Catalog {
             pending,
         })
     }
+    fn comparison(&self, source: &[u8], old: Option<&Entry>, new: &Entry) -> Result<Option<Value>> {
+        let (Some(l), Some(result)) = (&self.local, &new.local) else {
+            return Ok(None);
+        };
+        let previous = match old {
+            Some(e) => local_formats::previous(&self.db, &l.key, source, e.hash, version(e))?,
+            None => None,
+        };
+        let format = crate::registry::local_format(Path::new(&new.path)).unwrap_or("");
+        Ok(Some(local_formats::detail(format, result, previous)))
+    }
     fn save(&self, k: &[u8], e: &Entry) -> Result<()> {
         #[cfg(test)]
         if let Some(code) = inject::save_failure(&e.path) {
@@ -915,7 +966,8 @@ impl Catalog {
         self.db.execute_batch("BEGIN IMMEDIATE").map_err(storage)?;
         let result = (|| {
             if self.cancel.load(Ordering::Acquire)
-                || (self.local.is_some() && self.selection != selection(&self.db, &self.key)?)
+                || ((self.local.is_some() || self.recovering)
+                    && self.selection != selection(&self.db, &self.key)?)
             {
                 return Err("cancelled");
             }
@@ -956,6 +1008,9 @@ impl Catalog {
         if let Some(detail) = local {
             event["local"] = detail;
         }
+        self.insert_change(event)
+    }
+    fn insert_change(&self, event: Value) -> Result<()> {
         self.db
             .execute("INSERT INTO changes(v) VALUES(x'')", [])
             .map_err(storage)?;
@@ -1167,6 +1222,10 @@ impl Catalog {
             })
             .optional()
             .map_err(storage)?;
+        let recover =
+            self.recovering && crate::registry::local_format(Path::new(&e.path)).is_some();
+        let mut changed = recover;
+        let mut previous = None;
         if let Some((row, g, identity, blob, verified)) = stored {
             let prior = decode::<Entry>(&self.key, &k, &blob);
             // A live hint may have won the race with enumeration.
@@ -1174,7 +1233,13 @@ impl Catalog {
                 prior?;
                 return Ok(());
             }
-            if let Ok(old) = prior
+            if recover {
+                let old = prior.as_ref().map_err(|e| *e)?;
+
+                changed = old.size != e.size || old.hash.zip(e.hash).is_some_and(|(a, b)| a != b);
+            }
+            previous = prior.ok();
+            if let Some(old) = &previous
                 && let Some(at) = e.baseline_at.and_then(|n| i64::try_from(n).ok())
                 && old.hash == e.hash
                 && old.path == e.path
@@ -1199,7 +1264,36 @@ impl Catalog {
                 return Ok(());
             }
         }
-        self.save(&k, &e)
+        // A gap proves neither the edit time nor attribution. Save the new
+        // baseline and the observation in the same attached transaction.
+        let detail = if changed {
+            self.comparison(&k, previous.as_ref(), &e)?
+        } else {
+            None
+        };
+        self.save(&k, &e)?;
+        if changed {
+            let before = previous.map(|old| old.size.to_string());
+            let mut event = json!({"path":e.path,"from":null,"session":null,"kind":"unknown",
+                "at":now(),"before":before,"after":e.size.to_string(),"delta":null,"source":"rescan"});
+            if let Some(v) = detail {
+                event["local"] = v;
+            }
+            self.insert_change(event)?;
+        }
+        Ok(())
+    }
+    pub(crate) fn finish_recovery(&mut self) -> Result<()> {
+        if self.recovering {
+            self.db
+                .execute(
+                    "DELETE FROM idx.recording WHERE tag=?",
+                    [recording_tag(&self.scope_id, self.selection)],
+                )
+                .map_err(storage)?;
+            self.recovering = false;
+        }
+        Ok(())
     }
     pub(crate) fn promote_skipped(
         &mut self,
@@ -1418,20 +1512,7 @@ impl Catalog {
             }
         }
         // Compare with the basis of the version this save replaces.
-        let detail = match (&self.local, &new.local) {
-            (Some(l), Some(result)) => {
-                let source = moved_from.as_deref().unwrap_or(&k);
-                let previous = match &old {
-                    Some(e) => {
-                        local_formats::previous(&self.db, &l.key, source, e.hash, version(e))?
-                    }
-                    None => None,
-                };
-                let format = crate::registry::local_format(Path::new(&new.path)).unwrap_or("");
-                Some(local_formats::detail(format, result, previous))
-            }
-            _ => None,
-        };
+        let detail = self.comparison(moved_from.as_deref().unwrap_or(&k), old.as_ref(), &new)?;
         if let Some(from) = &moved_from {
             local_formats::forget(&self.db, from)?;
         }
