@@ -97,8 +97,11 @@ impl Proof {
     /// earlier: if it is there, two files traded their names, which is no save.
     fn vacated(&self, t: &Tracker, named: Option<std::time::SystemTime>) -> bool {
         let begun = Instant::now();
-        // That next save may take or leave the name between the two looks.
         for look in 0.. {
+            // The next save can take or leave the name while the directory
+            // is being read. If an inconclusive pair straddles the deadline,
+            // take one complete look at the boundary before giving up.
+            let retry = look < 3 || begun.elapsed() < LOOKS;
             if let Ok(other) = t.scope.stamp(&self.temp) {
                 let id = other.identity();
                 return !self.refilled
@@ -110,7 +113,7 @@ impl Proof {
             }
             match t.scope.confirmed_absent(&self.temp, &self.was.parent) {
                 Ok(true) => return true,
-                Ok(false) if look < 3 || begun.elapsed() < LOOKS => {}
+                Ok(false) if retry => {}
                 _ => break,
             }
         }
@@ -912,11 +915,23 @@ mod tests {
                         std::thread::sleep(Duration::from_millis(3));
                     }
                 });
-                let lost = (0..2000).filter(|_| !valid(&t)).count();
+                let lost = (0..2000)
+                    .filter(|_| {
+                        // No tick runs during these checks. Deliver the native
+                        // notices to the usual ignore_before filter so that
+                        // ignored writes cannot fill the callback queue.
+                        let mut ignored = true;
+                        while let Ok(event) = t.rx.try_recv() {
+                            ignored &= event.0 < cut && t.event(event).is_ok();
+                        }
+                        !valid(&t) || !ignored
+                    })
+                    .count();
                 done.store(true, Ordering::Release);
                 lost
             });
             assert_eq!(lost, 0, "{over}");
+            assert!(!t.lost.load(Ordering::Acquire), "notification overflow");
             // Record this one before the next kind of save.
             let end = Instant::now() + Duration::from_secs(20);
             while t.pending() > 0 {
