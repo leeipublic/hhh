@@ -4,6 +4,17 @@ use super::super::current;
 use super::*;
 use rusqlite::Transaction;
 
+#[cfg(windows)]
+impl Writer<'_> {
+    pub(crate) fn admit(self, epoch: u64, names: &[(&str, bool)]) -> Result<Vec<i64>> {
+        let tags = names
+            .iter()
+            .map(|(name, _)| self.store.path_key(name))
+            .collect();
+        Store::admit_batch(&self.store.cipher, self.tx, epoch, names, tags)
+    }
+}
+
 const DDL: &str = include_str!("../../migrations/001_live_intents.sql");
 
 fn check_owner(db: &Connection, epoch: u64) -> Result<i64> {
@@ -404,8 +415,17 @@ impl Store {
             .db
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(storage)?;
+        Self::admit_batch(&self.cipher, tx, epoch, names, tags)
+    }
+    fn admit_batch(
+        cipher: &Aes256Gcm,
+        tx: Transaction<'_>,
+        epoch: u64,
+        names: &[(&str, bool)],
+        tags: Vec<[u8; 32]>,
+    ) -> Result<Vec<i64>> {
         let epoch = check_owner(&tx, epoch)?;
-        let scope = approved_scope(&tx, &self.cipher)?;
+        let scope = approved_scope(&tx, cipher)?;
         let mut ids = Vec::with_capacity(names.len());
         for ((name, wanted), tag) in names.iter().zip(tags) {
             if !allowed(&scope, name) {
@@ -416,9 +436,9 @@ impl Store {
                     .map_err(storage)?;
                 continue;
             }
-            let seq = match enqueue(&tx, &self.cipher, epoch, &tag, name, 0) {
+            let seq = match enqueue(&tx, cipher, epoch, &tag, name, 0) {
                 Err("rescan") => {
-                    collapse(&tx, &self.cipher, epoch)?;
+                    collapse(&tx, cipher, epoch)?;
                     tx.commit().map_err(storage)?;
                     return Err("rescan");
                 }
@@ -724,6 +744,38 @@ mod tests {
         assert!(!store.queue_status().unwrap().dirty);
         store.db.execute("DELETE FROM locations", []).unwrap();
         assert!(store.queue_status().unwrap().dirty);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn reserved_writer_restores_timeout_and_cannot_split_an_admission() {
+        use std::time::Duration;
+        let (_dir, mut store, epoch) = fixture();
+        let limit = Duration::from_millis(137);
+        store.wait_for_locks(limit);
+        let a = "a.tscn";
+        let b = "b.tscn";
+        let reserve = || {
+            store
+                .reserve_writer(Duration::ZERO, limit)
+                .unwrap()
+                .unwrap()
+        };
+        let before = watermarks(&store.db).unwrap();
+        assert_eq!(
+            reserve().admit(epoch, &[(a, true), ("../outside.tscn", true)]),
+            Err("outside_scope")
+        );
+        assert_eq!(reserve().admit(epoch + 1, &[(a, true)]), Err("stale"));
+        assert_eq!(store.writer_timeout().unwrap(), limit);
+        assert_eq!(watermarks(&store.db).unwrap(), before);
+        assert_eq!(store.queue_status().unwrap().pending, 0);
+        let ids = reserve().admit(epoch, &[(a, true), (b, true)]).unwrap();
+        assert_eq!(store.writer_timeout().unwrap(), limit);
+        assert_eq!(store.queue_status().unwrap().pending, 2);
+        assert!(ids[0] < ids[1]);
+        assert_eq!(store.claim_intent(epoch, ids[0], a), Ok(0));
+        assert_eq!(store.claim_intent(epoch, ids[1], b), Ok(0));
     }
 
     #[test]

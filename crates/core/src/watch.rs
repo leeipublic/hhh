@@ -1748,6 +1748,9 @@ impl Tracker {
         let wanted: Vec<_> = names.iter().copied().flatten().collect();
         let ids = if wanted.is_empty() {
             Ok(vec![])
+        } else if let Some(due) = self.writer_deadline() {
+            let epoch = self.epoch;
+            self.with_writer(due, &group, &[], |writer| writer.admit(epoch, &wanted))?
         } else {
             self.store.admit_notices(self.epoch, &wanted)
         };

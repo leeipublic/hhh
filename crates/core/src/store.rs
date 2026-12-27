@@ -36,6 +36,47 @@ pub struct Store {
     path_mac: Hmac<Sha256>,
 }
 
+// A reserved writer belongs to this store and its original connection.
+// Only BEGIN may yield to the observer. The operation itself runs once.
+#[cfg(windows)]
+pub(crate) struct Writer<'a> {
+    store: &'a Store,
+    tx: rusqlite::Transaction<'a>,
+}
+#[cfg(windows)]
+impl Writer<'_> {
+    pub(crate) fn commit(self, entries: &[Verified<'_>]) -> Result<Vec<Option<i64>>> {
+        self.store.write_group(self.tx, entries)
+    }
+}
+#[cfg(windows)]
+impl Store {
+    pub(crate) fn writer_timeout(&self) -> Result<std::time::Duration> {
+        self.db
+            .query_row("PRAGMA busy_timeout", [], |row| row.get::<_, u32>(0))
+            .map(|ms| std::time::Duration::from_millis(u64::from(ms)))
+            .map_err(storage)
+    }
+
+    /// Temporarily shorten the wait for this BEGIN alone. Restore the
+    /// connection's own timeout on both success and failure before the
+    /// caller runs any other SQL. Other connections retain their settings.
+    pub(crate) fn reserve_writer(
+        &self,
+        wait: std::time::Duration,
+        original: std::time::Duration,
+    ) -> Result<Option<Writer<'_>>> {
+        self.db.busy_timeout(wait.min(original)).map_err(storage)?;
+        let begin = rusqlite::Transaction::new_unchecked(&self.db, TransactionBehavior::Immediate);
+        self.db.busy_timeout(original).map_err(storage)?;
+        match begin {
+            Ok(tx) => Ok(Some(Writer { store: self, tx })),
+            Err(e) if e.sqlite_error_code() == Some(ErrorCode::DatabaseBusy) => Ok(None),
+            Err(e) => Err(storage(e)),
+        }
+    }
+}
+
 pub struct Head {
     pub revision: Option<Revision>,
     pub id: i64,

@@ -320,6 +320,63 @@ impl Tracker {
         }
     }
 
+    /// A writer can be busy when an unrelated notification needs a ticket
+    /// or forces a group to commit. Keep the caller's notices and verified
+    /// results in place. Only an already claimed, stable replacement may
+    /// use a reader between attempts at BEGIN. No ticket, authorization or
+    /// transaction is split, and the original lock budget is shared.
+    pub(super) fn writer_deadline(&self) -> Option<Instant> {
+        if !self.grouping
+            || self.staged.is_some()
+            || self.lost.load(Ordering::Acquire)
+            || !self.folder_moves.is_empty()
+        {
+            return None;
+        }
+        self.pending
+            .replacement_deadline()
+            .filter(|due| *due <= Instant::now() + VERIFY)
+    }
+
+    pub(super) fn with_writer<T>(
+        &mut self,
+        mut due: Instant,
+        notices: &[(Instant, Event)],
+        group: &[batch::Held],
+        write: impl FnOnce(crate::store::Writer<'_>) -> T,
+    ) -> Result<T> {
+        let limit = self.store.writer_timeout()?;
+        let until = Instant::now() + limit;
+        loop {
+            let now = Instant::now();
+            let remaining = until.saturating_duration_since(now);
+            let wait = if due <= now {
+                Duration::ZERO
+            } else {
+                // SQLite takes milliseconds. Round up so the check is due.
+                (due.duration_since(now) + Duration::from_millis(1)).min(remaining)
+            };
+            if let Some(writer) = self.store.reserve_writer(wait, limit)? {
+                return Ok(write(writer));
+            }
+            if Instant::now() >= until {
+                return Err("storage");
+            }
+            self.collect_finished();
+            self.start_due_replacements(notices, group);
+            // No progress (for example a superseding notice or occupied
+            // slots): spend the rest of the same budget on BEGIN normally.
+            match self.writer_deadline() {
+                Some(next) if next > due => due = next,
+                _ => {
+                    let left = until.saturating_duration_since(Instant::now());
+                    let writer = self.store.reserve_writer(left, limit)?.ok_or("storage")?;
+                    return Ok(write(writer));
+                }
+            }
+        }
+    }
+
     /// Commit every version sealed before the first of these notices was
     /// received. One that was sealed later stays: an unread notice might be
     /// about it. Never drains the inbox, and what is refused goes back to the
@@ -381,7 +438,7 @@ impl Tracker {
         if !group.is_empty() {
             self.start_due_replacements(notices, &group);
         }
-        let outcome = self.store_group(group);
+        let outcome = self.store_group(group, notices);
         let mut result = outcome.fatal;
         for (held, error) in outcome.refused {
             let batch::Held {

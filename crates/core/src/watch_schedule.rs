@@ -159,6 +159,12 @@ impl Pending {
         !self.ready.is_empty()
     }
     #[cfg(windows)]
+    pub(super) fn replacement_deadline(&self) -> Option<Instant> {
+        let (due, path) = self.live.small.first()?;
+        let job = &self.jobs[path];
+        (job.claimed && job.replace.is_some()).then_some(*due)
+    }
+    #[cfg(windows)]
     pub(super) fn another_replacement(&self, now: Instant, group: &[batch::Held]) -> bool {
         if !self
             .live

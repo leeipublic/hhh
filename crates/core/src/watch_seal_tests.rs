@@ -844,3 +844,99 @@ fn three_due_replacements_can_use_two_readers_during_a_group_commit() {
     }
     d.chain("a.tscn", 2);
 }
+
+#[test]
+fn admission_lock_does_not_cost_a_claimed_sibling() {
+    blocked_writer(false, true);
+}
+
+#[test]
+fn commit_lock_does_not_cost_a_claimed_sibling() {
+    blocked_writer(true, true);
+}
+
+#[test]
+fn writer_timeout_is_still_a_gap_before_or_after_admission() {
+    for commit in [false, true] {
+        blocked_writer(commit, false);
+    }
+}
+
+fn blocked_writer(commit: bool, release: bool) {
+    let mut d = desk();
+    let file = "waiting.rpp";
+    let path = d.path(file);
+    let song = |n| format!("<REAPER_PROJECT 0.1 \"7.0\"\n  TEMPO {n} 4 4\n>\n");
+    fs::write(&path, song(1)).unwrap();
+    d.tell(Instant::now(), CREATE, file);
+    assert_eq!(d.finish().len(), 1);
+    let replace = |d: &Desk, at, n| {
+        let tmp = "waiting.rpp.tmp";
+        fs::write(d.path(tmp), song(n)).unwrap();
+        d.tell(at, CREATE, tmp);
+        d.tell(at, MODIFY, tmp);
+        d.tell(at, REMOVE, file);
+        fs::rename(d.path(tmp), &path).unwrap();
+        d.tell(at, FROM, tmp);
+        d.tell(at, TO, file);
+    };
+    if commit {
+        d.save_and_hold(&["first.tscn"], "old");
+    }
+    let at = Instant::now() - QUIET;
+    replace(&d, at, 2);
+    assert!(d.read().unwrap().is_empty());
+    let mut job = d.t.pending.remove(&path).unwrap();
+    d.t.claim(&path, &mut job).unwrap();
+    assert!(job.claimed && job.replace.is_some());
+    assert_eq!(d.t.prepare(&path, &mut job), Err("checking"));
+    job.queued = at;
+    let second = d.hash(file);
+    d.write("first.tscn", "new");
+    let other = rusqlite::Connection::open(d.base.join("db")).unwrap();
+    other.execute_batch("BEGIN IMMEDIATE").unwrap();
+    let limit = if release {
+        Duration::from_secs(2)
+    } else {
+        200 * MS
+    };
+    d.t.store.wait_for_locks(limit);
+    job.due = Instant::now() + 30 * MS;
+    d.t.pending.insert_if_absent(path.clone(), job);
+    d.tell(Instant::now(), MODIFY, "first.tscn");
+    if !release {
+        // A real lock timeout must still report failure. Never publish the
+        // pending result after a gap, even if the reader has finished.
+        assert_eq!(d.read().unwrap_err(), "storage");
+        assert!(d.t.lost.load(Ordering::Acquire));
+        assert_eq!(d.rows(file).len(), 1);
+        assert!(d.rows("first.tscn").is_empty());
+        assert_eq!(commit, d.is_held("first.tscn"));
+        assert_eq!(d.t.store.writer_timeout().unwrap(), limit);
+        other.execute_batch("ROLLBACK").unwrap();
+        return;
+    }
+    let unblock = std::thread::spawn(move || {
+        std::thread::sleep(200 * MS);
+        other.execute_batch("ROLLBACK").unwrap();
+    });
+    let saved = d.read().unwrap();
+    unblock.join().unwrap();
+    assert_eq!(saved.len(), usize::from(commit));
+    assert_eq!(d.rows(file).len(), 1);
+    assert_eq!(d.t.store.writer_timeout().unwrap(), limit);
+    assert!(!d.t.lost.load(Ordering::Acquire));
+    let pending = &d.t.pending.jobs[&path];
+    if let Some(worker) = &pending.worker {
+        let end = Instant::now() + Duration::from_secs(20);
+        while !worker.ready() {
+            assert!(Instant::now() < end);
+            std::thread::sleep(MS);
+        }
+    }
+    replace(&d, Instant::now(), 3);
+    d.read().unwrap();
+    assert_eq!(d.head(file).unwrap().hash, second);
+    d.finish();
+    d.chain(file, 3);
+}
