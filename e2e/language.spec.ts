@@ -63,3 +63,19 @@ test("settings stay usable when resizing hides the rail", async ({
   await page.keyboard.press("Escape");
   await expect(dialog).toHaveCount(0);
 });
+
+test("a rail modal remains visible and focused across the drawer breakpoint", async ({
+  page,
+  boot,
+}) => {
+  await boot();
+  await page.getByRole("button", { name: "Check a received report" }).click();
+  const modal = page.locator("dialog[open]");
+  await expect(modal).toBeVisible();
+  await page.setViewportSize({ width: 320, height: 480 });
+  await expect(modal).toBeVisible();
+  await expect(modal.locator("h2")).toBeFocused();
+  await page.keyboard.press("Escape");
+  await expect(modal).toHaveCount(0);
+  await expect(page.locator(".rail")).toBeHidden();
+});

@@ -503,7 +503,9 @@
     .rail {
       display: none;
     }
-    .rail.show {
+    /* Hiding an ancestor of a modal blocks input but hides its controls. */
+    .rail.show,
+    .rail:has(dialog:modal) {
       display: flex;
       border-bottom: 1px solid var(--line);
     }
@@ -738,7 +740,8 @@
     min-width: 0;
   }
   @media (max-width: 850px) {
-    .rail.show {
+    .rail.show,
+    .rail:has(dialog:modal) {
       position: absolute;
       inset: 0;
       z-index: 4;
