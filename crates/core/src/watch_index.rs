@@ -9,7 +9,7 @@ enum Command {
     Prepare,
     Bind(String, std::time::SystemTime),
     Scan,
-    Touch(PathBuf, EventKind, u64, Instant),
+    Touch(PathBuf, EventKind, u64, Instant, bool),
 }
 struct Page {
     files: Vec<(PathBuf, Option<Stamp>)>,
@@ -170,7 +170,18 @@ impl Worker {
             lost.store(true, Ordering::Release);
         }
     }
+    #[cfg(test)]
     pub fn hint(&mut self, path: &Path, kind: EventKind, received: Instant, lost: &AtomicBool) {
+        self.hint_save(path, kind, received, lost, false);
+    }
+    pub fn hint_save(
+        &mut self,
+        path: &Path,
+        kind: EventKind,
+        received: Instant,
+        lost: &AtomicBool,
+        reserved: bool,
+    ) {
         if eligible(path) && self.scanning && !matches!(kind, EventKind::Access(_)) {
             self.touched.insert(path.to_owned());
         }
@@ -192,6 +203,7 @@ impl Worker {
                     .saturating_sub(received.elapsed())
                     .as_millis() as u64,
                 received,
+                reserved,
             ))
             .is_err()
         {
@@ -631,7 +643,7 @@ impl State {
                         cat.suggested = 0;
                         cat.bytes = 0;
                     }
-                    Ok(Command::Touch(p, kind, at, received)) => {
+                    Ok(Command::Touch(p, kind, at, received, reserved)) => {
                         self.pending.store(true, Ordering::Release);
                         self.incoming.fetch_sub(1, Ordering::AcqRel);
                         let arrival = may_arrive(kind);
@@ -677,13 +689,29 @@ impl State {
                             ) || queue.get(&p).is_some_and(|e| e.replaced));
                         let first = queue.get(&p).map_or(received, |e| e.first);
                         let busy = queue.get(&p).is_some_and(|e| e.busy || e.attempt > 0);
-                        let unlinked = unlinked || queue.get(&p).is_some_and(|e| e.unlinked);
+                        let delay = if reserved {
+                            // ReplaceFile can hold the old name in its backup
+                            // longer than an ordinary editor's two renames.
+                            REPLACE_WAIT
+                        } else if cfg!(windows) && remove && !unlinked {
+                            QUIET
+                        } else if remove {
+                            Duration::from_millis(430)
+                        } else {
+                            Duration::from_millis(200)
+                        };
+                        // A new creation at a vacated name is unrelated.
+                        // A rename over it still needs the identity check
+                        // against other recorded names in commit().
+                        let unlinked = unlinked
+                            || queue.get(&p).is_some_and(|e| {
+                                e.unlinked || (cfg!(windows) && e.remove && create)
+                            });
                         let create = create || queue.get(&p).is_some_and(|e| e.create);
                         queue.insert(
                             p,
                             Change {
-                                due: Instant::now()
-                                    + Duration::from_millis(if remove { 430 } else { 200 }),
+                                due: Instant::now() + delay,
                                 arrival,
                                 create,
                                 remove,

@@ -296,6 +296,9 @@ pub fn run_observer<T>(work: impl FnOnce() -> T) -> T {
 }
 
 const QUIET: Duration = Duration::from_millis(750);
+// A Windows save stalled while the original occupies a reserved backup name.
+// This is an upper bound on waiting, never evidence that two files are related.
+const REPLACE_WAIT: Duration = Duration::from_secs(3);
 // Only a live, small package with a verified index can use the early sample.
 // Even then, always reopen after VERIFY and keep both digest checks.
 #[cfg(any(windows, target_os = "macos"))]
@@ -1756,6 +1759,10 @@ impl Tracker {
             }
         }
         #[cfg(windows)]
+        let reserved = self.reserved_backup(received, &event);
+        #[cfg(not(windows))]
+        let reserved = false;
+        #[cfg(windows)]
         let mut replacement = self.replacement_event(received, &event);
         #[cfg(windows)]
         self.folder_notice(received, &event)?;
@@ -1785,7 +1792,7 @@ impl Tracker {
             if let Some(worker) = &mut self.index
                 && self.scope.approved(&path).is_ok()
             {
-                worker.hint(&path, event.kind, received, &self.lost);
+                worker.hint_save(&path, event.kind, received, &self.lost, reserved);
                 if !self.checkpoint_open && worker.busy() {
                     self.store.set_scan_dirty(self.epoch, true)?;
                     self.checkpoint_open = true;

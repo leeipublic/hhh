@@ -285,3 +285,69 @@ fn busy_optional_settings_do_not_cost_an_intermediate_save() {
     assert_eq!(delivered.len(), 12);
     assert_eq!(t.rows().unwrap().len(), 12);
 }
+
+/// A slow ReplaceFile can leave a name empty longer than an ordinary unlink.
+/// A fresh file created at a vacated name and a real deletion are not saves.
+#[test]
+fn a_slow_replacement_does_not_invent_or_hide_a_deletion() {
+    let tmp = tempfile::tempdir().unwrap();
+    let base = tmp.path().canonicalize().unwrap();
+    let root = base.join("root");
+    fs::create_dir(&root).unwrap();
+    let db = base.join("history.sqlite");
+    list_other_files(&db, &root);
+    let saved = root.join("saved.wav");
+    let reused = root.join("reused.wav");
+    let deleted = root.join("deleted.wav");
+    let native = root.join("native.wav");
+    for path in [&saved, &reused, &deleted, &native] {
+        fs::write(path, b"before").unwrap();
+    }
+    let mut t = record(&db, &root);
+    let tick = |t: &mut Tracker, ms| {
+        let until = Instant::now() + Duration::from_millis(ms);
+        while Instant::now() < until {
+            t.tick_batch(Duration::from_millis(5)).unwrap();
+        }
+    };
+    let new = root.join("new.tmp");
+    fs::write(&new, b"after").unwrap();
+    fs::rename(&saved, root.join("old.tmp")).unwrap();
+    tick(&mut t, 550);
+    fs::rename(&new, &saved).unwrap();
+    // A reserved Windows backup can be held inside ReplaceFile itself.
+    let backup = root.join("native.wav~RF1234.TMP");
+    fs::write(&new, b"after").unwrap();
+    drop(fs::File::create_new(&backup).unwrap());
+    fs::remove_file(&backup).unwrap();
+    fs::rename(&native, &backup).unwrap();
+    tick(&mut t, 1200);
+    fs::rename(&new, &native).unwrap();
+    fs::remove_file(&backup).unwrap();
+    fs::rename(&reused, root.join("other.tmp")).unwrap();
+    tick(&mut t, 550);
+    fs::write(&reused, b"unrelated").unwrap();
+    fs::remove_file(&deleted).unwrap();
+    tick(&mut t, 1000);
+    let end = Instant::now() + Duration::from_secs(20);
+    while t.inventory().unwrap()["pending"] == true {
+        assert!(Instant::now() < end);
+        t.tick_batch(Duration::from_millis(5)).unwrap();
+    }
+    let scope = Scope::new(&root, &[]).unwrap();
+    let report = catalog::report(&db, &scope, KEY, Query::default()).unwrap();
+    let kinds = |path: &str| {
+        report["rows"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .rev()
+            .filter(|row| row["path"] == path)
+            .map(|row| row["kind"].as_str().unwrap())
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(kinds("saved.wav"), ["changed"]);
+    assert_eq!(kinds("native.wav"), ["changed"]);
+    assert_eq!(kinds("reused.wav"), ["deleted", "added"]);
+    assert_eq!(kinds("deleted.wav"), ["deleted"]);
+}
