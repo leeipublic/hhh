@@ -351,7 +351,13 @@ export function useBatch(
   }
   return { tools, footer, checkbox, status, signal, busy: !!running };
 }
-import { mergeReport, type Report, type Policy } from "./changeReport";
+import {
+  checkedHistory,
+  checkedReport,
+  mergeReport,
+  type Report,
+  type Policy,
+} from "./changeReport";
 import type { LocalChoice, LocalFileDetail } from "./log";
 import { localFileText } from "./workSummary";
 // Formats that may get a local-only comparison, never on by default.
@@ -375,7 +381,7 @@ type Detailed = Report & { local?: LocalChoice };
 // A superseded or unresponsive read must not hold the per-project queue.
 // The native operation can finish later. Only the winning response is used.
 // Never time out and replay a mutation: its result could already be committed.
-async function readReport(request: Promise<Detailed>, signal: AbortSignal) {
+async function bounded<T>(request: Promise<T>, signal: AbortSignal) {
   let timeout: number | undefined;
   let cancel: () => void = () => {};
   const deadline = new Promise<never>((_, reject) => {
@@ -384,19 +390,39 @@ async function readReport(request: Promise<Detailed>, signal: AbortSignal) {
     timeout = window.setTimeout(cancel, 15000);
   });
   try {
-    const report = await Promise.race([request, deadline]);
-    if (
-      typeof report?.policy?.enabled !== "boolean" ||
-      typeof report.policy.skip !== "boolean" ||
-      !Array.isArray(report.rows) ||
-      !report.totals
-    )
-      throw new Error("index_report");
-    return report;
+    return await Promise.race([request, deadline]);
   } finally {
     clearTimeout(timeout);
     signal.removeEventListener("abort", cancel);
   }
+}
+// The auxiliary results are invalid as soon as their query changes.
+// Keep the two retries independent of polling and of writes.
+function useLookup<T>(key: string | undefined, read: () => Promise<T>) {
+  const [result, setResult] = useState<{
+    key: string;
+    value?: T;
+    error?: boolean;
+  }>();
+  const [attempt, retry] = useState(0);
+  useEffect(() => {
+    setResult(undefined);
+    if (key === undefined) return;
+    const c = new AbortController();
+    void bounded(read(), c.signal)
+      .then((value) => {
+        if (!c.signal.aborted) setResult({ key, value });
+      })
+      .catch(() => {
+        if (!c.signal.aborted) setResult({ key, error: true });
+      });
+    return () => c.abort();
+  }, [key, attempt]);
+  return {
+    value: result?.key === key ? result?.value : undefined,
+    error: result?.key === key && result?.error,
+    retry: () => retry((n) => n + 1),
+  };
 }
 export function OtherFiles({
   p,
@@ -425,7 +451,7 @@ export function OtherFiles({
     [erasing, erase] = useState<string>(),
     [deleted, deletedFormat] = useState<string>(),
     [showAll, setShowAll] = useState(false),
-    [candidates, count] = useState<LocalChoice["candidates"]>(),
+    [uncertain, warn] = useState(false),
     [open, expand] = useState(false),
     [error, fail] = useState(false),
     [busy, block] = useState(false);
@@ -434,7 +460,9 @@ export function OtherFiles({
     [sid, session] = useState(""),
     [pages, page] = useState<number[]>([]),
     [revision, reload] = useState(0);
-  const [history, list] = useState<Session[]>([]);
+  const writing = useRef(false);
+  const mutation = useRef<AbortController | undefined>(undefined);
+  useEffect(() => () => mutation.current?.abort(), []);
   const labels: Record<string, string> = {
     added: localize("recordingIndex.added"),
     changed: localize("recordingIndex.changed"),
@@ -450,19 +478,16 @@ export function OtherFiles({
     : p.tracking
       ? undefined
       : checked;
-  useEffect(() => {
-    if (!open || document.hidden) return;
-    let disposed = false;
-    void invoke<Session[]>("work_history", { id: p.id })
-      .then((h) => {
-        if (!disposed && Array.isArray(h))
-          list(h.filter((s) => s.project === p.id));
-      })
-      .catch(() => {});
-    return () => {
-      disposed = true;
-    };
-  }, [p.id, open, active?.id, resumed]);
+  const history = useLookup(
+    open
+      ? JSON.stringify([p.id, p.scopeRevision, active?.id, resumed])
+      : undefined,
+    async () =>
+      checkedHistory(
+        await invoke<Session[]>("work_history", { id: p.id }),
+        p.id,
+      ),
+  );
   useEffect(() => {
     if (busy) return;
     const controller = new AbortController();
@@ -487,28 +512,35 @@ export function OtherFiles({
         const past = pages.length > 0;
         const start = new Date(day + "T00:00:00");
         try {
-          const v = await readReport(
-            invoke<Detailed>("index_report", {
-              ...args,
-              query: {
-                summaryOnly: !open,
-                ...(open && cursor !== undefined
-                  ? past
-                    ? { pageOnly: true, through: cursor }
-                    : { after: cursor }
-                  : {}),
-                kind: kind || null,
-                session: sid || null,
-                before: pages.at(-1),
-                ...(day && {
-                  from: start.getTime(),
-                  until: start.setDate(start.getDate() + 1),
-                }),
-              },
-            }),
-            controller.signal,
+          const v = checkedReport(
+            await bounded(
+              invoke<Detailed>("index_report", {
+                ...args,
+                query: {
+                  summaryOnly: !open,
+                  ...(open && cursor !== undefined
+                    ? past
+                      ? { pageOnly: true, through: cursor }
+                      : { after: cursor }
+                    : {}),
+                  kind: kind || null,
+                  session: sid || null,
+                  before: pages.at(-1),
+                  ...(day && {
+                    from: start.getTime(),
+                    until: start.setDate(start.getDate() + 1),
+                  }),
+                },
+              }),
+              controller.signal,
+            ),
           );
           if (!disposed) {
+            if (
+              (v.mode === "delta" || v.mode === "page") &&
+              (!open || !base || past !== (v.mode === "page"))
+            )
+              throw new Error("cursor");
             const result = open && base ? mergeReport(base, v) : v;
             if (open && !past) latest.current = { key, data: result };
             if (past && cursor !== undefined && v.mode === "full") {
@@ -519,7 +551,11 @@ export function OtherFiles({
             fail(false);
           }
         } catch {
-          if (!disposed) fail(true);
+          if (!disposed) {
+            latest.current = undefined;
+            if (past) page([]);
+            fail(true);
+          }
           return;
         }
         if (!disposed && !document.hidden && p.tracking && open && !past)
@@ -554,46 +590,88 @@ export function OtherFiles({
       erase(undefined);
       deletedFormat(undefined);
       setShowAll(false);
-      count(undefined);
-      return;
     }
-    let disposed = false;
-    void invoke<Detailed>("index_report", {
-      ...args,
-      query: { summaryOnly: true, localCandidates: true },
-    })
-      .then((v) => {
-        if (!disposed) count(v?.local?.candidates);
-      })
-      .catch(() => {});
-    return () => {
-      disposed = true;
-    };
-  }, [p.id, p.scopeRevision, open, tracking, revision]);
+  }, [open]);
+  const folders = useLookup(
+    open && !busy
+      ? JSON.stringify([p.id, p.scopeRevision, tracking, revision])
+      : undefined,
+    async () => {
+      const v = checkedReport(
+        await invoke<Detailed>("index_report", {
+          ...args,
+          query: { summaryOnly: true, localCandidates: true },
+        }),
+      );
+      if (!v.local?.candidates) throw new Error("candidates");
+      return v.local.candidates;
+    },
+  );
+  const candidates = folders.value;
   const update = async (query: {
     reset?: boolean;
     policy?: Policy;
     eraseLocal?: string;
     local?: { formats: string[] };
   }) => {
+    if (writing.current) return;
+    writing.current = true;
     block(true);
+    const controller = new AbortController();
+    mutation.current = controller;
+    let expired = false;
+    const reconcile = () => {
+      latest.current = undefined;
+      page([]);
+      reload((n) => n + 1);
+      if (!query.reset) refresh();
+    };
     try {
       await queue.current;
-      const v = await invoke<Report>("index_report", {
+      if (controller.signal.aborted) return;
+      const request = invoke<Report>("index_report", {
         ...args,
         query: { ...query, summaryOnly: true },
       });
-      latest.current = undefined;
-      page([]);
+      // A timeout only ends our wait. A late commit invalidates the read
+      // cache, but must never replay the write or install an old response.
+      void request
+        .finally(() => {
+          if (expired && !controller.signal.aborted) reconcile();
+        })
+        .catch(() => {});
+      const v = checkedReport(await bounded(request, controller.signal));
+      if (controller.signal.aborted) return;
+      if (
+        query.policy &&
+        (v.policy.enabled !== query.policy.enabled ||
+          v.policy.skip !== query.policy.skip)
+      )
+        throw new Error("policy");
+      if (
+        query.local &&
+        (!v.local ||
+          v.local.formats.length !== query.local.formats.length ||
+          query.local.formats.some((f) => !v.local?.formats.includes(f)))
+      )
+        throw new Error("formats");
       erase(undefined);
       deletedFormat(query.eraseLocal);
       set(v);
-      reload((n) => n + 1);
-      if (!query.reset) refresh();
+      warn(false);
     } catch {
-      fail(true);
+      expired = true;
+      if (!controller.signal.aborted) {
+        warn(true);
+        set(undefined);
+        deletedFormat(undefined);
+      }
     } finally {
-      block(false);
+      writing.current = false;
+      if (!controller.signal.aborted) {
+        reconcile();
+        block(false);
+      }
     }
   };
   const policy = report?.policy ?? { enabled: false, skip: true };
@@ -684,6 +762,20 @@ export function OtherFiles({
           {localize("recordingIndex.pauseRecordingOrCancelThePendingStart")}
         </small>
       )}
+      {uncertain && (
+        <div role="alert">
+          {localize("recordingIndex.writeUnknown")}{" "}
+          <button
+            disabled={busy}
+            onClick={() => {
+              warn(false);
+              reload((n) => n + 1);
+            }}
+          >
+            {localize("recordingIndex.retry")}
+          </button>
+        </div>
+      )}
       {error && (
         <div role="alert">
           {localize("recordingIndex.couldnTVerifySettings")}{" "}
@@ -696,6 +788,22 @@ export function OtherFiles({
         <summary>
           {localize("recordingIndex.changesAndExcludedFolders")}
         </summary>
+        {folders.error && (
+          <div role="alert">
+            {localize("recordingIndex.folderError")}{" "}
+            <button onClick={folders.retry}>
+              {localize("recordingIndex.retry")}
+            </button>
+          </div>
+        )}
+        {history.error && (
+          <div role="alert">
+            {localize("recordingIndex.historyError")}{" "}
+            <button onClick={history.retry}>
+              {localize("recordingIndex.retry")}
+            </button>
+          </div>
+        )}
         {policy.enabled && (
           <label>
             <input
@@ -951,11 +1059,13 @@ export function OtherFiles({
                 <option value="">
                   {localize("recordingIndex.allSessions")}
                 </option>
-                {[...(active ? [active] : []), ...history].map((s) => (
-                  <option key={s.id} value={s.id}>
-                    {s.title || new Date(s.parts[0]?.at).toLocaleString()}
-                  </option>
-                ))}
+                {[...(active ? [active] : []), ...(history.value ?? [])].map(
+                  (s) => (
+                    <option key={s.id} value={s.id}>
+                      {s.title || new Date(s.parts[0]?.at).toLocaleString()}
+                    </option>
+                  ),
+                )}
               </select>
               <select
                 aria-label={localize("recordingIndex.changeType")}
@@ -1001,6 +1111,9 @@ export function OtherFiles({
               <div className="changeLine" key={r.seq}>
                 <small>
                   {new Date(r.at).toLocaleString()} · {labels[r.kind]}
+                  {r.source === "rescan" && (
+                    <> · {localize("recordingIndex.rescan")}</>
+                  )}
                 </small>
                 <span>
                   {r.from && r.from + " → "}

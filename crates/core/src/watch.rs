@@ -872,6 +872,7 @@ impl Tracker {
         if let Some(error) = self.failure.take() {
             return Err(error);
         }
+        self.recording_marker(false)?;
         self.session = None;
         self.prepare_recording()?;
         self.last_insert = None;
@@ -1742,6 +1743,12 @@ impl Tracker {
         let native_pairs::Directory {
             from, to, inode, ..
         } = event;
+        let (Some(from), Ok(to)) = (
+            native_pairs::known(&self.folders, &from),
+            self.scope.directory_spelling(&to),
+        ) else {
+            return Ok(());
+        };
         let Some(identity) = self.folders.get(&from) else {
             return Ok(());
         };
@@ -2435,6 +2442,13 @@ impl Tracker {
                 &opened,
                 destination.as_ref().map(|h| h.identity.as_str()),
             )
+            .and_then(|old| {
+                if old == path {
+                    Some(old)
+                } else {
+                    native_pairs::known(&self.present, &old)
+                }
+            })
         });
         // Neither a path nor identical bytes prove a move. Require the
         // previous volume/file ID, a free destination, and the same parent
@@ -2715,7 +2729,7 @@ impl Tracker {
                 .pairs
                 .as_ref()
                 .and_then(|pairs| pairs.source(job.queued, path, opened, None))
-                != Some(self.scope.root().join(name))
+                .is_none_or(|old| !native_pairs::same(&old, &self.scope.root().join(name)))
         {
             return Err("unstable");
         }

@@ -1417,3 +1417,106 @@ fn move_across_folders_while_recording_never_leaves_outside_scope() {
         },
     );
 }
+
+#[test]
+fn interrupted_optional_files_are_rechecked_once_but_a_pause_is_silent() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().canonicalize().unwrap().join("input");
+    fs::create_dir(&root).unwrap();
+    let db = tmp.path().join("index.sqlite");
+    let scope = Scope::new(&root, &[]).unwrap();
+    let report = |query| catalog::report(&db, &scope, KEY, query).unwrap();
+    report(
+        serde_json::from_value(serde_json::json!({
+            "policy":{"enabled":true,"skip":true}, "local":{"formats":["txt"]}
+        }))
+        .unwrap(),
+    );
+    let edit = root.join("edit.txt");
+    fs::write(&edit, b"one").unwrap();
+    fs::write(root.join("same.txt"), b"same").unwrap();
+    let mut t = prepare_inventory(&root, &db);
+    t.activate_recording().unwrap();
+    t.bind_session("before").unwrap();
+    // Lose all pending notifications, just like a process killed after the write.
+    drop(t);
+    fs::write(&edit, b"two").unwrap();
+    fs::write(root.join("first.txt"), b"new").unwrap();
+    fs::write(root.join("same.txt"), b"same").unwrap();
+    fs::create_dir(root.join("node_modules")).unwrap();
+    fs::write(root.join("node_modules/ignored.txt"), b"skip").unwrap();
+    let mut t = prepare_inventory(&root, &db);
+    let before = report(Query::default());
+    assert_eq!(before["rows"].as_array().unwrap().len(), 2, "{before}");
+    for row in before["rows"].as_array().unwrap() {
+        assert_eq!(
+            row["local"]["state"],
+            if row["path"] == "edit.txt" {
+                "compared"
+            } else {
+                "baseline"
+            },
+            "{row}"
+        );
+        assert_eq!(row["source"], "rescan");
+        assert!(row["session"].is_null());
+        assert_eq!(row["kind"], "unknown");
+        assert!(row["delta"].is_null());
+        assert!(matches!(
+            row["path"].as_str(),
+            Some("edit.txt" | "first.txt")
+        ));
+    }
+    t.activate_recording().unwrap();
+    t.bind_session("after").unwrap();
+    t.park_recording().unwrap();
+    drop(t);
+    fs::write(&edit, b"paused").unwrap();
+    let mut t = prepare_inventory(&root, &db);
+    assert_eq!(report(Query::default())["rows"], before["rows"]);
+    t.activate_recording().unwrap();
+    t.bind_session("last").unwrap();
+    fs::write(&edit, b"paused!").unwrap();
+    pump(std::slice::from_mut(&mut t), 1700);
+    let after = report(Query::default());
+    assert_eq!(after["rows"].as_array().unwrap().len(), 3);
+    assert_eq!(after["rows"][0]["delta"], "1");
+    assert_eq!(after["rows"][0]["local"]["state"], "compared");
+}
+
+#[test]
+fn a_new_consent_revision_invalidates_interrupted_comparisons() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().canonicalize().unwrap().join("input");
+    fs::create_dir(&root).unwrap();
+    let db = tmp.path().join("index.sqlite");
+    let scope = Scope::new(&root, &[]).unwrap();
+    let select = |enabled| {
+        catalog::report(
+            &db,
+            &scope,
+            KEY,
+            Query {
+                policy: Some(Policy {
+                    enabled,
+                    skip: true,
+                }),
+                ..Query::default()
+            },
+        )
+        .unwrap()
+    };
+    select(true);
+    let mut t = prepare_inventory(&root, &db);
+    t.activate_recording().unwrap();
+    t.bind_session("active").unwrap();
+    drop(t);
+    select(false);
+    fs::write(root.join("outside.txt"), b"private").unwrap();
+    select(true);
+    drop(prepare_inventory(&root, &db));
+    assert_eq!(
+        catalog::report(&db, &scope, KEY, Query::default()).unwrap()["through"],
+        0
+    );
+}

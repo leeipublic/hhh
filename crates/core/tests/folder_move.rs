@@ -232,3 +232,30 @@ fn large_folder_commits_once_and_keeps_every_head_across_restart() {
     assert_eq!(rows.len(), 321);
     assert_eq!(rows[320]["previous"], before["id"]);
 }
+
+#[test]
+fn decomposed_event_names_preserve_the_spelling_on_disk() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().canonicalize().unwrap().join("input");
+    let db = tmp.path().join("db");
+    let old = root.join("한글");
+    let new = root.join("café");
+    fs::create_dir_all(&old).unwrap();
+    scene(&old.join("장면.tscn"), "first");
+    let mut t = Tracker::with_key(&root, &db, &[], KEY).unwrap();
+    t.reconcile().unwrap();
+    let id = t.rows().unwrap()[0]["id"].clone();
+    fs::rename(&old, &new).unwrap();
+    settle(&mut t);
+    assert_eq!(t.rows().unwrap().len(), 1);
+    let path = new.join("다음.tscn");
+    fs::rename(new.join("장면.tscn"), &path).unwrap();
+    settle(&mut t);
+    assert_eq!(t.rows().unwrap().len(), 1);
+    scene(&path, "edit");
+    settle(&mut t);
+    let rows = t.rows().unwrap();
+    assert_eq!(rows.len(), 2);
+    assert_eq!(rows[1]["previous"], id);
+    assert_eq!(rows[1]["relative"], "café/다음.tscn");
+}
