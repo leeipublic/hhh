@@ -1,4 +1,4 @@
-import type { LocalChoice, Session } from "./log";
+import type { LocalChoice, Session } from "./log.js";
 export type Policy = { enabled: boolean; skip: boolean };
 export type EventRow = {
   seq: number;
