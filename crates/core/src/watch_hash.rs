@@ -253,46 +253,89 @@ fn empty_end(mut file: &std::fs::File) -> Result<bool> {
 impl Worker {
     pub(super) fn start(path: PathBuf, opened: Opened, large: bool) -> Result<Self> {
         Self::launch(Permit::admit(Slot::recording()?, large)?, move |stop, _| {
-            #[allow(unused_mut)]
-            let mut version = Version::inspect(&path, &opened.file).map_err(|e| match e {
-                "damaged" | "limited" | "mismatch" => e,
-                _ => "unreadable",
-            })?;
-            // Space can be reserved first and filled later without a notice.
-            // An empty end is no more finished than a bare header.
-            #[cfg(windows)]
-            if large && empty_end(&opened.file)? {
-                version.header_only = true;
-            }
-            let hash = crate::export::digest_until(&opened.file, || stop.load(Ordering::Acquire))?;
-            Ok(Phase::Initial(Candidate {
-                opened,
-                hash,
-                version,
-            }))
+            Self::initial(&path, opened, large, stop).map(Phase::Initial)
         })
     }
+
+    fn initial(
+        path: &std::path::Path,
+        opened: Opened,
+        _large: bool,
+        stop: &AtomicBool,
+    ) -> Result<Candidate> {
+        #[allow(unused_mut)]
+        let mut version = Version::inspect(path, &opened.file).map_err(|e| match e {
+            "damaged" | "limited" | "mismatch" => e,
+            _ => "unreadable",
+        })?;
+        // Space can be reserved first and filled later without a notice.
+        // An empty end is no more finished than a bare header.
+        #[cfg(windows)]
+        if _large && empty_end(&opened.file)? {
+            version.header_only = true;
+        }
+        let hash = crate::export::digest_until(&opened.file, || stop.load(Ordering::Acquire))?;
+        Ok(Candidate {
+            opened,
+            hash,
+            version,
+        })
+    }
+
+    /// A proven small replacement already has a predecessor. Both passes can
+    /// run with the same permit without waiting for the owner in between.
+    #[cfg(windows)]
+    pub(super) fn replacement(
+        path: PathBuf,
+        opened: Opened,
+        build: impl FnOnce(&Opened, Version, String, &AtomicBool, &Slot) -> Result<Write>
+        + Send
+        + 'static,
+    ) -> Result<Self> {
+        Self::launch(
+            Permit::admit(Slot::recording()?, false)?,
+            move |stop, slot| {
+                let Candidate {
+                    opened,
+                    hash,
+                    version,
+                } = Self::initial(&path, opened, false, stop)?;
+                opened.confirm_sample(&path).map_err(|_| "unstable")?;
+                if version.header_only {
+                    return Err("incomplete_sample");
+                }
+                let write = build(&opened, version, hash, stop, slot)?;
+                Self::verified(opened, write, stop)
+            },
+        )
+    }
+
     pub(super) fn verify(
         &mut self,
         opened: Opened,
         build: impl FnOnce(&Opened, &AtomicBool, &Slot) -> Result<Write> + Send + 'static,
     ) -> Result<()> {
         *self = Self::launch(self._permit.clone(), move |stop, slot| {
-            #[allow(unused_mut)]
-            let mut write = build(&opened, stop, slot)?;
-            let hash = crate::export::digest_until(&opened.file, || stop.load(Ordering::Acquire))?;
-            if hash != write.hash {
-                return Err("unstable");
-            }
-            #[cfg(windows)]
-            if let Some(seal) = &mut write.seal {
-                seal.confirm(&opened)?;
-            }
-            #[cfg(windows)]
-            let opened = crate::scope::Kept::new(opened, write.seal.is_some());
-            Ok(Phase::Verified(opened, write))
+            let write = build(&opened, stop, slot)?;
+            Self::verified(opened, write, stop)
         })?;
         Err("reader_busy")
+    }
+
+    fn verified(opened: Opened, write: Write, stop: &AtomicBool) -> Result<Phase> {
+        #[cfg(windows)]
+        let mut write = write;
+        let hash = crate::export::digest_until(&opened.file, || stop.load(Ordering::Acquire))?;
+        if hash != write.hash {
+            return Err("unstable");
+        }
+        #[cfg(windows)]
+        if let Some(seal) = &mut write.seal {
+            seal.confirm(&opened)?;
+        }
+        #[cfg(windows)]
+        let opened = crate::scope::Kept::new(opened, write.seal.is_some());
+        Ok(Phase::Verified(opened, write))
     }
 }
 

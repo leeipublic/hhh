@@ -712,6 +712,34 @@ pub(crate) fn observer_lock(db: &Path, exclusive: bool) -> Result<std::fs::File>
     Ok(lock)
 }
 
+fn optional_analysis(
+    version: &mut crate::version::Version,
+    opened: &crate::scope::Opened,
+    choices: Option<PathBuf>,
+    key: &[u8; 32],
+    source: Source,
+    stop: &AtomicBool,
+) {
+    let selected = choices.is_some_and(|path| {
+        crate::store::catalog::optional_versions(&path, key, source == Source::Live)
+            .is_ok_and(|formats| formats.contains(&version.format))
+    });
+    if selected && version.extra.policy.is_some() {
+        version.extra.optional = Some(
+            if opened.size > crate::reader::details::input_limit(version.format) {
+                Err("limited")
+            } else {
+                crate::reader::optional_sample(version.format, &opened.file, stop, true).map(
+                    |mut s| {
+                        s.protect(key);
+                        Box::new(s)
+                    },
+                )
+            },
+        );
+    }
+}
+
 type Metrics = (Value, Option<Vec<[u8; 32]>>);
 fn measure(
     opened: &crate::scope::Opened,
@@ -3088,23 +3116,7 @@ impl Tracker {
             _ => None,
         };
         worker.verify(opened, move |opened, stop, slot| {
-            let selected = choices.is_some_and(|path| {
-                crate::store::catalog::optional_versions(&path, &key, source == Source::Live)
-                    .is_ok_and(|formats| formats.contains(&version.format))
-            });
-            if selected && version.extra.policy.is_some() {
-                version.extra.optional = Some(
-                    if opened.size > crate::reader::details::input_limit(version.format) {
-                        Err("limited")
-                    } else {
-                        crate::reader::optional_sample(version.format, &opened.file, stop, true)
-                            .map(|mut s| {
-                                s.protect(&key);
-                                Box::new(s)
-                            })
-                    },
-                );
-            }
+            optional_analysis(&mut version, opened, choices, &key, source, stop);
             version.read_reserved(&opened.file, stop, slot);
             let (record, tokens) = measure(opened, &mut version, basis.as_ref(), source, &key)?;
             // Move the already loaded comparison into the pending write. Avoid

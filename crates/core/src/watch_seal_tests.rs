@@ -699,3 +699,80 @@ fn a_burst_after_a_quiet_time_shares_one_transaction_with_an_index_too() {
     }
     d.chain("new.tscn", 1);
 }
+
+/// The last file is due between checking and writing an earlier group.
+/// Its next save can arrive before control returns from that transaction.
+#[test]
+fn a_due_replacement_can_finish_while_another_group_is_written() {
+    let mut d = desk();
+    let file = "song.rpp";
+    let path = d.path(file);
+    let song = |n| format!("<REAPER_PROJECT 0.1 \"7.0\"\n  TEMPO {n} 4 4\n>\n");
+    fs::write(&path, song(1)).unwrap();
+    d.tell(Instant::now(), CREATE, file);
+    assert_eq!(d.finish().len(), 1);
+
+    let replace = |d: &Desk, at, n| {
+        let tmp = "song.rpp.tmp";
+        fs::write(d.path(tmp), song(n)).unwrap();
+        d.tell(at, CREATE, tmp);
+        d.tell(at, MODIFY, tmp);
+        d.tell(at, REMOVE, file);
+        fs::rename(d.path(tmp), &path).unwrap();
+        d.tell(at, FROM, tmp);
+        d.tell(at, TO, file);
+    };
+    d.save_and_hold(&["a.tscn"], "first");
+    let at = Instant::now() - QUIET;
+    replace(&d, at, 2);
+    assert!(d.read().unwrap().is_empty());
+    let mut job = d.t.pending.remove(&path).unwrap();
+    assert!(job.replace.is_some());
+    d.t.claim(&path, &mut job).unwrap();
+    assert_eq!(d.t.prepare(&path, &mut job), Err("checking"));
+    job.queued = at;
+    job.due = job.verification_due(Instant::now());
+    assert!(job.due <= Instant::now());
+    d.t.pending.insert_if_absent(path.clone(), job);
+
+    // An unread notice for this path must still supersede it. A different
+    // path cannot move the stability deadline forward either.
+    let own = Event::new(MODIFY).add_path(path.clone());
+    assert!(
+        d.t.start_due_replacement(&[(Instant::now(), own)])
+            .is_none()
+    );
+    let mut waiting = d.t.pending.remove(&path).unwrap();
+    let due = waiting.due;
+    waiting.due = Instant::now() + Duration::from_secs(20);
+    d.t.pending.insert_if_absent(path.clone(), waiting);
+    assert!(d.t.start_due_replacement(&[]).is_none());
+    let mut waiting = d.t.pending.remove(&path).unwrap();
+    waiting.due = due;
+    d.t.pending.insert_if_absent(path.clone(), waiting);
+
+    // Other tests may own both process-wide permits.
+    let end = Instant::now() + Duration::from_secs(20);
+    while !hashing::Permit::available(false) {
+        assert!(Instant::now() < end);
+        std::thread::sleep(MS);
+    }
+    d.write("a.tscn", "second");
+    d.tell(Instant::now(), MODIFY, "a.tscn");
+    assert_eq!(d.read().unwrap().len(), 1);
+    // Let the reader finish, but do not give the observer another tick.
+    let pending = &d.t.pending.jobs[&path];
+    if let Some(worker) = pending.worker.as_ref() {
+        while !worker.ready() {
+            assert!(Instant::now() < end);
+            std::thread::sleep(MS);
+        }
+    }
+    let second = d.hash(file);
+    replace(&d, Instant::now(), 3);
+    assert_eq!(d.read().unwrap().len(), 1);
+    assert_eq!(d.head(file).unwrap().hash, second);
+    d.finish();
+    d.chain(file, 3);
+    d.chain("a.tscn", 2);
+}

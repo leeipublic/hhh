@@ -211,6 +211,96 @@ impl Tracker {
         }
     }
 
+    /// Checking a group can itself take the last few milliseconds before a
+    /// sibling is due. Its next save may arrive during the disk sync. Give
+    /// one already claimed, stable replacement the ordinary reader now. The
+    /// result still goes through the inbox and the usual seal/epoch checks.
+    fn start_due_replacement(&mut self, notices: &[(Instant, Event)]) -> Option<()> {
+        if !self.folder_moves.is_empty() || self.lost.load(Ordering::Acquire) {
+            return None;
+        }
+        let (_, next) = self.pending.next(Instant::now(), false, self.next_check());
+        let path = next?.to_owned();
+        let job = self.pending.jobs.get(&path)?;
+        let (stamp, false) = job.first.as_ref()? else {
+            return None;
+        };
+        let proof = job.replace.as_ref()?;
+        if job.source != Source::Live
+            || job.early != Some(Early::Replaced)
+            || job.move_from.is_some()
+            || job.interrupted.is_some()
+            || job.retry != 0
+            || !job.claimed
+            || job.intent.is_none()
+            || job.admission.as_ref() != Some(stamp)
+            || !crate::registry::version_only(crate::registry::format(&path)?)
+            || notices
+                .iter()
+                .any(|(_, e)| e.need_rescan() || e.paths.iter().any(|p| path.starts_with(p)))
+        {
+            return None;
+        }
+        let opened = self.scope.open(&path).ok()?;
+        if !stamp.matches(&opened) || !proof.valid(self, &path, &opened) {
+            return None;
+        }
+        let previous = self.store.head(&opened.relative).ok()??;
+        if previous.identity != proof.old() {
+            return None;
+        }
+        let seal = self.prepare_seal(&path, Source::Live, &opened)?;
+        let choices = self.ledger_path.clone();
+        let policy = self.store.detail_policy();
+        let key = self.key;
+        let epoch = self.epoch;
+        let worker = Worker::replacement(
+            path.clone(),
+            opened,
+            move |opened, mut version, hash, stop, slot| {
+                let (record, tokens, local_changes) = if hash == previous.hash {
+                    // As in observe(), just rebind the identity on equal bytes.
+                    (Value::Null, None, None)
+                } else {
+                    version.extra.policy = policy;
+                    optional_analysis(
+                        &mut version,
+                        opened,
+                        Some(choices),
+                        &key,
+                        Source::Live,
+                        stop,
+                    );
+                    version.read_reserved(&opened.file, stop, slot);
+                    let (record, tokens) =
+                        measure(opened, &mut version, Some(&previous), Source::Live, &key)?;
+                    (record, tokens, Some(version.extra))
+                };
+                Ok(Write {
+                    seal: Some(seal),
+                    local_changes,
+                    scene: None,
+                    #[cfg(debug_assertions)]
+                    analyzed: Instant::now(),
+                    expected: previous.revision,
+                    epoch,
+                    previous: Some(previous.id),
+                    moved: None,
+                    hash,
+                    record,
+                    tokens,
+                })
+            },
+        )
+        .ok()?;
+        let mut job = self.pending.remove(&path)?;
+        job.sample = job.first.take().map(|(stamp, _)| stamp);
+        job.worker = Some(worker);
+        job.due = Instant::now();
+        self.pending.insert_if_absent(path, job);
+        Some(())
+    }
+
     /// Commit every version sealed before the first of these notices was
     /// received. One that was sealed later stays: an unread notice might be
     /// about it. Never drains the inbox, and what is refused goes back to the
@@ -268,6 +358,9 @@ impl Tracker {
                 repair,
                 moved,
             });
+        }
+        if !group.is_empty() {
+            self.start_due_replacement(notices);
         }
         let outcome = self.store_group(group);
         let mut result = outcome.fatal;
