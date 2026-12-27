@@ -17,7 +17,7 @@ unsafe extern "C" {
 
 #[test]
 fn padded_rows_keep_the_last_chroma_pair_and_forced_samples_seek_independently() {
-    // Width has a two-pixel tail after the four-pixel SSE2 blocks.
+    // Width has a two-pixel tail after the eight-pixel SSE2 blocks.
     const WIDTH: usize = 426;
     const HEIGHT: usize = 240;
     const STRIDE: usize = 4 * WIDTH + 88;

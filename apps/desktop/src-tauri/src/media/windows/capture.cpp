@@ -275,6 +275,22 @@ struct Uncovered {
     }
 };
 
+// Check the current physical display each time. A single monitor can
+// prove coverage without allocating regions. Spanning windows and any
+// uncertain lookup still require the complete union, including its gaps.
+bool displaysCover(const RECT &bounds) {
+    MONITORINFO info{sizeof info};
+    auto monitor = MonitorFromRect(&bounds, MONITOR_DEFAULTTONULL);
+    if (monitor && GetMonitorInfoW(monitor, &info) &&
+        bounds.left >= info.rcMonitor.left && bounds.top >= info.rcMonitor.top &&
+        bounds.right <= info.rcMonitor.right && bounds.bottom <= info.rcMonitor.bottom)
+        return true;
+    Uncovered outside(bounds);
+    return outside.region &&
+           EnumDisplayMonitors(nullptr, nullptr, Uncovered::visit, LPARAM(&outside)) &&
+           outside.empty();
+}
+
 // WGC may return black for parts of a normal window outside the physical
 // desktop. Do not infer availability from pixel colours or sample the desktop.
 bool fullyDisplayed(HWND target) {
@@ -283,10 +299,7 @@ bool fullyDisplayed(HWND target) {
     RECT bounds{};
     bool known = SUCCEEDED(DwmGetWindowAttribute(target, DWMWA_EXTENDED_FRAME_BOUNDS,
                                                 &bounds, sizeof bounds)) || GetWindowRect(target, &bounds);
-    Uncovered outside(bounds);
-    bool complete = known && !IsRectEmpty(&bounds) && outside.region &&
-                    EnumDisplayMonitors(nullptr, nullptr, Uncovered::visit, LPARAM(&outside)) &&
-                    outside.empty();
+    bool complete = known && !IsRectEmpty(&bounds) && displaysCover(bounds);
     SetThreadDpiAwarenessContext(previous);
     return complete;
 }
@@ -809,6 +822,13 @@ struct Pipeline {
 void (*beforeSession)() = nullptr;
 std::atomic_int capturesStarted{0};
 #endif
+// A bare HRESULT would fall through Track's catch-all as E_FAIL. Preserve
+// the actual timeout even if setup alone consumed the first-frame budget.
+void checkStartDeadline(bool live, int64_t deadline) {
+    if (!live && hhh_media_tick() > deadline)
+        winrt::throw_hresult(HRESULT_FROM_WIN32(ERROR_TIMEOUT));
+}
+
 // No caller or Rust context is held in the pool callback. At most the two
 // WGC buffers, one mapped output and one smart candidate can be pending.
 struct Source {
@@ -816,7 +836,7 @@ struct Source {
     GraphicsCaptureSession session{nullptr};
     Direct3D11CaptureFramePool::FrameArrived_revoker arrival;
     static constexpr auto format = DirectXPixelFormat::B8G8R8A8UIntNormalized;
-    Source(Graphics &g, SizeInt32 size, Track &track, bool live) {
+    Source(Graphics &g, SizeInt32 size, Track &track, bool live, int64_t deadline) {
         pool = Direct3D11CaptureFramePool::CreateFreeThreaded(g.direct, format, 2, size);
         arrival = pool.FrameArrived(winrt::auto_revoke, [wake = track.wake](auto&&, auto&&) {
             SetEvent(wake->get());
@@ -837,6 +857,7 @@ struct Source {
             auto interval = std::min<int64_t>(track.config.frame_interval_us / 2, 125000);
             timing.MinUpdateInterval(std::chrono::microseconds(interval));
         }
+        checkStartDeadline(live, deadline);
 #ifdef HHH_CAPTURE_TEST
         ++capturesStarted;
 #endif
@@ -881,7 +902,7 @@ void Track::run() {
                 if (stop) break;
                 if (!guard.valid()) throw Paused;
                 if (!target->ready()) throw TargetGone;
-                Source source(graphics, size, *this, live);
+                Source source(graphics, size, *this, live, deadline);
                 bool lost = false;
                 int64_t after = 0, lastFrame = hhh_media_tick();
                 while (!stop) {
@@ -891,7 +912,7 @@ void Track::run() {
                     if (stop) break;
                     if (!guard.valid()) throw Paused;
                     if (!target->valid()) throw TargetGone;
-                    if (!live && hhh_media_tick() > deadline) throw HRESULT_FROM_WIN32(ERROR_TIMEOUT);
+                    checkStartDeadline(live, deadline);
                     auto frame = source.latest(*this);
                     if (!target->ready()) {
                         if (frame) frame.Close();

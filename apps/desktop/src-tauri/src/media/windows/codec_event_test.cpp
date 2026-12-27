@@ -41,6 +41,39 @@ ComPtr<Events> source() {
     return events;
 }
 
+// Padded, unaligned input and output, including every possible even tail.
+// Check the masked input's exact BT.601 luma and each 2x2 chroma average.
+void checkPixels() {
+    for (uint32_t w = 2; w <= 34; w += 2) {
+        constexpr uint32_t h = 6;
+        uint32_t pitch = w * 4 + 7;
+        Bytes input(1 + h * pitch), output(2 + w * h * 3 / 2, 0x55);
+        for (size_t i = 0; i < input.size(); ++i)
+            input[i] = uint8_t((i * 83) ^ (i >> 2));
+        auto src = input.data() + 1;
+        auto y = output.data() + 1;
+        toNv12(src, pitch, y, w, h);
+        require(output.front() == 0x55 && output.back() == 0x55);
+        for (uint32_t row = 0; row < h; row += 2) {
+            for (uint32_t x = 0; x < w; x += 2) {
+                int b = 0, g = 0, r = 0;
+                for (uint32_t i = 0; i < 4; ++i) {
+                    auto p = src + (row + i/2) * pitch + (x + i%2) * 4;
+                    b += p[0];
+                    g += p[1];
+                    r += p[2];
+                    require(y[(row + i/2)*w + x + i%2] ==
+                            16 + ((25*p[0] + 129*p[1] + 66*p[2] + 128) >> 8));
+                }
+                auto uv = y + w*h + (row/2)*w + x;
+                require(uv[0] == 128 + ((112*b - 74*g - 38*r + 512) >> 10));
+                require(uv[1] == 128 + ((112*r - 94*g - 18*b + 512) >> 10));
+            }
+        }
+    }
+    std::puts("Padded BGRA and NV12 match the scalar transform");
+}
+
 void expectFailure(Encoder &enc, HRESULT expected) {
     try {
         enc.pump(false, nullptr, nullptr);
@@ -53,6 +86,7 @@ void expectFailure(Encoder &enc, HRESULT expected) {
 } // namespace
 
 int main() try {
+    checkPixels();
     Runtime runtime;
     auto ready = source();
     Encoder first;
