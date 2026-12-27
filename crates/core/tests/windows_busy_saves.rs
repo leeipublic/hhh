@@ -208,3 +208,60 @@ fn many_large_files_renamed_at_once_are_moves() {
     let report = catalog::report(&db, &scope, KEY, Query::default()).unwrap();
     assert_eq!(report["totals"], serde_json::json!({ "moved": FILES }));
 }
+
+/// A write to the separate list can lock its settings longer than a version
+/// lasts. The optional comparison must not tie up both live readers while
+/// that happens. The next save replaces the first even if it was never seen.
+#[test]
+fn busy_optional_settings_do_not_cost_an_intermediate_save() {
+    let tmp = tempfile::tempdir().unwrap();
+    let base = tmp.path().canonicalize().unwrap();
+    let root = base.join("root");
+    fs::create_dir(&root).unwrap();
+    let db = base.join("history.sqlite");
+    list_other_files(&db, &root);
+    let mut t = record(&db, &root);
+    let idle = |t: &mut Tracker| {
+        let end = Instant::now() + Duration::from_secs(30);
+        while t.pending() > 0 || t.inventory().unwrap()["pending"] == true {
+            assert!(Instant::now() < end);
+            t.tick_batch(Duration::from_millis(10)).unwrap();
+        }
+    };
+    idle(&mut t);
+    let busy = rusqlite::Connection::open(db.with_extension("activity-index")).unwrap();
+    busy.execute_batch("BEGIN EXCLUSIVE").unwrap();
+    let save = |n| {
+        for (ext, data) in [
+            ("ai", format!("%PDF-1.7\n%{n}\n")),
+            ("clip", format!("CSFCHUNK{n}")),
+            ("dwg", format!("AC1032{n}")),
+            ("blend", format!("BLENDER-v405{n}")),
+            (
+                "prproj",
+                format!("<PremiereData><Project>{n}</Project></PremiereData>"),
+            ),
+            (
+                "rpp",
+                format!("<REAPER_PROJECT 0.1 \"7.0\"\n  TEMPO {n} 4 4\n>\n"),
+            ),
+        ] {
+            fs::write(root.join(format!("편집.{ext}")), data).unwrap();
+        }
+    };
+    save(1);
+    let start = Instant::now();
+    let mut delivered = Vec::new();
+    while start.elapsed() < Duration::from_secs(2) {
+        delivered.extend(t.tick_batch(Duration::from_millis(10)).unwrap());
+    }
+    save(2);
+    drop(busy);
+    while start.elapsed() < Duration::from_secs(3) || t.pending() > 0 {
+        assert!(start.elapsed() < Duration::from_secs(30));
+        delivered.extend(t.tick_batch(Duration::from_millis(10)).unwrap());
+    }
+    idle(&mut t);
+    assert_eq!(delivered.len(), 12);
+    assert_eq!(t.rows().unwrap().len(), 12);
+}

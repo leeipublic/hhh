@@ -3082,7 +3082,7 @@ impl Tracker {
         };
         worker.verify(opened, move |opened, stop, slot| {
             let selected = choices.is_some_and(|path| {
-                crate::store::catalog::optional_versions(&path, &key)
+                crate::store::catalog::optional_versions(&path, &key, source == Source::Live)
                     .is_ok_and(|formats| formats.contains(&version.format))
             });
             if selected && version.extra.policy.is_some() {

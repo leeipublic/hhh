@@ -366,7 +366,11 @@ fn selection(db: &Connection, key: &[u8; 32]) -> Result<u64> {
     Ok(get(db, key, "selection")?.unwrap_or_default())
 }
 
-pub(crate) fn optional_versions(path: &Path, key: &[u8; 32]) -> Result<Vec<&'static str>> {
+pub(crate) fn optional_versions(
+    path: &Path,
+    key: &[u8; 32],
+    live: bool,
+) -> Result<Vec<&'static str>> {
     let path = path.with_extension("activity-index");
     if !path.try_exists().map_err(|_| "index")? {
         return Ok(Vec::new());
@@ -376,6 +380,14 @@ pub(crate) fn optional_versions(path: &Path, key: &[u8; 32]) -> Result<Vec<&'sta
         rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NOFOLLOW,
     )
     .map_err(storage)?;
+    // The other-file inventory holds an exclusive lock while syncing. The
+    // default five-second wait here can occupy both live readers past the
+    // next save. Bound only this read-only check, never a ledger write or a
+    // recovery scan. An unavailable choice cannot authorize extra analysis.
+    if cfg!(windows) && live {
+        db.busy_timeout(std::time::Duration::from_millis(15))
+            .map_err(storage)?;
+    }
     db.execute_batch("PRAGMA trusted_schema=OFF")
         .map_err(storage)?;
     Ok(choices(&db, key)?
