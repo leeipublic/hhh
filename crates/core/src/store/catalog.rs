@@ -259,8 +259,7 @@ fn connection(path: &Path) -> Result<Connection> {
         rusqlite::OpenFlags::default() | rusqlite::OpenFlags::SQLITE_OPEN_NOFOLLOW,
     )
     .map_err(storage)?;
-    db.busy_timeout(std::time::Duration::from_secs(2))
-        .map_err(storage)?;
+    db.busy_timeout(Catalog::WRITER_WAIT).map_err(storage)?;
     db.execute_batch("PRAGMA trusted_schema=OFF; CREATE TABLE IF NOT EXISTS config(k TEXT PRIMARY KEY,v BLOB NOT NULL); CREATE TABLE IF NOT EXISTS changes(id INTEGER PRIMARY KEY,v BLOB NOT NULL);").map_err(storage)?;
     Ok(db)
 }
@@ -999,13 +998,48 @@ impl Catalog {
         )?;
         self.save(&k, &e)
     }
+    pub(crate) const WRITER_WAIT: std::time::Duration = std::time::Duration::from_secs(2);
+
     pub fn transaction<T>(&mut self, f: impl FnOnce(&mut Self) -> Result<T>) -> Result<T> {
         self.db.execute_batch("BEGIN IMMEDIATE").map_err(storage)?;
+        self.in_transaction(false, f)
+    }
+
+    /// Do not occupy the Windows reader while another connection owns
+    /// settings. Only a busy BEGIN can defer work. Never replay a callback
+    /// or a commit, and restore the normal timeout before touching any row.
+    #[cfg(windows)]
+    pub(crate) fn try_capture<T>(
+        &mut self,
+        f: impl FnOnce(&mut Self) -> Result<T>,
+    ) -> Result<Option<T>> {
+        self.db
+            .busy_timeout(std::time::Duration::ZERO)
+            .map_err(storage)?;
+        let begin = self.db.execute_batch("BEGIN IMMEDIATE");
+        self.db.busy_timeout(Self::WRITER_WAIT).map_err(storage)?;
+        if let Err(error) = begin {
+            return if error.sqlite_error_code() == Some(rusqlite::ErrorCode::DatabaseBusy)
+                && self.db.is_autocommit()
+            {
+                Ok(None)
+            } else {
+                Err(storage(error))
+            };
+        }
+        self.in_transaction(true, f).map(Some)
+    }
+
+    fn in_transaction<T>(
+        &mut self,
+        check_selection: bool,
+        f: impl FnOnce(&mut Self) -> Result<T>,
+    ) -> Result<T> {
         #[cfg(windows)]
         self.absent.borrow_mut().clear();
         let result = (|| {
             if self.cancel.load(Ordering::Acquire)
-                || ((self.local.is_some() || self.recovering)
+                || ((check_selection || self.local.is_some() || self.recovering)
                     && self.selection != selection(&self.db, &self.key)?)
             {
                 return Err("cancelled");
