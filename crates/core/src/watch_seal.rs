@@ -164,6 +164,18 @@ impl Tracker {
         separate: bool,
     ) -> Result<()> {
         self.collect_finished();
+        // Consecutive groups can consume the rest of a file's lifetime
+        // even if every BEGIN succeeds immediately. Give a due, claimed
+        // replacement a reader before admitting unrelated notices. Check
+        // the whole group, including any notice that would supersede it.
+        if !separate
+            && self
+                .writer_deadline()
+                .is_some_and(|due| due <= Instant::now())
+            && self.pending.another_replacement(Instant::now(), &[])
+        {
+            self.start_due_replacements(events.make_contiguous(), &[]);
+        }
         let mut named = HashSet::new();
         let mut ready = Vec::new();
         while let Some(next) = events.front() {
@@ -255,35 +267,55 @@ impl Tracker {
         }
         let (_, next) = self.pending.next(Instant::now(), false, self.next_check());
         let path = next?.to_owned();
-        let job = self.pending.jobs.get(&path)?;
+        if notices
+            .iter()
+            .any(|(_, e)| e.need_rescan() || e.paths.iter().any(|p| path.starts_with(p)))
+        {
+            return None;
+        }
+        let mut job = self.pending.remove(&path)?;
+        let started = self.read_claimed_replacement(&path, &mut job);
+        self.pending.insert_if_absent(path, job);
+        started
+    }
+
+    /// A notice burst can occupy the observer between the two digest passes.
+    /// For a proven replacement the reader already has every input to do
+    /// both. The ordinary path handles every other case, including a changed
+    /// admission stamp or a reader slot that was taken in the meantime.
+    pub(super) fn read_claimed_replacement(&self, path: &Path, job: &mut Job) -> Option<()> {
         let (stamp, false) = job.first.as_ref()? else {
             return None;
         };
         let proof = job.replace.as_ref()?;
-        if !Self::small_replacement(job, &path)
+        if !self.grouping
+            || self.staged.is_some()
+            || self.lost.load(Ordering::Acquire)
+            || !self.folder_moves.is_empty()
+            || job.due > Instant::now()
+            || !Self::small_replacement(job, path)
             || !job.claimed
             || job.admission.as_ref() != Some(stamp)
-            || notices
-                .iter()
-                .any(|(_, e)| e.need_rescan() || e.paths.iter().any(|p| path.starts_with(p)))
         {
             return None;
         }
-        let opened = self.scope.open(&path).ok()?;
-        if !stamp.matches(&opened) || !proof.valid(self, &path, &opened) {
+        let opened = self.scope.open(path).ok()?;
+        if !stamp.matches(&opened) || !proof.valid(self, path, &opened) {
             return None;
         }
         let previous = self.store.head(&opened.relative).ok()??;
         if previous.identity != proof.old() {
             return None;
         }
-        let seal = self.prepare_seal(&path, Source::Live, &opened)?;
+        let seal = self.prepare_seal(path, Source::Live, &opened)?;
         let choices = self.ledger_path.clone();
         let policy = self.store.detail_policy();
         let key = self.key;
         let epoch = self.epoch;
+        #[cfg(debug_assertions)]
+        let stable = Instant::now();
         let worker = Worker::replacement(
-            path.clone(),
+            path.to_owned(),
             opened,
             move |opened, mut version, hash, stop, slot| {
                 let (record, tokens, local_changes) = if hash == previous.hash {
@@ -321,11 +353,13 @@ impl Tracker {
             },
         )
         .ok()?;
-        let mut job = self.pending.remove(&path)?;
+        #[cfg(debug_assertions)]
+        {
+            job.progress.stable = Some(stable);
+        }
         job.sample = job.first.take().map(|(stamp, _)| stamp);
         job.worker = Some(worker);
         job.due = Instant::now();
-        self.pending.insert_if_absent(path, job);
         Some(())
     }
 
@@ -466,7 +500,13 @@ impl Tracker {
             });
         }
         if !group.is_empty() {
-            self.start_due_replacements(notices, &group);
+            // A worker that finished during the checks above takes priority
+            // over every waiting file. Collect it before looking for a
+            // reader, leaving its result for the ordinary notice checks.
+            self.collect_finished();
+            if self.pending.another_replacement(Instant::now(), &group) {
+                self.start_due_replacements(notices, &group);
+            }
         }
         let outcome = self.store_group(group, notices);
         let mut result = outcome.fatal;
