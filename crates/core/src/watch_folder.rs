@@ -14,7 +14,7 @@ pub(super) fn signature(
 ) -> Result<[u8; 32]> {
     let mut hash = Sha256::new();
     let before = scope.parent_identity(from)?;
-    if !scope.confirmed_absent(from, &before)? {
+    if !scope.moved_away(from, &before, to, true)? {
         return Err("unstable");
     }
     let after = scope.parent_identity(to)?;
@@ -33,7 +33,7 @@ pub(super) fn signature(
     }
     if scope.parent_identity(to)? != after
         || scope.folder_id(to)? != directory
-        || !scope.confirmed_absent(from, &before)?
+        || !scope.moved_away(from, &before, to, true)?
     {
         return Err("unstable");
     }

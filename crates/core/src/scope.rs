@@ -864,6 +864,27 @@ impl Scope {
     /// Absence is stronger evidence than a failed open. An incomplete
     /// enumeration or an ambiguous name must never authorize relocation.
     pub(crate) fn confirmed_absent(&self, path: &Path, parent_id: &str) -> Checked<bool> {
+        self.name_absent(path, parent_id, None)
+    }
+
+    /// Only for a native move with separately verified identity at the destination.
+    /// Never use the destination exception for deletion, replacement or exclusions.
+    pub(crate) fn moved_away(
+        &self,
+        path: &Path,
+        parent_id: &str,
+        to: &Path,
+        directory: bool,
+    ) -> Checked<bool> {
+        self.name_absent(path, parent_id, Some((to, directory)))
+    }
+
+    fn name_absent(
+        &self,
+        path: &Path,
+        parent_id: &str,
+        _moved: Option<(&Path, bool)>,
+    ) -> Checked<bool> {
         let relative = self.approved(path)?;
         let parent = path.parent().ok_or(DENIED)?;
         let dir = descend(self.directory()?, relative.parent().ok_or(DENIED)?)?;
@@ -879,9 +900,26 @@ impl Scope {
         }
         // Every entry counts, whatever its type: a link or special file with
         // this name means the name is still taken.
+        #[cfg(windows)]
+        let mut collision = false;
         for child in platform::names(&dir)? {
             if relative_key(Path::new(&child))? == key {
+                #[cfg(windows)]
+                if _moved.is_some() && OsStr::new(&child) != name {
+                    collision = true;
+                    continue;
+                }
                 return Ok(false);
+            }
+        }
+        // NTFS can hold both Unicode spellings. In a case-only rename the
+        // old spelling can still open the *destination*. Require an explicit
+        // missing-name status or the exact new path on the resulting handle.
+        #[cfg(windows)]
+        if collision && let Some((to, directory)) = _moved {
+            self.approved(to)?;
+            if let Some(file) = platform::existing_child(&dir, name, directory)? {
+                platform::verify(&file, to, directory)?;
             }
         }
         Ok(self.parent_identity(path)? == parent_id)
@@ -997,7 +1035,7 @@ mod platform {
         Win32::{
             Foundation::{
                 ERROR_NO_MORE_FILES, GetLastError, OBJ_CASE_INSENSITIVE, OBJ_DONT_REPARSE,
-                STATUS_SHARING_VIOLATION, UNICODE_STRING,
+                STATUS_OBJECT_NAME_NOT_FOUND, STATUS_SHARING_VIOLATION, UNICODE_STRING,
             },
             Storage::FileSystem::*,
             System::IO::IO_STATUS_BLOCK,
@@ -1045,14 +1083,22 @@ mod platform {
     }
 
     pub(super) fn child(dir: &File, name: &OsStr, directory: bool) -> Checked<File> {
-        child_access(dir, name, directory, FILE_GENERIC_READ)
+        existing_child(dir, name, directory)?.ok_or(UNAVAILABLE)
     }
 
     pub(super) fn attributes(dir: &File, name: &OsStr) -> Checked<File> {
-        child_access(dir, name, false, FILE_READ_ATTRIBUTES | SYNCHRONIZE)
+        lookup(dir, name, false, FILE_READ_ATTRIBUTES | SYNCHRONIZE)?.ok_or(UNAVAILABLE)
     }
 
-    fn child_access(dir: &File, name: &OsStr, directory: bool, access: u32) -> Checked<File> {
+    pub(super) fn existing_child(
+        dir: &File,
+        name: &OsStr,
+        directory: bool,
+    ) -> Checked<Option<File>> {
+        lookup(dir, name, directory, FILE_GENERIC_READ)
+    }
+
+    fn lookup(dir: &File, name: &OsStr, directory: bool, access: u32) -> Checked<Option<File>> {
         if name
             .to_str()
             .is_none_or(|s| s.contains([':', '/', '\\', '\0']) || s.ends_with(['.', ' ']))
@@ -1093,6 +1139,9 @@ mod platform {
                     | if directory { 0 } else { FILE_OPEN_NO_RECALL },
             )
         };
+        if result == STATUS_OBJECT_NAME_NOT_FOUND {
+            return Ok(None);
+        }
         if result == STATUS_SHARING_VIOLATION {
             return Err("locked");
         }
@@ -1102,7 +1151,7 @@ mod platform {
         // SAFETY: NtOpenFile transferred ownership of a new handle.
         let file = unsafe { File::from_raw_handle(handle) };
         inspect(&file, directory)?;
-        Ok(file)
+        Ok(Some(file))
     }
 
     fn inspect(file: &File, dir: bool) -> Checked<()> {
@@ -2085,6 +2134,34 @@ mod folder_tests {
 mod folder_absence_tests {
     use super::{InventoryPage, Scope};
     use std::{collections::BTreeSet, fs, os::windows::fs::symlink_dir, path::Path};
+
+    #[test]
+    fn a_case_rename_is_not_a_deletion_or_permission_to_follow_aliases() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().canonicalize().unwrap();
+        let scope = Scope::new(&root, &["Private".into(), "한".into()]).unwrap();
+        let parent = scope.root_identity().unwrap();
+        let old = root.join("Build");
+        let new = root.join("build");
+        let unrelated = root.join("other");
+        fs::create_dir(&old).unwrap();
+        fs::create_dir(&unrelated).unwrap();
+        fs::rename(&old, &new).unwrap();
+        assert_eq!(scope.confirmed_absent(&old, &parent), Ok(false));
+        assert_eq!(scope.moved_away(&old, &parent, &new, true), Ok(true));
+        assert_ne!(scope.moved_away(&old, &parent, &unrelated, true), Ok(true));
+        assert_ne!(
+            scope.moved_away(&old, "another parent", &new, true),
+            Ok(true)
+        );
+        assert_ne!(scope.moved_away(&new, &parent, &unrelated, true), Ok(true));
+        for blocked in ["LONGNA~1", "private", "한"] {
+            assert_ne!(
+                scope.moved_away(&root.join(blocked), &parent, &new, true),
+                Ok(true)
+            );
+        }
+    }
 
     #[test]
     fn only_a_complete_listing_proves_that_a_folder_is_gone() {

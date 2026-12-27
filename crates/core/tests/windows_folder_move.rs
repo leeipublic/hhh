@@ -747,3 +747,60 @@ fn other_files_keep_true_sizes_and_origins_across_folder_changes() {
     fs::remove_dir_all(p.at("gone")).unwrap();
     assert_eq!(next(&mut t), [row("deleted", "gone/g.txt", "-", "4", "0")]);
 }
+
+#[test]
+fn rename_spelling_keeps_independent_ntfs_documents_and_their_next_edits() {
+    // Two spellings of the same syllable can coexist as independent NTFS
+    // names. Moving either one must leave the other and its history alone.
+    let p = Project::new(&["Studio", "한", "한"]);
+    let before = [
+        "Scene.tscn",
+        "Studio/한.tscn",
+        "Studio/한.tscn",
+        "한.tscn",
+        "한.tscn",
+        "한/a.tscn",
+        "한/a.tscn",
+    ];
+    for name in before {
+        scene(&p.at(name), name);
+    }
+    let mut t = p.start();
+    let ids = before.map(|name| p.id(name).unwrap());
+    assert_eq!(t.rows().unwrap().len(), ids.len());
+    for (from, to) in [
+        ("Scene.tscn", "scene.tscn"),
+        ("Studio", "studio"),
+        ("한.tscn", "renamed.tscn"),
+        ("한", "renamed"),
+    ] {
+        fs::rename(p.at(from), p.at(to)).unwrap();
+        settle(&mut t);
+        assert!(t.location_changed(), "{to}");
+        assert_eq!(t.rows().unwrap().len(), ids.len(), "{to}");
+    }
+    let after = [
+        "scene.tscn",
+        "studio/한.tscn",
+        "studio/한.tscn",
+        "renamed.tscn",
+        "한.tscn",
+        "한/a.tscn",
+        "renamed/a.tscn",
+    ];
+    for ((old, new), id) in before.into_iter().zip(after).zip(ids) {
+        if old != new {
+            assert_eq!(p.id(old), None);
+        }
+        assert_eq!(p.id(new), Some(id), "{new}");
+        scene(&p.at(new), "edited");
+    }
+    settle(&mut t);
+    for (name, id) in after.into_iter().zip(ids) {
+        assert_eq!(previous(&t, p.id(name).unwrap()), Some(id), "{name}");
+    }
+    let history = t.rows().unwrap();
+    assert_eq!(history.len(), ids.len() * 2);
+    drop(t);
+    assert_eq!(p.start().rows().unwrap(), history);
+}

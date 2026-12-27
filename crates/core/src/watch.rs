@@ -384,7 +384,7 @@ impl FolderMove {
         scope.parent_identity(&self.to).as_ref() == Ok(&self.after)
             && scope.folder_id(&self.to).as_ref() == Ok(&self.identity)
             && scope
-                .confirmed_absent(&self.from, &self.before)
+                .moved_away(&self.from, &self.before, &self.to, true)
                 .unwrap_or(false)
     }
 }
@@ -1801,8 +1801,12 @@ impl Tracker {
         let mut pair = self.rename_from.take().filter(|(then, old, _, removed)| {
             event.paths.len() == 1
                 && if *removed {
-                    matches!(event.kind, EventKind::Create(_))
-                        && old.parent() != event.paths[0].parent()
+                    (matches!(event.kind, EventKind::Create(_))
+                        && old.parent() != event.paths[0].parent())
+                        || (matches!(
+                            event.kind,
+                            EventKind::Modify(ModifyKind::Name(RenameMode::From))
+                        ) && old == &event.paths[0])
                 } else {
                     matches!(
                         event.kind,
@@ -1865,7 +1869,14 @@ impl Tracker {
                 #[cfg(not(windows))]
                 let replaced = false;
                 #[cfg(windows)]
-                if !replaced && let Some(stamp) = self.present.get_mut(&path).and_then(Option::take)
+                // A case-only rename can send Remove(old), From(old), To(new).
+                // Carry the original stamp across that adjacent duplicate only.
+                if !replaced
+                    && let Some(stamp) = self
+                        .present
+                        .get_mut(&path)
+                        .and_then(Option::take)
+                        .or_else(|| pair.take().map(|(_, _, stamp, _)| stamp))
                 {
                     self.rename_from = Some((
                         received,
@@ -3006,7 +3017,10 @@ impl Tracker {
             && self.present.contains_key(old)
             && let Ok(parent) = self.scope.parent_identity(old)
             && self.known_parent(old, &parent)
-            && self.scope.confirmed_absent(old, &parent).unwrap_or(false)
+            && self
+                .scope
+                .moved_away(old, &parent, path, false)
+                .unwrap_or(false)
             && let Some(name) = self.scope.approved(old)?.to_str()
             && let Some(h) = self.store.head(name)?
             && h.identity == opened.identity
@@ -3225,7 +3239,7 @@ impl Tracker {
         if let Some((name, proof)) = &write.moved
             && !self
                 .scope
-                .confirmed_absent(&self.scope.root().join(name), proof)
+                .moved_away(&self.scope.root().join(name), proof, path, false)
                 .unwrap_or(false)
         {
             return Err("unstable");

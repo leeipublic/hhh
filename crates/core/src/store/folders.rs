@@ -227,9 +227,26 @@ impl Store {
             return Err("root_changed");
         }
         let (src, dst) = (checked(&scope, from)?, checked(&scope, to)?);
-        if folded(from).starts_with(folded(to)) || folded(to).starts_with(folded(from)) {
+        // A Windows ticket carries an exact, freshly enumerated tree. A
+        // case-only rename has the same folded root, yet changes every path.
+        #[cfg(windows)]
+        let native = pending.is_some();
+        #[cfg(not(windows))]
+        let native = false;
+        let spelling =
+            native && src != dst && src.parent() == dst.parent() && folded(from) == folded(to);
+        if !spelling
+            && (folded(from).starts_with(folded(to)) || folded(to).starts_with(folded(from)))
+        {
             return Err("stale");
         }
+        let unique_path = |name: &str| {
+            if native {
+                PathBuf::from(name)
+            } else {
+                folded(name)
+            }
+        };
         let source = scope.root().join(src);
         let parent = scope.parent_identity(&source)?;
         let has_queue = tx.table_exists(None, "live_intents").map_err(storage)?;
@@ -258,7 +275,9 @@ impl Store {
             {
                 return Err("outside_scope");
             }
-            if !paths.insert(folded(old)) || !paths.insert(folded(new)) || !objects.insert(identity)
+            if !paths.insert(unique_path(old))
+                || !paths.insert(unique_path(new))
+                || !objects.insert(identity)
             {
                 return Err("stale");
             }
@@ -305,7 +324,12 @@ impl Store {
             params![first, last, epoch as i64, data],
         )
         .map_err(storage)?;
-        if !scope.confirmed_absent(&source, &parent)? {
+        let vacated = if native {
+            scope.moved_away(&source, &parent, &scope.root().join(dst), true)?
+        } else {
+            scope.confirmed_absent(&source, &parent)?
+        };
+        if !vacated {
             return Err("stale");
         }
         validate()?;
