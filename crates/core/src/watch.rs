@@ -1941,6 +1941,8 @@ impl Tracker {
                     {
                         job.move_from = Some((old, stamp));
                     }
+                    #[cfg(windows)]
+                    self.advance_replacement_metadata(&path);
                 }
                 Err("rescan") => self.lost.store(true, Ordering::Release),
                 Err(e) => return Err(e),

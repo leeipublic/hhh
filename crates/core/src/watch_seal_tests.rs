@@ -940,3 +940,66 @@ fn blocked_writer(commit: bool, release: bool) {
     d.finish();
     d.chain(file, 3);
 }
+
+// The next burst can acquire SQLite's writer before the usual metadata
+// sample at 500ms. An admitted, proven replacement must be ready to use a
+// reader then. The data and both checks still wait for the full quiet time.
+#[test]
+fn a_late_writer_can_cover_a_small_replacements_first_check() {
+    let mut d = desk();
+    let file = "late.rpp";
+    let path = d.path(file);
+    let song = |n| format!("<REAPER_PROJECT 0.1 \"7.0\"\n  TEMPO {n} 4 4\n>\n");
+    fs::write(&path, song(1)).unwrap();
+    d.tell(Instant::now(), CREATE, file);
+    assert_eq!(d.finish().len(), 1);
+    let temp = "late.rpp.tmp";
+    fs::write(d.path(temp), song(2)).unwrap();
+    fs::rename(d.path(temp), &path).unwrap();
+    let at = Instant::now();
+    for (kind, name) in [
+        (CREATE, temp),
+        (MODIFY, temp),
+        (REMOVE, file),
+        (FROM, temp),
+        (TO, file),
+        (MODIFY, file),
+    ] {
+        d.tell(at, kind, name);
+    }
+    assert!(d.read().unwrap().is_empty());
+    let mut job = d.t.pending.remove(&path).unwrap();
+    assert!(job.replace.is_some());
+    let blocked = at + 460 * MS;
+    assert!(job.due < blocked);
+    d.t.claim(&path, &mut job).unwrap();
+    assert_eq!(d.t.prepare(&path, &mut job), Err("checking"));
+    assert!(job.worker.is_none());
+    let due = job.verification_due(job.due);
+    assert!(due >= at + QUIET && due >= job.queued + VERIFY);
+    assert_eq!(d.rows(file).len(), 1);
+
+    // A different stamp at the first look restarts verification there.
+    let observed = at + QUIET;
+    let prior = job.admission.take();
+    assert_eq!(job.verification_due(observed), observed + VERIFY);
+    job.admission = prior;
+    // At the boundary the owner has not waited for the reader yet.
+    job.due = Instant::now() + (due - blocked).min(350 * MS);
+    let next = job.due;
+    d.t.pending.insert_if_absent(path.clone(), job);
+    d.t.grouping = true;
+    assert_eq!(d.t.writer_deadline(), Some(next));
+    d.t.start_due_replacements(&[], &[]);
+    let mut job = d.t.pending.remove(&path).unwrap();
+    assert!(job.worker.is_none());
+    // Real edits between the samples invalidate both paths.
+    fs::write(&path, song(300)).unwrap();
+    job.due = Instant::now();
+    d.t.pending.insert_if_absent(path.clone(), job);
+    d.t.start_due_replacements(&[], &[]);
+    let mut job = d.t.pending.remove(&path).unwrap();
+    assert!(job.worker.is_none());
+    assert_eq!(d.t.prepare(&path, &mut job), Err("unstable"));
+    assert_eq!(d.rows(file).len(), 1);
+}

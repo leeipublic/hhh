@@ -211,6 +211,40 @@ impl Tracker {
         }
     }
 
+    fn small_replacement(job: &Job, path: &Path) -> bool {
+        job.source == Source::Live
+            && job.early == Some(Early::Replaced)
+            && job.replace.is_some()
+            && job.move_from.is_none()
+            && job.interrupted.is_none()
+            && job.retry == 0
+            && job.intent.is_some()
+            && job
+                .admission
+                .as_ref()
+                .is_some_and(|stamp| (1..hashing::THRESHOLD).contains(&stamp.len()))
+            && crate::registry::format(path).is_some_and(crate::registry::version_only)
+    }
+
+    /// A writer can be taken just before the normal metadata look. For a
+    /// proven small replacement, leave a full extra VERIFY for that look.
+    /// Claim, admission stamp, both digest checks and the actual read
+    /// deadline (latest callback + QUIET or later) remain mandatory.
+    pub(super) fn advance_replacement_metadata(&mut self, path: &Path) {
+        if self.grouping
+            && self.staged.is_none()
+            && self
+                .pending
+                .jobs
+                .get(path)
+                .is_some_and(|job| Self::small_replacement(job, path))
+            && let Some(mut job) = self.pending.remove(path)
+        {
+            job.due = job.latest_notice + (QUIET - VERIFY - VERIFY);
+            self.pending.insert_if_absent(path.to_owned(), job);
+        }
+    }
+
     /// Checking a group can itself take the last few milliseconds before a
     /// sibling is due. Its next save may arrive during the disk sync. Give
     /// one already claimed, stable replacement the ordinary reader now. The
@@ -226,15 +260,9 @@ impl Tracker {
             return None;
         };
         let proof = job.replace.as_ref()?;
-        if job.source != Source::Live
-            || job.early != Some(Early::Replaced)
-            || job.move_from.is_some()
-            || job.interrupted.is_some()
-            || job.retry != 0
+        if !Self::small_replacement(job, &path)
             || !job.claimed
-            || job.intent.is_none()
             || job.admission.as_ref() != Some(stamp)
-            || !crate::registry::version_only(crate::registry::format(&path)?)
             || notices
                 .iter()
                 .any(|(_, e)| e.need_rescan() || e.paths.iter().any(|p| path.starts_with(p)))
@@ -335,7 +363,9 @@ impl Tracker {
         }
         self.pending
             .replacement_deadline()
-            .filter(|due| *due <= Instant::now() + VERIFY)
+            // During the longer metadata-to-read interval a busy BEGIN
+            // must still yield at the original read deadline.
+            .filter(|due| *due <= Instant::now() + (QUIET - VERIFY))
     }
 
     pub(super) fn with_writer<T>(
