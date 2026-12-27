@@ -80,6 +80,7 @@ export function WindowCapture({
   const alive = useRef(true);
   // An emergency stop also invalidates any picker or start still in flight.
   const emergency = useRef(0);
+  const reason = useRef<HTMLDivElement>(null);
   useEffect(() => {
     alive.current = true;
     media("media_support", {}).then(
@@ -97,6 +98,11 @@ export function WindowCapture({
   // A pause or another session discards the chosen window: the person
   // picks and confirms again, and the dialog never comes back by itself.
   useEffect(() => pick(undefined), [session?.id]);
+  // The confirmation closes on a failure; its reason sits below the button
+  // and can be outside a small window.
+  useEffect(() => {
+    reason.current?.scrollIntoView({ block: "nearest" });
+  }, [problem]);
   if (!now && !support?.built) return null;
   const available = !!support?.available;
   const tracks = now?.tracks ?? [];
@@ -354,7 +360,7 @@ export function WindowCapture({
         (problem === "cancelled" ? (
           <small role="status">{mediaMessage(problem)}</small>
         ) : (
-          <div role="alert">
+          <div role="alert" ref={reason}>
             {mediaMessage(problem)}{" "}
             {available && session && (
               <button onClick={choose} disabled={busy || full}>

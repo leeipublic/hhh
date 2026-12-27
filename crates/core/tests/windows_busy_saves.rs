@@ -1,0 +1,210 @@
+//! Saves of many files at once, with the list of other files in use.
+#![cfg(windows)]
+use hhh_core::{
+    scope::Scope,
+    store::catalog::{self, Policy, Query},
+    watch::Tracker,
+};
+use std::{
+    fs,
+    path::Path,
+    time::{Duration, Instant},
+};
+const KEY: [u8; 32] = [61; 32];
+
+/// Longer than any connection waits for a lock.
+const HELD: Duration = Duration::from_secs(6);
+
+fn list_other_files(db: &Path, root: &Path) {
+    let policy = Some(Policy {
+        enabled: true,
+        skip: true,
+    });
+    let query = Query {
+        policy,
+        ..Default::default()
+    };
+    catalog::report(db, &Scope::new(root, &[]).unwrap(), KEY, query).unwrap();
+}
+
+/// The list of other files is written by its own thread. The observer must not
+/// wait for that thread's disk, or it misses the saves of every file.
+#[test]
+fn a_busy_list_of_other_files_never_stops_the_observer() {
+    let tmp = tempfile::tempdir().unwrap();
+    let base = tmp.path().canonicalize().unwrap();
+    let root = base.join("root");
+    fs::create_dir(&root).unwrap();
+    let db = base.join("history.sqlite");
+    list_other_files(&db, &root);
+    let mut t = record(&db, &root);
+    let end = Instant::now() + Duration::from_secs(20);
+    while t.pending() > 0 || t.inventory().unwrap()["pending"] == true {
+        assert!(Instant::now() < end);
+        t.tick(Duration::from_millis(10)).unwrap();
+    }
+    let busy = rusqlite::Connection::open(db.with_extension("activity-index")).unwrap();
+    busy.execute_batch("BEGIN EXCLUSIVE").unwrap();
+    fs::write(root.join("a.ai"), b"%PDF-1.7\n%1\n").unwrap();
+    // Noting this one after its version is stored must not need the lock.
+    fs::write(root.join("b.tscn"), b"[gd_scene format=3]\n").unwrap();
+    let start = Instant::now();
+    let mut longest = Duration::ZERO;
+    let mut held = Some(busy);
+    while t.rows().unwrap().len() < 2 || held.is_some() {
+        assert!(start.elapsed() < Duration::from_secs(20));
+        if start.elapsed() >= HELD {
+            held = None;
+        }
+        let call = Instant::now();
+        t.tick(Duration::from_millis(10)).unwrap();
+        longest = longest.max(call.elapsed());
+    }
+    // The thread that lists other files is still at work.
+    let end = Instant::now() + Duration::from_secs(20);
+    while t.inventory().unwrap()["pending"] == true {
+        assert!(Instant::now() < end);
+        t.tick(Duration::from_millis(10)).unwrap();
+    }
+    // Far more than one slow disk sync, far less than the lock lasted.
+    assert!(longest < HELD * 3 / 5, "stopped for {longest:?}");
+}
+
+fn record(db: &Path, root: &Path) -> Tracker {
+    let id = Scope::new(root, &[]).unwrap().root_identity().unwrap();
+    let mut t = Tracker::start_selected_using(root, db, &[], &id, |_| Ok(KEY)).unwrap();
+    t.prepare_recording().unwrap();
+    let end = Instant::now() + Duration::from_secs(30);
+    while !t.prepared() {
+        assert!(Instant::now() < end);
+        t.tick(Duration::from_millis(5)).unwrap();
+    }
+    t.activate_recording().unwrap();
+    t.bind_session("one").unwrap();
+    t
+}
+
+/// Every commit in the header of a database that keeps a rollback journal.
+fn commits(db: &Path) -> u32 {
+    let bytes = fs::read(db).unwrap();
+    u32::from_be_bytes(bytes[24..28].try_into().unwrap())
+}
+
+/// One disk sync per file made the last files of a burst wait until the next
+/// save had overwritten them.
+#[test]
+fn files_saved_together_share_the_commits_of_their_list() {
+    const FILES: usize = 40;
+    let tmp = tempfile::tempdir().unwrap();
+    let base = tmp.path().canonicalize().unwrap();
+    let root = base.join("root");
+    fs::create_dir(&root).unwrap();
+    let db = base.join("history.sqlite");
+    list_other_files(&db, &root);
+    let scope = Scope::new(&root, &[]).unwrap();
+    let mut t = record(&db, &root);
+    let end = Instant::now() + Duration::from_secs(30);
+    let settle = |t: &mut Tracker| {
+        let quiet = Instant::now() + Duration::from_millis(1500);
+        while Instant::now() < quiet || t.pending() > 0 || t.inventory().unwrap()["pending"] == true
+        {
+            assert!(Instant::now() < end);
+            t.tick(Duration::from_millis(10)).unwrap();
+        }
+    };
+    settle(&mut t);
+    let files = [
+        db.with_extension("activity-index"),
+        db.with_extension("inventory"),
+    ];
+    let mut before = files.each_ref().map(|f| commits(f));
+    for round in 1..=2 {
+        for n in 0..FILES {
+            fs::write(root.join(format!("{n}.wav")), vec![b'a'; n + round]).unwrap();
+            let scene = format!("[gd_scene format=3]\n[node name=\"{round}\" type=\"Node\"]\n");
+            fs::write(root.join(format!("{n}.tscn")), scene).unwrap();
+        }
+        settle(&mut t);
+        let now = files.each_ref().map(|f| commits(f));
+        // One commit for each file and each note would be twice the files.
+        // Notes follow the versions, so a slow disk spreads them more.
+        for (n, limit) in [FILES / 2, FILES * 3 / 2].into_iter().enumerate() {
+            let used = now[n] - before[n];
+            assert!(used < limit as u32, "{used} commits in round {round}");
+        }
+        before = now;
+    }
+    // Sharing a commit loses nothing.
+    let report = catalog::report(&db, &scope, KEY, Query::default()).unwrap();
+    assert_eq!(report["totals"]["added"], FILES as u64);
+    assert_eq!(report["totals"]["changed"], FILES as u64);
+    assert_eq!(t.rows().unwrap().len(), 2 * FILES);
+}
+
+/// A program that keeps writing files must not hold back what was deleted.
+#[test]
+fn deleted_files_are_listed_while_others_keep_being_saved() {
+    const FILES: usize = 40;
+    let tmp = tempfile::tempdir().unwrap();
+    let base = tmp.path().canonicalize().unwrap();
+    let root = base.join("root");
+    fs::create_dir(&root).unwrap();
+    let db = base.join("history.sqlite");
+    list_other_files(&db, &root);
+    for n in 0..FILES {
+        fs::write(root.join(format!("{n}.wav")), b"old").unwrap();
+    }
+    let mut t = record(&db, &root);
+    for n in 0..FILES {
+        fs::remove_file(root.join(format!("{n}.wav"))).unwrap();
+    }
+    let scope = Scope::new(&root, &[]).unwrap();
+    let start = Instant::now();
+    let mut listed = 0;
+    for n in 0.. {
+        fs::write(root.join(format!("new{n}.wav")), b"new").unwrap();
+        t.tick(Duration::from_millis(10)).unwrap();
+        if n % 32 == 0 {
+            let query = Query {
+                kind: Some("deleted".into()),
+                ..Default::default()
+            };
+            let report = catalog::report(&db, &scope, KEY, query).unwrap();
+            listed = report["rows"].as_array().unwrap().len();
+        }
+        if listed == FILES || start.elapsed() > Duration::from_secs(10) {
+            break;
+        }
+    }
+    assert_eq!(listed, FILES);
+}
+
+/// Large files are never read, but each still has to be compared under its
+/// new name before the old name is judged, however many are waiting.
+#[test]
+fn many_large_files_renamed_at_once_are_moves() {
+    const FILES: usize = 40;
+    let tmp = tempfile::tempdir().unwrap();
+    let base = tmp.path().canonicalize().unwrap();
+    let root = base.join("root");
+    fs::create_dir(&root).unwrap();
+    let db = base.join("history.sqlite");
+    list_other_files(&db, &root);
+    for n in 0..FILES {
+        let file = fs::File::create(root.join(format!("a{n}.wav"))).unwrap();
+        file.set_len(17 << 20).unwrap();
+    }
+    let mut t = record(&db, &root);
+    for n in 0..FILES {
+        let (from, to) = (format!("a{n}.wav"), format!("b{n}.wav"));
+        fs::rename(root.join(from), root.join(to)).unwrap();
+    }
+    let start = Instant::now();
+    while start.elapsed() < Duration::from_secs(1) || t.inventory().unwrap()["pending"] == true {
+        assert!(start.elapsed() < Duration::from_secs(30));
+        t.tick(Duration::from_millis(10)).unwrap();
+    }
+    let scope = Scope::new(&root, &[]).unwrap();
+    let report = catalog::report(&db, &scope, KEY, Query::default()).unwrap();
+    assert_eq!(report["totals"], serde_json::json!({ "moved": FILES }));
+}

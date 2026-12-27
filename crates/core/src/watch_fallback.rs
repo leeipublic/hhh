@@ -15,15 +15,12 @@ impl Tracker {
         &self,
         path: &Path,
         job: &Job,
-        file: &crate::scope::Opened,
+        (relative, size): (&str, u64),
     ) -> Option<crate::store::catalog::Repair> {
         let before = *self.skipped.get(path)?;
         if self.staged.is_some()
             || job.source != Source::Live
-            || !self
-                .index
-                .as_ref()?
-                .accepts_repair(Path::new(&file.relative))
+            || !self.index.as_ref()?.accepts_repair(Path::new(relative))
         {
             return None;
         }
@@ -32,8 +29,8 @@ impl Tracker {
             epoch: self.epoch,
             ticket: job.intent,
             before,
-            after: file.size,
-            path: file.relative.clone(),
+            after: size,
+            path: relative.to_owned(),
             at: std::time::UNIX_EPOCH.elapsed().ok()?.as_millis() as u64,
         })
     }

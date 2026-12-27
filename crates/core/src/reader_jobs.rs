@@ -77,6 +77,18 @@ impl Execution {
     pub(crate) fn large(stop: &AtomicBool) -> Result<Self> {
         LARGE_IO.acquire(stop, 1, false)
     }
+    /// For a caller that has other files to read and can do without.
+    pub(crate) fn try_large() -> Result<Self> {
+        let mut q = LARGE_IO.queue.lock().unwrap();
+        if q.running != 0 {
+            return Err("reader_busy");
+        }
+        q.running += 1;
+        Ok(Self {
+            gate: &LARGE_IO,
+            background: false,
+        })
+    }
     pub(crate) fn decode(stop: &AtomicBool, live: bool) -> Result<Self> {
         DECODERS.acquire(stop, 2, !live)
     }

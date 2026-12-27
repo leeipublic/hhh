@@ -101,6 +101,8 @@ export function reportError(error: unknown) {
       return t("report.stale");
     case "report_storage":
       return t("import.checkWritePermissionsAndFreeSpace");
+    case "report_folder":
+      return t("report.insideProject");
     case "report_limit":
       return t("report.limit");
     case "report_timeout":

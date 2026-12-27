@@ -23,9 +23,19 @@ pub(crate) struct Analysis {
     sender: Option<mpsc::SyncSender<Input>>,
     worker: Option<std::thread::JoinHandle<()>>,
     stop: Arc<AtomicBool>,
+    #[cfg(windows)]
+    adjusted: bool,
 }
 
 impl Analysis {
+    /// `adjusted` is that of the thread that records the changes. Comparing
+    /// them must not wait longer for the processor than reading them does.
+    #[cfg(windows)]
+    pub(crate) fn for_host(adjusted: bool) -> Self {
+        let mut analysis = Self::default();
+        analysis.adjusted = adjusted;
+        analysis
+    }
     pub(crate) const CAPACITY: usize = 8;
     pub(super) fn submit(
         &mut self,
@@ -36,9 +46,13 @@ impl Analysis {
         if self.sender.is_none() {
             let (tx, rx) = mpsc::sync_channel::<Input>(Self::CAPACITY);
             let stop = self.stop.clone();
+            #[cfg(windows)]
+            let adjusted = self.adjusted;
             let worker = std::thread::Builder::new()
                 .name("hhh-index-detail".into())
                 .spawn(move || {
+                    #[cfg(windows)]
+                    crate::watch::dispatch::reader(adjusted);
                     while let Ok(input) = rx.recv() {
                         if stop.load(Ordering::Acquire) {
                             break;

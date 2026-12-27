@@ -719,3 +719,18 @@ fn app_captures_stay_with_their_own_zero_save_work_across_reload() {
         }
     }
 }
+
+#[test]
+fn a_report_inside_a_recorded_folder_is_refused_for_that_reason() {
+    let base = tempfile::tempdir().unwrap();
+    let (projects, id) = ready(base.path());
+    let root = projects.items[0].root.clone();
+    std::fs::create_dir(root.join("reports")).unwrap();
+    for inside in [root.clone(), root.join("reports")] {
+        assert_eq!(
+            projects.report_check(&id, Some(&inside)),
+            Err("report_folder")
+        );
+    }
+    assert_eq!(projects.report_check(&id, Some(base.path())), Ok(()));
+}

@@ -39,7 +39,7 @@ async function openSession(page: Page) {
  * `forget` drops a finished render from the status, as the native side may.
  * Setting `__media.hold` keeps media_start and timeline_page waiting until
  * `__media.release()` is called; `__media.stall` keeps renders from
- * advancing. A per-window build queues one job per window; the first job
+ * advancing; `__media.refuse` fails a start with that code. A per-window build queues one job per window; the first job
  * advances fastest. */
 async function mediaHost(
   page: Page,
@@ -140,7 +140,7 @@ async function mediaHost(
               version: "17",
               frames: [0, 30000, 60000, 90000, 600000, 630000].map((d, i) => ({
                 output: i * 300,
-                at: at + d,
+                at: at + d + (media.lead ?? 0),
                 track: j.track,
               })),
             }),
@@ -185,6 +185,7 @@ async function mediaHost(
       }
       if (cmd === "media_start") {
         await held();
+        if (media.refuse) throw media.refuse;
         media.started = args;
         media.status = {
           project: args.project,
@@ -608,6 +609,39 @@ test("an automatic timelapse becomes available on the open timeline without rebu
   ).toBeUndefined();
 });
 
+test("the first scene of the split view plays the timelapse, not one window", async ({
+  page,
+  host,
+}) => {
+  await host();
+  await mediaHost(page, { built: true, available: true });
+  await page.goto("/");
+  await openSession(page);
+  // A recording starts a moment before Windows delivers its first picture.
+  await page.evaluate(() => {
+    const m = Reflect.get(window, "__media");
+    m.lead = 448;
+    m.jobs.push({
+      job: "automatic",
+      state: "ready",
+      layout: "split",
+      progress: 1,
+      track: "t1",
+    });
+  });
+  await page.getByRole("button", { name: /작업 타임라인/ }).click();
+  const viewer = page
+    .locator(".workTimeline")
+    .getByRole("group", { name: "녹화 보기" });
+  await viewer.getByRole("button", { name: "첫 장면 보기" }).click();
+  await expect(viewer).toContainText("타임랩스 · 분할");
+  await expect
+    .poll(() =>
+      page.evaluate(() => Reflect.get(window, "__media").viewer?.target),
+    )
+    .toEqual({ render: "automatic" });
+});
+
 test("the work timeline links saves and windows and builds a timelapse", async ({
   page,
   host,
@@ -778,6 +812,30 @@ test("a narrow window keeps the time list without the lanes", async ({
   await expect(
     panel.getByRole("region", { name: "선택한 시각" }),
   ).toBeVisible();
+});
+
+test("a capture that does not answer is explained where the person looks", async ({
+  page,
+  host,
+}) => {
+  await host();
+  await mediaHost(page, { built: true, available: true });
+  await page.setViewportSize({ width: 1102, height: 772 });
+  await page.goto("/");
+  await button(page, "기록 시작").click();
+  await button(page, "파일만 기록").click();
+  await button(page, "창 추가").click();
+  await page.evaluate(
+    () => (Reflect.get(window, "__media").refuse = "blocked"),
+  );
+  await button(page, "선택한 창 녹화 시작").click();
+  await expect(page.getByRole("dialog")).toHaveCount(0);
+  const reason = page
+    .locator(".windowCapture")
+    .getByRole("alert")
+    .filter({ hasText: "화면 캡처가 응답하지 않아" });
+  await expect(reason).toBeInViewport({ ratio: 1 });
+  await expect(button(page, "창 추가")).toBeEnabled();
 });
 
 test("a sent start can't be cancelled, and a pause discards the chosen window", async ({

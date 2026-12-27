@@ -170,6 +170,7 @@ const mediaText = () => ({
   permission: localize("errorText.screenRecordingPermissionIsMissingAllowIt"),
   excluded: localize("errorText.thisAppIsExcludedFromRecordingChoose"),
   expired: localize("errorText.theWindowSelectionExpiredChooseTheWindow"),
+  blocked: localize("errorText.screenCaptureIsNotRespondingRestartThe"),
   limit: localize("errorText.tooManyWindowsAreRecordingStopOne"),
   session: localize("errorText.theWorkSessionChangedCheckRecordingStatus"),
   stale: localize("errorText.recordingStatusChangedCheckTheCurrentStatus2"),

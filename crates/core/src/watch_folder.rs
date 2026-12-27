@@ -1,5 +1,5 @@
-//! The saved claim only authorizes rechecking a previously observed macOS
-//! directory pair. Never infer a pair from file names or matching bytes.
+//! The saved claim only authorizes rechecking a previously observed
+//! native directory pair. Never infer a pair from file names or matching bytes.
 use super::*;
 use crate::store::PendingFolder;
 use sha2::{Digest, Sha256};
@@ -59,7 +59,8 @@ impl Tracker {
         });
         match result {
             Ok(_) => Ok(true),
-            Err("stale" | "unstable" | "outside_scope" | "unavailable" | "limited")
+            // Windows: another program can hold a file open for a moment.
+            Err("stale" | "unstable" | "outside_scope" | "unavailable" | "limited" | "locked")
                 if self.store.owns_epoch(self.epoch)? =>
             {
                 self.store.discard_folder(self.epoch, pending)?;

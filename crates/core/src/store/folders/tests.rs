@@ -298,7 +298,7 @@ fn kill_before_commit_leaves_no_partial_move() {
     assert_positions(&reopened, &f.moves, true);
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(any(windows, target_os = "macos"))]
 #[test]
 fn pending_folder_is_encrypted_and_atomic_with_intent_retirement() {
     let (f, mut store) = fixture();
@@ -346,7 +346,7 @@ fn pending_folder_is_encrypted_and_atomic_with_intent_retirement() {
     assert_positions(&store, &f.moves, false);
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(any(windows, target_os = "macos"))]
 #[test]
 fn pending_folder_blocks_upgrade_and_is_cancelled_by_rebind() {
     let (f, mut store) = fixture();
@@ -370,7 +370,7 @@ fn pending_folder_blocks_upgrade_and_is_cancelled_by_rebind() {
     assert!(copy.pending_folder().unwrap().is_some());
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(any(windows, target_os = "macos"))]
 #[test]
 fn pending_folder_cannot_overwrite_a_newer_head_or_owner() {
     let (f, mut store) = fixture();
@@ -390,7 +390,7 @@ fn pending_folder_cannot_overwrite_a_newer_head_or_owner() {
     assert!(store.head(&f.moves[1].1).unwrap().is_none());
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(any(windows, target_os = "macos"))]
 #[test]
 fn pending_folder_replay_after_discard_is_stale() {
     let (f, mut store) = fixture();

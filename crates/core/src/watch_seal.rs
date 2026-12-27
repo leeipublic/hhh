@@ -1,0 +1,331 @@
+//! A verified result is a version that really was in the folder. It used to be
+//! dropped when the next save of the same file arrived before the shared
+//! commit, which could be held up by one slow disk sync of another file.
+//!
+//! The reader now confirms the file once more right after the second digest and
+//! notes the instant. A notice received later cannot be about that version, so
+//! the version is committed first and the notice is handled right after it, in
+//! the same call and in the order Windows sent them. This gives the history of
+//! an observer that was a little faster. A notice received before that instant
+//! still replaces the result, as always.
+use super::*;
+use std::collections::{HashSet, VecDeque};
+
+pub(super) struct Seal {
+    path: PathBuf,
+    // The folder of the file and every folder above it, as they were when the
+    // file was read. Later the same names can belong to other folders.
+    folders: BTreeMap<PathBuf, String>,
+    pub(super) at: Instant,
+    // Taking another name later also counts as a change of the file.
+    pub(super) changed: Option<std::time::SystemTime>,
+}
+impl Seal {
+    /// Only for a file that was just opened under this path and approved.
+    pub(super) fn prepare(scope: &Scope, path: &Path) -> Option<Self> {
+        let mut folders = BTreeMap::new();
+        scope.remember_parents(path, &mut folders).ok()?;
+        folders.contains_key(path.parent()?).then(|| Self {
+            path: path.to_owned(),
+            folders,
+            at: Instant::now(),
+            changed: None,
+        })
+    }
+    /// The last step of the reader: still the same file under the same name.
+    pub(super) fn confirm(&mut self, opened: &crate::scope::Opened) -> Result<()> {
+        self.at = Instant::now();
+        self.changed = opened.changed().ok();
+        opened.confirm_sample(&self.path).map_err(|_| "unstable")
+    }
+    fn parent(&self) -> Option<&String> {
+        self.folders.get(self.path.parent()?)
+    }
+}
+
+impl Tracker {
+    /// Large files, scans and paused recording never share a commit, so their
+    /// results are not kept past a newer notice either.
+    pub(super) fn prepare_seal(
+        &self,
+        path: &Path,
+        source: Source,
+        opened: &crate::scope::Opened,
+    ) -> Option<Seal> {
+        (self.staged.is_none() && source == Source::Live && opened.size < hashing::THRESHOLD)
+            .then(|| Seal::prepare(&self.scope, path))
+            .flatten()
+    }
+    /// Whether the name now holds something else than the sealed version.
+    pub(super) fn moved_on(
+        &self,
+        path: &Path,
+        opened: &crate::scope::Kept,
+        seal: &Seal,
+    ) -> Result<bool> {
+        match self.scope.open(path) {
+            Ok(now) => Ok(!opened.unchanged(&now)),
+            Err("locked" | "unavailable") => Ok(true),
+            // A missing name is refused like one outside the folder.
+            Err(_)
+                if seal.parent().is_some_and(|parent| {
+                    self.scope.confirmed_absent(path, parent) == Ok(true)
+                }) =>
+            {
+                Ok(true)
+            }
+            Err(e) => Err(e),
+        }
+    }
+    /// Like `recheck`, but the version stays valid when the file has changed.
+    /// Returns whether it has.
+    pub(super) fn recheck_sealed(
+        &self,
+        path: &Path,
+        job: &mut Job,
+        opened: &crate::scope::Kept,
+        write: &Write,
+        seal: &Seal,
+    ) -> Result<bool> {
+        let moved = self.moved_on(path, opened, seal)?;
+        if !self.link_holds(path, job, opened, write, seal) {
+            job.replace = None;
+            return Err(if job.replaced() { "defer" } else { "unstable" });
+        }
+        Ok(moved)
+    }
+    fn link_holds(
+        &self,
+        path: &Path,
+        job: &Job,
+        opened: &crate::scope::Kept,
+        write: &Write,
+        seal: &Seal,
+    ) -> bool {
+        write.previous.is_none()
+            || job
+                .replace
+                .as_ref()
+                .is_none_or(|proof| proof.valid_since(self, path, &opened.stamp(), seal.changed))
+    }
+    /// As `remember`, with the folders the version was read in. The disk is
+    /// not asked: by now the name can belong to a rebuilt folder.
+    pub(super) fn remember_sealed(&mut self, path: &Path, opened: crate::scope::Kept, seal: Seal) {
+        self.foreign.remove(path);
+        if let Some(id) = seal.parent().cloned() {
+            if path.parent().and_then(|p| self.folders.get(p)) != Some(&id) {
+                self.folders.extend(seal.folders);
+            }
+            self.parents.insert(path.to_owned(), id);
+        }
+        self.present.insert(path.to_owned(), Some(opened.stamp()));
+    }
+
+    /// Whether this notice would take the place of a version that was sealed
+    /// before it. Only the first waiting notice of a file can, or one about a
+    /// folder above it.
+    fn overtakes(
+        &self,
+        (received, event): &(Instant, Event),
+        named: &mut HashSet<PathBuf>,
+    ) -> bool {
+        if event.kind.is_access() || self.ignore_before.is_some_and(|cut| *received < cut) {
+            return false;
+        }
+        // Windows names only the folder when one is moved, and what is below
+        // it may be out of reach already.
+        let leaves = matches!(
+            event.kind,
+            EventKind::Remove(_) | EventKind::Modify(ModifyKind::Name(RenameMode::From))
+        );
+        let mut found = leaves
+            && self.pending.held().iter().any(|held| {
+                event.paths.iter().any(|p| held != p && held.starts_with(p))
+                    && self
+                        .pending
+                        .sealed(held)
+                        .is_some_and(|seal| seal.at < *received)
+            });
+        for path in &event.paths {
+            found |= named.insert(path.clone())
+                && self
+                    .pending
+                    .sealed(path)
+                    .is_some_and(|seal| seal.at < *received);
+        }
+        found
+    }
+
+    /// Admit waiting notices in order. `separate` marks the last one as
+    /// unable to share a transaction.
+    pub(super) fn admit_in_order(
+        &mut self,
+        mut events: VecDeque<(Instant, Event)>,
+        separate: bool,
+    ) -> Result<()> {
+        self.collect_finished();
+        let mut named = HashSet::new();
+        let mut ready = Vec::new();
+        while let Some(next) = events.front() {
+            if self.pending.holds_any() && self.overtakes(next, &mut named) {
+                // Whatever was reported earlier is still handled earlier.
+                self.admit_group(std::mem::take(&mut ready))?;
+                self.commit_before(events.make_contiguous())?;
+            }
+            let Some(event) = events.pop_front() else {
+                break;
+            };
+            if separate && events.is_empty() {
+                self.admit_group(std::mem::take(&mut ready))?;
+                return self.event(event);
+            }
+            ready.push(event);
+        }
+        self.admit_group(ready)
+    }
+
+    /// A reader can have finished while this thread was stopped.
+    fn collect_finished(&mut self) {
+        if !self.grouping
+            || self.staged.is_some()
+            || self.lost.load(Ordering::Acquire)
+            || !self.folder_moves.is_empty()
+        {
+            return;
+        }
+        for path in self.pending.being_read() {
+            let Some(mut job) = self.pending.remove(&path) else {
+                continue;
+            };
+            let done = job.worker.as_ref().and_then(|worker| {
+                worker.take_if(|opened, write| {
+                    write.seal.is_some() && self.shares_commit(&job, opened, write)
+                })
+            });
+            if let Some((opened, write)) = done {
+                job.worker = None;
+                job.ready = Some(Box::new(batch::Ready { opened, write }));
+                job.due = Instant::now() + batch::HOLD;
+            }
+            self.pending.insert_if_absent(path, job);
+        }
+    }
+
+    /// Commit every version sealed before the first of these notices was
+    /// received. One that was sealed later stays: an unread notice might be
+    /// about it. Never drains the inbox, and what is refused goes back to the
+    /// queue for the notice or the next ordinary commit to decide.
+    fn commit_before(&mut self, notices: &[(Instant, Event)]) -> Result<()> {
+        if !self.grouping || self.staged.is_some() || self.lost.load(Ordering::Acquire) {
+            return Ok(());
+        }
+        let cut = notices[0].0;
+        let mut group = Vec::new();
+        for path in self.pending.held() {
+            let job = &self.pending.jobs[&path];
+            let Some(ready) = &job.ready else { continue };
+            let batch::Ready { opened, write } = &**ready;
+            let Some(seal) = &write.seal else { continue };
+            if seal.at >= cut || write.epoch != self.epoch {
+                continue;
+            }
+            let Ok(moved) = self.moved_on(&path, opened, seal) else {
+                continue;
+            };
+            // Windows can report the removal of the previous file late. The
+            // file is still there, so its own notices are on their way.
+            let leaves = notices
+                .iter()
+                .find(|(_, event)| event.paths.contains(&path))
+                .is_some_and(|(_, event)| {
+                    matches!(
+                        event.kind,
+                        EventKind::Remove(_)
+                            | EventKind::Modify(ModifyKind::Name(RenameMode::From))
+                    )
+                });
+            if leaves && !moved || !self.link_holds(&path, job, opened, write, seal) {
+                continue;
+            }
+            // The noted time may belong to another write of the same burst.
+            let dated = job.admission.as_ref().is_some_and(|s| *s == opened.stamp());
+            let Some(mut job) = self.pending.remove(&path) else {
+                continue;
+            };
+            let Some(ready) = job.ready.take() else {
+                continue;
+            };
+            if !dated {
+                job.received = None;
+            }
+            let batch::Ready { opened, write } = *ready;
+            let repair = self.repair(&path, &job, (&opened.relative, opened.size));
+            group.push(batch::Held {
+                path,
+                job,
+                opened,
+                write,
+                repair,
+                moved,
+            });
+        }
+        let outcome = self.store_group(group);
+        let mut result = outcome.fatal;
+        for (held, error) in outcome.refused {
+            let batch::Held {
+                path,
+                mut job,
+                opened,
+                write,
+                ..
+            } = held;
+            job.ready = Some(Box::new(batch::Ready { opened, write }));
+            self.pending.insert_if_absent(path, job);
+            if let Some(error @ ("storage" | "full")) = error {
+                result = result.and(Err(error));
+            }
+        }
+        // These versions are durable. Only the follow-up failed.
+        for (_, _, error) in outcome.broken {
+            if matches!(
+                error,
+                "storage" | "full" | "decrypt" | "key_unavailable" | "integrity"
+            ) {
+                result = result.and(Err(error));
+            }
+        }
+        result
+    }
+
+    /// The file had changed when its sealed version was committed. A notice
+    /// says so almost always. If none comes, look again.
+    pub(super) fn look_again(&mut self, path: PathBuf) {
+        self.looks.insert(path, Instant::now() + QUIET);
+    }
+    pub(super) fn follow_looks(&mut self) {
+        let now = Instant::now();
+        let due: Vec<_> = self
+            .looks
+            .iter()
+            .filter(|(_, due)| **due <= now)
+            .map(|(path, _)| path.clone())
+            .collect();
+        for path in due {
+            self.looks.remove(&path);
+            let Some(Some(known)) = self.present.get(&path) else {
+                continue;
+            };
+            let changed = match self.scope.stamp(&path) {
+                Ok(stamp) => stamp != *known,
+                Err(e) => e == "locked",
+            };
+            if changed && !self.pending.jobs.contains_key(&path) {
+                self.queue(path, Source::Live, None);
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+#[path = "watch_seal_tests.rs"]
+mod tests;

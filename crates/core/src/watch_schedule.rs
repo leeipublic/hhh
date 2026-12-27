@@ -124,7 +124,7 @@ impl Pending {
         let Some(&(end, _)) = self.ready.first() else {
             return false;
         };
-        if self.extended.is_some() || end + batch::HOLD > now {
+        if self.extended.is_some() || end + batch::STALL > now {
             return false;
         }
         let kept_from_turn = self.live.small.first().is_some_and(|(due, _)| *due <= end);
@@ -137,7 +137,7 @@ impl Pending {
         if !kept_from_turn && !finished() {
             return false;
         }
-        self.extended = Some(now + batch::HOLD / 2);
+        self.extended = Some(now + batch::STALL / 2);
         !self.commit_due(now, true)
     }
     /// Every verified result, oldest first, or only the oldest.
@@ -148,6 +148,23 @@ impl Pending {
             .into_iter()
             .filter_map(|path| self.remove(&path).map(|job| (path, job)))
             .collect()
+    }
+    /// The files with a verified result, in the order they were verified.
+    #[cfg(windows)]
+    pub(super) fn held(&self) -> Vec<PathBuf> {
+        self.ready.iter().map(|(_, path)| path.clone()).collect()
+    }
+    #[cfg(windows)]
+    pub(super) fn holds_any(&self) -> bool {
+        !self.ready.is_empty()
+    }
+    #[cfg(windows)]
+    pub(super) fn being_read(&self) -> Vec<PathBuf> {
+        self.reading.iter().map(|(_, path)| path.clone()).collect()
+    }
+    #[cfg(windows)]
+    pub(super) fn sealed(&self, path: &Path) -> Option<&super::seal::Seal> {
+        self.jobs.get(path)?.ready.as_ref()?.write.seal.as_ref()
     }
     /// Live files whose first look is due by `until` and still needs a claim.
     pub(super) fn unclaimed(&self, until: Instant) -> impl Iterator<Item = (&Path, i64)> {

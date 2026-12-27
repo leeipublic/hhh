@@ -6,27 +6,43 @@
 //! Nothing here shortens a check. A result joins only after both digests
 //! agreed, stays in the ordinary queue where a newer notice replaces it, and
 //! is reopened and compared again right before the commit. If the shared
-//! transaction is refused, every file is judged on its own.
+//! transaction is refused, every file is judged on its own. On Windows the
+//! reader does that last comparison itself, and its result is committed before
+//! a newer notice is handled (see `watch_seal`).
 use super::*;
 
-/// The longest a verified result waits for the rest of its burst. Only after a
-/// stall of at least this long, half of it is added once for the files that
-/// the stall kept from joining (see `let_late_files_join`).
-pub(super) const HOLD: Duration = Duration::from_millis(50);
-/// A live file due this soon belongs to the burst in progress.
-pub(super) const JOIN: Duration = Duration::from_millis(10);
-/// First looks due this soon are claimed with the one that is due now.
-const CLAIM_AHEAD: Duration = Duration::from_millis(25);
+/// The longest a verified result waits for the rest of its burst. Whatever
+/// misses the commit waits for its whole disk sync before the next look, and
+/// that can take longer than the file keeps its contents. On Windows a held
+/// result is sealed (see `watch_seal`), so waiting for the second look at every
+/// file of the burst and for its readers cannot cost it its place.
+pub(super) const HOLD: Duration = Duration::from_millis(if cfg!(windows) { 600 } else { 50 });
+/// After a stall of at least this long past the deadline, half of it is added
+/// once for the files that the stall kept from joining (see
+/// `let_late_files_join`).
+pub(super) const STALL: Duration = Duration::from_millis(50);
+/// A live file due this soon belongs to the burst in progress. On Windows that
+/// is every file that had its first look.
+pub(super) const JOIN: Duration = if cfg!(windows) {
+    VERIFY
+} else {
+    Duration::from_millis(10)
+};
+/// First looks due this soon are claimed with the one that is due now. On
+/// Windows one sync serves a whole burst: the first look at a package comes
+/// right after its notice, at any other file this much later.
+const CLAIM_AHEAD: Duration = Duration::from_millis(if cfg!(windows) { 525 } else { 25 });
 /// The longest a final commit works through notices that arrived before it.
 /// Eighty new files took 0.4 s on the reference PC, one disk sync per four.
 const LAST_NOTICES: Duration = Duration::from_secs(1);
-const FILES: usize = 16;
-/// Bound on the inputs and comparison data held outside the reader slots.
+const FILES: usize = if cfg!(windows) { 64 } else { 16 };
 /// Files of this size or larger are always committed on their own.
 const BYTES: u64 = hashing::THRESHOLD;
+/// Bound on the inputs and comparison data held outside the reader slots.
+const HELD_BYTES: u64 = if cfg!(windows) { 4 * BYTES } else { BYTES };
 
 pub(super) struct Ready {
-    pub(super) opened: crate::scope::Opened,
+    pub(super) opened: crate::scope::Kept,
     pub(super) write: Write,
 }
 impl Ready {
@@ -34,17 +50,42 @@ impl Ready {
         weight(&self.opened, &self.write)
     }
 }
-fn weight(opened: &crate::scope::Opened, write: &Write) -> u64 {
+fn weight(opened: &crate::scope::Kept, write: &Write) -> u64 {
     opened.size + write.tokens.as_ref().map_or(0, |t| t.len() as u64 * 32)
 }
 pub(super) fn full(held: &[&Ready]) -> bool {
-    held.len() >= FILES || held.iter().map(|r| r.bytes()).sum::<u64>() >= BYTES
+    held.len() >= FILES || held.iter().map(|r| r.bytes()).sum::<u64>() >= HELD_BYTES
+}
+
+/// A verified result on its way into a shared transaction.
+pub(super) struct Held {
+    pub(super) path: PathBuf,
+    pub(super) job: Job,
+    pub(super) opened: crate::scope::Kept,
+    pub(super) write: Write,
+    pub(super) repair: Option<crate::store::catalog::Repair>,
+    // The name holds something else by now, so it needs another look.
+    pub(super) moved: bool,
+}
+impl Held {
+    fn entry(&self) -> Verified<'_> {
+        self.write
+            .entry(&self.opened, self.job.intent, self.repair.as_ref())
+    }
+}
+/// What a shared commit left to its caller.
+pub(super) struct Outcome {
+    // Not written, with the reason if it was tried or is hopeless.
+    pub(super) refused: Vec<(Held, Option<&'static str>)>,
+    // Durable, but the follow-up failed.
+    pub(super) broken: Vec<(PathBuf, Job, &'static str)>,
+    pub(super) fatal: Result<()>,
 }
 
 impl Write {
     pub(super) fn entry<'a>(
         &'a self,
-        opened: &'a crate::scope::Opened,
+        opened: &'a crate::scope::Kept,
         intent: Option<i64>,
         repair: Option<&'a crate::store::catalog::Repair>,
     ) -> Verified<'a> {
@@ -127,7 +168,7 @@ impl Tracker {
     pub(super) fn shares_commit(
         &self,
         job: &Job,
-        opened: &crate::scope::Opened,
+        opened: &crate::scope::Kept,
         write: &Write,
     ) -> bool {
         #[cfg(target_os = "macos")]
@@ -165,43 +206,54 @@ impl Tracker {
                 let outcome = self.finish(&path, &mut job, opened, write);
                 return self.conclude(path, job, epoch, outcome);
             }
-            match self.recheck(&path, &mut job, &opened, &write) {
-                Ok(()) => {
-                    let repair = self.repair(&path, &job, &opened);
-                    group.push((path, job, opened, write, repair));
+            #[cfg(windows)]
+            let checked = match &write.seal {
+                Some(seal) => self.recheck_sealed(&path, &mut job, &opened, &write, seal),
+                None => self
+                    .recheck(&path, &mut job, &opened, &write)
+                    .map(|()| false),
+            };
+            #[cfg(not(windows))]
+            let checked = self
+                .recheck(&path, &mut job, &opened, &write)
+                .map(|()| false);
+            match checked {
+                Ok(moved) => {
+                    let repair = self.repair(&path, &job, (&opened.relative, opened.size));
+                    group.push(Held {
+                        path,
+                        job,
+                        opened,
+                        write,
+                        repair,
+                        moved,
+                    });
                 }
-                Err(error) => done.push((path, job, Err(error))),
+                Err(error) => done.push((path, job, error)),
             }
         }
-        let entries: Vec<_> = group
-            .iter()
-            .map(|(_, job, opened, write, repair)| write.entry(opened, job.intent, repair.as_ref()))
-            .collect();
-        // If the group is refused, nothing was written. One stale or refused
-        // file must not cost the others their save.
-        let mut ids = match self.store.commit_group(&entries) {
-            Ok(ids) => ids.into_iter().map(Some).collect(),
-            Err(_) => vec![None; entries.len()],
-        };
-        drop(entries);
         // Finish what is already durable before a failed file can start a
         // recovery that replaces the queue.
-        let mut fatal = Ok(());
+        let Outcome {
+            refused,
+            broken,
+            mut fatal,
+        } = self.store_group(group);
+        done.extend(broken);
         let mut unusable = None;
-        for (path, mut job, opened, mut write, _) in group {
-            let result = match (ids.remove(0), unusable) {
-                (Some(inserted), _) => {
-                    if unusable.is_some() {
-                        // The version is durable. Its picture is one more write.
-                        write.scene = None;
-                    }
-                    self.committed(&path, &mut job, opened, write, inserted)
-                }
-                // A disk that is full or locked refuses the rest as well.
-                (None, Some(error)) => Err(error),
+        for (held, error) in refused {
+            let Held {
+                path,
+                mut job,
+                opened,
+                write,
+                ..
+            } = held;
+            let result = match error.or(unusable) {
+                Some(error) => Err(error),
                 // Time has passed since the first look, so finish() drains
                 // the inbox and compares the file again.
-                (None, None) => self.finish(&path, &mut job, opened, write),
+                None => self.finish(&path, &mut job, opened, write),
             };
             match result {
                 Ok(()) => fatal = fatal.and(self.conclude(path, job, epoch, result)),
@@ -209,17 +261,98 @@ impl Tracker {
                     if matches!(error, "storage" | "full") {
                         unusable = Some(error);
                     }
-                    done.push((path, job, result));
+                    done.push((path, job, error));
                 }
             }
         }
-        for (path, job, result) in done {
+        for (path, job, error) in done {
             // This error ends the observer. The remaining tickets stay in the
             // queue for the next start, without one more wait for each file.
             fatal?;
-            fatal = self.conclude(path, job, epoch, result);
+            fatal = self.conclude(path, job, epoch, Err(error));
         }
         fatal
+    }
+
+    /// The error is empty if nothing was tried.
+    fn store_alone(
+        &self,
+        held: &Held,
+        unusable: Option<&'static str>,
+    ) -> std::result::Result<Option<i64>, Option<&'static str>> {
+        #[cfg(windows)]
+        if unusable.is_none() && held.write.seal.is_some() {
+            return self.store.commit_verified(&held.entry()).map_err(Some);
+        }
+        #[cfg(not(windows))]
+        let _ = held;
+        Err(unusable)
+    }
+    /// One transaction for the whole group. If it is refused, nothing was
+    /// written, and one stale or refused file must not cost the others their
+    /// save: a sealed version is tried alone right here, any other is left to
+    /// the caller. Only what is durable is concluded, which never drains.
+    pub(super) fn store_group(&mut self, group: Vec<Held>) -> Outcome {
+        let epoch = self.epoch;
+        let entries: Vec<_> = group.iter().map(Held::entry).collect();
+        let (mut ids, mut unusable) = match self.store.commit_together(&entries) {
+            Ok(ids) => (ids.into_iter().map(Some).collect(), None),
+            // Elsewhere finish() waits for the lock a second time.
+            Err((error, true)) if cfg!(windows) => (vec![None; entries.len()], Some(error)),
+            Err(_) => (vec![None; entries.len()], None),
+        };
+        drop(entries);
+        let mut outcome = Outcome {
+            refused: vec![],
+            broken: vec![],
+            fatal: Ok(()),
+        };
+        for mut held in group {
+            let stored = match ids.remove(0) {
+                Some(inserted) => Ok(inserted),
+                None => self.store_alone(&held, unusable),
+            };
+            let inserted = match stored {
+                Ok(inserted) => inserted,
+                Err(error) => {
+                    // A disk that is full or locked refuses the rest as well.
+                    unusable = error.filter(|e| matches!(*e, "storage" | "full"));
+                    outcome.refused.push((held, error));
+                    continue;
+                }
+            };
+            if unusable.is_some() {
+                // The version is durable. Its picture is one more write.
+                held.write.scene = None;
+            }
+            let Held {
+                path,
+                mut job,
+                opened,
+                write,
+                moved,
+                ..
+            } = held;
+            match self.committed(&path, &mut job, opened, write, inserted) {
+                Ok(()) => {
+                    #[cfg(windows)]
+                    if moved {
+                        self.look_again(path.clone());
+                    }
+                    #[cfg(not(windows))]
+                    let _ = moved;
+                    let result = self.conclude(path, job, epoch, Ok(()));
+                    outcome.fatal = outcome.fatal.and(result);
+                }
+                Err(error) => {
+                    if matches!(error, "storage" | "full") {
+                        unusable = Some(error);
+                    }
+                    outcome.broken.push((path, job, error));
+                }
+            }
+        }
+        outcome
     }
 
     /// A single tick reports only its own commit, a batch all of them.
@@ -396,7 +529,15 @@ mod tests {
     fn a_large_reader_does_not_hold_back_a_shared_commit() {
         let tmp = tempfile::tempdir().unwrap();
         let (mut t, root) = held(&tmp);
-        t.ignore_before = Some(Instant::now() + Duration::from_secs(60));
+        let far = Instant::now() + Duration::from_secs(60);
+        t.ignore_before = Some(far);
+        // Preparing the files below can take longer than a burst waits. Only
+        // the readers may decide here, not that deadline.
+        for path in NAMES.map(|name| root.join(name)) {
+            let mut job = t.pending.remove(&path).unwrap();
+            job.due = far;
+            t.pending.insert_if_absent(path, job);
+        }
         for (name, size, waits) in [("big.blend", BYTES, false), ("small.blend", 4096, true)] {
             let path = root.join(name);
             let file = fs::File::create(&path).unwrap();
@@ -442,6 +583,8 @@ mod tests {
         assert_eq!(head.hash, crate::export::digest(&file).unwrap());
     }
 
+    /// Elsewhere the version is sealed and kept, see `watch_seal`.
+    #[cfg(not(windows))]
     #[test]
     fn a_change_without_a_notice_is_caught_right_before_the_commit() {
         let tmp = tempfile::tempdir().unwrap();
@@ -460,15 +603,27 @@ mod tests {
         );
     }
 
-    /// Another save can use the same temporary name again before the commit.
-    /// The link to the earlier file is then unproven, but the document did
-    /// not change, so its version keeps the time of its save.
+    /// Another save can use the same temporary name again before the commit,
+    /// which says nothing about this one. A proof that is withdrawn costs the
+    /// link, but the document did not change, so its version keeps its time.
     #[cfg(windows)]
     #[test]
     fn a_withdrawn_replacement_proof_costs_the_link_but_not_the_time() {
+        replaced_then(true);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn the_next_use_of_a_temporary_name_costs_nothing() {
+        replaced_then(false);
+    }
+
+    #[cfg(windows)]
+    fn replaced_then(withdrawn: bool) {
         let tmp = tempfile::tempdir().unwrap();
         let (mut t, root) = held(&tmp);
         commit(&mut t);
+        let first = t.store.head(NAMES[0]).unwrap().unwrap().id;
         let (temp, doc) = (root.join("save.tmp"), root.join(NAMES[0]));
         write(&root, "save.tmp", "replaced");
         fs::rename(&temp, &doc).unwrap();
@@ -482,12 +637,16 @@ mod tests {
         let job = &t.pending.jobs[&doc];
         assert!(job.replace.is_some() && job.ready.as_ref().unwrap().write.previous.is_some());
         write(&root, "save.tmp", "the next save of another file");
+        if withdrawn {
+            t.disable_replacement_links();
+        }
         let saves = finish(&mut t);
         assert_eq!(saves.len(), 1);
         assert!(saves[0].received.is_some());
         let rows = t.rows().unwrap();
         let row = rows.iter().find(|r| r["id"] == saves[0].row).unwrap();
-        assert!(row["previous"].is_null());
+        let expected = (!withdrawn).then_some(first);
+        assert_eq!(row["previous"].as_i64(), expected);
     }
 
     #[test]
@@ -655,7 +814,7 @@ mod tests {
         let mut one = job.ready.take().unwrap();
         assert!(!full(&[&*one; FILES - 1]));
         assert!(full(&[&*one; FILES]));
-        one.opened.size = BYTES;
+        one.opened.size = HELD_BYTES;
         assert!(full(&[&one]));
     }
 
@@ -689,7 +848,7 @@ mod tests {
                     std::thread::yield_now();
                 }
             }
-            let end = Instant::now() - HOLD;
+            let end = Instant::now() - STALL;
             hold_until(&mut t, &root, end);
             if !started {
                 let mut job = t.pending.remove(&late).unwrap();
@@ -703,9 +862,9 @@ mod tests {
             t.grouping = false;
             assert!(t.rows().unwrap().is_empty(), "started={started}");
             // The others wait once more, and only briefly.
-            let later = Instant::now() + HOLD / 2;
+            let later = Instant::now() + STALL / 2;
             assert!(t.pending.commit_due(later, true));
-            assert!(!t.pending.let_late_files_join(later + HOLD));
+            assert!(!t.pending.let_late_files_join(later + STALL));
             // Not a test of how fast this computer reads the file.
             t.pending.extended = Some(far);
             let saves = loop {
@@ -729,7 +888,7 @@ mod tests {
         let end = Instant::now() + HOLD;
         hold_until(&mut t, &root, end);
         let late = sampled(&mut t, &root, end - JOIN);
-        for over in [Duration::ZERO, JOIN, HOLD - Duration::from_millis(1)] {
+        for over in [0, 10, STALL.as_millis() as u64 - 1].map(Duration::from_millis) {
             assert!(!t.pending.let_late_files_join(end + over), "{over:?}");
             assert!(t.pending.commit_due(end + over, true));
         }
@@ -737,7 +896,7 @@ mod tests {
         let mut job = t.pending.remove(&late).unwrap();
         job.due = end + JOIN;
         t.pending.insert_if_absent(late, job);
-        assert!(!t.pending.let_late_files_join(end + HOLD * 2));
+        assert!(!t.pending.let_late_files_join(end + STALL * 2));
         assert_eq!(finish(&mut t).len(), NAMES.len() + 1);
     }
 

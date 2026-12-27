@@ -323,7 +323,7 @@ pub(super) fn collect(
             .min()
     );
     let report = json!({
-        "schema":"project-report/1","reportId":job.id,"layoutVersion":"1","appVersion":env!("CARGO_PKG_VERSION"),
+        "schema":"project-report/1","reportId":job.id,"layoutVersion":"1","appVersion":app.package_info().version.to_string(),
         "projectLabel":o.project_label,"creatorLabel":(!o.creator_label.is_empty()).then_some(&o.creator_label),
         "locale":o.locale,"timeZone":o.zone_name.as_ref().unwrap_or(&o.time_zone),"scope":if exceptions.is_empty(){"full"}else{"limited"},
         "cutoffMs":job.cutoff,"issuedMs":job.cutoff,"disclosures":{"includeImages":o.include_images,"includeApps":o.include_apps,"showAppNames":o.show_app_names},

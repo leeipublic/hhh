@@ -1147,7 +1147,7 @@ impl Projects {
             let parts = root_parts(path).map_err(|_| "report_storage")?;
             for other in &self.items {
                 if parts.starts_with(&root_parts(&other.root).map_err(|_| "report_storage")?) {
-                    return Err("report_storage");
+                    return Err("report_folder");
                 }
             }
         }

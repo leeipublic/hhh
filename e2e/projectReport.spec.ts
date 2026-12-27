@@ -64,6 +64,7 @@ async function reportHost(page: Page, empty = false) {
           return "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=";
         case "report_issue":
           if (Reflect.get(window, "stale")) throw "report_stale";
+          if (Reflect.get(window, "inside")) throw "report_folder";
           if (Reflect.get(window, "cancelSave")) return null;
           history = [receipt];
           return receipt;
@@ -234,13 +235,24 @@ test("cancel collection, revoke consent and retry a cancelled native save from a
   await click("미리보기");
   await click("PDF 저장 · hhh offline 버전 생성");
   await expect(dialog.getByRole("img")).toBeVisible();
-  await page.evaluate(() => Reflect.set(window, "cancelSave", false));
+  await page.evaluate(() => {
+    Reflect.set(window, "cancelSave", false);
+    Reflect.set(window, "inside", true);
+  });
+  // A folder being recorded is refused by name, not as a full disk.
+  await click("PDF 저장 · hhh offline 버전 생성");
+  await expect(dialog).toContainText(
+    "hhh에 추가한 프로젝트 폴더 안에는 저장할 수 없어요",
+  );
+  await page.evaluate(() => Reflect.set(window, "inside", false));
+  await click("미리보기");
   await click("PDF 저장 · hhh offline 버전 생성");
   await expect(dialog.getByText("a".repeat(64))).toBeVisible();
   const actions = await calls(page);
   expect(actions.filter(([cmd]: string[]) => cmd === "report_issue")).toEqual([
     ["report_issue", { jobId: "job2" }],
     ["report_issue", { jobId: "job2" }],
+    ["report_issue", { jobId: "job3" }],
   ]);
   expect(actions[0]).toEqual([
     "report_prepare",

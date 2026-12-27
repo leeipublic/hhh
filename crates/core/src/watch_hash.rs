@@ -108,7 +108,7 @@ impl<T> Drop for Task<T> {
 
 pub(super) enum Phase {
     Initial(Candidate),
-    Verified(Opened, Write),
+    Verified(crate::scope::Kept, Write),
 }
 // A burst of small Windows saves used to create and join a new OS thread
 // for each digest pass. The process-wide permits already bound the entire
@@ -131,7 +131,7 @@ mod windows {
             let rx = Arc::new(Mutex::new(rx));
             for _ in 0..2 {
                 let rx = rx.clone();
-                thread::Builder::new()
+                let reader = thread::Builder::new()
                     .name("hhh-live-analysis".into())
                     .spawn(move || {
                         loop {
@@ -142,6 +142,7 @@ mod windows {
                         }
                     })
                     .map_err(|_| "unavailable")?;
+                super::super::dispatch::align(&reader);
             }
             *queue = Some(tx);
         }
@@ -173,6 +174,7 @@ mod windows {
             let output = result.clone();
             let aligned = super::super::dispatch::adjusted();
             submit(Box::new(move || {
+                super::super::dispatch::reader(aligned);
                 let read = || {
                     reader::with_cancellation(&stop, || {
                         if stop.load(Ordering::Acquire) {
@@ -191,14 +193,8 @@ mod windows {
                 };
                 // A panicking reader must not poison other projects or cause
                 // the next invocation to inherit its priority or cancellation.
-                let done = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                    if aligned {
-                        super::super::dispatch::run(read)
-                    } else {
-                        read()
-                    }
-                }))
-                .unwrap_or(Err("unavailable"));
+                let done = std::panic::catch_unwind(std::panic::AssertUnwindSafe(read))
+                    .unwrap_or(Err("unavailable"));
                 let _gate = GATE.lock().unwrap();
                 *output.lock().unwrap() = Some(done);
                 DONE.notify_all();
@@ -214,6 +210,21 @@ mod windows {
         }
         pub(in crate::watch) fn take(&mut self) -> Result<Phase> {
             self.result.lock().unwrap().take().ok_or("reader_busy")?
+        }
+        /// A verified result that suits the caller. Anything else stays, to
+        /// be taken in its turn.
+        pub(in crate::watch) fn take_if(
+            &self,
+            suits: impl FnOnce(&crate::scope::Kept, &Write) -> bool,
+        ) -> Option<(crate::scope::Kept, Write)> {
+            let mut result = self.result.lock().unwrap();
+            if !matches!(&*result, Some(Ok(Phase::Verified(o, w))) if suits(o, w)) {
+                return None;
+            }
+            match result.take() {
+                Some(Ok(Phase::Verified(opened, write))) => Some((opened, write)),
+                _ => None,
+            }
         }
         pub(in crate::watch) fn wait(timeout: Duration, mut pending: impl FnMut() -> bool) {
             drop(DONE.wait_timeout_while(GATE.lock().unwrap(), timeout, |_| pending()));
@@ -267,11 +278,18 @@ impl Worker {
         build: impl FnOnce(&Opened, &AtomicBool, &Slot) -> Result<Write> + Send + 'static,
     ) -> Result<()> {
         *self = Self::launch(self._permit.clone(), move |stop, slot| {
-            let write = build(&opened, stop, slot)?;
+            #[allow(unused_mut)]
+            let mut write = build(&opened, stop, slot)?;
             let hash = crate::export::digest_until(&opened.file, || stop.load(Ordering::Acquire))?;
             if hash != write.hash {
                 return Err("unstable");
             }
+            #[cfg(windows)]
+            if let Some(seal) = &mut write.seal {
+                seal.confirm(&opened)?;
+            }
+            #[cfg(windows)]
+            let opened = crate::scope::Kept::new(opened, write.seal.is_some());
             Ok(Phase::Verified(opened, write))
         })?;
         Err("reader_busy")
@@ -333,6 +351,57 @@ mod tests {
         .unwrap();
         Worker::wait(Duration::from_secs(10), || !next.ready());
         assert!(matches!(next.take(), Err("fresh")));
+    }
+
+    /// A reader that raises itself only once it runs has already waited
+    /// behind every busy program, twice for each file.
+    #[cfg(windows)]
+    #[test]
+    fn readers_of_a_background_host_wait_for_work_with_its_priority() {
+        use std::os::windows::process::CommandExt;
+        use windows_sys::Win32::{Foundation::CloseHandle, System::Threading::*};
+        let name = "readers_of_a_background_host_wait_for_work_with_its_priority";
+        if std::env::var_os("HHH_TEST_BACKGROUND").is_none() {
+            let run = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([name, "--test-threads=1"])
+                .env("HHH_TEST_BACKGROUND", "1")
+                .creation_flags(BELOW_NORMAL_PRIORITY_CLASS)
+                .output()
+                .unwrap();
+            let text = String::from_utf8_lossy(&run.stdout);
+            assert!(run.status.success() && text.contains("1 passed"), "{text}");
+            return;
+        }
+        // The priority of the thread that did the work, during and after it.
+        let look = || {
+            let (tx, rx) = std::sync::mpsc::channel();
+            let mut worker = Worker::launch(Permit::reserve(false).unwrap(), move |_, _| {
+                // SAFETY: only query the current thread.
+                let seen = unsafe { (GetCurrentThreadId(), GetThreadPriority(GetCurrentThread())) };
+                tx.send(seen).unwrap();
+                Err("seen")
+            })
+            .unwrap();
+            Worker::wait(Duration::from_secs(10), || !worker.ready());
+            assert!(matches!(worker.take(), Err("seen")));
+            let (id, during) = rx.recv().unwrap();
+            // SAFETY: a handle to a thread that never ends, closed right here.
+            unsafe {
+                let thread = OpenThread(THREAD_QUERY_LIMITED_INFORMATION, 0, id);
+                assert!(!thread.is_null());
+                let after = GetThreadPriority(thread);
+                CloseHandle(thread);
+                (during, after)
+            }
+        };
+        let raised = (THREAD_PRIORITY_HIGHEST, THREAD_PRIORITY_HIGHEST);
+        for _ in 0..4 {
+            assert_eq!(crate::watch::run_observer(look), raised);
+        }
+        // Work for anyone else is not raised by what a thread did before.
+        for _ in 0..4 {
+            assert_eq!(look(), (THREAD_PRIORITY_NORMAL, THREAD_PRIORITY_NORMAL));
+        }
     }
 
     /// The digest reports the same failure as "read", which is tried again.

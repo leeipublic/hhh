@@ -5,7 +5,7 @@ use crate::scope::{Opened, Scope, Stamp};
 
 #[path = "intent.rs"]
 mod intent;
-#[cfg(target_os = "macos")]
+#[cfg(any(windows, target_os = "macos"))]
 pub(crate) use intent::mark_scan;
 pub use intent::{QueueStatus, finish_intent};
 pub(crate) use intent::{clean_scan, finish_claimed, scan_aad};

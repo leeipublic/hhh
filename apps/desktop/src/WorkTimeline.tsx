@@ -275,7 +275,10 @@ export function WorkTimeline({
   const player = usePlayback(open ? chosen : undefined, target);
   const cursor = player.status?.at ?? at;
   const playing = player.status?.state === "playing";
-  const next = useMemo(() => nextScene(shown, at ?? -Infinity), [shown, at]);
+  const next = useMemo(
+    () => nextScene(shown, at ?? -Infinity, resultTimes),
+    [shown, at, resultTimes],
+  );
   const label = useResult
     ? localize("workTimeline.timelapse") + " · " + layoutText(result.layout)
     : source && windowLabel(source);

@@ -25,10 +25,10 @@ use std::{
     time::{Duration, Instant},
 };
 use time::{OffsetDateTime, format_description::well_known::Rfc3339};
-#[cfg(target_os = "macos")]
+#[cfg(any(windows, target_os = "macos"))]
 #[path = "watch_folder.rs"]
 mod folder_recovery;
-#[cfg(all(test, target_os = "macos"))]
+#[cfg(all(test, any(windows, target_os = "macos")))]
 #[path = "watch_folder_recovery_tests.rs"]
 mod folder_resume_tests;
 #[cfg(target_os = "macos")]
@@ -46,7 +46,7 @@ type Result<T> = std::result::Result<T, &'static str>;
 // with it. Never reprioritize the process, an explicitly tuned thread, or the
 // threads of an ordinary host that read whole files.
 #[cfg(windows)]
-mod dispatch {
+pub(crate) mod dispatch {
     use std::{cell::Cell, os::windows::io::AsRawHandle, thread::JoinHandle};
     use windows_sys::Win32::System::Threading::{
         BELOW_NORMAL_PRIORITY_CLASS, GetCurrentProcess, GetCurrentThread, GetPriorityClass,
@@ -107,6 +107,50 @@ mod dispatch {
                 if GetPriorityClass(GetCurrentProcess()) == BELOW_NORMAL_PRIORITY_CLASS {
                     SetThreadPriority(worker.as_raw_handle(), THREAD_PRIORITY_HIGHEST);
                 }
+            }
+        }
+    }
+
+    /// A shared reader takes on the adjustment of the observer it now works
+    /// for, and keeps it while it waits for the next file. Raised only once
+    /// it runs, it would first wait behind every busy program for its turn.
+    pub(crate) fn reader(raise: bool) {
+        // SAFETY: only the calling thread, which this module's host created.
+        unsafe {
+            let raise =
+                raise && GetPriorityClass(GetCurrentProcess()) == BELOW_NORMAL_PRIORITY_CLASS;
+            ADJUSTED.set(raise);
+            SetThreadPriority(
+                GetCurrentThread(),
+                if raise {
+                    THREAD_PRIORITY_HIGHEST
+                } else {
+                    THREAD_PRIORITY_NORMAL
+                },
+            );
+        }
+    }
+
+    /// The thread that lists other files follows the observer's adjustment
+    /// only while it records changes. Listing a whole project keeps the
+    /// priority of its host. `now` is what the thread already has.
+    pub(super) fn follow(adjusted: bool, recording: bool, now: &mut bool) {
+        let raise = adjusted && recording;
+        if raise == *now {
+            return;
+        }
+        // SAFETY: only the calling thread, which this module's host created.
+        unsafe {
+            if GetPriorityClass(GetCurrentProcess()) != BELOW_NORMAL_PRIORITY_CLASS && raise {
+                return;
+            }
+            let priority = if raise {
+                THREAD_PRIORITY_HIGHEST
+            } else {
+                THREAD_PRIORITY_NORMAL
+            };
+            if SetThreadPriority(GetCurrentThread(), priority) != 0 {
+                *now = raise;
             }
         }
     }
@@ -304,9 +348,23 @@ struct Write {
     hash: String,
     record: Value,
     tokens: Option<Vec<[u8; 32]>>,
+    // Proves that this version was current after both digests. Without it a
+    // newer notice discards the result.
+    #[cfg(windows)]
+    seal: Option<seal::Seal>,
 }
 
-#[cfg(target_os = "macos")]
+/// A folder seen under its new name, until its documents have followed.
+#[cfg(windows)]
+struct MovedFolder {
+    from: PathBuf,
+    to: PathBuf,
+    // Tried again until then: a program can briefly hold one of the files.
+    until: Instant,
+    due: Instant,
+}
+
+#[cfg(any(windows, target_os = "macos"))]
 struct FolderMove {
     from: PathBuf,
     to: PathBuf,
@@ -314,7 +372,7 @@ struct FolderMove {
     before: String,
     after: String,
 }
-#[cfg(target_os = "macos")]
+#[cfg(any(windows, target_os = "macos"))]
 impl FolderMove {
     fn original(&self, new: &Path) -> Option<PathBuf> {
         Some(self.from.join(new.strip_prefix(&self.to).ok()?))
@@ -537,6 +595,9 @@ mod batch;
 pub(crate) mod fallback;
 #[path = "watch_index.rs"]
 mod index;
+#[cfg(windows)]
+#[path = "watch_seal.rs"]
+mod seal;
 use fallback::Action;
 pub struct Tracker {
     ledger_path: PathBuf,
@@ -553,8 +614,23 @@ pub struct Tracker {
     pairs: Option<native_pairs::Pairs>,
     location_changed: bool,
     automatic_replacement: bool,
-    #[cfg(target_os = "macos")]
+    #[cfg(any(windows, target_os = "macos"))]
     folders: BTreeMap<PathBuf, String>,
+    // Folders of recorded documents whose name was just taken away, and the
+    // pairs proven by the folder's own file ID. Windows never names children.
+    #[cfg(windows)]
+    left: Vec<(Instant, PathBuf)>,
+    #[cfg(windows)]
+    folder_moves: Vec<MovedFolder>,
+    // Names that another file took over without proof since the version in
+    // `present` was read.
+    #[cfg(windows)]
+    foreign: BTreeSet<PathBuf>,
+    #[cfg(windows)]
+    fresh: Vec<windows_replace::Fresh>,
+    // Files that had already changed when their sealed version was committed.
+    #[cfg(windows)]
+    looks: BTreeMap<PathBuf, Instant>,
     backlog: bool,
     checkpoint_open: bool,
     live_turns: u8,
@@ -573,6 +649,10 @@ pub struct Tracker {
     rename_from: Option<(Instant, PathBuf, crate::scope::Stamp, bool)>,
     #[cfg(windows)]
     save_chain: Option<windows_replace::Chain>,
+    // Names a file was renamed to since this turn began. Saves that are being
+    // committed are not among the pending ones that keep this themselves.
+    #[cfg(windows)]
+    refilled: Vec<PathBuf>,
     #[cfg(windows)]
     parents: BTreeMap<PathBuf, String>,
     present: BTreeMap<PathBuf, Option<crate::scope::Stamp>>,
@@ -812,8 +892,18 @@ impl Tracker {
             pairs: native_pairs::Pairs::start(Scope::new(root, &effective)?, lost.clone()),
             location_changed: false,
             automatic_replacement: true,
-            #[cfg(target_os = "macos")]
+            #[cfg(any(windows, target_os = "macos"))]
             folders: Default::default(),
+            #[cfg(windows)]
+            left: Vec::new(),
+            #[cfg(windows)]
+            folder_moves: Vec::new(),
+            #[cfg(windows)]
+            foreign: BTreeSet::new(),
+            #[cfg(windows)]
+            fresh: Vec::new(),
+            #[cfg(windows)]
+            looks: BTreeMap::new(),
             backlog: false,
             checkpoint_open: false,
             live_turns: 0,
@@ -833,6 +923,8 @@ impl Tracker {
             rename_from: None,
             #[cfg(windows)]
             save_chain: None,
+            #[cfg(windows)]
+            refilled: Vec::new(),
             #[cfg(windows)]
             parents: BTreeMap::new(),
             present: BTreeMap::new(),
@@ -967,6 +1059,14 @@ impl Tracker {
         self.scope.exclusions()
     }
     pub fn pending(&self) -> usize {
+        #[cfg(windows)]
+        return self.pending.jobs.len()
+            + self
+                .looks
+                .keys()
+                .filter(|path| !self.pending.jobs.contains_key(*path))
+                .count();
+        #[cfg(not(windows))]
         self.pending.jobs.len()
     }
     /// A local-only page. Both lookup keys are relative and only select
@@ -1094,6 +1194,20 @@ impl Tracker {
             .parent_identity(path)
             .and_then(|id| self.scope.confirmed_absent(path, &id))
             == Ok(true)
+            || self.folder_gone(path)
+    }
+    /// The folder that held the name was itself moved or deleted.
+    fn folder_gone(&self, _path: &Path) -> bool {
+        #[cfg(windows)]
+        {
+            _path
+                .parent()
+                .is_some_and(|folder| self.scope.folder_absent(folder) == Ok(true))
+        }
+        #[cfg(not(windows))]
+        {
+            false
+        }
     }
     /// After a complete pass, drop failures for names that are proven gone.
     /// A gone name is never listed again, so nothing else would retry it.
@@ -1168,7 +1282,7 @@ impl Tracker {
         // sample. Capture metadata only, never the file's contents here.
         #[cfg(windows)]
         let admission = if source == Source::Live && received.is_some() {
-            self.scope.open(&path).ok()
+            self.scope.stamp(&path).ok()
         } else {
             None
         };
@@ -1202,12 +1316,14 @@ impl Tracker {
                 && self
                     .present
                     .get(&path)
-                    .is_some_and(|old| old.as_ref().is_none_or(|s| !s.same_file(now)))
+                    .is_some_and(|old| old.as_ref().is_none_or(|s| s.identity() != now.identity()))
         }) {
             early = Some(Early::Replaced);
         }
         #[cfg(windows)]
         let mut move_from = None;
+        #[cfg(windows)]
+        let mut replace = None;
         if let Some(old) = self.pending.remove(&path) {
             #[cfg(windows)]
             if matches!(
@@ -1220,6 +1336,9 @@ impl Tracker {
                 ))
             ) {
                 move_from = old.move_from;
+                // ReplaceFile copies attributes after its rename. The proof
+                // still has to match the file that is finally read.
+                replace = old.replace;
             }
             // Keep rename/recovery/identity guards across a burst. A failed
             // sample has a separate witness checked at the next sample.
@@ -1265,7 +1384,7 @@ impl Tracker {
                     .admission
                     .as_ref()
                     .zip(admission.as_ref())
-                    .is_some_and(|(before, now)| before.matches(now));
+                    .is_some_and(|(before, now)| before == now);
             #[cfg(not(windows))]
             let same_generation = true;
             if same_generation
@@ -1302,9 +1421,9 @@ impl Tracker {
                 #[cfg(windows)]
                 move_from,
                 #[cfg(windows)]
-                replace: None,
+                replace,
                 #[cfg(windows)]
-                admission: admission.map(|file| file.into_stamp()),
+                admission,
                 #[cfg(windows)]
                 latest_notice: latest,
                 received: received.filter(|_| source == Source::Live),
@@ -1336,7 +1455,7 @@ impl Tracker {
     fn recover(&mut self) -> Result<()> {
         // Resolve a sealed, all-or-nothing move before per-file recovery can
         // create new baselines or advance either endpoint's intent.
-        #[cfg(target_os = "macos")]
+        #[cfg(any(windows, target_os = "macos"))]
         if let Some(pending) = self.store.pending_folder()? {
             self.location_changed |= self.apply_pending_folder(&pending)?;
         }
@@ -1471,6 +1590,7 @@ impl Tracker {
             && self.failed.is_empty()
             && !self.backlog
             && self.pending.jobs.is_empty()
+            && self.next_look().is_none()
             && !self.lost.load(Ordering::Acquire)
         {
             self.scope.verified_selection()?;
@@ -1520,69 +1640,101 @@ impl Tracker {
     pub fn hint_counts(&self) -> Option<(u64, u64)> {
         self.shadow.as_ref().map(|(_, pairs, gaps)| (*pairs, *gaps))
     }
+    /// Whether this notice can share one admission with those next to it.
     #[cfg(windows)]
-    fn direct_notice<'a>(&self, (at, event): &'a (Instant, Event)) -> Option<&'a str> {
-        let [path] = event.paths.as_slice() else {
-            return None;
-        };
+    fn shares_admission(&self, (at, event): &(Instant, Event)) -> bool {
         // An inventory's first hint must set the dirty checkpoint before
         // durable admission. Leave it on the ordinary single-event route.
-        if self.staged.is_some()
-            || (self.index.is_some() && !self.checkpoint_open)
-            || self.ignore_before.is_some_and(|cut| *at < cut)
-            || !matches!(
+        // A save of a known document gives the inventory nothing to do.
+        event.paths.len() == 1
+            && !event.need_rescan()
+            && self.staged.is_none()
+            && (self.checkpoint_open
+                || self
+                    .index
+                    .as_ref()
+                    .is_none_or(|w| w.ignores(&event.paths[0], event.kind)))
+            && self.ignore_before.is_none_or(|cut| *at >= cut)
+            && matches!(
                 event.kind,
                 EventKind::Create(_)
+                    | EventKind::Remove(_)
                     | EventKind::Modify(
-                        ModifyKind::Any | ModifyKind::Data(_) | ModifyKind::Metadata(_)
+                        ModifyKind::Any
+                            | ModifyKind::Data(_)
+                            | ModifyKind::Metadata(_)
+                            | ModifyKind::Name(RenameMode::From | RenameMode::To)
                     )
             )
-            || !eligible(path)
-        {
-            return None;
-        }
-        self.scope.approved(path).ok()?.to_str()
+    }
+    /// The document of such a notice, and whether it is to be looked at or
+    /// has left its name.
+    #[cfg(windows)]
+    fn admits<'a>(&self, (_, event): &'a (Instant, Event)) -> Option<(&'a str, bool)> {
+        let path = event.paths.first().filter(|path| eligible(path))?;
+        let left = matches!(
+            event.kind,
+            EventKind::Remove(_) | EventKind::Modify(ModifyKind::Name(RenameMode::From))
+        );
+        Some((self.scope.approved(path).ok()?.to_str()?, !left))
     }
 
     // Only take events already waiting in this observer's inbox, as many as
     // this tick may handle: each further sync delays the first look at every
-    // file of the burst. A move, removal or other boundary is delivered in
-    // order, never pre-admitted.
+    // file of the burst.
     #[cfg(windows)]
     fn notice_group(&mut self, first: (Instant, Event), remaining: usize) -> Result<usize> {
-        if self.direct_notice(&first).is_none() {
-            self.event(first)?;
-            return Ok(1);
-        }
-        let mut group = vec![first];
-        let mut boundary = None;
-        while group.len() < remaining {
+        let mut separate = !self.shares_admission(&first);
+        let mut group = std::collections::VecDeque::from([first]);
+        while !separate && group.len() < remaining {
             let Ok(next) = self.rx.try_recv() else { break };
-            if self.direct_notice(&next).is_none() {
-                boundary = Some(next);
-                break;
-            }
-            group.push(next);
+            separate = !self.shares_admission(&next);
+            group.push_back(next);
         }
-        let count = group.len() + usize::from(boundary.is_some());
-        let names = group
-            .iter()
-            .map(|e| self.direct_notice(e).ok_or("path"))
-            .collect::<Result<Vec<_>>>()?;
-        let ids = self.store.admit_notices(self.epoch, &names);
+        let count = group.len();
+        self.admit_in_order(group, separate)?;
+        Ok(count)
+    }
+    // A ticket only asks for a look at one name, so it can be durable before
+    // the removals and renames ahead of it are read. They are still handled in
+    // order, and each ends the tickets it always ended.
+    #[cfg(windows)]
+    fn admit_group(&mut self, group: Vec<(Instant, Event)>) -> Result<()> {
+        let mut names: Vec<_> = group.iter().map(|e| self.admits(e)).collect();
+        // Only a waiting save loses its ticket at once. One that is being
+        // committed right now still has to find out for itself.
+        let mut seen = std::collections::HashSet::new();
+        for (name, (_, event)) in names.iter_mut().zip(&group) {
+            let path = &event.paths[0];
+            match name {
+                Some((_, true)) => drop(seen.insert(path)),
+                Some(_) if !seen.contains(path) && !self.pending.jobs.contains_key(path) => {
+                    *name = None;
+                }
+                _ => {}
+            }
+        }
+        let wanted: Vec<_> = names.iter().copied().flatten().collect();
+        let ids = if wanted.is_empty() {
+            Ok(vec![])
+        } else {
+            self.store.admit_notices(self.epoch, &wanted)
+        };
         match ids {
             Ok(ids) => {
+                let mut ids = ids.into_iter();
+                let ids: Vec<_> = names
+                    .iter()
+                    .map(|name| name.filter(|(_, look)| *look).and_then(|_| ids.next()))
+                    .collect();
                 for (notice, id) in group.into_iter().zip(ids) {
-                    self.admitted_event(notice, Some(id))?;
+                    self.admitted_event(notice, id)?;
                 }
             }
             Err("rescan") => self.lost.store(true, Ordering::Release),
             Err(e) => return Err(e),
         }
-        if let Some(next) = boundary {
-            self.event(next)?;
-        }
-        Ok(count)
+        Ok(())
     }
     fn event(&mut self, event: (Instant, Event)) -> Result<()> {
         self.admitted_event(event, None)
@@ -1605,6 +1757,8 @@ impl Tracker {
         }
         #[cfg(windows)]
         let mut replacement = self.replacement_event(received, &event);
+        #[cfg(windows)]
+        self.folder_notice(received, &event)?;
         // Windows emits From/To within a directory, Remove/Create across
         // directories. Consume a source
         // exactly once, even if the next notification is outside our scope.
@@ -1669,7 +1823,9 @@ impl Tracker {
                         .get(&path)
                         .and_then(Option::as_ref)
                         .is_some_and(|old| {
-                            self.scope.open(&path).is_ok_and(|new| !old.same_file(&new))
+                            self.scope
+                                .stamp(&path)
+                                .is_ok_and(|new| new.identity() != old.identity())
                         });
                 #[cfg(not(windows))]
                 let replaced = false;
@@ -1685,6 +1841,10 @@ impl Tracker {
                 }
                 if !replaced {
                     self.present.insert(path.clone(), None);
+                }
+                #[cfg(windows)]
+                if replaced {
+                    self.foreign.insert(path.clone());
                 }
                 if let Some(job) = self.pending.remove(&path) {
                     self.cancel(job.intent)?;
@@ -1723,6 +1883,7 @@ impl Tracker {
                         && let Some(job) = self.pending.jobs.get_mut(&path)
                     {
                         job.replace = Some(proof);
+                        self.foreign.remove(&path);
                     }
                     #[cfg(windows)]
                     if let Some((_, old, stamp, _)) = pair.take()
@@ -1738,6 +1899,162 @@ impl Tracker {
         }
         Ok(())
     }
+    /// Pair a folder that lost its name with the same folder, by file ID,
+    /// under its new one. Names, times and contents never make a pair.
+    #[cfg(windows)]
+    fn folder_notice(&mut self, at: Instant, event: &Event) -> Result<()> {
+        let [path] = event.paths.as_slice() else {
+            return Ok(());
+        };
+        if matches!(
+            event.kind,
+            EventKind::Remove(_) | EventKind::Modify(ModifyKind::Name(RenameMode::From))
+        ) {
+            if let Some(i) = self.folder_moves.iter().position(|m| m.to == *path) {
+                // It moves on before its documents could follow.
+                let from = self.folder_moves.remove(i).from;
+                self.left.push((at, from));
+                self.drop_jobs_below(path)?;
+            } else if self.staged.is_none() && self.folders.contains_key(path) {
+                self.left.retain(|(_, old)| old != path);
+                self.left.push((at, path.clone()));
+            } else {
+                // Nothing recorded below it yet. The arrival scan reads the
+                // new place, and a baseline left here would describe no file.
+                if let Some(staged) = &mut self.staged
+                    && self.folders.contains_key(path)
+                {
+                    staged.retain(|p, _| !p.starts_with(path));
+                    self.present.retain(|p, _| !p.starts_with(path));
+                    self.failed.retain(|p, _| !p.starts_with(path));
+                }
+                self.drop_jobs_below(path)?;
+            }
+            if self.left.len() > crate::scope::MAX_FOLDER_FILES {
+                let (_, oldest) = self.left.remove(0);
+                self.folder_left(&oldest)?;
+            }
+        } else if matches!(
+            event.kind,
+            EventKind::Create(_) | EventKind::Modify(ModifyKind::Name(RenameMode::To))
+        ) && !self.left.is_empty()
+            && let Ok(id) = self.scope.folder_id(path)
+            && let Some(i) = self.left.iter().rposition(|(then, old)| {
+                old != path
+                    && at.saturating_duration_since(*then) <= QUIET
+                    && self.folders.get(old) == Some(&id)
+            })
+        {
+            let (_, from) = self.left.remove(i);
+            let now = Instant::now();
+            self.folder_moves.push(MovedFolder {
+                from,
+                to: path.clone(),
+                until: now + QUIET,
+                due: now,
+            });
+        }
+        Ok(())
+    }
+    #[cfg(windows)]
+    fn drop_jobs_below(&mut self, folder: &Path) -> Result<()> {
+        let waiting: Vec<_> = self
+            .pending
+            .jobs
+            .range(folder.to_owned()..)
+            .map(|(p, _)| p)
+            .take_while(|p| p.starts_with(folder))
+            .filter(|p| *p != folder)
+            .cloned()
+            .collect();
+        for p in waiting {
+            if let Some(job) = self.pending.remove(&p) {
+                self.cancel(job.intent)?;
+            }
+        }
+        Ok(())
+    }
+    /// Follow folders to their new names, and let go of those that left
+    /// without one. Only called when every notice received so far was read.
+    #[cfg(windows)]
+    fn settle_folders(&mut self) -> Result<()> {
+        let now = Instant::now();
+        for mut moved in std::mem::take(&mut self.folder_moves) {
+            if moved.due > now {
+                self.folder_moves.push(moved);
+                continue;
+            }
+            let scan = self.next_scan;
+            if self.folder_moved(moved.from.clone(), moved.to.clone())? {
+                continue;
+            }
+            if now < moved.until {
+                self.next_scan = scan;
+                moved.due = now + Duration::from_millis(50);
+                self.folder_moves.push(moved);
+            } else {
+                self.folder_left(&moved.from)?;
+            }
+        }
+        while let Some(i) = self
+            .left
+            .iter()
+            .position(|(then, _)| now.saturating_duration_since(*then) > QUIET)
+        {
+            let (_, folder) = self.left.remove(i);
+            self.folder_left(&folder)?;
+            // Thousands can go at once. Saves elsewhere must not wait for it.
+            if now.elapsed() >= Duration::from_millis(5) {
+                break;
+            }
+        }
+        Ok(())
+    }
+    /// The folder is gone from this name and nothing proved where it went.
+    /// Forget the files seen there: another file under such a name, even with
+    /// the same bytes, is not the recorded one. The same file coming back is
+    /// still recognized by its own identity.
+    #[cfg(windows)]
+    fn folder_left(&mut self, folder: &Path) -> Result<()> {
+        if self
+            .folders
+            .get(folder)
+            .is_some_and(|id| self.scope.folder_id(folder).as_ref() == Ok(id))
+        {
+            return Ok(());
+        }
+        let gone = self.scope.folder_absent(folder) == Ok(true);
+        let old: Vec<_> = self
+            .present
+            .range(folder.to_owned()..)
+            .take_while(|(p, _)| p.starts_with(folder))
+            .filter(|(p, stamp)| {
+                gone || !stamp
+                    .as_ref()
+                    .is_some_and(|stamp| self.scope.open(p).is_ok_and(|now| stamp.same_file(&now)))
+            })
+            .map(|(p, _)| p.clone())
+            .collect();
+        for p in old {
+            self.present.remove(&p);
+            self.parents.remove(&p);
+            self.foreign.remove(&p);
+        }
+        if gone {
+            self.drop_jobs_below(folder)?;
+        }
+        self.folders.retain(|p, _| !p.starts_with(folder));
+        Ok(())
+    }
+    /// Recorded documents below a folder, by the identity of their file.
+    #[cfg(windows)]
+    fn recorded_below(&self, folder: &Path) -> BTreeMap<String, PathBuf> {
+        self.present
+            .range(folder.to_owned()..)
+            .take_while(|(p, _)| p.starts_with(folder))
+            .filter_map(|(p, stamp)| Some((stamp.as_ref()?.identity().to_owned(), p.clone())))
+            .collect()
+    }
     #[cfg(target_os = "macos")]
     fn folder_event(&mut self, event: native_pairs::Directory) -> Result<()> {
         let native_pairs::Directory {
@@ -1749,22 +2066,28 @@ impl Tracker {
         ) else {
             return Ok(());
         };
-        let Some(identity) = self.folders.get(&from) else {
-            return Ok(());
-        };
-        let Some(before) = from.parent().and_then(|p| self.folders.get(p)) else {
-            return Ok(());
-        };
-        let Ok(after) = self.scope.parent_identity(&to) else {
-            return Ok(());
-        };
-        if identity
-            .rsplit_once(':')
-            .and_then(|(_, n)| n.parse::<u64>().ok())
-            != Some(inode)
-        {
+        let known = self
+            .folders
+            .get(&from)
+            .and_then(|id| id.rsplit_once(':'))
+            .and_then(|(_, n)| n.parse::<u64>().ok());
+        if known != Some(inode) {
             return Ok(());
         }
+        self.folder_moved(from, to).map(|_| ())
+    }
+    /// False if the move could not be proven or stored this time.
+    #[cfg(any(windows, target_os = "macos"))]
+    fn folder_moved(&mut self, from: PathBuf, to: PathBuf) -> Result<bool> {
+        let Some(identity) = self.folders.get(&from) else {
+            return Ok(true);
+        };
+        let Some(before) = from.parent().and_then(|p| self.folders.get(p)) else {
+            return Ok(false);
+        };
+        let Ok(after) = self.scope.parent_identity(&to) else {
+            return Ok(false);
+        };
         let folder = FolderMove {
             from,
             to,
@@ -1773,7 +2096,7 @@ impl Tracker {
             after,
         };
         if !folder.valid(&self.scope) {
-            return Ok(());
+            return Ok(false);
         }
         let children = match self.scope.moved_children(&folder.from, &folder.to) {
             Ok(list) => list,
@@ -1781,25 +2104,65 @@ impl Tracker {
                 // An incomplete subtree proves no move. Recover visible files
                 // through ordinary admission, never as a partial relocation.
                 self.next_scan = Instant::now();
-                return Ok(());
+                return Ok(false);
             }
         };
         let mut moves = Vec::new();
+        #[cfg(windows)]
+        let mut below = None;
         for path in &children {
             let old = folder.original(path).ok_or("outside_scope")?;
+            // A folder inside was renamed too, before this notice was read.
+            #[cfg(windows)]
+            let old = if self.present.get(&old).is_some_and(Option::is_some) {
+                old
+            } else {
+                let opened = self.scope.open(path);
+                let below = below.get_or_insert_with(|| self.recorded_below(&folder.from));
+                let same_name = |p: &&PathBuf| p.file_name() == path.file_name();
+                match opened {
+                    Ok(opened) => below
+                        .get(&opened.identity)
+                        .filter(same_name)
+                        .cloned()
+                        .unwrap_or(old),
+                    // It may be one of those. Look again when it can be opened.
+                    Err(_) if below.values().any(|p| same_name(&p)) => {
+                        self.next_scan = Instant::now();
+                        return Ok(false);
+                    }
+                    Err(_) => old,
+                }
+            };
+            // Replaced by a save that was not read yet, before or after the
+            // folder moved. This file starts anew and the others still move.
+            #[cfg(windows)]
+            if [&old, path].into_iter().any(|p| {
+                let job = self.pending.jobs.get(p);
+                job.is_some_and(|job| job.source == Source::Live)
+            }) {
+                let Ok(now) = self.scope.open(path) else {
+                    self.next_scan = Instant::now();
+                    return Ok(false);
+                };
+                let known = self.present.get(&old).and_then(Option::as_ref);
+                if !known.is_some_and(|stamp| stamp.same_file(&now)) {
+                    continue;
+                }
+            }
             let Some(Some(previous)) = self.present.get(&old) else {
                 // A missing stamp may be a child removal received ahead
                 // of the directory pair. Never commit just its siblings.
                 let name = self.scope.approved(&old)?.to_str().ok_or("path")?;
                 if self.store.head(name)?.is_some() {
                     self.next_scan = Instant::now();
-                    return Ok(());
+                    return Ok(false);
                 }
                 continue;
             };
             let Ok(opened) = self.scope.open(path) else {
                 self.next_scan = Instant::now();
-                return Ok(());
+                return Ok(false);
             };
             if !previous.same_file(&opened)
                 || !self
@@ -1808,7 +2171,7 @@ impl Tracker {
                     .is_ok_and(|id| self.known_parent(&old, &id))
             {
                 self.next_scan = Instant::now();
-                return Ok(());
+                return Ok(false);
             }
             moves.push((
                 self.scope
@@ -1822,7 +2185,14 @@ impl Tracker {
         }
         if moves.is_empty() {
             self.next_scan = Instant::now();
-            return Ok(());
+            #[cfg(windows)]
+            {
+                for path in self.follow_saves(&folder, &children)? {
+                    self.queue(path, Source::Live, None);
+                }
+                self.folder_left(&folder.from)?;
+            }
+            return Ok(true);
         }
         let scope = &self.scope;
         let from = scope.approved(&folder.from)?.to_str().ok_or("path")?;
@@ -1830,7 +2200,7 @@ impl Tracker {
         let tree = folder_recovery::signature(scope, &folder.from, &folder.to, &children);
         let Ok(tree) = tree else {
             self.next_scan = Instant::now();
-            return Ok(());
+            return Ok(false);
         };
         if !folder.valid(scope)
             || self.lost.load(Ordering::Acquire)
@@ -1841,7 +2211,7 @@ impl Tracker {
             })
         {
             self.next_scan = Instant::now();
-            return Ok(());
+            return Ok(false);
         }
         let pending = match self
             .store
@@ -1850,7 +2220,7 @@ impl Tracker {
             Ok(pending) => pending,
             Err("stale" | "limited") if self.store.owns_epoch(self.epoch)? => {
                 self.next_scan = Instant::now();
-                return Ok(());
+                return Ok(false);
             }
             Err(e) => return Err(e),
         };
@@ -1859,18 +2229,22 @@ impl Tracker {
         for (old, new, _) in &moves {
             for name in [old, new] {
                 let path = self.scope.root().join(name);
+                // On Windows a save can still be waiting at the old place.
                 if let Some(job) = self.pending.remove(&path)
-                    && name == new
+                    && (cfg!(windows) || name == new)
                     && job.source == Source::Live
                 {
-                    live.insert(path.clone());
+                    live.insert(self.scope.root().join(new));
                 }
                 self.skipped.remove(&path);
                 self.failed.remove(&path);
                 self.recovery.remove(&path);
             }
         }
-        if self.apply_pending_folder(&pending)? {
+        let applied = self.apply_pending_folder(&pending)?;
+        if applied {
+            #[cfg(windows)]
+            live.extend(self.follow_saves(&folder, &children)?);
             let scope = &self.scope;
             for (old, new, _) in &moves {
                 let old = scope.root().join(old);
@@ -1880,14 +2254,36 @@ impl Tracker {
                 if let Some(stamp) = self.present.remove(&old) {
                     self.present.insert(new.clone(), stamp);
                 }
+                #[cfg(windows)]
+                {
+                    if let Some(id) = self.parents.remove(&old) {
+                        self.parents.insert(new.clone(), id);
+                    }
+                    self.foreign.remove(&new);
+                }
                 let _ = scope.remember_parents(&new, &mut self.folders);
             }
+            // Whatever did not arrive with the folder is no longer there.
+            #[cfg(windows)]
+            self.folder_left(&folder.from)?;
             self.folders.retain(|p, _| !p.starts_with(&folder.from));
             self.location_changed = true;
         } else {
             self.next_scan = Instant::now();
         }
         for path in children {
+            // An earlier attempt queued it here before its save was known.
+            #[cfg(windows)]
+            if live.contains(&path)
+                && self
+                    .pending
+                    .jobs
+                    .get(&path)
+                    .is_some_and(|job| job.source != Source::Live)
+                && let Some(job) = self.pending.remove(&path)
+            {
+                self.cancel(job.intent)?;
+            }
             if !self.pending.jobs.contains_key(&path) {
                 let source = if live.contains(&path) {
                     Source::Live
@@ -1897,7 +2293,24 @@ impl Tracker {
                 self.queue(path, source, None);
             }
         }
-        Ok(())
+        Ok(applied)
+    }
+    /// New documents saved right before their folder moved. Their jobs wait at
+    /// a place that no longer exists. Returns the new places of live saves.
+    #[cfg(windows)]
+    fn follow_saves(&mut self, folder: &FolderMove, children: &[PathBuf]) -> Result<Vec<PathBuf>> {
+        let mut live = Vec::new();
+        for path in children {
+            if let Some(old) = folder.original(path)
+                && let Some(job) = self.pending.remove(&old)
+            {
+                self.cancel(job.intent)?;
+                if job.source == Source::Live {
+                    live.push(path.clone());
+                }
+            }
+        }
+        Ok(live)
     }
 
     fn known_parent(&self, _file: &Path, _id: &str) -> bool {
@@ -1917,20 +2330,24 @@ impl Tracker {
             false
         }
     }
-    fn remember(&mut self, path: &Path, opened: crate::scope::Opened) {
+    fn remember(&mut self, path: &Path, now: crate::scope::Stamp) {
         #[cfg(target_os = "macos")]
         {
             let _ = self.scope.remember_parents(path, &mut self.folders);
         }
         #[cfg(windows)]
         {
+            self.foreign.remove(path);
             self.parents.remove(path);
             if let Ok(id) = self.scope.parent_identity(path) {
+                // Read the folders above only when this one is new here.
+                if path.parent().and_then(|p| self.folders.get(p)) != Some(&id) {
+                    let _ = self.scope.remember_parents(path, &mut self.folders);
+                }
                 self.parents.insert(path.to_owned(), id);
             }
         }
-        self.present
-            .insert(path.to_owned(), Some(opened.into_stamp()));
+        self.present.insert(path.to_owned(), Some(now));
     }
 
     fn drain(&mut self, active: Option<&Path>) -> Result<()> {
@@ -1969,6 +2386,11 @@ impl Tracker {
                 self.folder_event(event)?;
             }
         }
+        #[cfg(windows)]
+        if active.is_none() && !self.backlog && !self.lost.load(Ordering::Acquire) {
+            self.settle_folders()?;
+            self.follow_looks();
+        }
         if self.lost.swap(false, Ordering::AcqRel) {
             if let Some((hints, _, gaps)) = &mut self.shadow {
                 hints.gap(Instant::now());
@@ -1990,8 +2412,14 @@ impl Tracker {
             #[cfg(windows)]
             {
                 self.parents.clear();
+                self.folders.clear();
+                self.left.clear();
+                self.folder_moves.clear();
                 self.rename_from = None;
                 self.save_chain = None;
+                self.fresh.clear();
+                self.foreign.clear();
+                self.looks.clear();
             }
             self.present.clear();
             self.recover()?;
@@ -2018,6 +2446,17 @@ impl Tracker {
         }
         self.close_checkpoint()
     }
+    /// When to look at a file again whose change was not reported yet.
+    fn next_look(&self) -> Option<Instant> {
+        #[cfg(windows)]
+        return self.looks.values().min().copied();
+        #[cfg(not(windows))]
+        None
+    }
+    fn next_check(&self) -> Instant {
+        self.next_look()
+            .map_or(self.next_scan, |look| look.min(self.next_scan))
+    }
     /// Delay until the next local deadline. Hosts cap this to poll OS hints.
     pub fn next_wake(&self) -> Duration {
         if self.failure.is_some() {
@@ -2031,7 +2470,7 @@ impl Tracker {
         }
         let now = Instant::now();
         self.pending
-            .next(now, self.live_turns >= 8, self.next_scan)
+            .next(now, self.live_turns >= 8, self.next_check())
             .0
             .saturating_duration_since(now)
     }
@@ -2053,13 +2492,15 @@ impl Tracker {
         self.step(wait)
     }
     fn step(&mut self, wait: Duration) -> Result<()> {
+        #[cfg(windows)]
+        self.refilled.clear();
         self.drain(None)?;
         if self.backlog {
             return Ok(());
         }
         let (due, _) = self
             .pending
-            .next(Instant::now(), self.live_turns >= 8, self.next_scan);
+            .next(Instant::now(), self.live_turns >= 8, self.next_check());
         let timeout = if self.index.as_ref().is_some_and(|w| w.scanning) {
             wait.min(Duration::from_millis(4))
         } else if self.periodic.is_some() {
@@ -2078,6 +2519,10 @@ impl Tracker {
             timeout
         };
         if let Ok(event) = self.rx.recv_timeout(timeout) {
+            #[cfg(windows)]
+            self.notice_group(event, 64)
+                .inspect_err(|_| self.lost.store(true, Ordering::Release))?;
+            #[cfg(not(windows))]
             self.event(event)?;
             self.drain(None)?
         }
@@ -2093,11 +2538,25 @@ impl Tracker {
         }
         let (_, ready) = self
             .pending
-            .next(Instant::now(), self.live_turns >= 8, self.next_scan);
+            .next(Instant::now(), self.live_turns >= 8, self.next_check());
         let Some(path) = ready.map(Path::to_owned) else {
             return self.close_checkpoint();
         };
         let mut job = self.pending.remove(&path).unwrap();
+        // First let the documents of a moved folder follow it. A version
+        // recorded here earlier would cut them off from their histories.
+        #[cfg(windows)]
+        if let Some(next) = self
+            .folder_moves
+            .iter()
+            .filter(|moved| path.starts_with(&moved.to) || path.starts_with(&moved.from))
+            .map(|moved| moved.due)
+            .max()
+        {
+            job.due = next.max(Instant::now() + Duration::from_millis(1));
+            self.pending.insert_if_absent(path, job);
+            return Ok(());
+        }
         self.live_turns = if job.source.rescan() {
             0
         } else {
@@ -2151,6 +2610,10 @@ impl Tracker {
                 }
                 _ => Ok(()),
             };
+        }
+        #[cfg(windows)]
+        if let Some(proof) = &mut job.replace {
+            proof.remember(&self.refilled);
         }
         match outcome {
             Err("verified") => {
@@ -2499,7 +2962,7 @@ impl Tracker {
                 }
                 // No new bytes. Keep the immutable old head and do not rebind.
                 // A later edit of this unproved identity starts a new baseline.
-                self.remember(path, opened);
+                self.remember(path, opened.stamp());
             }
             return Ok(());
         }
@@ -2546,7 +3009,12 @@ impl Tracker {
         let replacement = replacement
             || (self.automatic_replacement
                 && self.present.get(path).is_some_and(Option::is_some)
-                && head.as_ref().is_some_and(|h| h.hash == hash));
+                && head.as_ref().is_some_and(|h| h.hash == hash)
+                // Another folder can have taken the name meanwhile.
+                && self
+                    .scope
+                    .parent_identity(path)
+                    .is_ok_and(|parent| self.known_parent(path, &parent)));
         let previous = head.filter(|h| {
             replacement || moved_from.is_some() || (!deleted && h.identity == opened.identity)
         });
@@ -2554,7 +3022,14 @@ impl Tracker {
             && h.hash == hash
         {
             if h.identity != opened.identity || moved_from.is_some() {
+                #[cfg(windows)]
+                let seal = match moved_from {
+                    None => self.prepare_seal(path, job.source, &opened),
+                    Some(_) => None,
+                };
                 let write = Write {
+                    #[cfg(windows)]
+                    seal,
                     local_changes: None,
                     scene: None,
                     #[cfg(debug_assertions)]
@@ -2576,14 +3051,19 @@ impl Tracker {
                 if self.backlog || !opened.unchanged(&self.scope.open(path)?) {
                     return Err("unstable");
                 }
-                if let Some(repair) = self.repair(path, job, &opened) {
+                if let Some(repair) = self.repair(path, job, (&opened.relative, opened.size)) {
                     self.store.save_repair(&repair)?
                 }
-                self.remember(path, opened);
+                self.remember(path, opened.stamp());
             }
             return Ok(());
         }
         let linked = previous.is_some();
+        #[cfg(windows)]
+        let seal = match relocation {
+            None => self.prepare_seal(path, job.source, &opened),
+            Some(_) => None,
+        };
         let (moved, mut basis) = match relocation {
             Some((from, proof, head)) => (Some((from, proof)), Some(head)),
             None => (None, if linked { destination } else { None }),
@@ -2592,14 +3072,19 @@ impl Tracker {
         let staged = self.staged.is_some();
         let source = if staged { Source::Recovery } else { job.source };
         version.extra.policy = self.store.detail_policy();
-        let selected = crate::registry::version_only(version.format)
-            && crate::store::catalog::optional_versions(&self.ledger_path, &key)
-                .is_ok_and(|formats| formats.contains(&version.format));
+        // That list can be locked by a commit of its own thread. Only the
+        // analysis of this file may wait for it, never the observer.
+        let choices =
+            crate::registry::version_only(version.format).then(|| self.ledger_path.clone());
         let capture = match crate::registry::format(path).filter(|_| self.staged.is_none()) {
             Some(ext @ ("kra" | "psd")) => self.store.capture()?.map(|token| (ext, token)),
             _ => None,
         };
         worker.verify(opened, move |opened, stop, slot| {
+            let selected = choices.is_some_and(|path| {
+                crate::store::catalog::optional_versions(&path, &key)
+                    .is_ok_and(|formats| formats.contains(&version.format))
+            });
             if selected && version.extra.policy.is_some() {
                 version.extra.optional = Some(
                     if opened.size > crate::reader::details::input_limit(version.format) {
@@ -2622,6 +3107,8 @@ impl Tracker {
                 version.extra.prior_text = basis.as_mut().and_then(|head| head.tokens.take());
             }
             Ok(Write {
+                #[cfg(windows)]
+                seal,
                 local_changes: Some(version.extra),
                 scene: capture.map(|(ext, token)| {
                     (
@@ -2649,7 +3136,7 @@ impl Tracker {
         &mut self,
         path: &Path,
         job: &mut Job,
-        opened: crate::scope::Opened,
+        opened: crate::scope::Kept,
         write: Write,
     ) -> Result<()> {
         // A readable ZIP directory alone cannot establish a completed save.
@@ -2668,10 +3155,10 @@ impl Tracker {
                 path.to_owned(),
                 (opened.relative.clone(), opened.identity.clone(), write),
             );
-            self.remember(path, opened);
+            self.remember(path, opened.stamp());
             return Ok(());
         }
-        let repair = self.repair(path, job, &opened);
+        let repair = self.repair(path, job, (&opened.relative, opened.size));
         let inserted =
             self.store
                 .commit_verified(&write.entry(&opened, job.intent, repair.as_ref()))?;
@@ -2686,10 +3173,11 @@ impl Tracker {
         &self,
         path: &Path,
         job: &mut Job,
-        opened: &crate::scope::Opened,
+        opened: &crate::scope::Kept,
         write: &Write,
     ) -> Result<()> {
-        if self.backlog || !opened.unchanged(&self.scope.open(path)?) {
+        let now = self.scope.open(path)?;
+        if self.backlog || !opened.unchanged(&now) {
             return Err("unstable");
         }
         #[cfg(target_os = "macos")]
@@ -2707,7 +3195,7 @@ impl Tracker {
         #[cfg(windows)]
         if write.previous.is_some()
             && let Some(proof) = &job.replace
-            && !proof.valid(self, path, opened)
+            && !proof.valid(self, path, &now)
         {
             // A failed proof cannot authorize this write or its retry.
             job.replace = None;
@@ -2742,10 +3230,12 @@ impl Tracker {
         &mut self,
         path: &Path,
         job: &mut Job,
-        opened: crate::scope::Opened,
-        write: Write,
+        opened: crate::scope::Kept,
+        #[allow(unused_mut)] mut write: Write,
         inserted: Option<i64>,
     ) -> Result<()> {
+        #[cfg(windows)]
+        let seal = write.seal.take();
         if !write.record.is_null() {
             let live = write.record["observation"]["source"] == "local_snapshot";
             job.detailed_change = inserted.is_some() && write.previous.is_some() && live;
@@ -2781,7 +3271,12 @@ impl Tracker {
             self.parents.remove(&self.scope.root().join(&name));
             self.present.remove(&self.scope.root().join(name));
         }
-        self.remember(path, opened);
+        #[cfg(windows)]
+        if let Some(seal) = seal {
+            self.remember_sealed(path, opened, seal);
+            return Ok(());
+        }
+        self.remember(path, opened.stamp());
         Ok(())
     }
 }
@@ -2840,7 +3335,7 @@ mod callback_tests {
 
     #[cfg(windows)]
     #[test]
-    fn adjacent_notices_stop_at_removal_and_keep_the_following_write_separate() {
+    fn a_removal_among_adjacent_notices_ends_only_its_own_ticket() {
         let tmp = tempfile::tempdir().unwrap();
         let root = tmp.path().canonicalize().unwrap().join("root");
         std::fs::create_dir(&root).unwrap();
@@ -2859,11 +3354,7 @@ mod callback_tests {
         ))
         .unwrap();
         tx.send(hint(write, &next)).unwrap();
-        assert_eq!(t.notice_group(first, 64).unwrap(), 3);
-        assert_eq!(t.pending(), 0);
-        assert_eq!(t.store.queue_status().unwrap().pending, 0);
-        let following = t.rx.try_recv().unwrap();
-        assert_eq!(t.notice_group(following, 64).unwrap(), 1);
+        assert_eq!(t.notice_group(first, 64).unwrap(), 4);
         assert_eq!(t.pending(), 1);
         assert!(t.pending.jobs[&next].intent.is_some());
         assert_eq!(t.store.queue_status().unwrap().pending, 1);
@@ -2892,6 +3383,77 @@ mod callback_tests {
         assert_eq!(next.1.paths, [root.join("64.tscn")]);
         assert_eq!(t.notice_group(next, 64).unwrap(), 6);
         assert_eq!(t.store.queue_status().unwrap().pending, 70);
+    }
+
+    /// Every save through a temporary name has a removal or a rename between
+    /// two documents. One disk sync each would hold up the whole burst.
+    #[cfg(windows)]
+    #[test]
+    fn documents_replaced_together_share_one_admission_too() {
+        use notify::event::{CreateKind, RemoveKind};
+        const FILES: usize = 12;
+        let tmp = tempfile::tempdir().unwrap();
+        let base = tmp.path().canonicalize().unwrap();
+        let root = base.join("root");
+        std::fs::create_dir(&root).unwrap();
+        let doc = |n: usize| root.join(format!("{n}.tscn"));
+        let scene = |n: usize| format!("[gd_scene format=3]\n[node name=\"{n}\"]\n");
+        (0..FILES).for_each(|n| std::fs::write(doc(n), scene(0)).unwrap());
+        let db = base.join("db");
+        let mut t = Tracker::with_key(&root, &db, &[], [37; 32]).unwrap();
+        t.reconcile().unwrap();
+        // Only the notices below count, not the ones Windows sends.
+        notify::Watcher::unwatch(&mut t._watcher, &root).unwrap();
+        let (tx, rx) = mpsc::sync_channel(80);
+        t.rx = rx;
+        let name = |mode| EventKind::Modify(ModifyKind::Name(mode));
+        for n in 0..FILES {
+            let new = root.join(format!("{n}.tmp"));
+            std::fs::write(&new, scene(1)).unwrap();
+            std::fs::rename(&new, doc(n)).unwrap();
+            for (kind, path) in [
+                (EventKind::Create(CreateKind::Any), new.clone()),
+                (EventKind::Modify(ModifyKind::Any), new.clone()),
+                (EventKind::Remove(RemoveKind::Any), doc(n)),
+                (name(RenameMode::From), new),
+                (name(RenameMode::To), doc(n)),
+            ] {
+                tx.send((Instant::now(), Event::new(kind).add_path(path)))
+                    .unwrap();
+            }
+        }
+        // Frames of the write-ahead log that end a transaction.
+        let commits = || {
+            let log = std::fs::read(base.join("db-wal")).unwrap();
+            let page = u32::from_be_bytes(log[8..12].try_into().unwrap()) as usize;
+            log[32..]
+                .chunks_exact(24 + page)
+                .filter(|frame| frame[4..8] != [0; 4])
+                .count()
+        };
+        let before = commits();
+        while t.pending() < FILES {
+            t.drain(None).unwrap();
+        }
+        let used = commits() - before;
+        assert!(used <= 2, "{used} disk syncs for {FILES} saves");
+        assert_eq!(t.store.queue_status().unwrap().pending, FILES as u64);
+        for n in 0..FILES {
+            let job = &t.pending.jobs[&doc(n)];
+            assert!(job.intent.is_some() && job.replace.is_some(), "{n}");
+        }
+        // Deleting them all is one more, not one for each.
+        let before = commits();
+        for n in 0..FILES {
+            std::fs::remove_file(doc(n)).unwrap();
+            let gone = Event::new(EventKind::Remove(RemoveKind::Any)).add_path(doc(n));
+            tx.send((Instant::now(), gone)).unwrap();
+        }
+        while t.pending() > 0 {
+            t.drain(None).unwrap();
+        }
+        assert!(commits() - before <= 2);
+        assert_eq!(t.store.queue_status().unwrap().pending, 0);
     }
 
     #[cfg(any(windows, target_os = "macos"))]
@@ -3365,7 +3927,7 @@ mod callback_tests {
             assert_eq!(job.due, job.queued + QUIET);
         }
     }
-    #[cfg(target_os = "macos")]
+    #[cfg(any(windows, target_os = "macos"))]
     #[test]
     fn an_early_child_removal_blocks_partial_directory_confirmation() {
         use std::fs;
@@ -3384,6 +3946,7 @@ mod callback_tests {
         }
         let mut t = Tracker::with_key(&root, &base.join("log"), &[], [1; 32]).unwrap();
         t.reconcile().unwrap();
+        #[cfg(target_os = "macos")]
         let inode = t.folders[&from]
             .rsplit_once(':')
             .unwrap()
@@ -3392,6 +3955,9 @@ mod callback_tests {
             .unwrap();
         t.present.insert(from.join("b.tscn"), None);
         fs::rename(&from, &to).unwrap();
+        #[cfg(windows)]
+        t.folder_moved(from, to).unwrap();
+        #[cfg(target_os = "macos")]
         t.folder_event(native_pairs::Directory {
             from,
             to,

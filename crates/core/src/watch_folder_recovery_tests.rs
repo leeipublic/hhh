@@ -1,11 +1,12 @@
 //! Kill the real writer after validating every child but before SQLite commit.
-//! Only event delivery is injected, using the inode of the renamed directory.
-use super::{Tracker, native_pairs};
+//! Only event delivery is injected, using the identity of the renamed directory.
+use super::Tracker;
+#[cfg(target_os = "macos")]
+use super::native_pairs;
 use crate::store::Store;
 use rusqlite::Connection;
 use std::{
     fs,
-    os::unix::{fs::MetadataExt, process::ExitStatusExt},
     path::Path,
     process::Command,
     time::{Duration, Instant},
@@ -14,6 +15,11 @@ use std::{
 const CHILD: &str = "HHH_TEST_FOLDER_WRITER_CHILD";
 const KEY: [u8; 32] = [93; 32];
 const FILES: [&str; 3] = ["a.tscn", "sub/b.tscn", "sub/deep/c.tscn"];
+
+/// A name as the history stores it on this system.
+fn stored(name: &str) -> String {
+    name.replace('/', std::path::MAIN_SEPARATOR_STR)
+}
 
 pub(super) fn checkpoint() {
     if std::env::var_os(CHILD).is_some() {
@@ -55,15 +61,17 @@ fn moves(db: &Path) -> i64 {
 #[test]
 fn killed_folder_writer_recovers_once_and_preserves_offline_parent() {
     if std::env::var_os(CHILD).is_some() {
-        let base = std::env::current_dir().unwrap();
+        let base = std::env::current_dir().unwrap().canonicalize().unwrap();
         assert!(base.join("isolated").is_file());
         let mut t = open(&base);
         t.reconcile().unwrap();
         assert_eq!(t.rows().unwrap().len(), FILES.len());
         let from = base.join("input/before");
         let to = base.join("input/after");
-        let inode = fs::metadata(&from).unwrap().ino();
+        #[cfg(target_os = "macos")]
+        let inode = std::os::unix::fs::MetadataExt::ino(&fs::metadata(&from).unwrap());
         fs::rename(&from, &to).unwrap();
+        #[cfg(target_os = "macos")]
         t.folder_event(native_pairs::Directory {
             from,
             to,
@@ -71,6 +79,8 @@ fn killed_folder_writer_recovers_once_and_preserves_offline_parent() {
             at: Instant::now(),
         })
         .unwrap();
+        #[cfg(windows)]
+        t.folder_moved(from, to).unwrap();
         panic!("move never reached precommit checkpoint");
     }
 
@@ -98,7 +108,14 @@ fn killed_folder_writer_recovers_once_and_preserves_offline_parent() {
             std::thread::sleep(Duration::from_millis(10));
         }
         child.kill().unwrap();
-        assert_eq!(child.wait().unwrap().signal(), Some(9));
+        let ended = child.wait().unwrap();
+        #[cfg(target_os = "macos")]
+        assert_eq!(
+            std::os::unix::process::ExitStatusExt::signal(&ended),
+            Some(9)
+        );
+        #[cfg(windows)]
+        assert_eq!(ended.code(), Some(1));
         assert!(ready.exists());
         assert_eq!(moves(&db), 0);
     }
@@ -107,8 +124,14 @@ fn killed_folder_writer_recovers_once_and_preserves_offline_parent() {
     assert_eq!(moves(&db), 0);
     assert_eq!(read.rows().unwrap().len(), FILES.len());
     let original = FILES.map(|name| {
-        assert!(read.head(&format!("after/{name}")).unwrap().is_none());
-        read.head(&format!("before/{name}")).unwrap().unwrap()
+        assert!(
+            read.head(&stored(&format!("after/{name}")))
+                .unwrap()
+                .is_none()
+        );
+        read.head(&stored(&format!("before/{name}")))
+            .unwrap()
+            .unwrap()
     });
 
     for _ in 0..2 {
@@ -121,15 +144,22 @@ fn killed_folder_writer_recovers_once_and_preserves_offline_parent() {
         );
         assert_eq!(moves(&db), 1);
         for (name, old) in FILES.iter().zip(&original) {
-            assert!(read.head(&format!("before/{name}")).unwrap().is_none());
-            let current = read.head(&format!("after/{name}")).unwrap().unwrap();
+            assert!(
+                read.head(&stored(&format!("before/{name}")))
+                    .unwrap()
+                    .is_none()
+            );
+            let current = read
+                .head(&stored(&format!("after/{name}")))
+                .unwrap()
+                .unwrap();
             assert_eq!(current.id, old.id);
             assert_eq!(current.identity, old.identity);
             assert_eq!(current.hash, old.hash);
         }
     }
 
-    let edited = format!("after/{}", FILES[2]);
+    let edited = stored(&format!("after/{}", FILES[2]));
     save(&root.join(&edited), "Offline");
     let mut resumed = open(&base);
     resumed.reconcile().unwrap();
@@ -169,8 +199,8 @@ fn recovery_rechecks_the_grant_and_the_entire_tree_before_moving_any_child() {
         let tree = super::folder_recovery::signature(&t.scope, &from, &to, &children).unwrap();
         let members = FILES.map(|name| {
             (
-                format!("before/{name}"),
-                format!("after/{name}"),
+                stored(&format!("before/{name}")),
+                stored(&format!("after/{name}")),
                 t.scope.open(&to.join(name)).unwrap().identity,
             )
         });

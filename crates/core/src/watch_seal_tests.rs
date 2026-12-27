@@ -1,0 +1,701 @@
+//! The notices are written by the tests, with the instants they need. A stall
+//! of the observer is a call that is not made, so no sleep decides a result.
+use super::*;
+use crate::store::Head;
+use notify::event::{CreateKind, RemoveKind};
+use std::fs;
+
+const MS: Duration = Duration::from_millis(1);
+const MODIFY: EventKind = EventKind::Modify(ModifyKind::Any);
+const REMOVE: EventKind = EventKind::Remove(RemoveKind::Any);
+const CREATE: EventKind = EventKind::Create(CreateKind::Any);
+const FROM: EventKind = EventKind::Modify(ModifyKind::Name(RenameMode::From));
+const TO: EventKind = EventKind::Modify(ModifyKind::Name(RenameMode::To));
+
+struct Desk {
+    t: Tracker,
+    tx: mpsc::SyncSender<(Instant, Event)>,
+    root: PathBuf,
+    base: PathBuf,
+    _tmp: tempfile::TempDir,
+}
+fn desk() -> Desk {
+    let tmp = tempfile::tempdir().unwrap();
+    let base = tmp.path().canonicalize().unwrap();
+    let root = base.join("root");
+    fs::create_dir(&root).unwrap();
+    let mut t = Tracker::with_key(&root, &base.join("db"), &[], [83; 32]).unwrap();
+    t.reconcile().unwrap();
+    let (tx, rx) = mpsc::sync_channel(256);
+    // What Windows itself reports goes to an inbox that nobody reads.
+    std::mem::forget(std::mem::replace(&mut t.rx, rx));
+    Desk {
+        t,
+        tx,
+        root,
+        base,
+        _tmp: tmp,
+    }
+}
+fn text(body: &str) -> String {
+    format!("[gd_scene format=3]\n[node name=\"{body}\" type=\"Node\"]\n")
+}
+impl Desk {
+    fn path(&self, name: &str) -> PathBuf {
+        self.root.join(name)
+    }
+    fn write(&self, name: &str, body: &str) {
+        fs::write(self.path(name), text(body)).unwrap();
+    }
+    fn tell(&self, at: Instant, kind: EventKind, name: &str) {
+        let event = Event::new(kind).add_path(self.path(name));
+        self.tx.send((at, event)).unwrap();
+    }
+    fn step_until(&mut self, done: impl Fn(&Tracker) -> bool) {
+        let end = Instant::now() + Duration::from_secs(20);
+        self.t.grouping = true;
+        while !done(&self.t) {
+            assert!(Instant::now() < end, "issues={:?}", self.t.issues());
+            self.t.step(2 * MS).unwrap();
+        }
+        self.t.grouping = false;
+    }
+    /// A result that is verified and sealed but not committed yet.
+    fn hold(&mut self, names: &[&str]) {
+        let end = Instant::now() + Duration::from_secs(20);
+        self.t.grouping = true;
+        loop {
+            // Another test can hold the reader slots for longer than a burst
+            // waits, so none of these files may become due on its own.
+            let mut ready = 0;
+            for name in names {
+                let path = self.path(name);
+                if self.is_held(name) {
+                    let mut job = self.t.pending.remove(&path).unwrap();
+                    job.due = Instant::now() + Duration::from_secs(60);
+                    self.t.pending.insert_if_absent(path, job);
+                    ready += 1;
+                }
+            }
+            if ready == names.len() {
+                break;
+            }
+            assert!(Instant::now() < end, "issues={:?}", self.t.issues());
+            if !self.t.pending.commit_due(Instant::now(), true) {
+                self.t.step(2 * MS).unwrap();
+            }
+        }
+        self.t.grouping = false;
+    }
+    fn save_and_hold(&mut self, names: &[&str], body: &str) {
+        for name in names {
+            self.write(name, body);
+            self.tell(Instant::now(), MODIFY, name);
+        }
+        self.hold(names);
+    }
+    fn sealed_at(&self, name: &str) -> Instant {
+        self.t.pending.sealed(&self.path(name)).unwrap().at
+    }
+    fn is_held(&self, name: &str) -> bool {
+        self.t.pending.sealed(&self.path(name)).is_some()
+    }
+    /// Only read the waiting notices. Whatever this commits, it commits
+    /// because of them.
+    fn read(&mut self) -> Result<Vec<Saved>> {
+        self.t.grouping = true;
+        self.t.saved.clear();
+        let mut result = self.t.drain(None);
+        while result.is_ok() && self.t.backlog {
+            result = self.t.drain(None);
+        }
+        self.t.grouping = false;
+        result.map(|()| std::mem::take(&mut self.t.saved))
+    }
+    fn finish(&mut self) -> Vec<Saved> {
+        let end = Instant::now() + Duration::from_secs(20);
+        let mut saves = self.read().unwrap();
+        while self.t.pending() > 0 {
+            assert!(Instant::now() < end, "issues={:?}", self.t.issues());
+            saves.extend(self.t.tick_batch(5 * MS).unwrap());
+        }
+        saves
+    }
+    fn head(&self, name: &str) -> Option<Head> {
+        self.t.store.head(name).unwrap()
+    }
+    fn hash(&self, name: &str) -> String {
+        crate::export::digest(&fs::File::open(self.path(name)).unwrap()).unwrap()
+    }
+    /// The recorded versions of one file: row and predecessor.
+    fn rows(&self, name: &str) -> Vec<(i64, Option<i64>)> {
+        let rows = self.t.rows().unwrap();
+        rows.iter()
+            .filter(|r| r["relative"] == name)
+            .map(|r| (r["id"].as_i64().unwrap(), r["previous"].as_i64()))
+            .collect()
+    }
+    fn chain(&self, name: &str, length: usize) {
+        let rows = self.rows(name);
+        assert_eq!(rows.len(), length, "{rows:?}");
+        for (n, row) in rows.iter().enumerate() {
+            assert_eq!(row.1, n.checked_sub(1).map(|p| rows[p].0), "{rows:?}");
+        }
+    }
+}
+
+#[test]
+fn a_verified_version_is_committed_before_the_notice_of_the_next_save() {
+    let mut d = desk();
+    d.save_and_hold(&["a.tscn"], "first");
+    let (first, noticed) = (
+        d.hash("a.tscn"),
+        d.t.pending.jobs[&d.path("a.tscn")].received,
+    );
+    d.write("a.tscn", "second and longer");
+    d.tell(d.sealed_at("a.tscn") + MS, MODIFY, "a.tscn");
+    let saves = d.read().unwrap();
+    assert_eq!(saves.len(), 1);
+    assert_eq!(saves[0].received, noticed);
+    assert_eq!(d.head("a.tscn").unwrap().hash, first);
+    // Its ticket is gone and the next save has its own, in the same call.
+    assert!(d.t.pending.jobs[&d.path("a.tscn")].intent.is_some());
+    assert_eq!(d.finish().len(), 1);
+    assert_eq!(d.head("a.tscn").unwrap().hash, d.hash("a.tscn"));
+    d.chain("a.tscn", 2);
+}
+
+#[test]
+fn a_notice_from_before_the_last_look_still_replaces_the_result() {
+    let mut d = desk();
+    d.save_and_hold(&["a.tscn"], "first");
+    d.write("a.tscn", "second and longer");
+    d.tell(d.sealed_at("a.tscn") - MS, MODIFY, "a.tscn");
+    d.tell(d.sealed_at("a.tscn") + MS, MODIFY, "a.tscn");
+    assert!(d.read().unwrap().is_empty());
+    assert!(!d.is_held("a.tscn"));
+    assert_eq!(d.finish().len(), 1);
+    d.chain("a.tscn", 1);
+}
+
+/// The observer sleeps until another file of the burst is due. The notice that
+/// wakes it is not read like the others.
+#[test]
+fn the_notice_that_wakes_the_observer_does_not_cost_the_version() {
+    let mut d = desk();
+    d.save_and_hold(&["a.tscn"], "first");
+    d.write("late.tscn", "late");
+    d.tell(Instant::now(), MODIFY, "late.tscn");
+    d.read().unwrap();
+    let late = d.path("late.tscn");
+    let mut job = d.t.pending.remove(&late).unwrap();
+    job.first = Some((d.t.scope.open(&late).unwrap().stamp(), false));
+    job.due = Instant::now() + Duration::from_secs(20);
+    d.t.pending.insert_if_absent(late.clone(), job);
+    d.write("a.tscn", "second and longer");
+    let (tx, path) = (d.tx.clone(), d.path("a.tscn"));
+    let sender = std::thread::spawn(move || {
+        std::thread::sleep(20 * MS);
+        tx.send((Instant::now(), Event::new(MODIFY).add_path(path)))
+            .unwrap();
+    });
+    d.t.grouping = true;
+    d.t.step(Duration::from_secs(20)).unwrap();
+    d.t.grouping = false;
+    sender.join().unwrap();
+    assert_eq!(d.rows("a.tscn").len(), 1);
+    let mut job = d.t.pending.remove(&late).unwrap();
+    job.due = Instant::now();
+    d.t.pending.insert_if_absent(late, job);
+    d.finish();
+    d.chain("a.tscn", 2);
+    d.chain("late.tscn", 1);
+}
+
+#[test]
+fn a_notice_that_cannot_share_a_transaction_is_no_exception() {
+    for before in [0, 2] {
+        let mut d = desk();
+        d.save_and_hold(&["a.tscn"], "first");
+        d.write("a.tscn", "second and longer");
+        let at = d.sealed_at("a.tscn") + MS;
+        for n in 0..before {
+            d.write(&format!("other{n}.tscn"), "other");
+            d.tell(at, MODIFY, &format!("other{n}.tscn"));
+        }
+        let both = Event::new(MODIFY)
+            .add_path(d.path("a.tscn"))
+            .add_path(d.path("notes.data"));
+        assert!(!d.t.shares_admission(&(at, both.clone())));
+        d.tx.send((at, both)).unwrap();
+        assert_eq!(d.read().unwrap().len(), 1, "before={before}");
+        assert_eq!(d.finish().len(), 1 + before);
+        d.chain("a.tscn", 2);
+    }
+}
+
+/// Through a temporary file, and by moving the document aside first.
+#[test]
+fn a_replacing_save_links_to_the_version_committed_for_it() {
+    for aside in [false, true] {
+        let mut d = desk();
+        d.save_and_hold(&["a.tscn"], "first");
+        for round in 0..2 {
+            let at = Instant::now();
+            assert!(d.sealed_at("a.tscn") < at);
+            let (temp, old) = (["save.tmp", "new.data"][usize::from(aside)], "a.old");
+            d.write(temp, &format!("save {round} of a longer text"));
+            d.tell(at, CREATE, temp);
+            d.tell(at, MODIFY, temp);
+            if aside {
+                fs::rename(d.path("a.tscn"), d.path(old)).unwrap();
+                d.tell(at, FROM, "a.tscn");
+                d.tell(at, TO, old);
+            } else {
+                d.tell(at, REMOVE, "a.tscn");
+            }
+            fs::rename(d.path(temp), d.path("a.tscn")).unwrap();
+            d.tell(at, FROM, temp);
+            d.tell(at, TO, "a.tscn");
+            assert_eq!(d.read().unwrap().len(), 1, "aside={aside} round={round}");
+            d.hold(&["a.tscn"]);
+            let _ = fs::remove_file(d.path(old));
+        }
+        assert_eq!(d.finish().len(), 1);
+        d.chain("a.tscn", 3);
+    }
+}
+
+#[test]
+fn only_what_was_sealed_before_the_notice_is_committed_for_it() {
+    let mut d = desk();
+    d.save_and_hold(&["a.tscn", "b.tscn"], "first");
+    let between = d.sealed_at("a.tscn").max(d.sealed_at("b.tscn"));
+    let (early, late) = if d.sealed_at("a.tscn") < between {
+        ("a.tscn", "b.tscn")
+    } else {
+        ("b.tscn", "a.tscn")
+    };
+    d.write(early, "second and longer");
+    d.tell(between, MODIFY, early);
+    assert_eq!(d.read().unwrap().len(), 1);
+    assert_eq!(d.rows(early).len(), 1);
+    assert!(d.is_held(late), "an unread notice might be about it");
+    assert_eq!(d.finish().len(), 2);
+    d.chain(late, 1);
+    d.chain(early, 2);
+}
+
+#[test]
+fn a_version_removed_right_after_it_was_verified_is_kept() {
+    let mut d = desk();
+    d.save_and_hold(&["a.tscn"], "first");
+    d.write("other.tscn", "other");
+    fs::remove_file(d.path("a.tscn")).unwrap();
+    let at = d.sealed_at("a.tscn") + MS;
+    d.tell(at, MODIFY, "other.tscn");
+    d.tell(at, REMOVE, "a.tscn");
+    assert_eq!(d.read().unwrap().len(), 1);
+    assert!(d.t.present[&d.path("a.tscn")].is_none());
+    assert!(d.t.pending.jobs.contains_key(&d.path("other.tscn")));
+    d.finish();
+    d.chain("a.tscn", 1);
+    // The name starts anew, as after any other removal.
+    d.write("a.tscn", "another work");
+    d.tell(Instant::now(), CREATE, "a.tscn");
+    d.finish();
+    assert_eq!(d.rows("a.tscn").len(), 2);
+    assert_eq!(d.rows("a.tscn")[1].1, None);
+}
+
+/// The commit runs after the folder was deleted and built again. The version
+/// belongs to the old folder. A copy in the new one is another file, even with
+/// the same bytes.
+#[test]
+fn a_rebuilt_folder_does_not_inherit_the_history_of_the_old_one() {
+    for noticed in [true, false] {
+        let mut d = desk();
+        fs::create_dir(d.path("out")).unwrap();
+        d.save_and_hold(&["out/a.tscn"], "first");
+        let old = d.t.scope.folder_id(&d.path("out")).unwrap();
+        let at = d.sealed_at("out/a.tscn") + MS;
+        // Keep both folders, so that the file system cannot use an ID again.
+        fs::rename(d.path("out/a.tscn"), d.base.join("a.kept")).unwrap();
+        fs::rename(d.path("out"), d.base.join("kept")).unwrap();
+        fs::create_dir(d.path("out")).unwrap();
+        d.write("out/a.tscn", "first");
+        assert_ne!(d.t.scope.folder_id(&d.path("out")).unwrap(), old);
+        if noticed {
+            d.tell(at, REMOVE, "out/a.tscn");
+            d.tell(at, REMOVE, "out");
+            d.tell(at, CREATE, "out");
+            d.tell(at, CREATE, "out/a.tscn");
+            assert_eq!(d.read().unwrap().len(), 1);
+        } else {
+            assert_eq!(d.t.tick_batch(Duration::ZERO).unwrap().len(), 1);
+        }
+        assert_eq!(d.rows("out\\a.tscn").len(), 1);
+        assert_eq!(d.t.parents[&d.path("out/a.tscn")], old);
+        d.finish();
+        d.write("out/a.tscn", "an edit of the copy");
+        d.tell(Instant::now(), MODIFY, "out/a.tscn");
+        d.finish();
+        let rows = d.rows("out\\a.tscn");
+        let first = rows[0].0;
+        assert!(
+            rows[1..].iter().all(|row| row.1 != Some(first)),
+            "noticed={noticed} {rows:?}"
+        );
+    }
+}
+
+/// Windows can report the end of a save after the file was already read.
+#[test]
+fn late_notices_of_the_same_save_do_not_record_it_twice() {
+    let mut d = desk();
+    d.save_and_hold(&["a.tscn"], "first");
+    let at = d.sealed_at("a.tscn") + MS;
+    d.tell(at, REMOVE, "a.tscn");
+    d.tell(at, TO, "a.tscn");
+    assert!(d.read().unwrap().is_empty());
+    d.finish();
+    d.chain("a.tscn", 1);
+}
+
+#[test]
+fn a_time_that_may_belong_to_another_write_is_not_given_to_the_version() {
+    let mut d = desk();
+    d.save_and_hold(&["a.tscn"], "first");
+    let path = d.path("a.tscn");
+    d.write("b.tscn", "another file");
+    let other = d.t.scope.stamp(&d.path("b.tscn")).unwrap();
+    d.t.pending.jobs.get_mut(&path).unwrap().admission = Some(other);
+    d.write("a.tscn", "second and longer");
+    d.tell(d.sealed_at("a.tscn") + MS, MODIFY, "a.tscn");
+    let saves = d.read().unwrap();
+    assert_eq!(saves.len(), 1);
+    assert_eq!(saves[0].received, None);
+}
+
+/// A save through a temporary file is held. Then a file is renamed to that
+/// temporary name, before or after the last look at the document.
+#[test]
+fn a_withdrawn_proof_costs_the_link_in_an_early_commit_too() {
+    for (refilled, expected) in [(false, 2), (true, 0)] {
+        let mut d = desk();
+        d.save_and_hold(&["a.tscn"], "first");
+        d.t.tick_batch(Duration::ZERO).unwrap();
+        let at = Instant::now();
+        d.write("save.tmp", "second and longer");
+        d.tell(at, CREATE, "save.tmp");
+        d.tell(at, MODIFY, "save.tmp");
+        d.tell(at, REMOVE, "a.tscn");
+        fs::rename(d.path("save.tmp"), d.path("a.tscn")).unwrap();
+        d.tell(at, FROM, "save.tmp");
+        d.tell(at, TO, "a.tscn");
+        d.read().unwrap();
+        d.hold(&["a.tscn"]);
+        let sealed = d.sealed_at("a.tscn");
+        if refilled {
+            d.tell(sealed - MS, TO, "save.tmp");
+        }
+        // The next save is under way: its temporary file is already there,
+        // and the held file has lost its name, which changes it as well.
+        d.write("save.tmp", "third, which is longer still");
+        fs::rename(d.path("a.tscn"), d.path("a.old")).unwrap();
+        d.tell(sealed + MS, FROM, "a.tscn");
+        d.read().unwrap();
+        let rows = d.rows("a.tscn");
+        if expected == 2 {
+            d.chain("a.tscn", 2);
+        } else {
+            assert_eq!(rows.len(), 1, "a refused proof never makes a link");
+        }
+    }
+}
+
+#[test]
+fn a_result_that_was_finished_but_not_collected_counts() {
+    let mut d = desk();
+    d.write("a.tscn", "first");
+    d.tell(Instant::now(), MODIFY, "a.tscn");
+    let path = d.path("a.tscn");
+    // Stop after the first pass was handed back for the second one.
+    d.step_until(|t| {
+        t.pending
+            .jobs
+            .get(&path)
+            .is_some_and(|j| j.worker.is_some())
+    });
+    let wait = |t: &Tracker| {
+        let end = Instant::now() + Duration::from_secs(20);
+        while !t.pending.jobs[&path].worker.as_ref().unwrap().ready() {
+            assert!(Instant::now() < end);
+            std::thread::yield_now();
+        }
+    };
+    wait(&d.t);
+    let mut job = d.t.pending.remove(&path).unwrap();
+    let taken = job.worker.as_ref().unwrap().take_if(|_, _| true);
+    assert!(taken.is_none(), "the first pass is no version");
+    d.t.grouping = true;
+    assert_eq!(d.t.observe(&path, &mut job), Err("reader_busy"));
+    d.t.pending.insert_if_absent(path.clone(), job);
+    wait(&d.t);
+    d.write("a.tscn", "second and longer");
+    d.tell(Instant::now(), MODIFY, "a.tscn");
+    assert_eq!(d.read().unwrap().len(), 1);
+    d.finish();
+    d.chain("a.tscn", 2);
+}
+
+#[test]
+fn a_file_that_changed_during_the_second_pass_is_not_sealed() {
+    let mut d = desk();
+    let path = d.path("a.tscn");
+    let sealed = |d: &Desk, change: &dyn Fn()| {
+        d.write("a.tscn", "first");
+        let opened = d.t.scope.open(&path).unwrap();
+        let mut seal =
+            d.t.prepare_seal(&path, Source::Live, &opened)
+                .expect("a small live file");
+        change();
+        let result = seal.confirm(&opened);
+        assert!(seal.at <= Instant::now());
+        result
+    };
+    assert_eq!(sealed(&d, &|| ()), Ok(()));
+    let other = d.path("other.data");
+    for (n, change) in [
+        &(|| d.write("a.tscn", "second and longer")) as &dyn Fn(),
+        &|| {
+            d.write("other.data", "first");
+            fs::rename(&other, &path).unwrap()
+        },
+        &|| fs::rename(&path, &other).unwrap(),
+        &|| fs::remove_file(&path).unwrap(),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        assert_eq!(sealed(&d, change), Err("unstable"), "case {n}");
+    }
+    d.write("a.tscn", "first");
+    let opened = d.t.scope.open(&path).unwrap();
+    assert!(d.t.prepare_seal(&path, Source::Periodic, &opened).is_none());
+    d.t.staged = Some(BTreeMap::new());
+    assert!(d.t.prepare_seal(&path, Source::Live, &opened).is_none());
+}
+
+#[test]
+fn one_refused_ticket_costs_no_other_version_in_an_early_commit() {
+    let mut d = desk();
+    d.save_and_hold(&["a.tscn", "b.tscn", "c.tscn"], "first");
+    let seq = d.t.pending.jobs[&d.path("a.tscn")].intent.unwrap();
+    d.t.store.abandon_intent(d.t.epoch, seq).unwrap();
+    d.write("b.tscn", "second and longer");
+    d.tell(Instant::now(), MODIFY, "b.tscn");
+    let saves = d.read().unwrap();
+    assert_eq!(saves.len(), 2);
+    assert!(!d.t.lost.load(Ordering::Acquire));
+    assert!(d.is_held("a.tscn"), "the next ordinary commit decides");
+    assert!(d.t.pending.jobs[&d.path("b.tscn")].intent.is_some());
+    d.finish();
+    d.chain("a.tscn", 1);
+    d.chain("b.tscn", 2);
+    d.chain("c.tscn", 1);
+}
+
+#[test]
+fn a_gap_still_discards_every_held_result() {
+    let mut d = desk();
+    d.save_and_hold(&["a.tscn"], "first");
+    d.t.lost.store(true, Ordering::Release);
+    d.tell(d.sealed_at("a.tscn") + MS, MODIFY, "a.tscn");
+    assert!(d.read().unwrap().is_empty());
+    d.finish();
+    d.chain("a.tscn", 1);
+    let rows = d.t.rows().unwrap();
+    assert_eq!(rows[0]["record"]["observation"]["source"], "rescan");
+}
+
+#[test]
+fn a_locked_database_is_waited_for_once_by_an_early_commit() {
+    let mut d = desk();
+    d.save_and_hold(&["a.tscn", "b.tscn", "c.tscn"], "first");
+    d.write("a.tscn", "second and longer");
+    d.tell(Instant::now(), MODIFY, "a.tscn");
+    d.t.store.wait_for_locks(Duration::from_secs(2));
+    let other = rusqlite::Connection::open(d.base.join("db")).unwrap();
+    other.execute_batch("BEGIN IMMEDIATE").unwrap();
+    let started = Instant::now();
+    assert_eq!(d.read().unwrap_err(), "storage");
+    assert!(started.elapsed() < Duration::from_secs(4));
+    other.execute_batch("ROLLBACK").unwrap();
+    assert!(d.t.rows().unwrap().is_empty());
+}
+
+/// A pause keeps new versions out of the history, and a plain tick reports
+/// only its own commit. Neither commits for a notice.
+#[test]
+fn nothing_is_committed_for_a_notice_while_paused_or_in_a_plain_tick() {
+    let mut d = desk();
+    d.save_and_hold(&["a.tscn"], "first");
+    d.write("a.tscn", "second and longer");
+    d.tell(Instant::now(), MODIFY, "a.tscn");
+    d.t.drain(None).unwrap();
+    assert!(d.t.rows().unwrap().is_empty());
+    d.finish();
+    d.chain("a.tscn", 1);
+    d.save_and_hold(&["b.tscn"], "first");
+    d.t.staged = Some(BTreeMap::new());
+    d.write("b.tscn", "second and longer");
+    d.tell(Instant::now(), MODIFY, "b.tscn");
+    assert!(d.read().unwrap().is_empty());
+    assert!(d.rows("b.tscn").is_empty());
+}
+
+/// No notice ever comes for the change. The version is kept, and the file is
+/// looked at again without a time for the save.
+#[test]
+fn an_unreported_change_is_found_soon_after_the_commit() {
+    let mut d = desk();
+    d.save_and_hold(&["a.tscn"], "first");
+    d.write("a.tscn", "changed behind the watcher");
+    assert_eq!(d.t.tick_batch(Duration::ZERO).unwrap().len(), 1);
+    assert_eq!(d.t.looks.len(), 1);
+    // A host that is about to stop waits for it like for any other file.
+    assert_eq!(d.t.pending(), 1);
+    assert!(d.t.next_wake() <= QUIET);
+    let later = d.finish();
+    assert_eq!(later.len(), 1);
+    assert_eq!(later[0].received, None);
+    d.chain("a.tscn", 2);
+    assert_eq!(d.head("a.tscn").unwrap().hash, d.hash("a.tscn"));
+}
+
+#[test]
+fn a_shared_commit_waits_for_every_file_that_had_its_first_look() {
+    let mut d = desk();
+    d.save_and_hold(&["a.tscn"], "first");
+    let now = Instant::now();
+    assert!(d.t.pending.commit_due(now, true), "alone it never waits");
+    d.write("late.tscn", "late");
+    d.tell(now, MODIFY, "late.tscn");
+    d.read().unwrap();
+    let late = d.path("late.tscn");
+    let mut due = |at: Instant| {
+        let mut job = d.t.pending.remove(&late).unwrap();
+        job.first = Some((d.t.scope.open(&late).unwrap().stamp(), false));
+        job.due = at;
+        d.t.pending.insert_if_absent(late.clone(), job);
+        d.t.pending.commit_due(now, true)
+    };
+    assert!(!due(now + VERIFY));
+    assert!(due(now + VERIFY + 10 * MS));
+}
+
+/// Windows refuses to rename a folder while a file below it is open. A result
+/// that waits for its commit must not get in the way of other programs, and
+/// the version is still recorded where the file is now.
+#[test]
+fn a_held_result_does_not_keep_the_folder_from_being_renamed() {
+    let mut d = desk();
+    fs::create_dir(d.path("old")).unwrap();
+    d.save_and_hold(&["old/a.tscn"], "first");
+    assert_eq!(d.t.tick_batch(Duration::ZERO).unwrap().len(), 1);
+    d.save_and_hold(&["old/a.tscn", "old/b.tscn"], "second and longer");
+    fs::rename(d.path("old"), d.path("new")).unwrap();
+    let at = Instant::now();
+    d.tell(at, FROM, "old");
+    d.tell(at, TO, "new");
+    d.finish();
+    d.finish();
+    for name in ["a", "b"] {
+        let head = d.head(&format!("new\\{name}.tscn")).unwrap();
+        assert_eq!(head.hash, d.hash(&format!("new/{name}.tscn")));
+    }
+    let rows = d.t.rows().unwrap();
+    assert_eq!(rows.len(), 3, "{rows:?}");
+    let first = rows[0]["id"].as_i64();
+    let linked = rows[1..].iter().filter(|r| r["previous"].as_i64() == first);
+    assert_eq!(linked.count(), 1, "{rows:?}");
+}
+
+/// Windows names only the folder when it leaves the project. Nothing below it
+/// was recorded yet, and the files cannot be read again.
+#[test]
+fn versions_in_a_folder_that_leaves_are_committed_first() {
+    let mut d = desk();
+    fs::create_dir(d.path("out")).unwrap();
+    d.save_and_hold(&["out/a.tscn", "out/b.tscn"], "first");
+    let at = Instant::now();
+    fs::rename(d.path("out"), d.base.join("elsewhere")).unwrap();
+    d.tell(at, REMOVE, "out");
+    assert_eq!(d.read().unwrap().len(), 2);
+    d.finish();
+    d.chain("out\\a.tscn", 1);
+    d.chain("out\\b.tscn", 1);
+}
+
+#[test]
+fn a_save_right_before_and_one_right_after_a_folder_move_are_both_kept() {
+    let mut d = desk();
+    fs::create_dir(d.path("old")).unwrap();
+    d.save_and_hold(&["old/a.tscn"], "first");
+    assert_eq!(d.t.tick_batch(Duration::ZERO).unwrap().len(), 1);
+    d.save_and_hold(&["old/a.tscn"], "second and longer");
+    let at = Instant::now();
+    fs::rename(d.path("old"), d.path("new")).unwrap();
+    d.write("new/a.tscn", "third, which is longer still");
+    d.tell(at, FROM, "old");
+    d.tell(at, TO, "new");
+    d.tell(at, MODIFY, "new/a.tscn");
+    d.finish();
+    assert_eq!(d.head("new\\a.tscn").unwrap().hash, d.hash("new/a.tscn"));
+    let rows = d.t.rows().unwrap();
+    let ids: Vec<_> = rows.iter().map(|r| r["id"].as_i64()).collect();
+    let links: Vec<_> = rows.iter().map(|r| r["previous"].as_i64()).collect();
+    assert_eq!(ids.len(), 3, "{rows:?}");
+    assert_eq!(links, [None, ids[0], ids[1]], "{rows:?}");
+}
+
+/// Every sync the disk is slow for delays the first look at a whole burst.
+#[test]
+fn a_burst_after_a_quiet_time_shares_one_transaction_with_an_index_too() {
+    let mut d = desk();
+    let names: Vec<_> = (0..8).map(|n| format!("{n}.tscn")).collect();
+    for name in &names {
+        d.write(name, "first");
+        d.tell(Instant::now(), CREATE, name);
+    }
+    d.finish();
+    let db = d.base.join("db");
+    let since = std::time::SystemTime::now();
+    d.t.index = Some(index::Worker::start(&d.t.scope, &db, [83; 32], None, since).unwrap());
+    d.t.checkpoint_open = true;
+    d.step_until(|t| t.index.as_ref().is_some_and(|w| !w.busy()) && !t.checkpoint_open);
+    let at = Instant::now();
+    for name in &names {
+        d.write(name, "second and longer");
+        d.tell(at, MODIFY, name);
+        d.tell(at, MODIFY, name);
+    }
+    let first = d.t.rx.try_recv().unwrap();
+    assert_eq!(d.t.notice_group(first, 64).unwrap(), 16);
+    assert!(!d.t.checkpoint_open);
+    // One that the index needs is still handled alone, checkpoint first.
+    d.write("new.tscn", "first");
+    d.tell(at, CREATE, "new.tscn");
+    d.tell(at, MODIFY, "new.tscn");
+    d.write("notes.txt", "other");
+    d.tell(at, MODIFY, "notes.txt");
+    let first = d.t.rx.try_recv().unwrap();
+    assert!(!d.t.shares_admission(&first));
+    assert_eq!(d.t.notice_group(first, 64).unwrap(), 1);
+    d.finish();
+    for name in &names {
+        d.chain(name, 2);
+    }
+    d.chain("new.tscn", 1);
+}

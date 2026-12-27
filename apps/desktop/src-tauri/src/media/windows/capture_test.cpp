@@ -7,7 +7,10 @@
 // "four N" runs four 1080p tracks, "4k N" runs two UHD tracks for N seconds.
 // "4k-layered N" compares DWM layered backing with ordinary GDI paint.
 // "coverage 3" tests refusal and per-track stop. It never counts as a UHD run.
+// "blocked" holds the call that connects to Windows capture, as seen after a
+// resume from standby. It needs no working capture service.
 // No screenshots, video files or desktop contents are exported.
+#define HHH_CAPTURE_TEST
 #include "capture.cpp"
 #include <cstdio>
 
@@ -83,7 +86,7 @@ int guardChecks() {
     return 0;
 }
 int seconds = 0;
-bool stills = false, four = false, uhd = false, layered = false, coverage = false;
+bool stills = false, four = false, uhd = false, layered = false, coverage = false, blocked = false;
 constexpr wchar_t testClass[] = L"hhh.native.capture.synthetic";
 LRESULT CALLBACK draw(HWND h, UINT msg, WPARAM w, LPARAM l) {
     switch (msg) {
@@ -367,6 +370,51 @@ uint64_t cpu() {
     auto ticks = [](FILETIME f){return (uint64_t(f.dwHighDateTime)<<32) | f.dwLowDateTime;};
     return (ticks(kernel) + ticks(user)) / 10;
 }
+// Windows never answers the first window. The caller must get its thread back,
+// a second window must be refused at once, and nothing may be released while
+// the held worker can still use it.
+int blockedChecks(Child &child, HWND first, HWND second) {
+    static winrt::handle entered{CreateEventW(nullptr, TRUE, FALSE, nullptr)};
+    static winrt::handle resume{CreateEventW(nullptr, TRUE, FALSE, nullptr)};
+    static std::atomic_bool returned{false};
+    beforeSession = [] { SetEvent(entered.get()); WaitForSingleObject(resume.get(), INFINITE); };
+    std::thread([] {
+        Sleep(20000);
+        if (!returned) { printf("start never returned\n"); TerminateProcess(GetCurrentProcess(), 30); }
+    }).detach();
+    seconds = 1; // no picker dialog or decoder
+    static Stats red{1}, green{2}, again{1};
+    auto began = hhh_media_tick();
+    auto a = start(first, child.info.dwProcessId, red);
+    auto took = hhh_media_tick() - began;
+    returned = true;
+    printf("first refused after %lld ms\n", took / 1000);
+    if (WaitForSingleObject(entered.get(), 0) != WAIT_OBJECT_0) return 31;
+    if (a || red.startStatus != Blocked || !red.startCode || took > 12000000) return 32;
+    began = hhh_media_tick();
+    auto b = start(second, child.info.dwProcessId, green);
+    took = hhh_media_tick() - began;
+    if (b || green.startStatus != Blocked || green.startCode || took > 1000000) return 33;
+    if (red.releases || green.releases) return 34;
+    beforeSession = nullptr;
+    SetEvent(resume.get());
+    // On a computer whose own capture is stuck the worker stays held here.
+    for (int i = 0; i < 100 && !red.releases; ++i) Sleep(100);
+    if (red.releases != 1) {
+        printf("Windows capture itself does not answer: recovery not checked\n");
+        return 35;
+    }
+    // The person was told this window is not recorded: a late answer must
+    // not make Windows capture it, however briefly.
+    if (capturesStarted) return 38;
+    Sleep(200);
+    auto c = start(first, child.info.dwProcessId, again);
+    if (!c) return 36;
+    c.reset();
+    if (red.releases != 1 || again.releases != 1) return 37;
+    printf("Blocked start, immediate refusal, single release and recovery OK\n");
+    return 0;
+}
 void report(const Stats &a, const Stats &b, int64_t start, int64_t finish) {
     std::vector<int64_t> skew;
     for (auto *s : {&a,&b}) {
@@ -406,7 +454,8 @@ int wmain(int argc, wchar_t **argv) try {
         layered = !wcscmp(mode, L"4k-layered");
         uhd = layered || !wcscmp(mode, L"4k");
         coverage = !wcscmp(mode, L"coverage");
-        if (!stills && !four && !uhd && !coverage && wcscmp(mode, L"normal")) return 9;
+        blocked = !wcscmp(mode, L"blocked");
+        if (!stills && !four && !uhd && !coverage && !blocked && wcscmp(mode, L"normal")) return 9;
         if (childMode) return windows();
     } else if (argc != 1) return 9;
     printf("support %d unlocked %d\n",hhh_media_supported(),unlocked());
@@ -429,6 +478,7 @@ int wmain(int argc, wchar_t **argv) try {
     auto first=child.find(L"One"), second=child.find(L"Two"), cover=child.find(L"Cover");
     if (!first || !second || !cover) return 4;
     if (coverage) return coverageChecks(child, first, second);
+    if (blocked) return blockedChecks(child, first, second);
     Stats red{1}, green{2};
     auto a = start(first,child.info.dwProcessId,red);
     if (!a) return 5;

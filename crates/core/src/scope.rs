@@ -72,6 +72,43 @@ pub struct Opened {
     pub(crate) modified: SystemTime,
 }
 
+/// A verified file on its way to the commit. The handle keeps its file ID from
+/// being used again until then.
+#[cfg(not(windows))]
+pub(crate) type Kept = Opened;
+/// A deleted file does not pass its NTFS ID on, and Windows refuses to rename any folder
+/// above an open file. A sealed result can wait, so it lets go of its file.
+#[cfg(windows)]
+pub(crate) struct Kept {
+    pub(crate) relative: String,
+    pub(crate) identity: String,
+    pub(crate) size: u64,
+    modified: SystemTime,
+    _file: Option<File>,
+}
+#[cfg(windows)]
+impl Kept {
+    pub(crate) fn new(opened: Opened, release: bool) -> Self {
+        Self {
+            relative: opened.relative,
+            identity: opened.identity,
+            size: opened.size,
+            modified: opened.modified,
+            _file: (!release).then_some(opened.file),
+        }
+    }
+    pub(crate) fn stamp(&self) -> Stamp {
+        Stamp {
+            identity: self.identity.clone(),
+            size: self.size,
+            modified: self.modified,
+        }
+    }
+    pub(crate) fn unchanged(&self, now: &Opened) -> bool {
+        now.stamp() == self.stamp()
+    }
+}
+
 #[derive(PartialEq, Clone)]
 pub(crate) struct Stamp {
     identity: String,
@@ -84,6 +121,10 @@ impl Stamp {
     #[cfg(windows)]
     pub(crate) fn identity(&self) -> &str {
         &self.identity
+    }
+    #[cfg(windows)]
+    pub(crate) fn modified(&self) -> SystemTime {
+        self.modified
     }
     pub(crate) fn len(&self) -> u64 {
         self.size
@@ -108,6 +149,11 @@ impl Opened {
         }
         platform::verify_attached(&self.file)?;
         platform::verify(&self.file, path, false)
+    }
+    /// When anything about the file last changed, its name included.
+    #[cfg(windows)]
+    pub(crate) fn changed(&self) -> Checked<SystemTime> {
+        platform::changed(&self.file)
     }
     pub(crate) fn stamp(&self) -> Stamp {
         Stamp {
@@ -202,6 +248,9 @@ pub(crate) struct InventoryPage {
     pub(crate) unreadable: Vec<PathBuf>,
     // Failed opens in the folder being listed. Settled when its listing ends.
     suspects: Vec<PathBuf>,
+    // Only folders named by notices, not the whole project.
+    #[cfg(windows)]
+    arrivals: bool,
 }
 #[cfg(target_os = "macos")]
 use platform::Listing;
@@ -253,10 +302,16 @@ impl InventoryPage {
             network: false,
             unreadable: Vec::new(),
             suspects: Vec::new(),
+            #[cfg(windows)]
+            arrivals: false,
         }
     }
     pub(crate) fn subtrees(scope: &Scope, roots: std::collections::BTreeSet<PathBuf>) -> Self {
         let mut page = Self::start(scope);
+        #[cfg(windows)]
+        {
+            page.arrivals = true;
+        }
         page.todo = roots
             .iter()
             .filter(|p| !p.ancestors().skip(1).any(|a| roots.contains(a)))
@@ -306,6 +361,10 @@ impl InventoryPage {
                     Ok((dir, list))
                 }) {
                     Ok(opened) => opened,
+                    // An arriving folder can be renamed or deleted before its
+                    // turn. Its next notice covers it, so nothing is missed.
+                    #[cfg(windows)]
+                    Err(_) if self.arrivals && scope.folder_absent(&path) == Ok(true) => continue,
                     Err(e) => {
                         self.network |= e == NETWORK;
                         self.incomplete = true;
@@ -625,7 +684,7 @@ impl Scope {
         platform::verify(&dir, path, true)?;
         platform::identity(&dir)
     }
-    #[cfg(target_os = "macos")]
+    #[cfg(any(windows, target_os = "macos"))]
     pub(crate) fn remember_parents(
         &self,
         file: &Path,
@@ -646,11 +705,11 @@ impl Scope {
 
     /// Re-enumerate an approved destination without traversing descendants
     /// excluded at either endpoint. Never apply a truncated list as a move.
-    #[cfg(target_os = "macos")]
+    #[cfg(any(windows, target_os = "macos"))]
     pub(crate) fn moved_children(&self, from: &Path, to: &Path) -> Checked<Vec<PathBuf>> {
         self.inventory_under(from, to, MAX_FOLDER_FILES)
     }
-    #[cfg(target_os = "macos")]
+    #[cfg(any(windows, target_os = "macos"))]
     fn inventory_under(&self, from: &Path, to: &Path, limit: usize) -> Checked<Vec<PathBuf>> {
         self.approved(from)?;
         self.approved(to)?;
@@ -763,6 +822,15 @@ impl Scope {
         let parent = descend(self.directory()?, relative.parent().ok_or(DENIED)?)?;
         self.open_child(path, relative, &parent)
     }
+    /// Which file has this name now, and its size and time. Never its bytes:
+    /// this also answers while another program keeps the file to itself.
+    #[cfg(windows)]
+    pub(crate) fn stamp(&self, path: &Path) -> Checked<Stamp> {
+        let relative = self.approved(path)?;
+        let parent = descend(self.directory()?, relative.parent().ok_or(DENIED)?)?;
+        let file = platform::attributes(&parent, relative.file_name().ok_or(DENIED)?)?;
+        Ok(Self::checked_file(path, relative, file)?.into_stamp())
+    }
     fn open_child(&self, path: &Path, relative: &Path, parent: &File) -> Checked<Opened> {
         let file =
             platform::child(parent, relative.file_name().ok_or(DENIED)?, false).map_err(local)?;
@@ -806,7 +874,7 @@ impl Scope {
         let name = path.file_name().ok_or(DENIED)?;
         let key = relative_key(Path::new(name))?;
         #[cfg(windows)]
-        if name.to_str().is_none_or(|name| name.contains('~')) {
+        if short_alias(name) {
             return Ok(false);
         }
         // Every entry counts, whatever its type: a link or special file with
@@ -817,6 +885,48 @@ impl Scope {
             }
         }
         Ok(self.parent_identity(path)? == parent_id)
+    }
+}
+
+/// Could be the generated 8.3 alias of an entry listed under a longer name.
+/// Windows always puts a digit after the tilde of an alias.
+#[cfg(windows)]
+fn short_alias(name: &OsStr) -> bool {
+    name.to_str().is_none_or(|name| {
+        name.split('~')
+            .skip(1)
+            .any(|rest| rest.starts_with(|c: char| c.is_ascii_digit()))
+    })
+}
+
+#[cfg(windows)]
+impl Scope {
+    /// This folder or one above it is gone: a complete listing of the closest
+    /// folder that still exists does not have the next name. Links, other
+    /// entries under that name and failed listings prove nothing.
+    pub(crate) fn folder_absent(&self, folder: &Path) -> Checked<bool> {
+        let relative = self.approved(folder)?;
+        let mut dir = self.directory()?;
+        let mut at = self.root.clone();
+        for name in relative {
+            if let Ok(next) = platform::child(&dir, name, true) {
+                dir = next;
+                at.push(name);
+                continue;
+            }
+            let key = relative_key(Path::new(name))?;
+            if short_alias(name) {
+                return Ok(false);
+            }
+            for entry in platform::names(&dir)? {
+                if relative_key(Path::new(&entry))? == key {
+                    return Ok(false);
+                }
+            }
+            platform::verify(&dir, &at, true)?;
+            return Ok(true);
+        }
+        Ok(false)
     }
 }
 
@@ -1032,6 +1142,28 @@ mod platform {
         ))
     }
 
+    pub(super) fn changed(file: &File) -> Checked<std::time::SystemTime> {
+        // Between the epochs of Windows and Unix, in units of 100 ns.
+        const EPOCH: i64 = 116_444_736_000_000_000;
+        let mut info = FILE_BASIC_INFO::default();
+        // SAFETY: the handle remains open and the output matches FileBasicInfo.
+        if unsafe {
+            GetFileInformationByHandleEx(
+                file.as_raw_handle(),
+                FileBasicInfo,
+                (&raw mut info).cast(),
+                size_of::<FILE_BASIC_INFO>() as u32,
+            )
+        } == 0
+        {
+            return Err(UNAVAILABLE);
+        }
+        // File systems that do not keep this time report zero.
+        let since = u64::try_from(info.ChangeTime - EPOCH).map_err(|_| UNAVAILABLE)?;
+        Ok(std::time::UNIX_EPOCH
+            + std::time::Duration::new(since / 10_000_000, (since % 10_000_000) as u32 * 100))
+    }
+
     pub(super) fn verify_attached(file: &File) -> Checked<()> {
         let mut info = FILE_STANDARD_INFO::default();
         // SAFETY: the handle remains open and the output matches FileStandardInfo.
@@ -1101,6 +1233,17 @@ mod platform {
     // a folder holding one cannot prove a name absent.
     pub(super) fn names(dir: &File) -> Checked<Vec<String>> {
         Ok(entries(dir, true)?.into_iter().map(|(n, _)| n).collect())
+    }
+    pub(super) fn bounded_entries(
+        dir: &File,
+        require_complete: bool,
+        limit: usize,
+    ) -> Checked<Vec<(String, bool)>> {
+        let list = entries(dir, require_complete)?;
+        if list.len() > limit {
+            return Err("limited");
+        }
+        Ok(list)
     }
     pub(super) fn sized_entries(
         dir: &File,
@@ -1869,7 +2012,7 @@ mod tests {
     }
 }
 
-#[cfg(all(test, target_os = "macos"))]
+#[cfg(all(test, any(windows, target_os = "macos")))]
 mod directory_tests {
     use super::Scope;
     use std::fs;
@@ -1935,5 +2078,59 @@ mod folder_tests {
             (4, 2, 1, 1, 1)
         );
         assert!(scope.survey(|_| true).is_err());
+    }
+}
+
+#[cfg(all(test, windows))]
+mod folder_absence_tests {
+    use super::{InventoryPage, Scope};
+    use std::{collections::BTreeSet, fs, os::windows::fs::symlink_dir, path::Path};
+
+    #[test]
+    fn only_a_complete_listing_proves_that_a_folder_is_gone() {
+        let tmp = tempfile::tempdir().unwrap();
+        let base = tmp.path().canonicalize().unwrap();
+        let root = base.join("root");
+        fs::create_dir_all(root.join("a/b")).unwrap();
+        fs::write(root.join("file"), []).unwrap();
+        let scope = Scope::new(&root, &["private".into()]).unwrap();
+        let gone = |name: &str| scope.folder_absent(&root.join(name));
+        assert_eq!(gone("a/b"), Ok(false));
+        assert_eq!(gone("A/B"), Ok(false));
+        assert_eq!(gone("x"), Ok(true));
+        assert_eq!(gone("a/x"), Ok(true));
+        assert_eq!(gone("x/b/c"), Ok(true));
+        // Another kind of entry holds the name, or the name may be an alias.
+        assert_eq!(gone("file"), Ok(false));
+        assert_eq!(gone("LONGNA~1/b"), Ok(false));
+        assert_eq!(gone("~x/b"), Ok(true));
+        assert!(gone("private/x").is_err());
+        // A link beside the name leaves the listing incomplete. Creating one
+        // needs a privilege some systems do not grant.
+        if symlink_dir(base.join("elsewhere"), root.join("a/link")).is_ok() {
+            assert!(gone("a/x").is_err());
+            assert_ne!(gone("a/link/x"), Ok(true));
+        }
+        fs::rename(&root, base.join("old")).unwrap();
+        fs::create_dir(&root).unwrap();
+        assert!(gone("x").is_err());
+    }
+
+    #[test]
+    fn an_arrived_folder_that_left_again_is_not_a_gap() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().canonicalize().unwrap();
+        fs::write(root.join("file"), []).unwrap();
+        let scope = Scope::new(&root, &[]).unwrap();
+        let scan = |folder: &Path| {
+            let mut page = InventoryPage::subtrees(&scope, BTreeSet::from([folder.to_owned()]));
+            while page.more() {
+                page.step(&scope, |_, _| ()).unwrap();
+            }
+            page.incomplete
+        };
+        assert!(!scan(&root.join("left")));
+        assert!(!scan(&root.join("left/inner")));
+        assert!(scan(&root.join("file")));
     }
 }

@@ -262,14 +262,28 @@ export function entries(markers: Marker[], tracks: Track[]): Entry[] {
   return list.sort((a, b) => a.at - b.at || order[a.kind] - order[b.kind]);
 }
 
+/** The longest a recording may take to deliver its first picture. */
+const FIRST_PICTURE = 5000;
+
 /** The start of the next footage after an instant in any of `tracks`, so
- * the person can skip a gap themselves. */
-export function nextScene(tracks: Track[], at: number) {
+ * the person can skip a gap themselves. Where the shown timelapse begins
+ * with that scene, it is the timelapse's own first picture: the recording
+ * starts a moment earlier, when only a single window could be played. */
+export function nextScene(
+  tracks: Track[],
+  at: number,
+  timelapse: Range[] = [],
+) {
   const starts = tracks
     .flatMap(footage)
     .map((r) => r.start)
     .filter((t) => t > at);
-  return starts.length ? Math.min(...starts) : undefined;
+  if (!starts.length) return undefined;
+  const start = Math.min(...starts);
+  const first = timelapse.find(
+    (r) => r.end > start && r.start <= start + FIRST_PICTURE,
+  );
+  return first ? Math.max(start, first.start) : start;
 }
 
 /** A zoomed range of `size` ms centred on an instant, kept inside `whole`. */
