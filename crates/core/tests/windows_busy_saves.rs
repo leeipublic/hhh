@@ -141,6 +141,43 @@ fn files_saved_together_share_the_commits_of_their_list() {
     assert_eq!(t.rows().unwrap().len(), 2 * FILES);
 }
 
+/// A burst of deletions must not wait for one disk sync per name.
+#[test]
+fn files_deleted_together_share_catalog_commits() {
+    const FILES: usize = 40;
+    let tmp = tempfile::tempdir().unwrap();
+    let base = tmp.path().canonicalize().unwrap();
+    let root = base.join("root");
+    fs::create_dir(&root).unwrap();
+    let db = base.join("history.sqlite");
+    list_other_files(&db, &root);
+    for n in 0..FILES {
+        fs::write(root.join(format!("{n}.wav")), b"old").unwrap();
+    }
+    let scope = Scope::new(&root, &[]).unwrap();
+    let mut t = record(&db, &root);
+    let index = db.with_extension("activity-index");
+    let before = commits(&index);
+    for n in 0..FILES {
+        fs::remove_file(root.join(format!("{n}.wav"))).unwrap();
+    }
+    let start = Instant::now();
+    loop {
+        assert!(start.elapsed() < Duration::from_secs(10));
+        t.tick(Duration::from_millis(10)).unwrap();
+        if start.elapsed() > Duration::from_millis(800) && t.inventory().unwrap()["pending"] != true
+        {
+            let report = catalog::report(&db, &scope, KEY, Query::default()).unwrap();
+            if report["totals"]["deleted"] == FILES as u64 {
+                break;
+            }
+        }
+    }
+    let used = commits(&index) - before;
+    eprintln!("{FILES} deletions in {used} commits, {:?}", start.elapsed());
+    assert!(used < FILES as u32 / 2);
+}
+
 /// A program that keeps writing files must not hold back what was deleted.
 #[test]
 fn deleted_files_are_listed_while_others_keep_being_saved() {

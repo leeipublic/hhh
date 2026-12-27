@@ -754,6 +754,7 @@ impl State {
             // Removals are judged one by one, and only after the files that
             // are due with them are committed: a rename retires its source.
             for removing in [false, true] {
+                let mut deletions = Vec::new();
                 let begun = Instant::now();
                 let mut bytes = 0;
                 for _ in 0..if removing { 8 } else { GROUP } {
@@ -878,6 +879,28 @@ impl State {
                         queue.insert(p, e);
                         continue;
                     }
+                    // Batch up to this turn's eight explicit Windows removals.
+                    // observe() rechecks absence against the recorded parent in
+                    // the transaction. Keep unreadable files and moves separate.
+                    if cfg!(windows)
+                        && removing
+                        && e.unlinked
+                        && !e.replaced
+                        && sample.is_err()
+                        && scope
+                            .parent_identity(&p)
+                            .is_ok_and(|parent| scope.confirmed_absent(&p, &parent) == Ok(true))
+                    {
+                        deletions.push((p, e, sample, creation));
+                        continue;
+                    }
+                    if !deletions.is_empty() {
+                        observed.extend(self.commit(
+                            &mut cat,
+                            scope,
+                            std::mem::take(&mut deletions),
+                        )?);
+                    }
                     // Whether an unreadable file is still there is judged now,
                     // not after the others are read.
                     if sample.is_err() {
@@ -890,6 +913,9 @@ impl State {
                     if bytes >= GROUP_BYTES || begun.elapsed() >= GROUP_TIME {
                         break;
                     }
+                }
+                if !deletions.is_empty() {
+                    observed.extend(self.commit(&mut cat, scope, deletions)?);
                 }
                 // Retire samples in capture order even if a later result is
                 // ready first.
