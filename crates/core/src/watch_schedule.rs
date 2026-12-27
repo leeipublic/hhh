@@ -185,6 +185,10 @@ impl Pending {
         {
             return false;
         }
+        self.room_with_group(group)
+    }
+    #[cfg(windows)]
+    pub(super) fn room_with_group(&self, group: &[batch::Held]) -> bool {
         let held: Vec<_> = self
             .ready
             .iter()

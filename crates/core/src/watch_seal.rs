@@ -276,7 +276,8 @@ impl Tracker {
             return None;
         }
         let mut job = self.pending.remove(&path)?;
-        // Only a proven replacement may start during another file's commit.
+        // This path is reserved for proven replacements. Direct writes
+        // are checked separately, after replacement priority is settled.
         let started = if job.replace.is_some() {
             self.read_claimed_version(&path, &mut job)
         } else {
@@ -404,6 +405,12 @@ impl Tracker {
     /// Reuse the other slot only for direct writes already due this turn.
     /// A ready first pass, a different lane or a full batch ends the turn.
     pub(super) fn start_due_directs(&mut self) {
+        self.read_due_directs(&[], &[]);
+    }
+
+    // Keep a forced transaction intact. Only a direct save that is already
+    // due and has no superseding notice may use an existing reader slot.
+    fn read_due_directs(&mut self, notices: &[(Instant, Event)], group: &[batch::Held]) {
         let now = Instant::now();
         let end = now + batch::STALL / 2;
         while self.pending.direct_due(now) && !self.backlog && Instant::now() < end {
@@ -413,7 +420,10 @@ impl Tracker {
             }
             self.collect_finished();
             let check = Instant::now();
-            if check >= end || self.pending.commit_due(check, true) {
+            if check >= end
+                || self.pending.commit_due(check, true)
+                || !group.is_empty() && !self.pending.room_with_group(group)
+            {
                 break;
             }
             let (_, Some(path)) = self
@@ -422,6 +432,12 @@ impl Tracker {
             else {
                 break;
             };
+            if notices
+                .iter()
+                .any(|(_, e)| e.need_rescan() || e.paths.iter().any(|p| path.starts_with(p)))
+            {
+                break;
+            }
             let path = path.to_owned();
             let Some(mut job) = self.pending.remove(&path) else {
                 break;
@@ -579,6 +595,8 @@ impl Tracker {
             self.collect_finished();
             if self.pending.another_replacement(Instant::now(), &group) {
                 self.start_due_replacements(notices, &group);
+            } else if self.pending.direct_due(Instant::now()) {
+                self.read_due_directs(notices, &group);
             }
         }
         let outcome = self.store_group(group, notices);

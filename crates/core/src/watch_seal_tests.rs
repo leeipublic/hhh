@@ -1235,3 +1235,114 @@ fn a_direct_sibling_needs_its_own_claim_and_deadline() {
     d.finish();
     d.chain(file, 3);
 }
+
+#[test]
+fn forced_sync_checks_three_due_direct_writes_without_another_tick() {
+    let mut d = desk();
+    let files = ["a.rpp", "b.rpp", "c.rpp"];
+    let write = |d: &Desk, kind, at, n| {
+        for file in files {
+            fs::write(d.path(file), project(n)).unwrap();
+            d.tell(at, kind, file);
+        }
+    };
+    write(&d, CREATE, Instant::now(), 1);
+    assert_eq!(d.finish().len(), files.len());
+    d.save_and_hold(&["a.tscn"], "first");
+    let at = Instant::now() - QUIET;
+    write(&d, MODIFY, at, 2);
+    assert!(d.read().unwrap().is_empty());
+    for file in files {
+        let path = d.path(file);
+        let mut job = d.t.pending.remove(&path).unwrap();
+        d.t.claim(&path, &mut job).unwrap();
+        assert!(job.replace.is_none());
+        assert_eq!(d.t.prepare(&path, &mut job), Err("checking"));
+        job.queued = at;
+        job.due = job.verification_due(Instant::now());
+        assert!(job.due <= Instant::now());
+        d.t.pending.insert_if_absent(path, job);
+    }
+    let second = d.hash(files[0]);
+    let end = Instant::now() + Duration::from_secs(20);
+    while !hashing::Permit::available(false) {
+        assert!(Instant::now() < end);
+        std::thread::sleep(MS);
+    }
+    d.write("a.tscn", "second");
+    d.tell(Instant::now(), MODIFY, "a.tscn");
+    assert_eq!(d.read().unwrap().len(), 1);
+    // Do not give the observer another turn before the next overwrite.
+    for file in files {
+        let job = &d.t.pending.jobs[&d.path(file)];
+        if let Some(worker) = &job.worker {
+            while !worker.ready() {
+                assert!(Instant::now() < end);
+                std::thread::sleep(MS);
+            }
+        }
+    }
+    write(&d, MODIFY, Instant::now(), 3);
+    assert_eq!(d.read().unwrap().len(), files.len());
+    for file in files {
+        assert_eq!(d.head(file).unwrap().hash, second);
+    }
+    d.finish();
+    for file in files {
+        d.chain(file, 3);
+    }
+    d.chain("a.tscn", 2);
+}
+
+#[test]
+fn forced_sync_refuses_unready_superseded_or_uncertain_direct_writes() {
+    use notify::event::Flag;
+    for mode in [
+        "own",
+        "parent",
+        "rescan",
+        "early",
+        "unclaimed",
+        "backlog",
+        "changed",
+        "admission",
+    ] {
+        let file = "unready.rpp";
+        let mut d = direct_project(file);
+        let path = d.path(file);
+        d.save_and_hold(&["sibling.tscn"], "first");
+        fs::write(&path, project(2)).unwrap();
+        let at = Instant::now() - QUIET;
+        d.tell(at, MODIFY, file);
+        assert!(d.read().unwrap().is_empty());
+        let mut job = d.t.pending.remove(&path).unwrap();
+        d.t.claim(&path, &mut job).unwrap();
+        assert_eq!(d.t.prepare(&path, &mut job), Err("checking"));
+        job.queued = at;
+        job.due = job.verification_due(Instant::now());
+        assert!(job.due <= Instant::now());
+        let mut note = Event::new(MODIFY).add_path(d.path("sibling.tscn"));
+        match mode {
+            "own" => note = note.add_path(path.clone()),
+            "parent" => note = note.add_path(d.root.clone()),
+            "rescan" => note = note.set_flag(Flag::Rescan),
+            "early" => job.due = Instant::now() + Duration::from_secs(60),
+            "unclaimed" => job.claimed = false,
+            "backlog" => d.t.backlog = true,
+            "changed" => fs::write(&path, project(300)).unwrap(),
+            "admission" => job.admission = None,
+            _ => unreachable!(),
+        }
+        d.t.pending.insert_if_absent(path.clone(), job);
+        d.t.grouping = true;
+        d.t.saved.clear();
+        d.t.commit_before(&[(Instant::now(), note)]).unwrap();
+        assert_eq!(d.t.saved.len(), 1, "{mode}");
+        let pending = &d.t.pending.jobs[&path];
+        assert!(
+            pending.worker.is_none() && pending.ready.is_none(),
+            "{mode}"
+        );
+        assert_eq!(d.rows(file).len(), 1, "{mode}");
+    }
+}
