@@ -1078,3 +1078,129 @@ fn a_late_writer_can_cover_a_small_replacements_first_check() {
     assert_eq!(d.t.prepare(&path, &mut job), Err("unstable"));
     assert_eq!(d.rows(file).len(), 1);
 }
+
+fn project(tempo: u16) -> String {
+    format!("<REAPER_PROJECT 0.1 \"7.0\"\n  TEMPO {tempo} 4 4\n>\n")
+}
+
+fn direct_project(file: &str) -> Desk {
+    let mut d = desk();
+    fs::write(d.path(file), project(1)).unwrap();
+    d.tell(Instant::now(), CREATE, file);
+    assert_eq!(d.finish().len(), 1);
+    d
+}
+
+#[test]
+fn a_direct_version_does_not_wait_for_the_owner_between_the_digests() {
+    let file = "live.rpp";
+    let mut d = direct_project(file);
+    let path = d.path(file);
+    fs::write(&path, project(2)).unwrap();
+    let second = d.hash(file);
+    let at = Instant::now();
+    d.tell(at, MODIFY, file);
+    d.step_until(|t| {
+        t.pending
+            .jobs
+            .get(&path)
+            .is_some_and(|job| job.worker.is_some())
+    });
+    assert!(Instant::now() >= at + QUIET);
+    let job = &d.t.pending.jobs[&path];
+    assert!(job.claimed && job.replace.is_none());
+    assert!(job.early == Some(Early::Version));
+    // Omit every subsequent step until the next save. The owner has no
+    // opportunity to start a separate verification pass.
+    let end = Instant::now() + Duration::from_secs(20);
+    while !job.worker.as_ref().unwrap().ready() {
+        assert!(Instant::now() < end);
+        std::thread::sleep(MS);
+    }
+    assert_eq!(d.rows(file).len(), 1);
+    fs::write(&path, project(3)).unwrap();
+    d.tell(Instant::now(), MODIFY, file);
+    assert_eq!(d.read().unwrap().len(), 1);
+    assert_eq!(d.head(file).unwrap().hash, second);
+    d.finish();
+    d.chain(file, 3);
+    // The same bytes in the same file still follow the ordinary no-op
+    // path. Only a proven replacement may rebind an identical revision.
+    fs::write(&path, project(3)).unwrap();
+    d.tell(Instant::now(), MODIFY, file);
+    assert!(d.finish().is_empty());
+    d.chain(file, 3);
+}
+
+#[test]
+fn a_direct_reader_cannot_use_an_early_or_superseded_sample() {
+    let file = "changed.rpp";
+    let mut d = direct_project(file);
+    let path = d.path(file);
+    fs::write(&path, project(2)).unwrap();
+    d.tell(Instant::now(), MODIFY, file);
+    assert!(d.read().unwrap().is_empty());
+    let mut job = d.t.pending.remove(&path).unwrap();
+    d.t.claim(&path, &mut job).unwrap();
+    assert_eq!(d.t.prepare(&path, &mut job), Err("checking"));
+    d.t.grouping = true;
+    job.due = Instant::now() + Duration::from_secs(60);
+    assert!(d.t.read_claimed_version(&path, &mut job).is_none());
+    job.due = Instant::now();
+    let prior = d.t.present.remove(&path).unwrap();
+    assert!(d.t.read_claimed_version(&path, &mut job).is_none());
+    d.t.present.insert(path.clone(), prior);
+    fs::write(&path, project(300)).unwrap();
+    assert!(d.t.read_claimed_version(&path, &mut job).is_none());
+    assert!(job.worker.is_none());
+    assert_eq!(d.t.prepare(&path, &mut job), Err("unstable"));
+    assert_eq!(d.rows(file).len(), 1);
+}
+
+#[test]
+fn a_direct_sibling_needs_its_own_claim_and_deadline() {
+    let file = "sibling.rpp";
+    let mut d = direct_project(file);
+    let path = d.path(file);
+    fs::write(&path, project(2)).unwrap();
+    let second = d.hash(file);
+    let at = Instant::now() - QUIET;
+    d.tell(at, MODIFY, file);
+    assert!(d.read().unwrap().is_empty());
+    let mut job = d.t.pending.remove(&path).unwrap();
+    d.t.claim(&path, &mut job).unwrap();
+    assert_eq!(d.t.prepare(&path, &mut job), Err("checking"));
+    job.queued = at;
+    let due = job.verification_due(Instant::now());
+    assert!(due <= Instant::now());
+    job.due = Instant::now() + Duration::from_secs(60);
+    d.t.pending.insert_if_absent(path.clone(), job);
+    d.t.grouping = true;
+    d.t.start_due_directs();
+    let mut job = d.t.pending.remove(&path).unwrap();
+    assert!(job.worker.is_none());
+    job.due = due;
+    job.claimed = false;
+    d.t.pending.insert_if_absent(path.clone(), job);
+    d.t.start_due_directs();
+    let mut job = d.t.pending.remove(&path).unwrap();
+    assert!(job.worker.is_none());
+    job.claimed = true;
+    d.t.pending.insert_if_absent(path.clone(), job);
+    let until = Instant::now() + Duration::from_secs(20);
+    while d.t.pending.jobs[&path].worker.is_none() {
+        assert!(Instant::now() < until);
+        d.t.start_due_directs();
+        std::thread::sleep(MS);
+    }
+    while !d.t.pending.jobs[&path].worker.as_ref().unwrap().ready() {
+        assert!(Instant::now() < until);
+        std::thread::sleep(MS);
+    }
+    fs::write(&path, project(3)).unwrap();
+    d.tell(Instant::now(), MODIFY, file);
+    assert_eq!(d.read().unwrap().len(), 1);
+    assert_eq!(d.head(file).unwrap().hash, second);
+    d.finish();
+    d.chain(file, 3);
+}

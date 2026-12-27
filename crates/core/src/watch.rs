@@ -2915,7 +2915,10 @@ impl Tracker {
         let replaced = job.replaced();
         let Some(worker) = job.worker.as_mut() else {
             #[cfg(windows)]
-            if self.read_claimed_replacement(path, job).is_some() {
+            if self.read_claimed_version(path, job).is_some() {
+                if job.early == Some(Early::Version) {
+                    self.start_due_directs();
+                }
                 return Err("reader_busy");
             }
             return self.prepare(path, job);
