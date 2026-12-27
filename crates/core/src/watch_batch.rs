@@ -54,7 +54,16 @@ fn weight(opened: &crate::scope::Kept, write: &Write) -> u64 {
     opened.size + write.tokens.as_ref().map_or(0, |t| t.len() as u64 * 32)
 }
 pub(super) fn full(held: &[&Ready]) -> bool {
-    held.len() >= FILES || held.iter().map(|r| r.bytes()).sum::<u64>() >= HELD_BYTES
+    full_with_group(held, &[])
+}
+pub(super) fn full_with_group(held: &[&Ready], group: &[Held]) -> bool {
+    held.len() + group.len() >= FILES
+        || held
+            .iter()
+            .map(|r| r.bytes())
+            .chain(group.iter().map(|h| weight(&h.opened, &h.write)))
+            .sum::<u64>()
+            >= HELD_BYTES
 }
 
 /// A verified result on its way into a shared transaction.
@@ -238,7 +247,7 @@ impl Tracker {
             refused,
             broken,
             mut fatal,
-        } = self.store_group(group);
+        } = self.store_group(group, &[]);
         done.extend(broken);
         let mut unusable = None;
         for (held, error) in refused {
@@ -292,10 +301,26 @@ impl Tracker {
     /// written, and one stale or refused file must not cost the others their
     /// save: a sealed version is tried alone right here, any other is left to
     /// the caller. Only what is durable is concluded, which never drains.
-    pub(super) fn store_group(&mut self, group: Vec<Held>) -> Outcome {
+    pub(super) fn store_group(
+        &mut self,
+        group: Vec<Held>,
+        _notices: &[(Instant, Event)],
+    ) -> Outcome {
         let epoch = self.epoch;
         let entries: Vec<_> = group.iter().map(Held::entry).collect();
-        let (mut ids, mut unusable) = match self.store.commit_together(&entries) {
+        #[cfg(windows)]
+        let result = if !entries.is_empty()
+            && let Some(due) = self.writer_deadline()
+        {
+            self.with_writer(due, _notices, &group, |writer| writer.commit(&entries))
+                .map_err(|error| (error, true))
+                .and_then(|result| result.map_err(|error| (error, false)))
+        } else {
+            self.store.commit_together(&entries)
+        };
+        #[cfg(not(windows))]
+        let result = self.store.commit_together(&entries);
+        let (mut ids, mut unusable) = match result {
             Ok(ids) => (ids.into_iter().map(Some).collect(), None),
             // Elsewhere finish() waits for the lock a second time.
             Err((error, true)) if cfg!(windows) => (vec![None; entries.len()], Some(error)),
