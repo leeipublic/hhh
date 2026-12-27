@@ -646,6 +646,8 @@ pub struct Tracker {
     rx: Receiver<(Instant, Event)>,
     shadow: Option<(crate::hints::Hints, u64, u64)>,
     lost: Arc<AtomicBool>,
+    #[cfg(windows)]
+    notice_waiting: Arc<AtomicBool>,
     pending: schedule::Pending,
     // None marks a removal. Only a verified current snapshot can seed a periodic skip.
     #[cfg(windows)]
@@ -880,6 +882,10 @@ impl Tracker {
         let (tx, rx) = mpsc::sync_channel(4096);
         let lost = Arc::new(AtomicBool::new(false));
         let flag = lost.clone();
+        #[cfg(windows)]
+        let notice_waiting = Arc::new(AtomicBool::new(false));
+        #[cfg(windows)]
+        let waiting = notice_waiting.clone();
         #[cfg(debug_assertions)]
         let stats = Arc::new(CallbackStats::default());
         #[cfg(debug_assertions)]
@@ -891,7 +897,15 @@ impl Tracker {
         let mut watcher = make_watcher(
             move |event: notify::Result<Event>| {
                 let received = Instant::now();
+                #[cfg(windows)]
+                let actionable = !matches!(&event, Ok(e) if e.kind.is_access());
                 enqueue(&tx, &flag, received, event);
+                // Signal after enqueue so a busy owner can drain the hint
+                // immediately when it returns from a commit.
+                #[cfg(windows)]
+                if actionable {
+                    waiting.store(true, Ordering::Release);
+                }
                 #[cfg(debug_assertions)]
                 {
                     counts
@@ -949,6 +963,8 @@ impl Tracker {
             stats,
             shadow: None,
             lost,
+            #[cfg(windows)]
+            notice_waiting,
             pending: schedule::Pending::default(),
             #[cfg(windows)]
             rename_from: None,
@@ -2402,6 +2418,10 @@ impl Tracker {
     }
 
     fn drain(&mut self, active: Option<&Path>) -> Result<()> {
+        // Clear before polling. A concurrent enqueue can cost an extra
+        // turn, but cannot have its wake hint erased after the last poll.
+        #[cfg(windows)]
+        self.notice_waiting.swap(false, Ordering::AcqRel);
         let started = Instant::now();
         self.backlog = false;
         let mut count = 0;
@@ -2515,6 +2535,10 @@ impl Tracker {
         }
         if self.index.as_ref().is_some_and(|w| w.scanning) {
             return Duration::from_millis(4);
+        }
+        #[cfg(windows)]
+        if self.notice_waiting.load(Ordering::Acquire) {
+            return Duration::ZERO;
         }
         if self.backlog || self.periodic.is_some() {
             return Duration::ZERO;
@@ -3377,6 +3401,32 @@ pub fn history(root: &Path) -> Result<Vec<Value>> {
 mod callback_tests {
     use super::*;
     use notify::event::Flag;
+
+    #[cfg(all(windows, debug_assertions))]
+    #[test]
+    fn an_arrival_while_the_owner_is_busy_skips_the_next_idle_wait() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().canonicalize().unwrap().join("root");
+        std::fs::create_dir(&root).unwrap();
+        let mut t = Tracker::with_key(&root, &tmp.path().join("db"), &[], [37; 32]).unwrap();
+        assert!(!t.next_wake().is_zero());
+        let before = t.callback_stats().0;
+        std::fs::write(root.join("arrived.tscn"), b"[gd_scene format=3]\n").unwrap();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while t.callback_stats().0 == before {
+            assert!(Instant::now() < deadline, "no native file notification");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        // The owner has not called tick since the write. Checking the
+        // deadline must not consume the notification or clear the hint.
+        assert_eq!(t.next_wake(), Duration::ZERO);
+        assert_eq!(t.next_wake(), Duration::ZERO);
+        while t.next_wake().is_zero() {
+            assert!(Instant::now() < deadline, "stale hint caused a busy loop");
+            t.tick_batch(Duration::ZERO).unwrap();
+        }
+        assert!(t.pending() > 0);
+    }
 
     #[cfg(windows)]
     #[test]
