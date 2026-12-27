@@ -1704,7 +1704,7 @@
     "report.recording": "Terminez l’enregistrement de ce projet et réessayez.",
     "report.preview": "Aperçu",
     "report.history": "Historique d’émission",
-    "report.issue": "Enregistrer le PDF",
+    "report.issue": "Enregistrer le PDF · hhh offline 버전 생성",
     "report.collecting": "Vérification des données…",
     "report.rendering": "Mise en page…",
     "report.signing": "Enregistrement…",

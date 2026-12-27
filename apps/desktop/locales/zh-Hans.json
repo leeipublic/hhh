@@ -1685,7 +1685,7 @@
     "report.recording": "请结束此项目的记录后重试。",
     "report.preview": "预览",
     "report.history": "签发记录",
-    "report.issue": "保存 PDF",
+    "report.issue": "保存 PDF · hhh offline 버전 생성",
     "report.collecting": "正在检查记录…",
     "report.rendering": "正在排版…",
     "report.signing": "正在保存…",

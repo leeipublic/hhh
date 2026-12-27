@@ -1685,7 +1685,7 @@
     "report.recording": "請先結束呢個專案嘅記錄再試。",
     "report.preview": "預覽",
     "report.history": "簽發紀錄",
-    "report.issue": "儲存 PDF",
+    "report.issue": "儲存 PDF · hhh offline 버전 생성",
     "report.collecting": "正在檢查紀錄…",
     "report.rendering": "正在排版…",
     "report.signing": "儲存中…",

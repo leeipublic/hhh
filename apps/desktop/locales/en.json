@@ -1704,7 +1704,7 @@
     "report.recording": "End recording for this project and try again.",
     "report.preview": "Preview",
     "report.history": "Report history",
-    "report.issue": "Save PDF",
+    "report.issue": "Save PDF · hhh offline 버전 생성",
     "report.collecting": "Checking records…",
     "report.rendering": "Laying out pages…",
     "report.signing": "Saving…",

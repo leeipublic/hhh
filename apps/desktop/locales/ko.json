@@ -1685,7 +1685,7 @@
     "report.recording": "이 프로젝트의 기록을 종료한 뒤 다시 시도하세요.",
     "report.preview": "미리보기",
     "report.history": "발급 내역",
-    "report.issue": "PDF 저장",
+    "report.issue": "PDF 저장 · hhh offline 버전 생성",
     "report.collecting": "기록을 확인하고 있습니다…",
     "report.rendering": "페이지를 구성하고 있습니다…",
     "report.signing": "저장 중…",

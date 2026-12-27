@@ -1685,7 +1685,7 @@
     "report.recording": "このプロジェクトの記録を終了してから再試行してください。",
     "report.preview": "プレビュー",
     "report.history": "発行履歴",
-    "report.issue": "PDF を保存",
+    "report.issue": "PDF を保存 · hhh offline 버전 생성",
     "report.collecting": "記録を確認中…",
     "report.rendering": "ページを作成中…",
     "report.signing": "保存中…",
