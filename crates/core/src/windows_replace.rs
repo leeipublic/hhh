@@ -65,27 +65,59 @@ pub(super) struct Proof {
 // A directory listing can observe a sibling when an earlier open did not.
 // Retry only inconclusive observations. A real conflicting identity is final.
 fn probe_name(mut inspect: impl FnMut() -> Result<Option<bool>>) -> bool {
-    let begun = Instant::now();
-    let mut look = 0;
+    // These are two different observations. A pending delete can be
+    // followed by a name racing the directory listing, or vice versa.
+    // A slow lookup in one state must not consume the only follow-up
+    // in the other. Each state gets one finite budget, never reset by
+    // alternating between them. Only a definite observation can succeed.
+    let mut deleting = (None, 0u8);
+    let mut listing = (None, 0u8);
+    let retry = |state: &mut (Option<Instant>, u8), limit| {
+        let start = state.0.get_or_insert_with(Instant::now);
+        state.1 = state.1.saturating_add(1);
+        state.1 < 4 || start.elapsed() < limit
+    };
     loop {
-        look += 1;
         match inspect() {
             Ok(Some(answer)) => return answer,
-            // STATUS_DELETE_PENDING persists until the last handle closes.
-            // Busy polling the directory cannot advance that owner. Yield,
-            // then require a fresh full listing or verified occupant. Never
-            // treat the pending state itself as proof, even at the timeout.
-            // As with an inconclusive listing, reserve actual attempts:
-            // the first lookup alone may span the entire deadline.
-            Err("delete_pending") if look < 4 || begun.elapsed() < Duration::from_millis(40) => {
+            Err("delete_pending") if retry(&mut deleting, Duration::from_millis(40)) => {
+                // Let the last open handle close before rechecking.
                 std::thread::sleep(Duration::from_millis(1));
             }
-            Ok(None) if look < 4 || begun.elapsed() < LOOKS => {}
+            Ok(None) if retry(&mut listing, LOOKS) => std::thread::yield_now(),
             _ => return false,
         }
     }
 }
 
+#[test]
+fn deletion_and_an_inconclusive_listing_need_independent_probes() {
+    // Either direction is possible: a raced name may be undergoing a
+    // delete on the next open, or be listed again after a pending delete.
+    for first in [Err("delete_pending"), Ok(None)] {
+        let second = if first.is_err() {
+            Ok(None)
+        } else {
+            Err("delete_pending")
+        };
+        for answer in [true, false] {
+            let mut calls = 0;
+            let observed = probe_name(|| {
+                calls += 1;
+                if calls == 1 {
+                    std::thread::sleep(Duration::from_millis(45));
+                }
+                match calls {
+                    1..=3 => first,
+                    4 => second,
+                    _ => Ok(Some(answer)),
+                }
+            });
+            assert_eq!(observed, answer, "{first:?}");
+            assert_eq!(calls, 5);
+        }
+    }
+}
 #[test]
 fn ready_replacement_rechecks_a_name_refilled_during_enumeration() {
     let mut attempts = 0;
