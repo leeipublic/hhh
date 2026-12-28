@@ -568,8 +568,9 @@ impl Inspection {
     }
 }
 
-// On Windows the host can be inside a disk sync while a small package
-// arrives. Remember a scoped metadata sample for that exact notification.
+// On Windows the host can be inside a disk sync while a package or a
+// newly renamed document arrives. Remember a scoped metadata sample
+// for that exact notification.
 // Full queues, delayed threads or mismatched samples leave the ordinary
 // observer unchanged. No document bytes or process-wide timer changes.
 #[cfg(windows)]
@@ -579,8 +580,8 @@ mod package_witness {
     use std::{collections::VecDeque, sync::Mutex};
 
     const LIMIT: usize = 64;
-    type Notice = (Instant, PathBuf);
-    type Seen = (Notice, Stamp, Instant);
+    type Notice = (Instant, PathBuf, bool);
+    type Seen = ((Instant, PathBuf), Stamp, Instant);
     #[derive(Default)]
     pub(super) struct Samples(Arc<Mutex<VecDeque<Seen>>>);
 
@@ -596,14 +597,15 @@ mod package_witness {
             std::thread::Builder::new()
                 .name("hhh-package-stamp".into())
                 .spawn(move || {
-                    for (at, path) in rx {
+                    for (at, path, renamed) in rx {
                         let Some(samples) = weak.upgrade() else { break };
                         if at.elapsed() >= VERIFY
                             || !eligible(&path)
-                            || !matches!(
-                                crate::registry::format(&path),
-                                Some("docx" | "hwpx" | "xlsx" | "pptx" | "kra")
-                            )
+                            || !renamed
+                                && !matches!(
+                                    crate::registry::format(&path),
+                                    Some("docx" | "hwpx" | "xlsx" | "pptx" | "kra")
+                                )
                         {
                             continue;
                         }
@@ -624,11 +626,13 @@ mod package_witness {
         }
 
         pub(super) fn due(&self, path: &Path, job: &Job) -> Option<Instant> {
+            let renamed =
+                job.replaced() && job.replace.is_some() && job.claimed && job.intent.is_some();
+            let package = job.early == Some(Early::Package) && job.replace.is_none();
             if job.source != Source::Live
-                || job.early != Some(Early::Package)
+                || !(renamed || package)
                 || job.retry != 0
                 || job.move_from.is_some()
-                || job.replace.is_some()
                 || job.interrupted.is_some()
             {
                 return None;
@@ -644,8 +648,65 @@ mod package_witness {
                 *at == job.latest_notice && p == path && stamp == first
             })?;
             let (_, _, seen) = entries.remove(pos)?;
+            if renamed {
+                // The first byte still follows BOTH the quiet period and
+                // a full verification interval after this matching stamp.
+                return Some((seen + VERIFY).max(job.latest_notice + QUIET));
+            }
             Some(seen.max(job.latest_notice + PACKAGE_QUIET) + VERIFY)
         }
+    }
+
+    #[test]
+    fn a_replacement_witness_preserves_the_entire_quiet_period() {
+        use notify::event::{CreateKind, RemoveKind};
+        let tmp = tempfile::tempdir().unwrap();
+        let base = tmp.path().canonicalize().unwrap();
+        let root = base.join("root");
+        std::fs::create_dir(&root).unwrap();
+        let path = root.join("sample.tscn");
+        let temp = root.join("sample.tscn.tmp");
+        std::fs::write(&path, "[gd_scene format=3]\n").unwrap();
+        let mut t = Tracker::with_key(&root, &base.join("db"), &[], [9; 32]).unwrap();
+        t.reconcile().unwrap();
+        std::fs::write(
+            &temp,
+            "[gd_scene format=3]\n[node name=\"value\" type=\"Node\"]\n",
+        )
+        .unwrap();
+        std::fs::rename(&temp, &path).unwrap();
+        let at = Instant::now() - QUIET;
+        for (kind, p) in [
+            (EventKind::Create(CreateKind::File), &temp),
+            (EventKind::Modify(ModifyKind::Any), &temp),
+            (EventKind::Remove(RemoveKind::File), &path),
+            (EventKind::Modify(ModifyKind::Name(RenameMode::From)), &temp),
+            (EventKind::Modify(ModifyKind::Name(RenameMode::To)), &path),
+        ] {
+            t.event((at, Event::new(kind).add_path(p.clone()))).unwrap();
+        }
+        let mut job = t.pending.remove(&path).unwrap();
+        assert!(job.replace.is_some());
+        let samples = Samples::default();
+        let stamp = job.admission.clone().unwrap();
+        let offer = |seen| {
+            samples
+                .0
+                .lock()
+                .unwrap()
+                .push_back(((at, path.clone()), stamp.clone(), seen))
+        };
+        offer(at + Duration::from_millis(50));
+        assert_eq!(t.prepare(&path, &mut job), Err("checking"));
+        assert_eq!(samples.due(&path, &job), None);
+        t.claim(&path, &mut job).unwrap();
+        let proof = job.replace.take();
+        assert_eq!(samples.due(&path, &job), None);
+        job.replace = proof;
+        assert_eq!(samples.due(&path, &job), Some(at + QUIET));
+        assert_eq!(samples.due(&path, &job), None);
+        offer(at + QUIET);
+        assert_eq!(samples.due(&path, &job), Some(at + QUIET + VERIFY));
     }
 
     #[test]
@@ -1035,13 +1096,20 @@ impl Tracker {
                         event.kind,
                         EventKind::Create(_)
                             | EventKind::Modify(
-                                ModifyKind::Data(_) | ModifyKind::Any | ModifyKind::Metadata(_)
+                                ModifyKind::Data(_)
+                                    | ModifyKind::Any
+                                    | ModifyKind::Metadata(_)
+                                    | ModifyKind::Name(RenameMode::To)
                             )
                     )
                     && let [path] = event.paths.as_slice()
                     && !crate::hints::incomplete(event)
                 {
-                    let _ = send.try_send((received, path.clone()));
+                    let renamed = matches!(
+                        event.kind,
+                        EventKind::Modify(ModifyKind::Name(RenameMode::To))
+                    );
+                    let _ = send.try_send((received, path.clone(), renamed));
                 }
                 enqueue(&tx, &flag, received, event);
                 // Signal after enqueue so a busy owner can drain the hint
@@ -3093,7 +3161,8 @@ impl Tracker {
         let replaced = job.replaced();
         let Some(worker) = job.worker.as_mut() else {
             #[cfg(windows)]
-            if self.read_claimed_version(path, job).is_some() {
+            if let Some(started) = self.read_claimed_version(path, job) {
+                started?;
                 if job.early == Some(Early::Version) {
                     self.start_due_directs();
                 }

@@ -160,9 +160,22 @@ impl Pending {
     }
     #[cfg(windows)]
     pub(super) fn linked_deadline(&self) -> Option<Instant> {
-        let (due, path) = self.live.small.first()?;
-        let job = &self.jobs[path];
-        (job.claimed && (job.replace.is_some() || Self::direct(job, path))).then_some(*due)
+        let reader = self.live.small.first().and_then(|(due, path)| {
+            let job = &self.jobs[path];
+            (job.claimed && (job.replace.is_some() || Self::direct(job, path))).then_some(*due)
+        });
+        reader
+            .into_iter()
+            .chain(self.claimed_metadata().map(|item| item.0))
+            .min()
+    }
+    #[cfg(windows)]
+    pub(super) fn claimed_metadata(&self) -> Option<(Instant, &Path)> {
+        self.live.local.iter().take(16).find_map(|(due, path)| {
+            let job = &self.jobs[path];
+            (job.claimed && job.replaced() && job.replace.is_some())
+                .then_some((*due, path.as_path()))
+        })
     }
     #[cfg(windows)]
     fn direct(job: &Job, path: &Path) -> bool {
