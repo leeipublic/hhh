@@ -12,6 +12,8 @@ use std::path::{Path, PathBuf};
 
 pub mod activity_store;
 pub mod catalog;
+#[cfg(windows)]
+pub(crate) mod contention;
 mod corrections;
 pub mod delegation;
 pub(crate) mod detail;

@@ -326,6 +326,9 @@ impl Tracker {
         {
             return None;
         }
+        if let Err(e) = self.guarded_read() {
+            return Some(Err(e));
+        }
         let opened = self.scope.open(path).ok()?;
         if !stamp.matches(&opened) {
             return None;
@@ -358,6 +361,9 @@ impl Tracker {
         let epoch = self.epoch;
         #[cfg(debug_assertions)]
         let stable = Instant::now();
+        if let Err(e) = self.guarded_read() {
+            return Some(Err(e));
+        }
         let worker = match Worker::linked(
             path.to_owned(),
             opened,

@@ -785,7 +785,14 @@ mod index;
 #[path = "watch_seal.rs"]
 mod seal;
 use fallback::Action;
+#[cfg(windows)]
+#[path = "watch_contention.rs"]
+mod contention;
 pub struct Tracker {
+    #[cfg(windows)]
+    capture_wait: Option<contention::Capture>,
+    #[cfg(windows)]
+    capture_failed: bool,
     ledger_path: PathBuf,
     // Latest verified basis only. No open handles, scene captures or published
     // history until the desktop explicitly activates this observer.
@@ -1198,6 +1205,10 @@ impl Tracker {
             last_insert: None,
             grouping: false,
             failure: None,
+            #[cfg(windows)]
+            capture_wait: None,
+            #[cfg(windows)]
+            capture_failed: false,
             saved: Vec::new(),
             #[cfg(debug_assertions)]
             last_timing: Vec::new(),
@@ -1212,6 +1223,8 @@ impl Tracker {
         Ok(t)
     }
     pub fn prepare_recording(&mut self) -> Result<()> {
+        #[cfg(windows)]
+        self.can_switch()?;
         self.quiet()?;
         self.staged = Some(BTreeMap::new());
         self.automatic_replacement = false;
@@ -1221,6 +1234,8 @@ impl Tracker {
     /// drain while parked: resume reconciles under the same quiet baseline gate
     /// as a new project. A lost notification still forces recovery in drain().
     pub fn park_recording(&mut self) -> Result<()> {
+        #[cfg(windows)]
+        self.can_switch()?;
         // The last call already failed. Its host must not keep this observer.
         if let Some(error) = self.failure.take() {
             return Err(error);
@@ -1305,6 +1320,10 @@ impl Tracker {
     }
     /// Consume the refresh flag even when a pure move inserted no snapshot.
     pub fn location_changed(&mut self) -> bool {
+        #[cfg(windows)]
+        if self.can_switch().is_err() {
+            return false;
+        }
         std::mem::take(&mut self.location_changed)
     }
     /// The version the last tick committed, as [`Self::last_insert`] names it.
@@ -1322,6 +1341,7 @@ impl Tracker {
     pub fn pending(&self) -> usize {
         #[cfg(windows)]
         return self.pending.jobs.len()
+            + usize::from(self.capture_wait.is_some())
             + self
                 .looks
                 .keys()
@@ -1953,6 +1973,7 @@ impl Tracker {
             group.push_back(next);
         }
         let count = group.len();
+        self.try_capture()?;
         self.admit_in_order(group, separate)?;
         Ok(count)
     }
@@ -2722,6 +2743,8 @@ impl Tracker {
     }
     /// Re-enumerate after a gap. The watcher is already active during enumeration.
     pub fn reconcile(&mut self) -> Result<()> {
+        #[cfg(windows)]
+        self.can_switch()?;
         self.drain(None)?;
         self.scan(Source::Recovery, None)?;
         while self.backlog
@@ -2745,6 +2768,10 @@ impl Tracker {
     }
     /// Delay until the next local deadline. Hosts cap this to poll OS hints.
     pub fn next_wake(&self) -> Duration {
+        #[cfg(windows)]
+        if self.can_switch().is_err() {
+            return Duration::ZERO;
+        }
         if self.failure.is_some() {
             return Duration::ZERO;
         }
@@ -2776,6 +2803,8 @@ impl Tracker {
     /// Commits at most one version, see [`Self::take_saved`]. A host that
     /// follows many files uses [`Self::tick_batch`].
     pub fn tick(&mut self, wait: Duration) -> Result<()> {
+        #[cfg(windows)]
+        self.can_switch()?;
         if let Some(error) = self.failure.take() {
             return Err(error);
         }
@@ -3140,6 +3169,8 @@ impl Tracker {
         let stable = Instant::now();
         // Don't search for other handles while enumerating existing files.
         let confirm_empty = job.source == Source::Live && job.retry < 5;
+        #[cfg(windows)]
+        self.guarded_read()?;
         match Worker::start(path.to_owned(), opened, large, confirm_empty) {
             Ok(worker) => {
                 #[cfg(debug_assertions)]
@@ -3156,6 +3187,8 @@ impl Tracker {
     }
 
     fn observe(&mut self, path: &Path, job: &mut Job) -> Result<()> {
+        #[cfg(windows)]
+        self.guarded_read()?;
         let epoch = self.epoch;
         #[cfg(any(windows, target_os = "macos"))]
         let replaced = job.replaced();
@@ -3388,6 +3421,8 @@ impl Tracker {
             Some(ext @ ("kra" | "psd")) => self.store.capture()?.map(|token| (ext, token)),
             _ => None,
         };
+        #[cfg(windows)]
+        self.guarded_read()?;
         worker.verify(opened, move |opened, stop, slot| {
             optional_analysis(&mut version, opened, choices, &key, source, stop);
             version.read_reserved(&opened.file, stop, slot);

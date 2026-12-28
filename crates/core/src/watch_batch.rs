@@ -124,14 +124,14 @@ impl Tracker {
     /// the call after a commit, the versions are returned first and the next
     /// call reports the error without doing any work.
     pub fn tick_batch(&mut self, wait: Duration) -> Result<Vec<Saved>> {
-        self.deliver(|t| t.step(wait))
+        self.deliver(false, |t| t.step(wait))
     }
     /// Commit what is already verified without waiting for the rest of its
     /// burst. For a host whose time is up before it stops or pauses: nothing
     /// comes after this call, so it works through the waiting notices itself.
     /// Without a verified result there is nothing to do, and no wait.
     pub fn commit_held(&mut self) -> Result<Vec<Saved>> {
-        self.deliver(|t| {
+        self.deliver(true, |t| {
             if t.pending.jobs.values().all(|job| job.ready.is_none()) {
                 return Ok(());
             }
@@ -152,7 +152,11 @@ impl Tracker {
     pub fn take_failure(&mut self) -> Option<&'static str> {
         self.failure.take()
     }
-    fn deliver(&mut self, work: impl FnOnce(&mut Self) -> Result<()>) -> Result<Vec<Saved>> {
+    fn deliver(
+        &mut self,
+        _flush: bool,
+        work: impl FnOnce(&mut Self) -> Result<()>,
+    ) -> Result<Vec<Saved>> {
         if let Some(error) = self.failure.take() {
             return Err(error);
         }
@@ -160,6 +164,9 @@ impl Tracker {
         #[cfg(debug_assertions)]
         self.last_timing.clear();
         self.grouping = true;
+        #[cfg(windows)]
+        let result = self.buffered(work, _flush);
+        #[cfg(not(windows))]
         let result = work(self);
         self.grouping = false;
         let saved = std::mem::take(&mut self.saved);
