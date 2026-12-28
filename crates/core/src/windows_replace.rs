@@ -69,7 +69,9 @@ fn probe_name(mut inspect: impl FnMut() -> Result<Option<bool>>) -> bool {
             // Busy polling the directory cannot advance that owner. Yield,
             // then require a fresh full listing or verified occupant. Never
             // treat the pending state itself as proof, even at the timeout.
-            Err("delete_pending") if begun.elapsed() < Duration::from_millis(40) => {
+            // As with an inconclusive listing, reserve actual attempts:
+            // the first lookup alone may span the entire deadline.
+            Err("delete_pending") if look < 4 || begun.elapsed() < Duration::from_millis(40) => {
                 std::thread::sleep(Duration::from_millis(1));
             }
             Ok(None) if look < 4 || begun.elapsed() < LOOKS => {}
@@ -90,6 +92,17 @@ fn ready_replacement_rechecks_a_name_refilled_during_enumeration() {
     assert!(!probe_name(|| Ok(None)));
     assert!(!probe_name(|| Err("denied")));
     assert!(!probe_name(|| Err("delete_pending")));
+    // A metadata call can itself use up the time budget when the compiler
+    // is running. Pending deletion is never an answer, even after that call.
+    let mut first = true;
+    assert!(probe_name(|| {
+        if std::mem::take(&mut first) {
+            std::thread::sleep(Duration::from_millis(45));
+            Err("delete_pending")
+        } else {
+            Ok(Some(true))
+        }
+    }));
 }
 impl Proof {
     fn new(temp: PathBuf, new: Stamp, was: Replaced) -> Option<Self> {
