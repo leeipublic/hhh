@@ -251,8 +251,19 @@ fn empty_end(mut file: &std::fs::File) -> Result<bool> {
     Ok(end.iter().all(|byte| *byte == 0))
 }
 impl Worker {
-    pub(super) fn start(path: PathBuf, opened: Opened, large: bool) -> Result<Self> {
+    pub(super) fn start(
+        path: PathBuf,
+        opened: Opened,
+        large: bool,
+        _confirm_empty: bool,
+    ) -> Result<Self> {
         Self::launch(Permit::admit(Slot::recording()?, large)?, move |stop, _| {
+            // Keep the handle query off the observer. A writer can pause
+            // past QUIET after truncating, then fill without another notice.
+            #[cfg(windows)]
+            if _confirm_empty && opened.size == 0 && !opened.confirm_empty(&path) {
+                return Err("unstable");
+            }
             Self::initial(&path, opened, large, stop).map(Phase::Initial)
         })
     }

@@ -2918,7 +2918,9 @@ impl Tracker {
         }
         #[cfg(debug_assertions)]
         let stable = Instant::now();
-        match Worker::start(path.to_owned(), opened, large) {
+        // Don't search for other handles while enumerating existing files.
+        let confirm_empty = job.source == Source::Live && job.retry < 5;
+        match Worker::start(path.to_owned(), opened, large, confirm_empty) {
             Ok(worker) => {
                 #[cfg(debug_assertions)]
                 {

@@ -870,12 +870,19 @@ impl State {
                     // period. A newer notice replaces this pending read.
                     #[cfg(windows)]
                     if sample.as_ref().is_ok_and(|value| value.size == 0)
-                        && let Some(until) = e.confirm_empty.take()
-                        && Instant::now() < until
+                        && let Some(until) = e.confirm_empty
                     {
-                        e.due = until;
-                        queue.insert(p, e);
-                        continue;
+                        let now = Instant::now();
+                        // An idle handle can also belong to a reader. Limit
+                        // retries and always check back even without a notice.
+                        if now < until
+                            || now - e.first < UNREAD
+                                && !scope.open_other(&p).is_ok_and(|f| f.confirm_empty(&p))
+                        {
+                            e.due = if now < until { until } else { now + QUIET };
+                            queue.insert(p, e);
+                            continue;
+                        }
                     }
                     // An earlier save of it is still being compared. Look at it
                     // again soon, with all that is known then.

@@ -139,6 +139,15 @@ impl Stamp {
     }
 }
 impl Opened {
+    /// A second opener is not proof of a write. Use only as a bounded
+    /// retry hint for a possible truncate-and-fill, never as a lock.
+    #[cfg(windows)]
+    pub(crate) fn confirm_empty(&self, path: &Path) -> bool {
+        // A writer can fill and close between the empty sample and the
+        // handle query, or even while the kernel is looking for openers.
+        self.size == 0 && !platform::another_open(&self.file) && self.confirm_sample(path).is_ok()
+    }
+
     // The handle pins the same file ID for the duration of the read.
     // Reject detached or moved handles, new aliases and changed metadata.
     #[cfg(windows)]
@@ -1152,6 +1161,32 @@ mod platform {
         let file = unsafe { File::from_raw_handle(handle) };
         inspect(&file, directory)?;
         Ok(Some(file))
+    }
+
+    /// A scoped, shareable read. NTFS excludes the queried file object
+    /// itself. Do not interpret or retain process identifiers. A filesystem
+    /// that cannot answer still gets the ordinary stability checks.
+    pub(super) fn another_open(file: &File) -> bool {
+        use windows_sys::Wdk::Storage::FileSystem::{
+            FileProcessIdsUsingFileInformation, NtQueryInformationFile,
+        };
+        use windows_sys::Win32::Foundation::STATUS_BUFFER_OVERFLOW;
+
+        let mut status = IO_STATUS_BLOCK::default();
+        // A ULONG count followed by a pointer-aligned, variable-length list.
+        let mut info = [0usize; 2];
+        // SAFETY: lookup opened a synchronous handle. Both buffers are
+        // correctly aligned and remain live throughout the call.
+        let result = unsafe {
+            NtQueryInformationFile(
+                file.as_raw_handle(),
+                &mut status,
+                info.as_mut_ptr().cast(),
+                size_of_val(&info) as u32,
+                FileProcessIdsUsingFileInformation,
+            )
+        };
+        result == STATUS_BUFFER_OVERFLOW || (result == 0 && info[0] as u32 != 0)
     }
 
     fn inspect(file: &File, dir: bool) -> Checked<()> {

@@ -388,3 +388,86 @@ fn a_slow_replacement_does_not_invent_or_hide_a_deletion() {
     assert_eq!(kinds("reused.wav"), ["deleted", "added"]);
     assert_eq!(kinds("deleted.wav"), ["deleted"]);
 }
+
+/// A close need not cause another content notice. Keep genuine empty saves,
+/// including a writer that stays idle, without logging a preempted truncation.
+#[test]
+fn an_open_truncation_is_not_a_completed_empty_save() {
+    use std::io::Write;
+    let tmp = tempfile::tempdir().unwrap();
+    let base = tmp.path().canonicalize().unwrap();
+    let root = base.join("root");
+    fs::create_dir(&root).unwrap();
+    let db = base.join("history.sqlite");
+    list_other_files(&db, &root);
+    let mut t = record(&db, &root);
+    let pump = |t: &mut Tracker, ms| {
+        let start = Instant::now();
+        while start.elapsed() < Duration::from_millis(ms) {
+            t.tick_batch(Duration::from_millis(10)).unwrap();
+            std::thread::sleep(Duration::from_millis(3));
+        }
+    };
+    let report = || {
+        catalog::report(&db, &Scope::new(&root, &[]).unwrap(), KEY, Query::default()).unwrap()["rows"].clone()
+    };
+    let names = [
+        "writing.clip",
+        "writing.bin",
+        "closed.clip",
+        "closed.bin",
+        "idle.clip",
+        "idle.bin",
+    ];
+    for name in names {
+        fs::write(root.join(name), b"CSFCHUNK1").unwrap();
+    }
+    pump(&mut t, 3500);
+    assert_eq!(t.rows().unwrap().len(), 3);
+    let [
+        mut clip,
+        mut bin,
+        closed_clip,
+        closed_bin,
+        idle_clip,
+        idle_bin,
+    ] = names.map(|name| fs::File::create(root.join(name)).unwrap());
+    drop((closed_clip, closed_bin));
+    let began = Instant::now();
+    pump(&mut t, 2300);
+    eprintln!("truncation held for {:?}", began.elapsed());
+    clip.write_all(b"CSFCHUNK2").unwrap();
+    bin.write_all(b"second-binary").unwrap();
+    drop((clip, bin, idle_clip, idle_bin));
+    pump(&mut t, 5500);
+    let rows = t.rows().unwrap();
+    let events = report();
+    drop(t);
+    let mut again = record(&db, &root);
+    pump(&mut again, 1500);
+    assert_eq!(again.rows().unwrap(), rows);
+    assert_eq!(report(), events);
+    assert_eq!(rows.len(), 4);
+    assert_eq!(again.pending(), 0);
+    assert_eq!(
+        rows.iter()
+            .filter(|r| r["relative"] == "writing.clip")
+            .count(),
+        2
+    );
+    let events = events.as_array().unwrap();
+    assert_eq!(events.len(), 8, "{events:?}");
+    for name in names {
+        let empty = events
+            .iter()
+            .filter(|row| row["path"] == name && row["before"] == "9" && row["after"] == "0")
+            .count();
+        eprintln!("{name} 9-to-0 rows {empty}");
+        assert_eq!(empty, usize::from(!name.starts_with("writing")), "{name}");
+    }
+    assert!(
+        events.iter().any(|row| row["path"] == "writing.bin"
+            && row["before"] == "9"
+            && row["after"] == "13")
+    );
+}
