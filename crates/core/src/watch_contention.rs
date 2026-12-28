@@ -20,7 +20,10 @@ impl Tracker {
     // wait hide subsequent complete saves. Keep the existing Tracker and
     // its owner lock; only the store used inside the turn is exchanged.
     pub(super) fn try_capture(&mut self) -> Result<()> {
-        if self.capture_wait.is_some()
+        // Grouping alone is insufficient: internal drains may have no
+        // delivery boundary at which to restore the original connection.
+        if !self.in_delivery
+            || self.capture_wait.is_some()
             || !self.grouping
             || self.staged.is_some()
             || self.lost.load(Ordering::Acquire)
@@ -88,7 +91,9 @@ impl Tracker {
                 std::mem::swap(&mut self.store, &mut c.wait.work);
             }
         }
+        self.in_delivery = true;
         let result = work(self);
+        self.in_delivery = false;
         let Some(c) = self.capture_wait.as_mut() else {
             return result;
         };
@@ -116,12 +121,22 @@ impl Tracker {
         c.drain = true;
         let mut parts = vec![];
         let mut delivery = vec![];
-        while let Some((change, saved)) = c.pending.pop_front() {
-            parts.push(change);
-            delivery.extend(saved);
-            if !flush && !delivery.is_empty() {
+        // Reopening history after dozens of separate transactions can
+        // use up the lifetime of the next version. Combine independent
+        // paths, never two distinct heads for the same path in one turn.
+        let mut paths = std::collections::BTreeSet::<Vec<u8>>::new();
+        while let Some((change, saved)) = c.pending.front() {
+            if !flush
+                && !parts.is_empty()
+                && (delivery.len() + saved.len() > 64
+                    || change.appended_paths().any(|path| paths.contains(path)))
+            {
                 break;
             }
+            paths.extend(change.appended_paths().map(<[u8]>::to_vec));
+            let (change, saved) = c.pending.pop_front().expect("front was present");
+            parts.push(change);
+            delivery.extend(saved);
         }
         if !parts.is_empty() {
             c.wait.apply(&self.store, parts)?;

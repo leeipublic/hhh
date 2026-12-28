@@ -793,6 +793,8 @@ pub struct Tracker {
     capture_wait: Option<contention::Capture>,
     #[cfg(windows)]
     capture_failed: bool,
+    #[cfg(windows)]
+    in_delivery: bool,
     ledger_path: PathBuf,
     // Latest verified basis only. No open handles, scene captures or published
     // history until the desktop explicitly activates this observer.
@@ -1209,6 +1211,8 @@ impl Tracker {
             capture_wait: None,
             #[cfg(windows)]
             capture_failed: false,
+            #[cfg(windows)]
+            in_delivery: false,
             saved: Vec::new(),
             #[cfg(debug_assertions)]
             last_timing: Vec::new(),

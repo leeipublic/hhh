@@ -15,6 +15,28 @@ use std::collections::BTreeMap;
 use std::time::{Duration, Instant};
 
 const LIMIT: u64 = 16 * 1024 * 1024;
+// The page image and pending deltas have separate budgets. A large history
+// must not let concurrent observers reserve unbounded memory.
+const IMAGE: u64 = 128 * 1024 * 1024;
+static RESERVED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+struct Reservation(u64);
+impl Reservation {
+    fn new(size: u64) -> Result<Self> {
+        use std::sync::atomic::Ordering::Relaxed;
+        let reserve = size + LIMIT;
+        RESERVED
+            .try_update(Relaxed, Relaxed, |held| {
+                (held + reserve <= 2 * (IMAGE + LIMIT)).then_some(held + reserve)
+            })
+            .map_err(|_| "limited")?;
+        Ok(Self(reserve))
+    }
+}
+impl Drop for Reservation {
+    fn drop(&mut self) {
+        RESERVED.fetch_sub(self.0, std::sync::atomic::Ordering::Relaxed);
+    }
+}
 // Indexed by the private change log. No SQL identifiers come from a database.
 // Immutable data may only be appended. Other tables are not writable here.
 const TABLES: &[(&str, &str, bool)] = &[
@@ -29,6 +51,9 @@ const TABLES: &[(&str, &str, bool)] = &[
     ("local_edits", "version,payload", true),
     ("recording_detail", "version,rule,payload,regions", true),
     ("recording_basis", "version,payload", false),
+    ("scene_images", "tag,image", true),
+    ("scenes", "id,version,tag,body", true),
+    ("scene_settings", "id,value", false),
     (
         "live_intents",
         "seq,epoch,path_key,expected_head,payload",
@@ -128,6 +153,17 @@ pub(crate) struct Changes {
     after: [i64; 2],
 }
 impl Changes {
+    pub fn appended_paths(&self) -> impl Iterator<Item = &[u8]> {
+        self.rows.iter().filter_map(|x| {
+            if TABLES[x.table].0 != "versions" {
+                return None;
+            }
+            match x.after.as_ref()?.get(1)? {
+                Cell::Blob(k) => Some(k.as_slice()),
+                _ => None,
+            }
+        })
+    }
     pub fn empty(&self) -> bool {
         self.rows.is_empty() && self.before == self.after
     }
@@ -139,6 +175,7 @@ pub(crate) struct Wait {
     original: i64,
     local: u64,
     epoch: u64,
+    _reservation: Reservation,
     count: usize,
     previous: BTreeMap<(usize, i64), Image>,
     seq: [i64; 2],
@@ -195,9 +232,6 @@ impl Wait {
         let original = version(&s.db)?;
         let read = s.db.unchecked_transaction().map_err(storage)?;
         valid_grant(s, epoch)?;
-        if s.capture()?.is_some() {
-            return Err("limited");
-        }
         let size = read
             .query_row(
                 "SELECT page_size*page_count FROM pragma_page_size,pragma_page_count",
@@ -205,10 +239,11 @@ impl Wait {
                 |r| r.get::<_, i64>(0),
             )
             .map_err(storage)?;
-        if !(0..=LIMIT as i64).contains(&size) {
+        if !(0..=IMAGE as i64).contains(&size) {
             return Err("limited");
         }
         check_schema(&read)?;
+        let reservation = Reservation::new(size as u64)?;
         let mut db = Connection::open_in_memory().map_err(storage)?;
         db.execute_batch("PRAGMA temp_store=MEMORY;PRAGMA trusted_schema=OFF;")
             .map_err(storage)?;
@@ -225,7 +260,7 @@ impl Wait {
         if !(512..=65536).contains(&page_size) {
             return Err("schema");
         }
-        let pages = LIMIT as i64 / page_size;
+        let pages = (size + LIMIT as i64) / page_size;
         db.execute_batch(&format!("PRAGMA foreign_keys=ON;PRAGMA recursive_triggers=ON;PRAGMA main.max_page_count={pages};")).map_err(storage)?;
         let seq = sequences(&db)?;
         let dir = tempfile::Builder::new()
@@ -272,6 +307,7 @@ impl Wait {
             original,
             epoch,
             local: s.db.total_changes(),
+            _reservation: reservation,
             count: 0,
             previous: BTreeMap::new(),
             seq,
@@ -306,7 +342,12 @@ impl Wait {
             .map_err(storage)?;
         for key in keys {
             let (i, k) = key.map_err(storage)?;
-            let &(_, _, append) = TABLES.get(i).ok_or("storage")?;
+            let &(name, _, append) = TABLES.get(i).ok_or("storage")?;
+            // Only the unavailable marker and chain tip are outputs. A
+            // receipt can never create, revoke or rotate the capture token.
+            if name == "scene_settings" && !matches!(k, 2 | 3) {
+                return Err("stale");
+            }
             let after = fetch(db, i, k)?;
             let before = match self.previous.get(&(i, k)) {
                 Some(v) => v.clone(),

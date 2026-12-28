@@ -1,4 +1,3 @@
-
 use super::*;
 use crate::scope::Scope;
 use crate::watch::Tracker;
@@ -376,4 +375,26 @@ fn partial_batch_cannot_advance_a_head_or_consume_a_ticket() {
     assert!(w.apply(&f.store, vec![delta]).is_err());
     assert!(f.store.head(DRAFT).unwrap().is_none());
     assert_eq!(sequences(&f.store.db).unwrap(), before);
+}
+
+#[test]
+fn scene_permission_cannot_be_changed_by_a_waiting_batch() {
+    let mut f = Fixture::new();
+    f.store.set_capture(true).unwrap();
+    let token = f.store.capture().unwrap().unwrap();
+    let mut w = f.fork();
+    w.work.set_capture(false).unwrap();
+    assert!(w.capture(&f.store).is_err());
+    assert_eq!(f.store.capture().unwrap().unwrap(), token);
+    let mut w = f.fork();
+    w.work.captured(0, "unused", &token, None, false).unwrap();
+    let changes = w.capture(&f.store).unwrap();
+    w.apply(&f.store, vec![changes]).unwrap();
+    assert_eq!(f.store.capture().unwrap().unwrap(), token);
+    let mut w = f.fork();
+    w.work.captured(0, "unused", &token, None, false).unwrap();
+    let batch = w.capture(&f.store).unwrap();
+    f.reopen().set_capture(false).unwrap();
+    assert!(w.apply(&f.store, vec![batch]).is_err());
+    assert!(f.store.capture().unwrap().is_none());
 }
