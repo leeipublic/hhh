@@ -831,6 +831,46 @@ impl Scope {
         let file = platform::attributes(&parent, relative.file_name().ok_or(DENIED)?)?;
         Ok(Self::checked_file(path, relative, file)?.into_stamp())
     }
+    /// A rapidly reused temp name can disappear between two walks from
+    /// the grant. Query the SAME approved parent around one full listing.
+    /// None means the listing and the two opens raced, never proof of absence.
+    #[cfg(windows)]
+    pub(crate) fn replacement_slot(
+        &self,
+        path: &Path,
+        parent_id: &str,
+        acceptable: impl Fn(Stamp) -> bool,
+    ) -> Checked<Option<bool>> {
+        let relative = self.approved(path)?;
+        let parent = path.parent().ok_or(DENIED)?;
+        let dir = descend(self.directory()?, relative.parent().ok_or(DENIED)?)?;
+        platform::verify(&dir, parent, true)?;
+        if platform::identity(&dir)? != parent_id {
+            return Err(DENIED);
+        }
+        let name = relative.file_name().ok_or(DENIED)?;
+        let current = || {
+            let file = platform::slot_attributes(&dir, name)?;
+            Ok::<_, &'static str>(Self::checked_file(path, relative, file)?.into_stamp())
+        };
+        if let Ok(other) = current() {
+            return Ok(Some(acceptable(other)));
+        }
+        if short_alias(name) {
+            return Err(DENIED);
+        }
+        let key = relative_key(Path::new(name))?;
+        for child in platform::names(&dir)? {
+            if relative_key(Path::new(&child))? == key {
+                return match current() {
+                    Ok(other) => Ok(Some(acceptable(other))),
+                    Err("delete_pending") => Err("delete_pending"),
+                    Err(_) => Ok(None),
+                };
+            }
+        }
+        Ok(Some(self.parent_identity(path)? == parent_id))
+    }
     fn open_child(&self, path: &Path, relative: &Path, parent: &File) -> Checked<Opened> {
         let file =
             platform::child(parent, relative.file_name().ok_or(DENIED)?, false).map_err(local)?;
@@ -1035,7 +1075,8 @@ mod platform {
         Win32::{
             Foundation::{
                 ERROR_NO_MORE_FILES, GetLastError, OBJ_CASE_INSENSITIVE, OBJ_DONT_REPARSE,
-                STATUS_OBJECT_NAME_NOT_FOUND, STATUS_SHARING_VIOLATION, UNICODE_STRING,
+                STATUS_DELETE_PENDING, STATUS_OBJECT_NAME_NOT_FOUND, STATUS_SHARING_VIOLATION,
+                UNICODE_STRING,
             },
             Storage::FileSystem::*,
             System::IO::IO_STATUS_BLOCK,
@@ -1087,6 +1128,16 @@ mod platform {
     }
 
     pub(super) fn attributes(dir: &File, name: &OsStr) -> Checked<File> {
+        slot_attributes(dir, name).map_err(|e| {
+            if e == "delete_pending" {
+                UNAVAILABLE
+            } else {
+                e
+            }
+        })
+    }
+
+    pub(super) fn slot_attributes(dir: &File, name: &OsStr) -> Checked<File> {
         lookup(dir, name, false, FILE_READ_ATTRIBUTES | SYNCHRONIZE)?.ok_or(UNAVAILABLE)
     }
 
@@ -1139,6 +1190,9 @@ mod platform {
                     | if directory { 0 } else { FILE_OPEN_NO_RECALL },
             )
         };
+        if result == STATUS_DELETE_PENDING && access == (FILE_READ_ATTRIBUTES | SYNCHRONIZE) {
+            return Err("delete_pending");
+        }
         if result == STATUS_OBJECT_NAME_NOT_FOUND {
             return Ok(None);
         }

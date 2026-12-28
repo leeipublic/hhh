@@ -302,7 +302,14 @@ impl State {
             .values()
             .filter(|e| !e.remove)
             .map(|e| (e, (e.busy || e.attempt > 0) && now - e.first < UNREAD))
-            .filter(|(e, unread)| *unread || e.due <= now)
+            // A folder arrival can be reported before the removal is due
+            // but still be debouncing. Its listing can retire this source.
+            // Do not let the removal win the few ms between the deadlines.
+            .filter(|(e, unread)| {
+                *unread
+                    || e.due <= now
+                    || cfg!(windows) && e.arrival && now.saturating_duration_since(e.first) < UNREAD
+            })
             .any(|(e, unread)| e.first <= removal || unread && e.arrival && now - removal < UNREAD)
     }
     /// Whether the removal that fell due first can be judged.
@@ -310,6 +317,9 @@ impl State {
         let due = queue.values().filter(|e| e.remove && e.due <= now);
         let due = due.map(|e| e.due).min();
         due.is_some_and(|due| !Self::earlier(queue, due, now))
+    }
+    fn removal_turn(queue: &BTreeMap<PathBuf, Change>, now: Instant, empty: bool) -> bool {
+        cfg!(windows) && empty && Self::removable(queue, now)
     }
     /// Samples whose text or picture is still being compared hold its bytes.
     /// Reserve room for one more before it is read. Files that need no
@@ -781,7 +791,18 @@ impl State {
             let mut observed = vec![];
             // Removals are judged one by one, and only after the files that
             // are due with them are committed: a rename retires its source.
+            // A drain can finish at the end of a turn. Do not refill the
+            // empty comparison queue with newer writes before the removal
+            // gets its turn. Earlier move destinations and listings still
+            // have priority. Only defer one batch of unrelated new writes.
+            let removal_first = arrivals.is_empty()
+                && folders.is_none()
+                && listing.is_none()
+                && Self::removal_turn(&queue, now, captured.is_empty());
             for removing in [false, true] {
+                if !removing && removal_first {
+                    continue;
+                }
                 let mut deletions = Vec::new();
                 let begun = Instant::now();
                 let mut bytes = 0;
@@ -2545,4 +2566,27 @@ mod arrival {
     fn folder_only_rename_without_catalog() {
         check(EventKind::Modify(ModifyKind::Name(RenameMode::Any)), false);
     }
+}
+
+#[cfg(windows)]
+#[test]
+fn ready_removal_gets_the_empty_comparison_queue() {
+    let now = Instant::now();
+    let mut remove = Change::found(now);
+    remove.remove = true;
+    remove.first = now;
+    let mut later = Change::found(now);
+    later.first = now + Duration::from_millis(1);
+    let mut queue = BTreeMap::from([
+        (PathBuf::from("gone"), remove),
+        (PathBuf::from("later"), later),
+    ]);
+    let after = now + Duration::from_secs(1);
+    assert!(State::removal_turn(&queue, after, true));
+    assert!(!State::removal_turn(&queue, after, false));
+    // A possible rename destination must still go first.
+    queue.get_mut(&PathBuf::from("later")).unwrap().first = now;
+    assert!(!State::removal_turn(&queue, after, true));
+    queue.get_mut(&PathBuf::from("later")).unwrap().due = after + Duration::from_millis(4);
+    assert!(!State::removal_turn(&queue, after, true));
 }

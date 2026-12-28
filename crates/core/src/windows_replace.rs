@@ -56,6 +56,41 @@ pub(super) struct Proof {
     refilled: bool,
 }
 
+// A directory listing can observe a sibling when an earlier open did not.
+// Retry only inconclusive observations. A real conflicting identity is final.
+fn probe_name(mut inspect: impl FnMut() -> Result<Option<bool>>) -> bool {
+    let begun = Instant::now();
+    let mut look = 0;
+    loop {
+        look += 1;
+        match inspect() {
+            Ok(Some(answer)) => return answer,
+            // STATUS_DELETE_PENDING persists until the last handle closes.
+            // Busy polling the directory cannot advance that owner. Yield,
+            // then require a fresh full listing or verified occupant. Never
+            // treat the pending state itself as proof, even at the timeout.
+            Err("delete_pending") if begun.elapsed() < Duration::from_millis(40) => {
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            Ok(None) if look < 4 || begun.elapsed() < LOOKS => {}
+            _ => return false,
+        }
+    }
+}
+
+#[test]
+fn ready_replacement_rechecks_a_name_refilled_during_enumeration() {
+    let mut attempts = 0;
+    assert!(probe_name(|| {
+        attempts += 1;
+        std::thread::sleep(LOOKS);
+        Ok((attempts == 4).then_some(true))
+    }));
+    assert!(!probe_name(|| Ok(Some(false))));
+    assert!(!probe_name(|| Ok(None)));
+    assert!(!probe_name(|| Err("denied")));
+    assert!(!probe_name(|| Err("delete_pending")));
+}
 impl Proof {
     fn new(temp: PathBuf, new: Stamp, was: Replaced) -> Option<Self> {
         (new.identity() != was.old).then_some(Self {
@@ -96,28 +131,19 @@ impl Proof {
     /// got its name. A file that had the document's name before was written
     /// earlier: if it is there, two files traded their names, which is no save.
     fn vacated(&self, t: &Tracker, named: Option<std::time::SystemTime>) -> bool {
-        let begun = Instant::now();
-        for look in 0.. {
-            // The next save can take or leave the name while the directory
-            // is being read. If an inconclusive pair straddles the deadline,
-            // take one complete look at the boundary before giving up.
-            let retry = look < 3 || begun.elapsed() < LOOKS;
-            if let Ok(other) = t.scope.stamp(&self.temp) {
+        probe_name(|| {
+            let acceptable = |other: Stamp| {
                 let id = other.identity();
-                return !self.refilled
+                !self.refilled
                     && !t.refilled.contains(&self.temp)
                     && id != self.new.identity()
                     && id != self.was.old
                     && self.was.unread.iter().all(|file| file != id)
-                    && named.is_some_and(|named| other.modified() > named);
-            }
-            match t.scope.confirmed_absent(&self.temp, &self.was.parent) {
-                Ok(true) => return true,
-                Ok(false) if retry => {}
-                _ => break,
-            }
-        }
-        false
+                    && named.is_some_and(|named| other.modified() > named)
+            };
+            t.scope
+                .replacement_slot(&self.temp, &self.was.parent, acceptable)
+        })
     }
     /// A save that is being committed is not among the waiting ones when a
     /// notice about its temporary name arrives. Keep it if it has to wait.
@@ -500,6 +526,48 @@ mod tests {
     use super::*;
     use notify::event::{CreateKind, RemoveKind};
     use std::fs;
+
+    #[test]
+    fn replacement_waits_for_the_last_handle_not_just_a_delete_request() {
+        use std::os::windows::{fs::OpenOptionsExt, io::AsRawHandle};
+        use windows_sys::Win32::Storage::FileSystem::{
+            FILE_DISPOSITION_INFO, FileDispositionInfo, SetFileInformationByHandle,
+        };
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().canonicalize().unwrap();
+        let scope = crate::scope::Scope::new(&root, &[]).unwrap();
+        let path = root.join("pending.tmp");
+        fs::write(&path, b"next").unwrap();
+        let parent = scope.parent_identity(&path).unwrap();
+        let file = fs::File::options()
+            .access_mode(0x10000)
+            .read(true)
+            .open(&path)
+            .unwrap();
+        let flag = FILE_DISPOSITION_INFO { DeleteFile: true };
+        // SAFETY: synchronous disposition of a test-only file owned by this test.
+        let ok = unsafe {
+            SetFileInformationByHandle(
+                file.as_raw_handle(),
+                FileDispositionInfo,
+                (&raw const flag).cast(),
+                std::mem::size_of_val(&flag) as u32,
+            )
+        };
+        assert_ne!(ok, 0);
+        // A pending deletion alone must not establish absence.
+        let check = || scope.replacement_slot(&path, &parent, |_| false);
+        assert_ne!(check(), Ok(Some(true)));
+        let mut held = Some(file);
+        let start = Instant::now();
+        assert!(probe_name(|| {
+            if start.elapsed() >= Duration::from_millis(12) {
+                drop(held.take());
+            }
+            check()
+        }));
+        assert!(held.is_none());
+    }
 
     fn rename(mode: RenameMode) -> EventKind {
         EventKind::Modify(ModifyKind::Name(mode))
