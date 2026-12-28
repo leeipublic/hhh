@@ -285,6 +285,7 @@ impl Tracker {
         // are checked separately, after replacement priority is settled.
         let started = if job.replace.is_some() {
             self.read_claimed_version(&path, &mut job)
+                .and_then(Result::ok)
         } else {
             None
         };
@@ -295,7 +296,10 @@ impl Tracker {
     /// A notice burst can occupy the observer between the two digest passes.
     /// A proven replacement or another save of the very same file has a
     /// known predecessor. Everything else still goes through observe().
-    pub(super) fn read_claimed_version(&self, path: &Path, job: &mut Job) -> Option<()> {
+    /// No candidate means the ordinary path is needed. Once a linked
+    /// candidate is selected, a permit race must retry this same path,
+    /// never start a split reader in the just-released slot.
+    pub(super) fn read_claimed_version(&self, path: &Path, job: &mut Job) -> Option<Result<()>> {
         let (stamp, false) = job.first.as_ref()? else {
             return None;
         };
@@ -354,7 +358,7 @@ impl Tracker {
         let epoch = self.epoch;
         #[cfg(debug_assertions)]
         let stable = Instant::now();
-        let worker = Worker::linked(
+        let worker = match Worker::linked(
             path.to_owned(),
             opened,
             direct.then(|| previous.hash.clone()),
@@ -395,8 +399,10 @@ impl Tracker {
                     tokens,
                 })
             },
-        )
-        .ok()?;
+        ) {
+            Ok(worker) => worker,
+            Err(error) => return Some(Err(error)),
+        };
         #[cfg(debug_assertions)]
         {
             job.progress.stable = Some(stable);
@@ -404,7 +410,7 @@ impl Tracker {
         job.sample = job.first.take().map(|(stamp, _)| stamp);
         job.worker = Some(worker);
         job.due = Instant::now();
-        Some(())
+        Some(Ok(()))
     }
 
     /// A busy observer may get no further turn before the next burst.
@@ -449,7 +455,7 @@ impl Tracker {
                 break;
             };
             let started = job.early == Some(Early::Version)
-                && self.read_claimed_version(&path, &mut job).is_some();
+                && matches!(self.read_claimed_version(&path, &mut job), Some(Ok(())));
             self.pending.insert_if_absent(path, job);
             if !started {
                 break;
@@ -474,6 +480,41 @@ impl Tracker {
                     .wait_for_reader(end.saturating_duration_since(Instant::now()));
             }
             self.collect_finished();
+        }
+    }
+
+    // Another file can have claimed this one in a group, then get stuck
+    // starting its own write. Do not lose the first metadata check while
+    // that lock is held. A changed file stays on the ordinary route.
+    fn check_claimed_metadata(&mut self, notices: &[(Instant, Event)]) {
+        let now = Instant::now();
+        for _ in 0..16 {
+            let Some((due, path)) = self.pending.claimed_metadata() else {
+                break;
+            };
+            let job = &self.pending.jobs[path];
+            if due > now
+                || !Self::small_document(job)
+                || notices
+                    .iter()
+                    .any(|(_, e)| e.need_rescan() || e.paths.iter().any(|p| path.starts_with(p)))
+            {
+                break;
+            }
+            let Ok(opened) = self.scope.open(path) else {
+                break;
+            };
+            let stamp = opened.into_stamp();
+            if job.admission.as_ref() != Some(&stamp) {
+                break;
+            }
+            let path = path.to_owned();
+            let Some(mut job) = self.pending.remove(&path) else {
+                break;
+            };
+            job.first = Some((stamp, false));
+            job.due = job.verification_due(Instant::now());
+            self.pending.insert_if_absent(path, job);
         }
     }
 
@@ -504,6 +545,11 @@ impl Tracker {
         group: &[batch::Held],
         write: impl FnOnce(crate::store::Writer<'_>) -> T,
     ) -> Result<T> {
+        // A long SQLite busy handler can sleep for another 100 ms even
+        // after the lock is gone. Keep a single deadline for the transaction
+        // and retry BEGIN in short sleeps, also when the reader slots are
+        // occupied. No wait takes place inside a successful transaction.
+        const SLICE: Duration = Duration::from_millis(12);
         let limit = self.store.writer_timeout()?;
         let until = Instant::now() + limit;
         loop {
@@ -512,31 +558,38 @@ impl Tracker {
             let wait = if due <= now {
                 Duration::ZERO
             } else {
-                // SQLite takes milliseconds. Round up so the check is due.
-                (due.duration_since(now) + Duration::from_millis(1)).min(remaining)
+                (due.duration_since(now) + Duration::from_millis(1))
+                    .min(remaining)
+                    .min(SLICE)
             };
             if let Some(writer) = self.store.reserve_writer(wait, limit)? {
                 return Ok(write(writer));
             }
-            if Instant::now() >= until {
+            let now = Instant::now();
+            if now >= until {
                 return Err("storage");
             }
+            if now < due {
+                continue;
+            }
             self.collect_finished();
+            self.check_claimed_metadata(notices);
             if self.pending.direct_due(Instant::now()) {
                 self.read_due_directs(notices, group);
             } else {
                 self.start_due_replacements(notices, group);
             }
-            // No progress (for example a superseding notice or occupied
-            // slots): spend the rest of the same budget on BEGIN normally.
-            match self.writer_deadline() {
-                Some(next) if next > due => due = next,
-                _ => {
-                    let left = until.saturating_duration_since(Instant::now());
-                    let writer = self.store.reserve_writer(left, limit)?.ok_or("storage")?;
-                    return Ok(write(writer));
-                }
+            // If the same job is still due, avoid a spin on the reader
+            // permit or on a notice superseding that particular job.
+            let now = Instant::now();
+            if now >= until {
+                return Err("storage");
             }
+            due = match self.writer_deadline() {
+                Some(next) if next > now => next,
+                Some(_) => now + SLICE,
+                None => until,
+            };
         }
     }
 

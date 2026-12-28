@@ -702,8 +702,35 @@ fn a_burst_after_a_quiet_time_shares_one_transaction_with_an_index_too() {
 
 /// The last file is due between checking and writing an earlier group.
 /// Its next save can arrive before control returns from that transaction.
+// These tests deliberately stop the observer after a single turn. As
+// in reader_jobs, keep other unit tests from taking both process-wide
+// permits in between checking availability and starting that turn.
+fn isolated_readers() -> bool {
+    const KEY: &str = "HHH_WATCH_READER_TEST";
+    let thread = std::thread::current();
+    let test = thread.name().unwrap();
+    if std::env::var(KEY).as_deref() == Ok(test) {
+        return false;
+    }
+    let result = std::process::Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", test])
+        .env(KEY, test)
+        .output()
+        .unwrap();
+    let report = String::from_utf8_lossy(&result.stdout);
+    assert!(
+        result.status.success() && report.contains("1 passed"),
+        "{report} {}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    true
+}
+
 #[test]
 fn a_due_replacement_can_finish_while_another_group_is_written() {
+    if isolated_readers() {
+        return;
+    }
     let mut d = desk();
     let file = "song.rpp";
     let path = d.path(file);
@@ -779,6 +806,9 @@ fn a_due_replacement_can_finish_while_another_group_is_written() {
 
 #[test]
 fn three_due_replacements_can_use_two_readers_during_a_group_commit() {
+    if isolated_readers() {
+        return;
+    }
     let mut d = desk();
     let files = ["a.rpp", "b.rpp", "c.rpp"];
     let song = |n| format!("<REAPER_PROJECT 0.1 \"7.0\"\n  TEMPO {n} 4 4\n>\n");
@@ -937,11 +967,17 @@ fn admissions(file: &str, started: bool) {
 
 #[test]
 fn admission_lock_does_not_cost_a_claimed_sibling() {
+    if isolated_readers() {
+        return;
+    }
     blocked_writer(SONG, false, true);
 }
 
 #[test]
 fn commit_lock_does_not_cost_a_claimed_sibling() {
+    if isolated_readers() {
+        return;
+    }
     blocked_writer(SONG, true, true);
 }
 
@@ -958,7 +994,39 @@ fn blocked_writer(file: &str, commit: bool, release: bool) {
 
 #[test]
 fn a_direct_scene_survives_a_busy_writer() {
+    if isolated_readers() {
+        return;
+    }
     writer_during_save(SCENE, true, true, false);
+}
+
+#[test]
+fn a_claimed_replacement_can_take_its_first_look_during_a_busy_begin() {
+    let mut d = first_generation(SCENE);
+    let path = d.path(SCENE);
+    let at = Instant::now() - QUIET;
+    replace_generation(&d, SCENE, at, 2);
+    d.read().unwrap();
+    let mut job = d.t.pending.remove(&path).unwrap();
+    d.t.claim(&path, &mut job).unwrap();
+    assert!(job.first.is_none());
+    job.due = Instant::now();
+    d.t.pending.insert_if_absent(path.clone(), job);
+    d.t.grouping = true;
+    let due = d.t.writer_deadline().unwrap();
+    let other = rusqlite::Connection::open(d.base.join("db")).unwrap();
+    other.execute_batch("BEGIN IMMEDIATE").unwrap();
+    let unlock = std::thread::spawn(move || {
+        std::thread::sleep(160 * MS);
+        other.execute_batch("ROLLBACK").unwrap();
+    });
+    d.t.with_writer(due, &[], &[], |_| ()).unwrap();
+    unlock.join().unwrap();
+    let job = &d.t.pending.jobs[&path];
+    assert!(job.first.is_some() || job.worker.is_some() || job.ready.is_some());
+    assert_eq!(d.rows(SCENE).len(), 1);
+    d.finish();
+    d.chain(SCENE, 2);
 }
 
 #[test]
@@ -1153,6 +1221,9 @@ fn direct_project(file: &str) -> Desk {
 
 #[test]
 fn a_direct_version_does_not_wait_for_the_owner_between_the_digests() {
+    if isolated_readers() {
+        return;
+    }
     let file = "live.rpp";
     let mut d = direct_project(file);
     let path = d.path(file);
@@ -1190,6 +1261,39 @@ fn a_direct_version_does_not_wait_for_the_owner_between_the_digests() {
     d.tell(Instant::now(), MODIFY, file);
     assert!(d.finish().is_empty());
     d.chain(file, 3);
+}
+
+#[test]
+fn a_busy_linked_reader_retries_without_switching_to_a_split_read() {
+    if isolated_readers() {
+        return;
+    }
+    let file = "busy.rpp";
+    let mut d = direct_project(file);
+    let path = d.path(file);
+    fs::write(&path, project(2)).unwrap();
+    d.tell(Instant::now() - QUIET, MODIFY, file);
+    d.read().unwrap();
+    let mut job = d.t.pending.remove(&path).unwrap();
+    d.t.claim(&path, &mut job).unwrap();
+    assert_eq!(d.t.prepare(&path, &mut job), Err("checking"));
+    d.t.grouping = true;
+    job.due = Instant::now();
+    let occupied = [
+        crate::reader::Slot::recording().unwrap(),
+        crate::reader::Slot::recording().unwrap(),
+    ];
+    assert_eq!(
+        d.t.read_claimed_version(&path, &mut job),
+        Some(Err("reader_busy"))
+    );
+    assert!(job.first.is_some() && job.worker.is_none());
+    drop(occupied);
+    assert_eq!(d.t.read_claimed_version(&path, &mut job), Some(Ok(())));
+    assert!(job.worker.is_some());
+    d.t.pending.insert_if_absent(path, job);
+    d.finish();
+    d.chain(file, 2);
 }
 
 #[test]
@@ -1267,6 +1371,9 @@ fn a_direct_sibling_needs_its_own_claim_and_deadline() {
 
 #[test]
 fn forced_sync_checks_three_due_direct_writes_without_another_tick() {
+    if isolated_readers() {
+        return;
+    }
     let mut d = desk();
     let files = ["a.rpp", "b.rpp", "c.rpp"];
     let write = |d: &Desk, kind, at, n| {
