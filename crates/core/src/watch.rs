@@ -568,6 +568,128 @@ impl Inspection {
     }
 }
 
+// On Windows the host can be inside a disk sync while a small package
+// arrives. Remember a scoped metadata sample for that exact notification.
+// Full queues, delayed threads or mismatched samples leave the ordinary
+// observer unchanged. No document bytes or process-wide timer changes.
+#[cfg(windows)]
+mod package_witness {
+    use super::*;
+    use crate::scope::Stamp;
+    use std::{collections::VecDeque, sync::Mutex};
+
+    const LIMIT: usize = 64;
+    type Notice = (Instant, PathBuf);
+    type Seen = (Notice, Stamp, Instant);
+    #[derive(Default)]
+    pub(super) struct Samples(Arc<Mutex<VecDeque<Seen>>>);
+
+    impl Samples {
+        pub(super) fn start(&self, scope: &Scope) -> Option<mpsc::SyncSender<Notice>> {
+            let root = scope.root_identity().ok()?;
+            let grant = Scope::new(scope.root(), &scope.exclusions()).ok()?;
+            if grant.root_identity().ok()? != root {
+                return None;
+            }
+            let (send, rx) = mpsc::sync_channel::<Notice>(LIMIT);
+            let weak = Arc::downgrade(&self.0);
+            std::thread::Builder::new()
+                .name("hhh-package-stamp".into())
+                .spawn(move || {
+                    for (at, path) in rx {
+                        let Some(samples) = weak.upgrade() else { break };
+                        if at.elapsed() >= VERIFY
+                            || !eligible(&path)
+                            || !matches!(
+                                crate::registry::format(&path),
+                                Some("docx" | "hwpx" | "xlsx" | "pptx" | "kra")
+                            )
+                        {
+                            continue;
+                        }
+                        let Ok(stamp) = grant.stamp(&path) else {
+                            continue;
+                        };
+                        let seen = Instant::now();
+                        if let Ok(mut entries) = samples.try_lock() {
+                            if entries.len() == LIMIT {
+                                entries.pop_front();
+                            }
+                            entries.push_back(((at, path), stamp, seen));
+                        }
+                    }
+                })
+                .ok()?;
+            Some(send)
+        }
+
+        pub(super) fn due(&self, path: &Path, job: &Job) -> Option<Instant> {
+            if job.source != Source::Live
+                || job.early != Some(Early::Package)
+                || job.retry != 0
+                || job.move_from.is_some()
+                || job.replace.is_some()
+                || job.interrupted.is_some()
+            {
+                return None;
+            }
+            let (first, false) = job.first.as_ref()? else {
+                return None;
+            };
+            if first.len() == 0 || Some(first) != job.admission.as_ref() {
+                return None;
+            }
+            let mut entries = self.0.try_lock().ok()?;
+            let pos = entries.iter().position(|((at, p), stamp, _)| {
+                *at == job.latest_notice && p == path && stamp == first
+            })?;
+            let (_, _, seen) = entries.remove(pos)?;
+            Some(seen.max(job.latest_notice + PACKAGE_QUIET) + VERIFY)
+        }
+    }
+
+    #[test]
+    fn a_package_witness_is_scoped_to_one_matching_live_generation() {
+        let tmp = tempfile::tempdir().unwrap();
+        let base = tmp.path().canonicalize().unwrap();
+        let root = base.join("root");
+        std::fs::create_dir(&root).unwrap();
+        let mut tracker = Tracker::with_key(&root, &base.join("db"), &[], [29; 32]).unwrap();
+        let path = root.join("draft.docx");
+        std::fs::write(&path, b"first").unwrap();
+        let at = Instant::now();
+        tracker.schedule(
+            path.clone(),
+            Source::Live,
+            None,
+            Some((at, EventKind::Modify(ModifyKind::Any))),
+        );
+        let mut job = tracker.pending.remove(&path).unwrap();
+        assert_eq!(tracker.prepare(&path, &mut job), Err("checking"));
+        let samples = Samples::default();
+        let stamp = job.admission.clone().unwrap();
+        let observed = at + Duration::from_millis(42);
+        let offer = |event, stamp| {
+            samples
+                .0
+                .lock()
+                .unwrap()
+                .push_back(((event, path.clone()), stamp, observed))
+        };
+        offer(at - Duration::from_millis(1), stamp.clone());
+        assert_eq!(samples.due(&path, &job), None);
+        std::fs::write(&path, b"changed").unwrap();
+        offer(at, tracker.scope.stamp(&path).unwrap());
+        assert_eq!(samples.due(&path, &job), None);
+        offer(at, stamp);
+        job.retry = 1;
+        assert_eq!(samples.due(&path, &job), None);
+        job.retry = 0;
+        assert_eq!(samples.due(&path, &job), Some(observed + VERIFY));
+        assert_eq!(samples.due(&path, &job), None);
+    }
+}
+
 // notify runs on a backend thread. Never inspect a path or wait for room
 // here. A malformed or oversized batch requires the same recovery as a drop.
 fn enqueue(
@@ -648,6 +770,8 @@ pub struct Tracker {
     lost: Arc<AtomicBool>,
     #[cfg(windows)]
     notice_waiting: Arc<AtomicBool>,
+    #[cfg(windows)]
+    witnesses: package_witness::Samples,
     pending: schedule::Pending,
     // None marks a removal. Only a verified current snapshot can seed a periodic skip.
     #[cfg(windows)]
@@ -886,6 +1010,10 @@ impl Tracker {
         let notice_waiting = Arc::new(AtomicBool::new(false));
         #[cfg(windows)]
         let waiting = notice_waiting.clone();
+        #[cfg(windows)]
+        let witnesses = package_witness::Samples::default();
+        #[cfg(windows)]
+        let samples = witnesses.start(&scope);
         #[cfg(debug_assertions)]
         let stats = Arc::new(CallbackStats::default());
         #[cfg(debug_assertions)]
@@ -899,6 +1027,22 @@ impl Tracker {
                 let received = Instant::now();
                 #[cfg(windows)]
                 let actionable = !matches!(&event, Ok(e) if e.kind.is_access());
+                // Never open a file on the callback thread. The helper
+                // verifies selection and excludes unsupported paths itself.
+                #[cfg(windows)]
+                if let (Some(send), Ok(event)) = (&samples, &event)
+                    && matches!(
+                        event.kind,
+                        EventKind::Create(_)
+                            | EventKind::Modify(
+                                ModifyKind::Data(_) | ModifyKind::Any | ModifyKind::Metadata(_)
+                            )
+                    )
+                    && let [path] = event.paths.as_slice()
+                    && !crate::hints::incomplete(event)
+                {
+                    let _ = send.try_send((received, path.clone()));
+                }
                 enqueue(&tx, &flag, received, event);
                 // Signal after enqueue so a busy owner can drain the hint
                 // immediately when it returns from a commit.
@@ -965,6 +1109,8 @@ impl Tracker {
             lost,
             #[cfg(windows)]
             notice_waiting,
+            #[cfg(windows)]
+            witnesses,
             pending: schedule::Pending::default(),
             #[cfg(windows)]
             rename_from: None,
@@ -2749,6 +2895,11 @@ impl Tracker {
             Err("checking") => {
                 #[cfg(windows)]
                 let due = job.verification_due(Instant::now());
+                #[cfg(windows)]
+                let due = self
+                    .witnesses
+                    .due(&path, &job)
+                    .map_or(due, |sample| due.min(sample));
                 #[cfg(not(windows))]
                 let due = Instant::now() + VERIFY;
                 job.due = due;
@@ -2918,7 +3069,9 @@ impl Tracker {
         }
         #[cfg(debug_assertions)]
         let stable = Instant::now();
-        match Worker::start(path.to_owned(), opened, large) {
+        // Don't search for other handles while enumerating existing files.
+        let confirm_empty = job.source == Source::Live && job.retry < 5;
+        match Worker::start(path.to_owned(), opened, large, confirm_empty) {
             Ok(worker) => {
                 #[cfg(debug_assertions)]
                 {

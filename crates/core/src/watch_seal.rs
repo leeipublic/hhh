@@ -223,9 +223,14 @@ impl Tracker {
         }
     }
 
-    pub(super) fn small_version(job: &Job, path: &Path) -> bool {
+    /// These are the only non-package formats admitted as Early::Version.
+    /// In particular, a direct package still needs the ordinary incomplete
+    /// body checks before a notification can seal it.
+    pub(super) fn direct_reader(job: &Job, path: &Path) -> bool {
         Self::small_document(job)
-            && crate::registry::format(path).is_some_and(crate::registry::version_only)
+            && crate::registry::format(path).is_some_and(|ext| {
+                crate::registry::version_only(ext) || matches!(ext, "psd" | "tscn")
+            })
     }
 
     fn small_document(job: &Job) -> bool {
@@ -250,7 +255,7 @@ impl Tracker {
             && self.pending.jobs.get(path).is_some_and(|job| {
                 job.early == Some(Early::Replaced)
                     && job.replace.is_some()
-                    && Self::small_version(job, path)
+                    && Self::small_document(job)
             })
             && let Some(mut job) = self.pending.remove(path)
         {
@@ -301,8 +306,9 @@ impl Tracker {
         };
         let ext = crate::registry::format(path)?;
         // A bounded reader can be first in line during a writer wait. Run
-        // both passes for a proven replacement so this file and its siblings
-        // can finish before the next save. Direct writes stay version-only.
+        // both passes for a proven replacement or a direct write of the
+        // same file, including bounded PSD and scene readers. The same
+        // policy, capture token, permit, two hashes and seal still apply.
         let version_only = crate::registry::version_only(ext);
         if !self.grouping
             || self.staged.is_some()
@@ -310,7 +316,7 @@ impl Tracker {
             || !self.folder_moves.is_empty()
             || job.due > Instant::now()
             || !Self::small_document(job)
-            || (direct && !version_only)
+            || (direct && !Self::direct_reader(job, path))
             || !job.claimed
             || job.admission.as_ref() != Some(stamp)
         {
@@ -473,7 +479,7 @@ impl Tracker {
 
     /// A writer can be busy when an unrelated notification needs a ticket
     /// or forces a group to commit. Keep the caller's notices and verified
-    /// results in place. Only an already claimed, stable replacement may
+    /// results in place. Only an already claimed, stable replacement or direct save may
     /// use a reader between attempts at BEGIN. No ticket, authorization or
     /// transaction is split, and the original lock budget is shared.
     pub(super) fn writer_deadline(&self) -> Option<Instant> {
@@ -485,7 +491,7 @@ impl Tracker {
             return None;
         }
         self.pending
-            .replacement_deadline()
+            .linked_deadline()
             // During the longer metadata-to-read interval a busy BEGIN
             // must still yield at the original read deadline.
             .filter(|due| *due <= Instant::now() + (QUIET - VERIFY))
@@ -516,7 +522,11 @@ impl Tracker {
                 return Err("storage");
             }
             self.collect_finished();
-            self.start_due_replacements(notices, group);
+            if self.pending.direct_due(Instant::now()) {
+                self.read_due_directs(notices, group);
+            } else {
+                self.start_due_replacements(notices, group);
+            }
             // No progress (for example a superseding notice or occupied
             // slots): spend the rest of the same budget on BEGIN normally.
             match self.writer_deadline() {

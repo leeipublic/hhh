@@ -953,17 +953,46 @@ fn writer_timeout_is_still_a_gap_before_or_after_admission() {
 }
 
 fn blocked_writer(file: &str, commit: bool, release: bool) {
+    writer_during_save(file, commit, release, true);
+}
+
+#[test]
+fn a_direct_scene_survives_a_busy_writer() {
+    writer_during_save(SCENE, true, true, false);
+}
+
+#[test]
+fn a_bounded_replacement_is_sampled_before_a_writer_can_block_it() {
+    let mut d = first_generation(SCENE);
+    let path = d.path(SCENE);
+    let at = Instant::now();
+    replace_generation(&d, SCENE, at, 2);
+    d.read().unwrap();
+    let job = &d.t.pending.jobs[&path];
+    assert!(job.replace.is_some());
+    assert!(job.due <= at + QUIET - VERIFY - VERIFY);
+}
+
+fn writer_during_save(file: &str, commit: bool, release: bool, replace: bool) {
     let mut d = first_generation(file);
+    let write = |d: &Desk, at: Instant, n| {
+        if replace {
+            replace_generation(d, file, at, n);
+        } else {
+            fs::write(d.path(file), generation(file, n)).unwrap();
+            d.tell(at, MODIFY, file);
+        }
+    };
     let path = d.path(file);
     if commit {
         d.save_and_hold(&["first.tscn"], "old");
     }
     let at = Instant::now() - QUIET;
-    replace_generation(&d, file, at, 2);
+    write(&d, at, 2);
     assert!(d.read().unwrap().is_empty());
     let mut job = d.t.pending.remove(&path).unwrap();
     d.t.claim(&path, &mut job).unwrap();
-    assert!(job.claimed && job.replace.is_some());
+    assert!(job.claimed && job.replace.is_some() == replace);
     assert_eq!(d.t.prepare(&path, &mut job), Err("checking"));
     job.queued = at;
     let second = d.hash(file);
@@ -1009,7 +1038,7 @@ fn blocked_writer(file: &str, commit: bool, release: bool) {
             std::thread::sleep(MS);
         }
     }
-    replace_generation(&d, file, Instant::now(), 3);
+    write(&d, Instant::now(), 3);
     d.read().unwrap();
     assert_eq!(d.head(file).unwrap().hash, second);
     d.finish();
