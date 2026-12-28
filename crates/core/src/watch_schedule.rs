@@ -159,20 +159,22 @@ impl Pending {
         !self.ready.is_empty()
     }
     #[cfg(windows)]
-    pub(super) fn replacement_deadline(&self) -> Option<Instant> {
+    pub(super) fn linked_deadline(&self) -> Option<Instant> {
         let (due, path) = self.live.small.first()?;
         let job = &self.jobs[path];
-        (job.claimed && job.replace.is_some()).then_some(*due)
+        (job.claimed && (job.replace.is_some() || Self::direct(job, path))).then_some(*due)
+    }
+    #[cfg(windows)]
+    fn direct(job: &Job, path: &Path) -> bool {
+        job.early == Some(super::Early::Version)
+            && job.replace.is_none()
+            && super::Tracker::direct_reader(job, path)
     }
     #[cfg(windows)]
     pub(super) fn direct_due(&self, now: Instant) -> bool {
         self.live.small.first().is_some_and(|(due, path)| {
             let job = &self.jobs[path];
-            *due <= now
-                && job.claimed
-                && job.early == Some(super::Early::Version)
-                && job.replace.is_none()
-                && super::Tracker::small_version(job, path)
+            *due <= now && job.claimed && Self::direct(job, path)
         })
     }
     #[cfg(windows)]
