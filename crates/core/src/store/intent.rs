@@ -494,7 +494,23 @@ impl Store {
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(storage)?;
         let epoch = check_owner(&tx, epoch)?;
-        tx.execute_batch(DDL).map_err(storage)?;
+        // SQLite asks for schema write permission even for an existing
+        // CREATE IF NOT EXISTS. A waiting Windows observer may update
+        // its verified scan state but must never be able to alter schema.
+        if !cfg!(windows)
+            || !tx
+                .query_row(
+                    "SELECT count(*)=5 FROM main.sqlite_schema WHERE
+                   (type='table' AND name IN ('live_intents','live_job_state',
+                     'live_scan_state','live_scan_checkpoint')) OR
+                   (type='trigger' AND name='clean_live_job' AND tbl_name='live_intents')",
+                    [],
+                    |r| r.get::<_, bool>(0),
+                )
+                .map_err(storage)?
+        {
+            tx.execute_batch(DDL).map_err(storage)?;
+        }
         if !dirty && crate::store::folders::has_pending(&tx)? {
             return Err("pending");
         }

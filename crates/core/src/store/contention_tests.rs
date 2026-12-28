@@ -398,3 +398,25 @@ fn scene_permission_cannot_be_changed_by_a_waiting_batch() {
     assert!(w.apply(&f.store, vec![batch]).is_err());
     assert!(f.store.capture().unwrap().is_none());
 }
+
+#[test]
+fn a_finished_scan_can_wait_without_recreating_the_schema() {
+    let f = Fixture::new();
+    let mut w = f.fork();
+    let peer = f.reopen();
+    peer.db.execute_batch("BEGIN IMMEDIATE").unwrap();
+    w.work.set_scan_dirty(f.epoch, true).unwrap();
+    let open = w.capture(&f.store).unwrap();
+    w.work.set_scan_dirty(f.epoch, false).unwrap();
+    let done = w.capture(&f.store).unwrap();
+    assert!(
+        w.work
+            .db
+            .execute_batch("CREATE TABLE unrelated(x)")
+            .is_err()
+    );
+    peer.db.execute_batch("ROLLBACK").unwrap();
+    w.apply(&f.store, vec![open, done]).unwrap();
+    let s = f.reopen();
+    assert!(crate::store::queue::clean_scan(&s.db, &s.cipher, f.epoch as i64).unwrap());
+}
