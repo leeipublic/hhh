@@ -296,7 +296,7 @@ pub fn run_observer<T>(work: impl FnOnce() -> T) -> T {
 }
 
 const QUIET: Duration = Duration::from_millis(750);
-// A Windows save stalled while the original occupies a reserved backup name.
+// A Windows save stalled while the original occupies a temporary backup name.
 // This is an upper bound on waiting, never evidence that two files are related.
 const REPLACE_WAIT: Duration = Duration::from_secs(3);
 // Only a live, small package with a verified index can use the early sample.
@@ -1952,7 +1952,8 @@ impl Tracker {
             }
         }
         #[cfg(windows)]
-        let reserved = self.reserved_backup(received, &event);
+        let reserved =
+            self.reserved_backup(received, &event) || self.adjacent_write(received, &event);
         #[cfg(not(windows))]
         let reserved = false;
         #[cfg(windows)]
