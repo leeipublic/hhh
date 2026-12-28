@@ -448,19 +448,32 @@ struct PendingEvent final : Microsoft::WRL::RuntimeClass<
     ComPtr<IMFMediaEventGenerator> source;
     ComPtr<IMFMediaEvent> received;
     HRESULT status = E_PENDING;
+    SRWLOCK lock = SRWLOCK_INIT;
+
+    // A timed-out subscription may never receive its callback. Cancel and
+    // Invoke race for the one source reference, never for the encoder.
+    ComPtr<IMFMediaEventGenerator> takeSource() noexcept {
+        AcquireSRWLockExclusive(&lock);
+        ComPtr<IMFMediaEventGenerator> lease = std::move(source);
+        ReleaseSRWLockExclusive(&lock);
+        return lease;
+    }
 
     ~PendingEvent() { if (ready) CloseHandle(ready); }
     STDMETHOD(GetParameters)(DWORD *, DWORD *) override { return E_NOTIMPL; }
     STDMETHOD(Invoke)(IMFAsyncResult *result) override {
-        status = source->EndGetEvent(result, &received);
+        auto lease = takeSource();
+        if (!lease) return S_OK; // already retired by the failed encode
+        status = lease->EndGetEvent(result, &received);
         SetEvent(ready);
         return S_OK;
     }
 };
 
-ComPtr<IMFMediaEvent> waitEvent(IMFMediaEventGenerator *events, ULONGLONG deadline) {
+ComPtr<IMFMediaEvent> waitEvent(IMFMediaEventGenerator *events, ULONGLONG deadline,
+                               ComPtr<PendingEvent> &request) {
     if (GetTickCount64() >= deadline) throw HRESULT_FROM_WIN32(ERROR_TIMEOUT);
-    auto request = Microsoft::WRL::Make<PendingEvent>();
+    request = Microsoft::WRL::Make<PendingEvent>();
     require(request && request->ready);
     request->source = events;
     check(events->BeginGetEvent(request.Get(), nullptr));
@@ -480,6 +493,20 @@ struct Encoder {
     ComPtr<IMFMediaEventGenerator> events;
     unsigned requests{};
     bool abandoned{};
+    ComPtr<PendingEvent> subscription;
+
+    int fail() noexcept {
+        // Once ProcessInput or output delivery has failed, the submitted
+        // samples and timestamps may no longer agree. Never drain or reuse
+        // this stream, and break the event queue -> callback -> source cycle
+        // before the driver is asked to shut down.
+        abandoned = true;
+        if (subscription) {
+            subscription->takeSource();
+            subscription.Reset();
+        }
+        return -1;
+    }
     struct Timing { int64_t pts, duration; };
     std::deque<Timing> pending;
     Avc avc;
@@ -549,7 +576,8 @@ struct Encoder {
                 // keep the original deadline across all events. Never reuse
                 // the transform after abandoning a pending subscription.
                 abandoned = true;
-                event = waitEvent(events.Get(), deadline);
+                event = waitEvent(events.Get(), deadline, subscription);
+                subscription.Reset();
                 abandoned = false;
             } else {
                 check(hr);
@@ -668,7 +696,7 @@ int hhh_enc_bgra(hhh_enc *enc, const uint8_t *bgra, uint32_t stride, int64_t pts
     try {
         enc->encode(bgra, stride, pts, duration, force != 0, out, ctx);
         return 0;
-    } catch (...) { return -1; }
+    } catch (...) { return enc->encoder->fail(); }
 }
 
 int hhh_enc_frame(hhh_enc *enc, const hhh_layer *layers, size_t count, int64_t pts, int64_t duration,
@@ -679,7 +707,7 @@ int hhh_enc_frame(hhh_enc *enc, const hhh_layer *layers, size_t count, int64_t p
             if (!enc->draw(layers[i])) return -4;
         enc->encode(enc->canvas.data(), 4 * enc->width, pts, duration, false, out, ctx);
         return 0;
-    } catch (...) { return -1; }
+    } catch (...) { return enc->encoder->fail(); }
 }
 
 int hhh_enc_solid(hhh_enc *enc, uint32_t rgb, uint32_t number, uint32_t noise,
@@ -706,12 +734,12 @@ int hhh_enc_solid(hhh_enc *enc, uint32_t rgb, uint32_t number, uint32_t noise,
         }
         enc->encode(enc->canvas.data(), 4 * w, pts, duration, false, out, ctx);
         return 0;
-    } catch (...) { return -1; }
+    } catch (...) { return enc->encoder->fail(); }
 }
 
 int hhh_enc_finish(hhh_enc *enc, hhh_sample_fn out, void *ctx) {
     try { enc->encoder->finish(out, ctx); return 0; }
-    catch (...) { return -1; }
+    catch (...) { return enc->encoder->fail(); }
 }
 int hhh_enc_hardware(hhh_enc *enc) { return enc->encoder->device.Get() != nullptr; }
 size_t hhh_enc_avcc(hhh_enc *enc, uint8_t *out, size_t limit) {

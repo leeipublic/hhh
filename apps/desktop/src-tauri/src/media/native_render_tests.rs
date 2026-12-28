@@ -792,3 +792,37 @@ fn measure_worker_result_path() {
 #[cfg(all(test, windows))]
 #[path = "windows/player_tests.rs"]
 mod player_tests;
+
+#[cfg(windows)]
+#[test]
+fn failed_encoder_is_terminal_and_a_new_stream_exports() {
+    let dir = tempfile::tempdir().unwrap();
+    let never = AtomicBool::new(false);
+    let mut failed = Encoder::new(320, 180, FPS).unwrap();
+    let start = std::time::Instant::now();
+    // Fail from inside native output delivery, with a real frame in flight.
+    let mut rejected = false;
+    for frame in 0..8 {
+        let result = failed.solid(RED, frame, 0, i64::from(frame) * STEP, STEP, &mut |_| {
+            rejected = true;
+            Err("injected sink error".into())
+        });
+        if rejected {
+            assert_eq!(result.unwrap_err(), "injected sink error");
+            break;
+        }
+        result.unwrap();
+    }
+    assert!(rejected);
+    assert!(failed.finish(&mut |_| Ok(())).is_err());
+    drop(failed);
+    let elapsed = start.elapsed();
+    assert!(elapsed < std::time::Duration::from_secs(10));
+    let (info, frames) = synth(1, 0, 1, BLUE, (320, 180));
+    let stored = result_source(&info, &frames);
+    let mp4 = export_mp4(&stored, info.id, dir.path(), "retry", &never).unwrap();
+    let observed = inspect_mp4(&mp4).unwrap();
+    assert_eq!(observed.frames, u64::from(FPS));
+    assert_eq!((observed.width, observed.height), (320, 180));
+    eprintln!("encoder failure and drop {elapsed:?}, retry export {observed:?}");
+}

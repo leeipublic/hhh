@@ -11,7 +11,11 @@ struct Events final : Microsoft::WRL::RuntimeClass<
     unsigned polls{}, subscriptions{};
     bool delayed{};
     HRESULT status = S_OK;
-    ~Events() { if (delivered) CloseHandle(delivered); }
+    HANDLE released{};
+    ~Events() {
+        if (delivered) CloseHandle(delivered);
+        if (released) SetEvent(released);
+    }
 
     STDMETHOD(GetEvent)(DWORD flags, IMFMediaEvent **event) override {
         ++polls;
@@ -74,6 +78,39 @@ void checkPixels() {
     std::puts("Padded BGRA and NV12 match the scalar transform");
 }
 
+
+// Drop the last external reference to a generator that will never send
+// another event. A callback retaining the source would keep both alive.
+void checkFailureCleanup(bool timeout) {
+    const auto start = GetTickCount64();
+    std::unique_ptr<hhh_enc, decltype(&hhh_enc_free)> encoder(
+        hhh_enc_new(320, 180, 30, 500000, 60), hhh_enc_free);
+    require(encoder != nullptr);
+    auto &codec = *encoder->encoder;
+    auto sink = [](void *, const uint8_t *, size_t, int64_t, int64_t, int) { return 0; };
+    // Real ProcessInput, synthetic fault on the first output event.
+    if (codec.events) codec.pump(false, sink, nullptr);
+    else codec.requests = 1;
+    auto fault = source();
+    auto released = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+    require(released != nullptr);
+    fault->released = released;
+    fault->delayed = timeout;
+    fault->status = E_FAIL;
+    codec.events = fault;
+    fault.Reset();
+    const int error = hhh_enc_solid(encoder.get(), 0xd02020, 0, 0, 0, 33333, sink, nullptr);
+    require(error == -1 && codec.abandoned);
+    require(hhh_enc_finish(encoder.get(), sink, nullptr) == -1);
+    encoder.reset();
+    require(WaitForSingleObject(released, 1000) == WAIT_OBJECT_0);
+    CloseHandle(released);
+    const auto elapsed = GetTickCount64() - start;
+    std::printf("encoder %s: error %d, released after %llu ms\n",
+                timeout ? "timeout" : "event failure", error, elapsed);
+    require(elapsed < 10000);
+}
+
 void expectFailure(Encoder &enc, HRESULT expected) {
     try {
         enc.pump(false, nullptr, nullptr);
@@ -88,6 +125,8 @@ void expectFailure(Encoder &enc, HRESULT expected) {
 int main() try {
     checkPixels();
     Runtime runtime;
+    checkFailureCleanup(true);
+    checkFailureCleanup(false);
     auto ready = source();
     Encoder first;
     first.events = ready;
