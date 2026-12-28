@@ -16,7 +16,7 @@ pub(super) enum Chain {
     Removed(Instant, PathBuf, Proof),
     From(Instant, PathBuf, Proof),
     Reserved(Instant, Reservation),
-    Leaving(Instant, PathBuf, Replaced, Option<Reservation>),
+    Leaving(Instant, PathBuf, Replaced, Option<Backup>),
     Aside(Instant, PathBuf, Replaced, PathBuf, Option<Box<Swap>>),
     Finishing(Instant, PathBuf, Replaced, Box<Swap>),
     Taking(Option<Instant>, PathBuf, Replaced, Fresh),
@@ -29,8 +29,14 @@ pub(super) struct Reservation {
     brief: bool,
 }
 
+pub(super) enum Backup {
+    Reserved(Reservation),
+    Editor(Instant, PathBuf),
+}
+
 /// Both files were identified while the original was in its backup slot.
 pub(super) struct Swap {
+    written: Option<Instant>,
     temp: PathBuf,
     new: Stamp,
 }
@@ -293,6 +299,21 @@ impl Tracker {
             reserved: false,
         })
     }
+    // The immediately preceding notices created and wrote document.ext.tmp.
+    // This can defer a deletion in the optional index, but is not a link.
+    pub(super) fn adjacent_write(&self, at: Instant, event: &Event) -> bool {
+        let (Some(Chain::Temp(first, temp, true)), [doc]) =
+            (self.save_chain.as_ref(), event.paths.as_slice())
+        else {
+            return false;
+        };
+        matches!(
+            event.kind,
+            EventKind::Modify(ModifyKind::Name(RenameMode::From))
+        ) && at.saturating_duration_since(*first) <= QUIET
+            && temp.with_extension("") == *doc
+    }
+
     // ReplaceFile without a caller-supplied backup creates and immediately
     // removes a temporary placeholder, then renames the original onto that
     // exact sibling. The name alone is not sufficient to join the history.
@@ -356,7 +377,34 @@ impl Tracker {
             return None;
         }
         Some(Box::new(Swap {
+            written: None,
             temp: fresh.name.clone(),
+            new,
+        }))
+    }
+    // Some editors first park the document at a temporary backup of their
+    // own. While both files are still there, check the old stamp against
+    // the recorded one and the fresh write against its creation notice.
+    // The second rename must then carry exactly that file to the document.
+    fn editor_swap(&self, backup: &Path, written: Instant, temp: PathBuf) -> Option<Box<Swap>> {
+        let (_, doc, old, removed) = self.rename_from.as_ref()?;
+        if *removed
+            || temp.with_extension("") != *doc
+            || !backup.extension()?.eq_ignore_ascii_case("tmp")
+            || !backup.file_name()?.as_encoded_bytes().starts_with(b"~")
+            || self.scope.stamp(backup).ok()? != *old
+        {
+            return None;
+        }
+        let new = self.scope.stamp(&temp).ok()?;
+        if new.identity() == old.identity()
+            || new.modified().elapsed().ok()? > written.elapsed() + Duration::from_millis(20)
+        {
+            return None;
+        }
+        Some(Box::new(Swap {
+            written: Some(written),
+            temp,
             new,
         }))
     }
@@ -365,6 +413,7 @@ impl Tracker {
     pub(super) fn replacement_event(&mut self, at: Instant, event: &Event) -> Option<Proof> {
         use Chain::*;
         let reserved = self.reserved_backup(at, event);
+        let adjacent = self.adjacent_write(at, event);
         let prior = self.save_chain.take();
         let [p] = event.paths.as_slice() else {
             return None;
@@ -433,7 +482,8 @@ impl Tracker {
             (prior, EventKind::Modify(ModifyKind::Name(RenameMode::From))) if eligible(p) => {
                 let was = self.replaced_version(p)?;
                 let name = match prior {
-                    Some(Reserved(_, name)) if reserved => Some(name),
+                    Some(Reserved(_, name)) if reserved => Some(Backup::Reserved(name)),
+                    Some(Temp(first, temp, true)) if adjacent => Some(Backup::Editor(first, temp)),
                     _ => None,
                 };
                 Some(Leaving(at, p.clone(), was, name))
@@ -442,12 +492,17 @@ impl Tracker {
                 Some(Leaving(first, dest, mut was, name)),
                 EventKind::Modify(ModifyKind::Name(RenameMode::To)),
             ) if recent(first) && p.parent() == dest.parent() && !eligible(p) => {
-                let slot = name.filter(|s| s.backup == *p);
-                was.reserved = slot.is_some();
-                let swap = if slot.is_some_and(|s| s.brief) {
-                    self.identified_swap(first, p, &was)
-                } else {
-                    None
+                let swap = match name {
+                    Some(Backup::Reserved(slot)) if slot.backup == *p => {
+                        was.reserved = true;
+                        slot.brief
+                            .then(|| self.identified_swap(first, p, &was))
+                            .flatten()
+                    }
+                    Some(Backup::Editor(written, temp)) if was.unread.is_empty() => {
+                        self.editor_swap(p, written, temp)
+                    }
+                    _ => None,
                 };
                 Some(Aside(first, dest, was, p.clone(), swap))
             }
@@ -476,7 +531,11 @@ impl Tracker {
                 Some(Finishing(first, dest, mut was, swap)),
                 EventKind::Modify(ModifyKind::Name(RenameMode::To)),
             ) if recent(first) && p == &dest => {
-                if self.scope.stamp(p).ok()? != swap.new {
+                if swap
+                    .written
+                    .is_some_and(|written| at.saturating_duration_since(written) > REPLACE_WAIT)
+                    || self.scope.stamp(p).ok()? != swap.new
+                {
                     return None;
                 }
                 was.aside = true;
@@ -689,6 +748,96 @@ mod tests {
             assert_eq!(proof.is_some(), case == "save", "{case}");
             if let Some(proof) = proof {
                 assert!(proof.valid(&tracker, &doc, &tracker.scope.open(&doc).unwrap()));
+            }
+        }
+    }
+
+    #[test]
+    fn a_slow_editor_swap_needs_the_exact_pair_in_the_gap() {
+        for case in [
+            "save",
+            "already moved",
+            "other name",
+            "no write",
+            "wrong backup",
+            "other original",
+            "changed backup",
+            "changed temporary",
+            "interrupted",
+            "too late",
+            "stale",
+        ] {
+            let tmp = tempfile::tempdir().unwrap();
+            let base = tmp.path().canonicalize().unwrap();
+            let root = base.join("project");
+            fs::create_dir(&root).unwrap();
+            let doc = root.join("연속.tscn");
+            let scene = |n| format!("[gd_scene format=3]\n[node name=\"{n}\" type=\"Node\"]\n");
+            fs::write(&doc, scene(1)).unwrap();
+            let mut t = Tracker::with_key(&root, &base.join("db"), &[], [7; 32]).unwrap();
+            t.reconcile().unwrap();
+            let temp = root.join(if case == "other name" {
+                "other.tscn.tmp"
+            } else {
+                "연속.tscn.tmp"
+            });
+            let backup = root.join(if case == "wrong backup" {
+                "연속.tscn~RF001.TMP"
+            } else {
+                "~backup.tmp"
+            });
+            let start = Instant::now();
+            let moved = if case == "stale" {
+                start + QUIET * 2
+            } else {
+                start
+            };
+            let end = moved
+                + if case == "too late" {
+                    REPLACE_WAIT + Duration::from_millis(1)
+                } else {
+                    Duration::from_millis(1620)
+                };
+            let mut event = |at, kind, path: &Path| {
+                t.event((at, Event::new(kind).add_path(path.to_owned())))
+                    .unwrap()
+            };
+            let create = EventKind::Create(CreateKind::File);
+            fs::write(&temp, scene(2)).unwrap();
+            if case == "other original" {
+                fs::rename(&doc, root.join("actual.tmp")).unwrap();
+                fs::write(&doc, scene(3)).unwrap();
+            }
+            fs::rename(&doc, &backup).unwrap();
+            if case == "changed backup" {
+                fs::write(&backup, scene(300)).unwrap();
+            }
+            if case == "already moved" {
+                fs::rename(&temp, &doc).unwrap();
+            }
+            // By the time the worker sees the write the first rename is
+            // already complete. Both endpoints must still be verifiable.
+            event(start, create, &temp);
+            if case != "no write" {
+                event(start, EventKind::Modify(ModifyKind::Any), &temp);
+            }
+            event(moved, rename(RenameMode::From), &doc);
+            event(moved, rename(RenameMode::To), &backup);
+            if case == "changed temporary" {
+                fs::write(&temp, scene(200)).unwrap();
+            }
+            if case == "interrupted" {
+                event(moved, create, &root.join("other.tmp"));
+            }
+            if case != "already moved" {
+                fs::rename(&temp, &doc).unwrap();
+            }
+            event(end, rename(RenameMode::From), &temp);
+            event(end, rename(RenameMode::To), &doc);
+            let proof = t.pending.jobs[&doc].replace.as_ref();
+            assert_eq!(proof.is_some(), case == "save", "{case}");
+            if let Some(proof) = proof {
+                assert!(proof.valid(&t, &doc, &t.scope.open(&doc).unwrap()));
             }
         }
     }
