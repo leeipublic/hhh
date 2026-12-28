@@ -505,6 +505,21 @@ struct Encoder {
             subscription->takeSource();
             subscription.Reset();
         }
+        // An asynchronous hardware transform can be waiting for another
+        // sample when output fails. ShutdownObject on a still-streaming MFT
+        // can block during stack unwinding. Cancel the stream without a
+        // drain, detach both client interfaces, then release the activation.
+        if (mft) {
+            mft->ProcessMessage(MFT_MESSAGE_COMMAND_FLUSH, 0);
+            mft->ProcessMessage(MFT_MESSAGE_NOTIFY_END_STREAMING, 0);
+        }
+        pending.clear();
+        events.Reset();
+        mft.Reset();
+        if (device) {
+            device->ShutdownObject();
+            device.Reset();
+        }
         return -1;
     }
     struct Timing { int64_t pts, duration; };

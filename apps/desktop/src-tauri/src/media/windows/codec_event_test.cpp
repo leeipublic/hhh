@@ -101,6 +101,9 @@ void checkFailureCleanup(bool timeout) {
     fault.Reset();
     const int error = hhh_enc_solid(encoder.get(), 0xd02020, 0, 0, 0, 33333, sink, nullptr);
     require(error == -1 && codec.abandoned);
+    // The driver must already be retired when the error reaches Rust.
+    // Panic unwinding or dropping the capture track must not enter it again.
+    require(!codec.device && !codec.mft && !codec.events && codec.pending.empty());
     require(hhh_enc_finish(encoder.get(), sink, nullptr) == -1);
     encoder.reset();
     require(WaitForSingleObject(released, 1000) == WAIT_OBJECT_0);
