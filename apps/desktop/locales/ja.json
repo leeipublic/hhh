@@ -1819,6 +1819,7 @@
     "recordStart.finish": "記録を終了",
     "recordStart.consent": "アプリの権限が変わりました。選択を確認してください。",
     "recordStart.otherFormats": "追加形式は「その他のファイルの変更」を選択したときのみ比較します。",
-    "windowImages.stopped": "保存エラーで画面画像の保存を停止しました。保存済み {n} 枚。"
+    "windowImages.stopped": "保存エラーで画面画像の保存を停止しました。保存済み {n} 枚。",
+    "recordStart.stopOne": "片方だけ停止"
   }
 }

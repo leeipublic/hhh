@@ -1819,6 +1819,7 @@
     "recordStart.finish": "结束记录",
     "recordStart.consent": "应用权限已更改，请确认选择。",
     "recordStart.otherFormats": "仅当选择“其他文件更改”时，才会比较额外格式。",
-    "windowImages.stopped": "存储错误，已停止保存窗口图片。已保存 {n} 张。"
+    "windowImages.stopped": "存储错误，已停止保存窗口图片。已保存 {n} 张。",
+    "recordStart.stopOne": "仅停止一项"
   }
 }

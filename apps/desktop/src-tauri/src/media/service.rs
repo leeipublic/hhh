@@ -549,6 +549,7 @@ impl Drop for PickGuard {
 
 struct Pending {
     _release: PickGuard,
+    active_owner: Option<String>,
     prepare: Option<Preparation>,
     armed: bool,
     epoch: u64,
@@ -591,6 +592,8 @@ struct Writer {
     /// A flushed buffer that did not end at a keyframe: wait for one.
     need_key: bool,
     stream_id: String,
+    images: bool,
+    video: bool,
     image_error: Option<GapReason>,
     image_count: u64,
     scope: u64,
@@ -891,6 +894,7 @@ impl Media {
             );
         self.tokens.push(Pending {
             _release: release,
+            active_owner: None,
             prepare: None,
             armed: false,
             epoch,
@@ -908,6 +912,29 @@ impl Media {
             name,
             expires_at: now_ms() + ttl.as_millis() as u64,
         })
+    }
+
+    /// Ordinary picks in an active session have no start plan. Bind them
+    /// to the login that opened the system picker before returning the token.
+    pub fn bind_owner(&mut self, token: &str, owner: String) -> Result<()> {
+        let p = self
+            .tokens
+            .iter_mut()
+            .find(|p| p.token == token)
+            .ok_or("expired")?;
+        if p.prepare.is_some() || p.active_owner.is_some() {
+            return Err("stale");
+        }
+        p.active_owner = Some(owner);
+        Ok(())
+    }
+
+    pub fn active_owner(&self, token: &str) -> Result<String> {
+        self.tokens
+            .iter()
+            .find(|p| p.token == token)
+            .and_then(|p| p.active_owner.clone())
+            .ok_or("stale")
     }
 
     pub fn prepare(&mut self, token: &str, prep: Preparation) -> Result<()> {
@@ -1284,6 +1311,8 @@ impl Media {
             seq: 0,
             need_key: false,
             stream_id: uuid::Uuid::new_v4().to_string(),
+            images: sampler.images(),
+            video: sampler.video().is_some(),
             image_error: None,
             image_count: 0,
             scope: pending.scope,
@@ -1331,6 +1360,53 @@ impl Media {
                 })
             }
         }
+    }
+
+    /// Stop one output without resetting the other output's clock,
+    /// capture permission or change history. This operation never enables one.
+    pub fn stop_output(
+        &mut self,
+        project: &str,
+        run: &str,
+        track: &str,
+        output: super::commands::Output,
+    ) -> Result<Stopped> {
+        let (owner, run) = parse_id(run, 'r')?;
+        let (source, track) = parse_id(track, 't')?;
+        let live = self.runs.get_mut(project).ok_or("stale")?;
+        if owner != project || source != project || live.run != run {
+            return Err("stale");
+        }
+        let i = live
+            .tracks
+            .iter()
+            .position(|w| w.id == track)
+            .ok_or("stale")?;
+        let w = &mut live.tracks[i];
+        let handle = w.handle.as_ref().ok_or("stale")?;
+        if !w.images || !w.video || !w.gate.is_open() {
+            return Err("stale");
+        }
+        let now = live.clock.now_us();
+        let stopped_at = utc(live.clock.origin_utc_ms(), now) as u64;
+        self.dirty = true;
+        match output {
+            super::commands::Output::Images => {
+                handle.stream().disable_images();
+                w.images = false;
+            }
+            super::commands::Output::Video => {
+                handle.stream().disable_video();
+                w.video = false;
+                self.flush(project, i, Some(now));
+                self.runs.get_mut(project).ok_or("stale")?.tracks[i].buffer = None;
+                self.existing(project)?.end_track(track, now)?;
+            }
+        }
+        Ok(Stopped {
+            stopped_at,
+            state: "stopped",
+        })
     }
 
     /// Closes one window's gate, releases its stream, writes what it kept
@@ -1409,7 +1485,8 @@ impl Media {
         };
         writer.reason = reason;
         let id = writer.id;
-        if live.run > 0
+        if writer.video
+            && live.run > 0
             && let Some(store) = self.stores.get_mut(project)
         {
             if let Some((from, reason)) = writer.final_gap.take()
@@ -1541,7 +1618,7 @@ impl Media {
             } => {
                 let live = self.runs.get_mut(&project).unwrap();
                 let w = &mut live.tracks[i];
-                if !live.sampler.images() || !w.gate.is_open() || !w.gate.keeps(generation, pts) {
+                if !w.images || !w.gate.is_open() || !w.gate.keeps(generation, pts) {
                     return;
                 }
                 let Some(handle) = w.handle.as_ref() else {
@@ -1579,8 +1656,9 @@ impl Media {
                             GapReason::Encoder
                         };
                         w.image_error = Some(reason);
+                        w.images = false;
                         self.dirty = true;
-                        if live.sampler.video().is_some() {
+                        if w.video {
                             handle.stream().disable_images();
                         } else {
                             let id = w.id;
@@ -1590,6 +1668,9 @@ impl Media {
                 }
             }
             Event::Segment { format, .. } => {
+                if !self.runs[&project].tracks[i].video {
+                    return;
+                }
                 self.flush(&project, i, None);
                 let writer = &mut self.runs.get_mut(&project).unwrap().tracks[i];
                 writer.need_key = false;
@@ -1608,7 +1689,7 @@ impl Media {
                 let writer = &live.tracks[i];
                 // Checked again just before keeping: a stop is never
                 // queued behind samples.
-                if !writer.gate.keeps(writer.generation, sample.pts_us) {
+                if !writer.video || !writer.gate.keeps(writer.generation, sample.pts_us) {
                     return;
                 }
                 // A timer flush cannot know when the next smart picture starts.
@@ -1666,7 +1747,8 @@ impl Media {
                 live.tracks[i].state = "gap";
                 live.tracks[i].reason = Some(reason);
                 self.dirty = true;
-                if run > 0
+                if live.tracks[i].video
+                    && run > 0
                     && let Some(store) = self.stores.get_mut(&project)
                 {
                     let _ = store.add_gap(run, Some(id), span, reason);
@@ -1859,9 +1941,10 @@ impl Media {
             status.run = Some(id_of(project, 'r', live.run));
             status.mode = live.mode;
             status.image_error = live.tracks.iter().find_map(|w| w.image_error);
-            status.images =
-                live.sampler.images() && live.tracks.iter().any(|w| w.image_error.is_none());
-            status.video = live.sampler.video().is_some();
+            status.add_images = live.sampler.images();
+            status.add_video = live.sampler.video().is_some();
+            status.images = live.tracks.iter().any(|w| w.images && w.ended_ms.is_none());
+            status.video = live.tracks.iter().any(|w| w.video && w.ended_ms.is_none());
             status.image_count = live.tracks.iter().map(|t| t.image_count).sum();
             status.state = if live.tracks.iter().any(|w| w.ended_ms.is_none()) {
                 "recording"
@@ -1894,11 +1977,13 @@ impl Media {
                         && w.gate.is_open()
                         && let Some(first) = w.first_frame
                     {
-                        images |= live.sampler.images() && w.image_error.is_none();
-                        video |= live.sampler.video().is_some();
+                        images |= w.images;
+                        video |= w.video;
                         earliest = Some(earliest.map_or(first, |prev| prev.min(first)));
                     }
                     TrackStatus {
+                        images: w.images,
+                        video: w.video,
                         id: id_of(project, 't', w.id),
                         name: labels
                             .and_then(|n| n.tracks.get(&w.id))

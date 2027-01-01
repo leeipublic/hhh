@@ -1819,6 +1819,7 @@
     "recordStart.finish": "기록 종료",
     "recordStart.consent": "앱 기록 권한이 바뀌었어요. 이번 선택을 확인해 주세요.",
     "recordStart.otherFormats": "추가 형식은 ‘다른 파일 변경’을 선택한 기록에서만 비교해요.",
-    "windowImages.stopped": "공간이나 저장 오류로 창 이미지 보관이 멈췄어요. 지금까지 {n}장 보관했어요."
+    "windowImages.stopped": "공간이나 저장 오류로 창 이미지 보관이 멈췄어요. 지금까지 {n}장 보관했어요.",
+    "recordStart.stopOne": "하나만 중지"
   }
 }

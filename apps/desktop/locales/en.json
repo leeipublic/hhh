@@ -1838,6 +1838,7 @@
     "recordStart.finish": "End recording",
     "recordStart.consent": "App permissions changed. Review this choice.",
     "recordStart.otherFormats": "Additional formats are compared only when Changes to other files is selected.",
-    "windowImages.stopped": "Window image storage stopped due to a storage error. Images saved: {n}."
+    "windowImages.stopped": "Window image storage stopped due to a storage error. Images saved: {n}.",
+    "recordStart.stopOne": "Stop one output"
   }
 }

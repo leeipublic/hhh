@@ -214,6 +214,12 @@ fn main() {
     menu_catalog();
     match std::env::var("CARGO_CFG_TARGET_OS").as_deref() {
         Ok("macos") => {
+            println!("cargo:rerun-if-changed=src/media/macos/image.m");
+            cc::Build::new()
+                .file("src/media/macos/image.m")
+                .flag("-fobjc-arc")
+                .flag("-fblocks")
+                .compile("hhh_image");
             println!("cargo:rerun-if-changed=src/icon.m");
             cc::Build::new()
                 .file("src/icon.m")
@@ -245,6 +251,16 @@ fn main() {
             if cfg!(feature = "screen-recording") {
                 windows_media();
             }
+            println!("cargo:rerun-if-changed=src/media/windows/image.cpp");
+            println!("cargo:rerun-if-changed=src/media/windows/paint.h");
+            cc::Build::new()
+                .cpp(true)
+                .std("c++17")
+                .flag("/EHsc")
+                .file("src/media/windows/image.cpp")
+                .compile("hhh_image");
+            println!("cargo:rustc-link-lib=windowscodecs");
+            println!("cargo:rustc-link-lib=user32");
             println!("cargo:rerun-if-changed=src/icon.c");
             cc::Build::new().file("src/icon.c").compile("hhh_icons");
             println!("cargo:rustc-link-lib=shell32");
@@ -357,8 +373,6 @@ fn windows_media() {
     }
     native.compile("hhh_media");
     for library in [
-        "windowscodecs",
-        "ole32",
         "d3d11",
         "d3dcompiler",
         "dxgi",

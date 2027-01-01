@@ -116,6 +116,8 @@ pub struct WindowName {
 #[derive(Clone, Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct TrackStatus {
+    pub images: bool,
+    pub video: bool,
     pub id: String,
     #[serde(flatten)]
     pub name: WindowName,
@@ -145,6 +147,8 @@ pub struct RenderStatus {
 #[derive(Clone, Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct MediaStatus {
+    pub add_images: bool,
+    pub add_video: bool,
     pub images: bool,
     pub video: bool,
     pub image_count: u64,
@@ -178,6 +182,8 @@ impl MediaStatus {
     pub fn off(project: String) -> Self {
         Self {
             project,
+            add_images: false,
+            add_video: false,
             images: false,
             video: false,
             image_error: None,
@@ -445,7 +451,9 @@ pub(crate) async fn media_pick(
     let _ = request;
     background(move || {
         let capture = service(&app).capture()?;
+        let owner = crate::record_options::identity(&app).1;
         let check = |project: String, session: String| {
+            crate::record_options::check(&app, &owner)?;
             app.state::<Host>()
                 .call(move |p| p.media_check(&project, &session, Some(scope_revision)))
         };
@@ -454,10 +462,16 @@ pub(crate) async fn media_pick(
         let picked = capture.pick(&EXCLUDED).map_err(service::pick_error)?;
         let mut release = service::PickGuard(Some(capture), picked.token);
         // The session may have stopped while the picker was open.
-        check(project.clone(), session.clone())?;
+        if check(project.clone(), session.clone())? != (epoch, db.clone()) {
+            return Err("stale");
+        }
+        let current = app.clone();
         let selection = service(&app).call(move |m| {
+            crate::record_options::check(&current, &owner)?;
             release.0.take();
-            m.register(picked, project, session, scope_revision, db, epoch)
+            let selection = m.register(picked, project, session, scope_revision, db, epoch)?;
+            m.bind_owner(&selection.token, owner)?;
+            Ok(selection)
         })?;
         // The system picker may have left the selected application in front.
         // Restore hhh once, only after the selection survived both checks.
@@ -495,17 +509,25 @@ pub(crate) async fn media_start(
         let svc = service(&app);
         svc.capture()?;
         // A token picked for another session is refused when it is taken.
-        let (scope, prepared) = {
+        let (scope, prepared, owner) = {
             let (project, token) = (project.clone(), token.clone());
-            svc.call(move |m| m.prepared(&token, &project))?
+            svc.call(move |m| {
+                let (scope, prepared) = m.prepared(&token, &project)?;
+                let owner = match &prepared {
+                    Some(prep) => prep.owner.clone(),
+                    None => m.active_owner(&token)?,
+                };
+                Ok((scope, prepared, owner))
+            })?
         };
         let (epoch, effective_scope) = {
             let (project, session) = (project.clone(), session.clone());
             let current = app.clone();
             let candidate = prepared.clone();
+            let expected = owner.clone();
             app.state::<Host>().call(move |p| {
+                crate::record_options::check(&current, &expected)?;
                 let effective = if let Some(prep) = candidate {
-                    crate::record_options::check(&current, &prep.owner)?;
                     p.prepared_scope(&project, &session, scope, &prep)?
                 } else {
                     scope
@@ -527,8 +549,8 @@ pub(crate) async fn media_start(
         };
         let current = app.clone();
         svc.call(move |m| {
-            if let Some(prep) = prepared {
-                crate::record_options::check(&current, &prep.owner)?;
+            crate::record_options::check(&current, &owner)?;
+            if prepared.is_some() {
                 m.confirm_scope(&start.token, scope, effective_scope)?;
             }
             m.start_outputs(start, epoch, images.unwrap_or(false), video.unwrap_or(true))
@@ -544,6 +566,33 @@ fn image_db(app: &AppHandle, project: &str, session: Option<&str>) -> Result<std
         .call(move |p| p.window_image_db(&project, session.as_deref()))
 }
 
+/// In a build without capture, keep local viewing and deletion available.
+/// Never create media directories or a key to answer an archive query.
+fn image_access<T: Send + 'static>(
+    app: &AppHandle,
+    project: String,
+    db: std::path::PathBuf,
+    action: impl FnOnce(Option<&mut super::store::Store>) -> Result<T> + Send + 'static,
+) -> Result<T> {
+    let svc = service(app);
+    if svc.running() {
+        return svc.call(move |m| action(m.image_store(&project, &db)?));
+    }
+    static ARCHIVE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let _guard = ARCHIVE.lock().map_err(|_| "busy")?;
+    let records = hhh_core::watch::records_folder(
+        &app.path().local_data_dir().map_err(|_| "path")?,
+        hhh_core::edition::current()?,
+    );
+    let dir = super::store::media_dir(&records, &project)?;
+    if !dir.join("index.sqlite").is_file() {
+        return action(None);
+    }
+    let key = hhh_core::vault::existing_project_key(&db)?;
+    let mut store = super::store::Store::open(&dir, key, &project)?;
+    action(Some(&mut store))
+}
+
 #[tauri::command]
 pub(crate) async fn window_images(
     app: AppHandle,
@@ -551,12 +600,8 @@ pub(crate) async fn window_images(
     session: Option<String>,
 ) -> Result<Vec<super::store::WindowImage>> {
     background(move || {
-        let svc = service(&app);
-        if !svc.running() {
-            return Ok(vec![]);
-        }
         let db = image_db(&app, &project, session.as_deref())?;
-        svc.call(move |m| match m.image_store(&project, &db)? {
+        image_access(&app, project, db, move |store| match store {
             Some(store) => store.images(session.as_deref()),
             None => Ok(vec![]),
         })
@@ -577,8 +622,8 @@ pub(crate) async fn window_image_delete(
     background(move || {
         let _guard = VIEWER.try_lock().map_err(|_| "busy")?;
         let db = image_db(&app, &project, session.as_deref())?;
-        service(&app).call(move |m| {
-            m.image_store(&project, &db)?
+        image_access(&app, project, db, move |store| {
+            store
                 .ok_or("unknown")?
                 .delete_image(&id, session.as_deref())
         })
@@ -596,22 +641,20 @@ pub(crate) async fn window_image_open(
     background(move || {
         let db = image_db(&app, &project, session.as_deref())?;
         let _guard = VIEWER.try_lock().map_err(|_| "busy")?;
-        let bytes = service(&app).call(move |m| {
-            m.image_store(&project, &db)?
-                .ok_or("unknown")?
-                .image(&id, session.as_deref())
+        let bytes = image_access(&app, project, db, move |store| {
+            store.ok_or("unknown")?.image(&id, session.as_deref())
         })?;
         show_image(&bytes)
     })
     .await
 }
 
-#[cfg(not(all(feature = "screen-recording", any(windows, target_os = "macos"))))]
+#[cfg(not(any(windows, target_os = "macos")))]
 fn show_image(_bytes: &[u8]) -> Result<()> {
     Err("unsupported")
 }
 
-#[cfg(all(feature = "screen-recording", any(windows, target_os = "macos")))]
+#[cfg(any(windows, target_os = "macos"))]
 fn show_image(bytes: &[u8]) -> Result<()> {
     unsafe extern "C" {
         fn hhh_show_image(data: *const u8, len: usize) -> i32;
@@ -637,19 +680,34 @@ pub(crate) async fn media_add(
         let masks = self::masks(masks)?;
         let svc = service(&app);
         svc.capture()?;
-        let (session, scope) = {
+        let (session, scope, owner) = {
             let (project, token) = (project.clone(), token.clone());
-            svc.call(move |m| m.peek(&token, &project))?
+            svc.call(move |m| {
+                let (session, scope) = m.peek(&token, &project)?;
+                Ok((session, scope, m.active_owner(&token)?))
+            })?
         };
+        crate::record_options::check(&app, &owner)?;
         let epoch = {
             let project = project.clone();
             app.state::<Host>()
                 .call(move |p| p.media_check(&project, &session, Some(scope)))?
                 .0
         };
-        svc.call(move |m| m.add(&project, &run, &token, masks, request, epoch))
+        let current = app.clone();
+        svc.call(move |m| {
+            crate::record_options::check(&current, &owner)?;
+            m.add(&project, &run, &token, masks, request, epoch)
+        })
     })
     .await
+}
+
+#[derive(Clone, Copy, Debug, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Output {
+    Images,
+    Video,
 }
 
 #[tauri::command]
@@ -659,9 +717,18 @@ pub(crate) async fn media_stop(
     run: String,
     track: Option<String>,
     request: String,
+    output: Option<Output>,
 ) -> Result<Stopped> {
     let _ = request;
-    background(move || service(&app).call(move |m| m.stop(&project, &run, track.as_deref()))).await
+    background(move || {
+        service(&app).call(move |m| match output {
+            None => m.stop(&project, &run, track.as_deref()),
+            Some(output) => {
+                m.stop_output(&project, &run, track.as_deref().ok_or("invalid")?, output)
+            }
+        })
+    })
+    .await
 }
 
 /// Stops every window recording at once. The gates close here, before
@@ -1028,7 +1095,7 @@ mod tests {
         assert_eq!(
             json,
             serde_json::json!({
-                "project": "p",
+                "project": "p", "addImages":false,"addVideo":false,
                 "mode": "smart",
                 "state": "off", "images":false, "video":false,"imageCount":0,
                 "tracks": [],

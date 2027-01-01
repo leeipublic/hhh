@@ -269,6 +269,7 @@ struct State {
     images: Selector,
     image_ready: bool,
     image_disabled: bool,
+    video_disabled: bool,
     sampler: Sampler,
     format: Option<Format>,
     /// Whether the current format's segment was opened in the channel.
@@ -329,6 +330,7 @@ impl Stream {
                 images: Selector::default(),
                 image_ready: false,
                 image_disabled: false,
+                video_disabled: false,
                 sampler: Sampler::new(config.mode),
                 format: None,
                 open: false,
@@ -415,7 +417,7 @@ impl Stream {
             state.images.reset();
             return false;
         }
-        if self.mode == Mode::Images {
+        if self.mode == Mode::Images || state.video_disabled {
             if state.broken.take().is_some() {
                 state.image_ready = false;
             }
@@ -470,6 +472,13 @@ impl Stream {
         self.gate.is_open()
             && self.gate.keeps(self.generation, pts)
             && self.state().images.pending(pts)
+    }
+
+    pub(super) fn disable_video(&self) {
+        let mut state = self.state();
+        state.video_disabled = true;
+        state.image_ready = false;
+        state.scores.clear();
     }
 
     pub(super) fn disable_images(&self) {
@@ -563,6 +572,9 @@ impl Stream {
         if state.ended {
             return 0;
         }
+        if state.video_disabled {
+            return flag::DROP_HELD;
+        }
         // A thumbnail of the wrong size counts as a change for video only.
         let decision = state.sampler.frame(pts, thumb);
         self.note(&mut state, decision)
@@ -572,6 +584,9 @@ impl Stream {
     /// ending (`stop == true`): keep the held candidate.
     pub fn confirm(&self, stop: bool) -> u32 {
         let mut state = self.state();
+        if state.video_disabled {
+            return flag::DROP_HELD;
+        }
         let decision = if stop {
             state.images.reset();
             state.sampler.boundary()
@@ -694,6 +709,9 @@ impl Stream {
     /// dropping frames from the middle of a group of pictures.
     pub fn sample(&self, pts: Us, key: bool, data: Vec<u8>) {
         let mut state = self.state();
+        if state.video_disabled {
+            return;
+        }
         let change = loop {
             match state.scores.front() {
                 Some(kept) if kept.pts < pts => {

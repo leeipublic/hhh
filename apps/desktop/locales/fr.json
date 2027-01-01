@@ -1838,6 +1838,7 @@
     "recordStart.finish": "Terminer l’enregistrement",
     "recordStart.consent": "Les autorisations des apps ont changé. Vérifiez ce choix.",
     "recordStart.otherFormats": "Les formats supplémentaires sont comparés si vous choisissez Modifications des autres fichiers.",
-    "windowImages.stopped": "Erreur de stockage. Enregistrement des images arrêté ({n} enregistrées)."
+    "windowImages.stopped": "Erreur de stockage. Enregistrement des images arrêté ({n} enregistrées).",
+    "recordStart.stopOne": "Arrêter une capture"
   }
 }

@@ -5,6 +5,7 @@
 import { t as localize } from "./i18n.js";
 import { useEffect, useId, useLayoutEffect, useRef, useState } from "react";
 import { output } from "./recordOptions";
+import { useSlots, useSnapshot } from "./slots";
 import { Icon } from "./Icons";
 import { mediaMessage, gapText } from "./errorText";
 import type { Project, Session } from "./log";
@@ -61,6 +62,10 @@ const presets = (): [string, Mask][] => [
   [localize("windowCapture.rightPanel"), { x: 0.75, y: 0, w: 0.25, h: 1 }],
 ];
 
+function discard(token: string) {
+  void media("media_discard", { token }).catch(() => {});
+}
+
 export function WindowCapture({
   choices,
   add,
@@ -100,13 +105,23 @@ export function WindowCapture({
   useEffect(() => setFresh(undefined), [status]);
   const now = fresh ?? status;
   const session = active?.state === "running" ? active : undefined;
-  // A pause or another session discards the chosen window: the person
-  // picks and confirms again, and the dialog never comes back by itself.
+  const run = now?.run;
+  const data = useSnapshot();
+  const { recordingContext } = useSlots();
+  const generation = data && recordingContext?.(data)?.generation;
+  // A selection must never migrate to a different login, session or run.
   const selection = useRef(0);
   useLayoutEffect(() => {
     selection.current++;
     pick(undefined);
-  }, [p.id, p.scopeRevision, session?.id]);
+    fail(undefined);
+    return () => {
+      selection.current++;
+    };
+  }, [p.id, p.scopeRevision, session?.id, generation, run, choices]);
+  useLayoutEffect(() => {
+    if (choices && picked) return () => discard(picked.token);
+  }, [choices, picked]);
   // The confirmation closes on a failure; its reason sits below the button
   // and can be outside a small window.
   useEffect(() => {
@@ -118,15 +133,22 @@ export function WindowCapture({
   const live = tracks.filter(
     (t) => t.state !== "stopped" && t.state !== "failed",
   );
-  const run = now?.run;
+  // New windows inherit what was approved for the run, even after one
+  // output has stopped on an existing window.
+  const outputs =
+    choices && run
+      ? output({ images: !!now?.addImages, video: !!now?.addVideo })
+      : undefined;
   const full = live.length >= (support?.maxWindows ?? 0);
   const reload = () =>
     media("media_status", { project: p.id }).then(
       (v) => alive.current && v && setFresh(v),
       () => {},
     );
+  const cannotChoose = busy || full || !!(choices && (run ? !outputs : !add));
   async function choose() {
-    if (!session) return;
+    if (!session || cannotChoose) return;
+    if (choices && !run) return add?.();
     const current = ++selection.current;
     const valid = () => alive.current && current === selection.current;
     block(true);
@@ -139,6 +161,7 @@ export function WindowCapture({
         request: requestId(),
       });
       if (valid()) pick(v);
+      else if (choices) discard(v.token);
     } catch (code) {
       if (valid()) fail(String(code));
     } finally {
@@ -306,7 +329,7 @@ export function WindowCapture({
                 <span>
                   <b>{windowLabel(t)}</b> ·{" "}
                   {choices && t.state === "recording"
-                    ? now?.video
+                    ? (t.video ?? now?.video)
                       ? localize("recordStart.recording")
                       : localize("recordStart.summaryImages")
                     : trackText(t)}
@@ -319,6 +342,38 @@ export function WindowCapture({
                 {" · "}
                 {bytes(t.bytes)}
               </small>
+              {choices &&
+                run &&
+                t.images &&
+                t.video &&
+                t.state === "recording" && (
+                  <details>
+                    <summary>{localize("recordStart.stopOne")}</summary>
+                    {(["images", "video"] as const).map((output) => (
+                      <button
+                        key={output}
+                        className="border"
+                        disabled={stopping.includes(t.id)}
+                        onClick={() =>
+                          halt(t.id, () =>
+                            media("media_stop", {
+                              project: p.id,
+                              run,
+                              track: t.id,
+                              output,
+                              request: requestId(),
+                            }),
+                          )
+                        }
+                      >
+                        <Icon name={output === "images" ? "screen" : "stop"} />
+                        {output === "images"
+                          ? localize("native.stopImages")
+                          : localize("native.stopVideo")}
+                      </button>
+                    ))}
+                  </details>
+                )}
               {run && t.state !== "stopped" && t.state !== "failed" && (
                 <button
                   className="border"
@@ -373,10 +428,8 @@ export function WindowCapture({
       <div className="actions">
         <button
           className="border"
-          disabled={
-            !available || !session || busy || full || (choices && !run && !add)
-          }
-          onClick={choices && !run ? add : choose}
+          disabled={!available || !session || cannotChoose}
+          onClick={choose}
         >
           <Icon name="plus" />
           {localize("windowCapture.addWindow")}
@@ -410,20 +463,16 @@ export function WindowCapture({
           <div role="alert" ref={reason}>
             {mediaMessage(problem)}{" "}
             {available && session && (
-              <button onClick={choose} disabled={busy || full}>
+              <button onClick={choose} disabled={cannotChoose}>
                 {localize("windowCapture.chooseAgain")}
               </button>
             )}
           </div>
         ))}
-      {picked && session && (
+      {picked && session && (!choices || outputs) && (
         <ConfirmWindow
-          outputs={
-            choices && now
-              ? output({ images: !!now.images, video: !!now.video })
-              : undefined
-          }
-          video={now?.video}
+          outputs={outputs}
+          video={choices ? now?.addVideo : now?.video}
           picked={picked}
           adding={!!run}
           emergencyButton={emergencyButton}
@@ -432,13 +481,7 @@ export function WindowCapture({
           remaining={now?.remainingBytes}
           auto={now?.autoTimelapse}
           busy={busy}
-          close={() => {
-            if (choices)
-              void media("media_discard", { token: picked.token }).catch(
-                () => {},
-              );
-            pick(undefined);
-          }}
+          close={() => pick(undefined)}
           confirm={async (choice) => {
             if (Date.now() > picked.expiresAt) {
               pick(undefined);

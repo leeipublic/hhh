@@ -1836,6 +1836,7 @@
     "recordStart.finish": "Termina registrazione",
     "recordStart.consent": "Le autorizzazioni delle app sono cambiate. Verifica la scelta.",
     "recordStart.otherFormats": "I formati aggiuntivi vengono confrontati solo selezionando Modifiche agli altri file.",
-    "windowImages.stopped": "Errore di archiviazione. Acquisizione immagini interrotta ({n} salvate)."
+    "windowImages.stopped": "Errore di archiviazione. Acquisizione immagini interrotta ({n} salvate).",
+    "recordStart.stopOne": "Interrompi una sola acquisizione"
   }
 }

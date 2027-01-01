@@ -63,6 +63,8 @@ export function windowLabel(window?: WindowName) {
 }
 
 export type MediaTrack = WindowName & {
+  images?: boolean;
+  video?: boolean;
   id: string;
   ordinal: number;
   state: TrackState;
@@ -75,6 +77,8 @@ export type MediaTrack = WindowName & {
   masks?: number;
 };
 export type MediaStatus = {
+  addImages?: boolean;
+  addVideo?: boolean;
   images?: boolean;
   video?: boolean;
   imageCount?: number;
@@ -203,7 +207,13 @@ type Commands = {
     Started,
   ];
   media_stop: [
-    { project: string; run: string; track?: string; request: string },
+    {
+      project: string;
+      run: string;
+      track?: string;
+      request: string;
+      output?: "images" | "video";
+    },
     { stoppedAt: number; state: string },
   ];
   media_stop_all: [Record<string, never>, Record<string, never>];

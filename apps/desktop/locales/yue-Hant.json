@@ -1819,6 +1819,7 @@
     "recordStart.finish": "結束記錄",
     "recordStart.consent": "程式權限已更改，請確認選擇。",
     "recordStart.otherFormats": "揀咗「其他檔案變更」先會比較額外格式。",
-    "windowImages.stopped": "儲存出錯，已停止儲存視窗圖片。已儲存 {n} 張。"
+    "windowImages.stopped": "儲存出錯，已停止儲存視窗圖片。已儲存 {n} 張。",
+    "recordStart.stopOne": "只停止一項"
   }
 }

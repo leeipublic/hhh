@@ -1838,6 +1838,7 @@
     "recordStart.finish": "Finalizar registro",
     "recordStart.consent": "Los permisos de las apps cambiaron. Revisa esta opción.",
     "recordStart.otherFormats": "Solo se comparan formatos adicionales si seleccionas Cambios en otros archivos.",
-    "windowImages.stopped": "Error de almacenamiento. Se detuvo la captura de imágenes ({n} guardadas)."
+    "windowImages.stopped": "Error de almacenamiento. Se detuvo la captura de imágenes ({n} guardadas).",
+    "recordStart.stopOne": "Detener solo una captura"
   }
 }

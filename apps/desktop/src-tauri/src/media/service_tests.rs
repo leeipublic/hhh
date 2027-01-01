@@ -403,6 +403,23 @@ fn a_user_link_is_kept_with_its_revision() {
 }
 
 #[test]
+fn active_window_pick_keeps_its_issuing_login_until_discard() {
+    let rig = rig();
+    let token = rig.pick(SESSION);
+    rig.svc
+        .call(move |m| {
+            assert_eq!(m.active_owner(&token), Err("stale"));
+            m.bind_owner(&token, "login-a".into())?;
+            assert_eq!(m.bind_owner(&token, "login-b".into()), Err("stale"));
+            assert_eq!(m.active_owner(&token)?, "login-a");
+            m.discard(&token);
+            assert_eq!(m.active_owner(&token), Err("stale"));
+            Ok(())
+        })
+        .unwrap();
+}
+
+#[test]
 fn tokens_sessions_consent_and_blocks_are_checked() {
     let rig = rig();
     let start = |token: &str, session: &str, consent: u32, epoch: u64, request: &str| {
@@ -1764,4 +1781,38 @@ fn window_images_low_space_stops_only_the_image_output() {
     let later = rig.wait(|s| s.tracks[0].frames > status.tracks[0].frames);
     assert!(later.tracks[0].frames > status.tracks[0].frames);
     rig.svc.shutdown();
+}
+
+#[test]
+fn window_images_can_stop_either_output_without_restarting_the_other() {
+    use crate::media::commands::Output;
+    for stop in [Output::Images, Output::Video] {
+        let rig = rig();
+        let started = start_window(&rig, true);
+        let window = rig.fake.window(started.generation);
+        window.lock().unwrap().frame(0, 10, 0);
+        let status = rig.wait(|s| s.tracks[0].frames > 0);
+        assert!(status.images && status.video);
+        rig.svc
+            .call(move |m| m.stop_output(PROJECT, &started.run, &started.track, stop))
+            .unwrap();
+        window.lock().unwrap().frame(250_000, 100, 0);
+        window.lock().unwrap().frame(16_000_000, 100, 0);
+        let video = matches!(stop, Output::Images);
+        let after = rig.wait(|s| {
+            if video {
+                s.tracks[0].frames > status.tracks[0].frames
+            } else {
+                s.image_count == 1
+            }
+        });
+        assert_eq!(after.video, video);
+        assert_eq!(after.images, !video);
+        assert_eq!(after.image_count, u64::from(!video));
+        assert!(after.add_images && after.add_video);
+        assert_eq!(after.tracks[0].frames > status.tracks[0].frames, video);
+        assert_eq!(window.lock().unwrap().first_frames, 1);
+        assert!(rig.gate(PROJECT, 0).is_open());
+        rig.svc.shutdown();
+    }
 }

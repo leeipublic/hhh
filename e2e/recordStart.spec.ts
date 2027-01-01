@@ -36,7 +36,14 @@ test.beforeEach(async ({ page, host }) => {
     let saved: RecordingOptions | null = null,
       active: RecordingOptions | undefined;
     let revision = 0;
-    let media: unknown;
+    let media:
+      | {
+          images: boolean;
+          video: boolean;
+          tracks: { images: boolean; video: boolean; [key: string]: unknown }[];
+          [key: string]: unknown;
+        }
+      | undefined;
     let pending = false;
     const prefs = () => ({
       options: saved ?? defaults,
@@ -53,6 +60,8 @@ test.beforeEach(async ({ page, host }) => {
           "media_discard",
           "media_pick",
           "media_start",
+          "media_add",
+          "media_stop",
           "start_tracking",
           "work_action",
           "recording_remember",
@@ -141,12 +150,16 @@ test.beforeEach(async ({ page, host }) => {
           media = {
             run: "r",
             session: args.session,
+            addImages: args.images,
+            addVideo: args.video,
             images: args.images,
             video: args.video,
             imageCount: 0,
             tracks: [
               {
                 id: "w",
+                images: args.images,
+                video: args.video,
                 ordinal: 1,
                 startedAt: Date.now(),
                 appDisplayName: "Krita",
@@ -157,6 +170,14 @@ test.beforeEach(async ({ page, host }) => {
           };
           return { track: "w", run: "r", generation: 1 };
         case "media_stop":
+          if (media && (args.output === "images" || args.output === "video")) {
+            const output: "images" | "video" = args.output;
+            media[output] = false;
+            media.tracks[0][output] = false;
+            return {};
+          }
+          media = undefined;
+          return {};
         case "media_stop_all":
           media = undefined;
           return {};
@@ -323,6 +344,38 @@ test("partial failure retries just the window and respects video mode", async ({
   );
   expect(await calls(page, "recording_remember")).toHaveLength(0);
 });
+for (const [output, stop, remaining] of [
+  ["images", "화면 이미지 보관 중지", "동영상 녹화 중"],
+  ["video", "창 녹화 중지", "화면 이미지 대기 중"],
+] as const) {
+  test(`stopping ${output} keeps the other output and confirms both on add`, async ({
+    page,
+  }) => {
+    await button(page, "기록하기").click();
+    await check(page, "화면 변화 시 이미지 보관").check();
+    await check(page, "선택한 창 녹화").check();
+    await button(page, "창 선택").click();
+    await start(page).click();
+    const capture = page.locator(".windowCapture");
+    await capture.locator(".windowList details summary").click();
+    await capture.getByRole("button", { name: stop, exact: true }).click();
+    await expect
+      .poll(() => calls(page, "media_stop"))
+      .toMatchObject([{ project: "p", run: "r", track: "w", output }]);
+    await expect(capture.locator(".windowList details")).toHaveCount(0);
+    await expect(capture).toContainText(remaining);
+    await capture.getByRole("button", { name: "창 추가", exact: true }).click();
+    await expect(dialog(page)).toContainText(
+      "이미지와 무음 동영상을 함께 저장해요.",
+    );
+    await page.evaluate(() => Reflect.set(window, "scope", 1));
+    await expect(dialog(page)).toHaveCount(0);
+    await expect.poll(() => calls(page, "media_discard")).toHaveLength(1);
+    expect(await calls(page, "media_add")).toHaveLength(0);
+    expect(await calls(page, "media_start")).toHaveLength(1);
+  });
+}
+
 test("preference retry does not start again", async ({ page }) => {
   await button(page, "기록하기").click();
   await check(page, "이 폴더에 내 선택 저장").check();
