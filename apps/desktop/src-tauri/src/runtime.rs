@@ -1372,6 +1372,8 @@ impl Host {
         media: Option<crate::media::service::Link>,
     ) -> std::io::Result<Self> {
         let (tx, rx) = mpsc::sync_channel::<Request>(16);
+        // Prepare the shared store before other startup services can write to it.
+        let directory_error = hhh_core::watch::create_records_dir(&directory).is_err();
         thread::Builder::new()
             .name("hhh-tracking".into())
             .spawn(move || {
@@ -1380,7 +1382,7 @@ impl Host {
                         media: crate::media::hub::Hub::linked(media),
                         ..Projects::default()
                     };
-                    if std::fs::create_dir_all(&directory).is_err() {
+                    if directory_error {
                         projects.journal.error = true;
                     }
                     projects.restore(&directory);

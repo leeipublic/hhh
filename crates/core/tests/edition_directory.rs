@@ -8,7 +8,18 @@ fn the_database_lands_only_in_the_installed_edition_folder() {
     if std::env::var_os("HHH_EDITION_DIRECTORY_CHILD").is_none() {
         let tmp = tempfile::tempdir().unwrap();
         let home = tmp.path().canonicalize().unwrap();
-        let status = Command::new(std::env::current_exe().unwrap())
+        #[cfg(not(unix))]
+        let mut child = Command::new(std::env::current_exe().unwrap());
+        // Exercise the creation policy even when the developer uses a private umask.
+        #[cfg(unix)]
+        let mut child = {
+            let mut shell = Command::new("/bin/sh");
+            shell
+                .args(["-c", "umask 022; exec \"$0\""])
+                .arg(std::env::current_exe().unwrap());
+            shell
+        };
+        let status = child
             .env("HHH_EDITION_DIRECTORY_CHILD", &home)
             .env("HOME", &home)
             .env("LOCALAPPDATA", home.join("AppData/Local"))
@@ -59,11 +70,22 @@ fn the_database_lands_only_in_the_installed_edition_folder() {
     assert_eq!(edition::install(other), Err("edition_conflict"));
     assert_eq!(edition::current(), Ok(&TEST));
 
+    std::fs::create_dir_all(&base).unwrap();
+    let original = base.metadata().unwrap().permissions();
     let folder = base.join(TEST.records_folder).join("records");
     assert_eq!(hhh_core::watch::records_folder(&base, &TEST), folder);
     let path = hhh_core::watch::database_path(&project).unwrap();
     assert_eq!(path.parent().unwrap(), folder);
     assert_eq!(path.extension().unwrap(), "sqlite");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        for dir in [&folder, &base.join(TEST.records_folder)] {
+            let mode = dir.metadata().unwrap().permissions().mode();
+            assert_eq!(mode & 0o777, 0o700, "new app data must be owner-only");
+        }
+    }
+    assert_eq!(base.metadata().unwrap().permissions(), original);
     assert_eq!(entries(&base), [TEST.records_folder]);
     assert_eq!(entries(&base.join(TEST.records_folder)), ["records"]);
     // The same root always maps to the same file, and history of a project

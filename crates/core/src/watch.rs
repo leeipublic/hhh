@@ -3629,6 +3629,18 @@ pub fn database_path_for(edition: &Edition, root: &Path) -> Result<PathBuf> {
 pub fn records_folder(base: &Path, edition: &Edition) -> PathBuf {
     base.join(edition.records_folder).join("records")
 }
+/// Create missing app data directories privately. Never change permissions
+/// on existing folders, including the system's data directory.
+pub fn create_records_dir(folder: &Path) -> std::io::Result<()> {
+    let mut builder = std::fs::DirBuilder::new();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        builder.mode(0o700);
+    }
+    builder.recursive(true).create(folder)
+}
+
 pub fn database_path_in(root: &Path, folder: PathBuf) -> Result<PathBuf> {
     use sha2::{Digest, Sha256};
     use std::fmt::Write;
@@ -3638,7 +3650,7 @@ pub fn database_path_in(root: &Path, folder: PathBuf) -> Result<PathBuf> {
     for b in Sha256::digest(root.as_os_str().as_encoded_bytes()) {
         write!(&mut name, "{b:02x}").unwrap();
     }
-    std::fs::create_dir_all(&folder).map_err(|_| "storage")?;
+    create_records_dir(&folder).map_err(|_| "storage")?;
     if folder
         .canonicalize()
         .map_err(|_| "storage")?
