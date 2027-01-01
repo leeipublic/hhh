@@ -1011,6 +1011,7 @@
     "windowCapture.keepRecordingFilesOnly": "録画ファイルのみ保存",
     "windowCapture.finishThisRecording": "この録画を完了して下さい",
     "windowCapture.chooseAgain": "再び選択する",
+    "windowCapture.notRecordingYet": "このウィンドウの録画はまだ始まっていません。",
     "windowCapture.recordThisWindow": "このウィンドウを録画しますか？",
     "windowCapture.close": "閉じる",
     "windowCapture.onlyTheChosenWindowIsRecordedOn": "この端末では選んだウィンドウだけを音声なしで録画します。他のウィンドウや画面全体は録画しません。",

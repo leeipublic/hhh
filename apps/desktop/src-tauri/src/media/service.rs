@@ -312,6 +312,7 @@ impl Service {
             tasks: 0,
             last_render: BTreeMap::new(),
             player: None,
+            indicator: None,
             published: Instant::now(),
             dirty: false,
         };
@@ -336,6 +337,21 @@ impl Service {
 
     pub fn statuses(&self) -> BTreeMap<String, MediaStatus> {
         self.shared.statuses()
+    }
+
+    /// Observe elapsed seconds on the existing status cadence. Never wait
+    /// on the UI from this callback: the writer also processes stops.
+    pub fn on_recording(&self, mut update: impl FnMut(Option<u64>) + Send + 'static) -> Result<()> {
+        self.call(move |m| {
+            let mut previous = None;
+            m.indicator = Some(Box::new(move |seconds| {
+                if previous != seconds {
+                    previous = seconds;
+                    update(seconds);
+                }
+            }));
+            Ok(())
+        })
     }
 
     pub fn support(&self) -> Support {
@@ -539,6 +555,7 @@ struct Writer {
     final_gap: Option<(Us, GapReason)>,
     ordinal: u32,
     started_ms: u64,
+    first_frame: Option<Instant>,
     ended_ms: Option<u64>,
     state: &'static str,
     reason: Option<GapReason>,
@@ -619,6 +636,7 @@ pub struct Media {
     /// The last finished render by project, shown until the next one.
     last_render: BTreeMap<String, RenderStatus>,
     player: Option<jobs::PlayerLink>,
+    indicator: Option<Box<dyn FnMut(Option<u64>) + Send>>,
     published: Instant,
     dirty: bool,
 }
@@ -1090,6 +1108,7 @@ impl Media {
             handle: Some(handle),
             final_gap: None,
             ordinal,
+            first_frame: None,
             started_ms: utc(clock.origin_utc_ms(), at) as u64,
             ended_ms: None,
             state: "connecting",
@@ -1374,6 +1393,15 @@ impl Media {
                 buffer.changes.push((sample.pts_us, change));
                 buffer.samples.push(sample);
                 writer.frames += 1;
+                if writer.frames == 1 {
+                    writer.first_frame = Some(Instant::now());
+                    if writer.gate.is_open()
+                        && let Some(handle) = writer.handle.as_mut()
+                        && handle.stream().interruption().is_none()
+                    {
+                        handle.first_frame();
+                    }
+                }
                 if writer.state == "connecting" || writer.state == "gap" {
                     writer.state = "recording";
                     writer.reason = None;
@@ -1569,6 +1597,7 @@ impl Media {
     // ---- status ----
 
     fn publish(&mut self) {
+        let mut earliest: Option<Instant> = None;
         let mut map = BTreeMap::new();
         for (project, live) in &self.runs {
             let mut status = MediaStatus::off(project.clone());
@@ -1601,6 +1630,13 @@ impl Media {
                 .iter()
                 .map(|w| {
                     let gap = w.handle.as_ref().and_then(|h| h.stream().interruption());
+                    if gap.is_none()
+                        && w.state == "recording"
+                        && w.gate.is_open()
+                        && let Some(first) = w.first_frame
+                    {
+                        earliest = Some(earliest.map_or(first, |prev| prev.min(first)));
+                    }
                     TrackStatus {
                         id: id_of(project, 't', w.id),
                         name: labels
@@ -1648,6 +1684,9 @@ impl Media {
                     status.warning = Some("space_80");
                 }
             }
+        }
+        if let Some(update) = &mut self.indicator {
+            update(earliest.map(|start| start.elapsed().as_secs()));
         }
         *lock(&self.shared.statuses) = map;
         self.published = Instant::now();

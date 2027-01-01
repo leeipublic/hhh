@@ -2,7 +2,8 @@
 //! thumbnails and encoded samples through the same admission and timing rules.
 
 use super::capture::{
-    Capture, CaptureError, Event, Format, Handle, MAX_MASKS, Picked, Stream, StreamConfig, Token,
+    Capture, CaptureError, Event, Format, Handle, MAX_MASKS, Picked, Stream, StreamAction,
+    StreamConfig, Token,
 };
 use super::clock::SourceClock;
 use std::ffi::{CString, c_char, c_void};
@@ -128,6 +129,8 @@ unsafe extern "C" {
         status: *mut i32,
         code: *mut i64,
     ) -> *mut c_void;
+    #[cfg(target_os = "macos")]
+    fn hhh_media_first_frame(handle: *mut c_void);
     fn hhh_media_stop(handle: *mut c_void);
     fn hhh_media_footprint() -> u64;
     #[cfg(target_os = "macos")]
@@ -299,8 +302,24 @@ fn config(stream: &Stream) -> RawConfig {
 }
 
 struct Native(*mut c_void);
-// SAFETY: the native stream handle may be stopped from any thread.
+// SAFETY: only the owner invokes these operations, on any thread.
 unsafe impl Send for Native {}
+
+impl Native {
+    fn control(&mut self, action: StreamAction) {
+        // SAFETY: Handle owns a successful start. FirstFrame borrows the
+        // stream before Drop, which releases it exactly once.
+        unsafe {
+            match action {
+                StreamAction::FirstFrame => {
+                    #[cfg(target_os = "macos")]
+                    hhh_media_first_frame(self.0);
+                }
+                StreamAction::Stop => hhh_media_stop(self.0),
+            }
+        }
+    }
+}
 
 pub struct Platform;
 #[cfg(all(test, target_os = "macos"))]
@@ -377,14 +396,10 @@ impl Capture for Platform {
             status(result, code)?;
             return Err(CaptureError::Failed(code));
         }
-        let native = Native(handle);
+        let mut native = Native(handle);
         Ok(Handle::new(
             stream,
-            Box::new(move || {
-                let native = native;
-                // SAFETY: the handle came from hhh_media_start and is stopped once.
-                unsafe { hhh_media_stop(native.0) }
-            }),
+            Box::new(move |action| native.control(action)),
         ))
     }
 }

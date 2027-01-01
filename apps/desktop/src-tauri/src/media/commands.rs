@@ -380,7 +380,19 @@ pub(crate) async fn media_pick(
         let picked = capture.pick(&EXCLUDED).map_err(service::pick_error)?;
         // The session may have stopped while the picker was open.
         check(project.clone(), session.clone())?;
-        service(&app).call(move |m| m.register(picked, project, session, scope_revision, db, epoch))
+        let selection = service(&app)
+            .call(move |m| m.register(picked, project, session, scope_revision, db, epoch))?;
+        // The system picker may have left the selected application in front.
+        // Restore hhh once, only after the selection survived both checks.
+        crate::show(&app);
+        if let Some(window) = app.get_webview_window("main")
+            && matches!(window.is_focused(), Ok(false))
+        {
+            // Some desktops decline foreground activation. Signal once,
+            // without pinning the window above the user's work.
+            let _ = window.request_user_attention(Some(tauri::UserAttentionType::Informational));
+        }
+        Ok(selection)
     })
     .await
 }

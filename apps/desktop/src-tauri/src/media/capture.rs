@@ -606,19 +606,25 @@ impl Stream {
     }
 }
 
+pub enum StreamAction {
+    FirstFrame,
+    Stop,
+}
+
 /// A running window stream. Dropping it stops the stream; the gate is the
 /// immediate stop, this only releases the OS resources.
 pub struct Handle {
     stream: Arc<Stream>,
-    stop: Option<Box<dyn FnOnce() + Send>>,
+    control: Box<dyn FnMut(StreamAction) + Send>,
 }
 
 impl Handle {
-    pub fn new(stream: Arc<Stream>, stop: Box<dyn FnOnce() + Send>) -> Self {
-        Self {
-            stream,
-            stop: Some(stop),
-        }
+    pub fn new(stream: Arc<Stream>, control: Box<dyn FnMut(StreamAction) + Send>) -> Self {
+        Self { stream, control }
+    }
+
+    pub(super) fn first_frame(&mut self) {
+        (self.control)(StreamAction::FirstFrame);
     }
 
     pub fn track(&self) -> u64 {
@@ -633,18 +639,14 @@ impl Handle {
         &self.stream
     }
 
-    pub fn stop(mut self) {
-        if let Some(stop) = self.stop.take() {
-            stop();
-        }
+    pub fn stop(self) {
+        drop(self);
     }
 }
 
 impl Drop for Handle {
     fn drop(&mut self) {
-        if let Some(stop) = self.stop.take() {
-            stop();
-        }
+        (self.control)(StreamAction::Stop);
     }
 }
 
@@ -692,6 +694,7 @@ pub mod fake {
         stopped: Arc<AtomicBool>,
         /// Frame numbers handed to the fake encoder, in order.
         pub encoded: Vec<u32>,
+        pub first_frames: usize,
     }
 
     impl Window {
@@ -838,14 +841,19 @@ pub mod fake {
                 since_key: 0,
                 stopped: stopped.clone(),
                 encoded: Vec::new(),
+                first_frames: 0,
             }));
             self.windows.lock().unwrap().push((track, window.clone()));
-            let stop = Box::new(move || {
+            let control = Box::new(move |action| {
+                if matches!(action, StreamAction::FirstFrame) {
+                    window.lock().unwrap().first_frames += 1;
+                    return;
+                }
                 let mut window = window.lock().unwrap();
                 window.finish();
                 stopped.store(true, Ordering::Release);
             });
-            Ok(Handle::new(stream, stop))
+            Ok(Handle::new(stream, control))
         }
     }
 }

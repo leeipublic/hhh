@@ -1011,6 +1011,7 @@
     "windowCapture.keepRecordingFilesOnly": "只继续记录文件",
     "windowCapture.finishThisRecording": "完成此记录",
     "windowCapture.chooseAgain": "再次选择",
+    "windowCapture.notRecordingYet": "此窗口尚未开始录制。",
     "windowCapture.recordThisWindow": "录制此窗口？",
     "windowCapture.close": "关闭",
     "windowCapture.onlyTheChosenWindowIsRecordedOn": "只在这台设备上录制选中的窗口，不录音。不会录制其他窗口或整个屏幕。",

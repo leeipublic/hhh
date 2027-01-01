@@ -3,7 +3,7 @@
 // whether a window is recording. Stops call the host directly so a running
 // command can never hold them back.
 import { t as localize } from "./i18n.js";
-import { useEffect, useId, useRef, useState } from "react";
+import { useEffect, useId, useLayoutEffect, useRef, useState } from "react";
 import { Icon } from "./Icons";
 import { mediaMessage, gapText } from "./errorText";
 import type { Project, Session } from "./log";
@@ -97,7 +97,11 @@ export function WindowCapture({
   const session = active?.state === "running" ? active : undefined;
   // A pause or another session discards the chosen window: the person
   // picks and confirms again, and the dialog never comes back by itself.
-  useEffect(() => pick(undefined), [session?.id]);
+  const selection = useRef(0);
+  useLayoutEffect(() => {
+    selection.current++;
+    pick(undefined);
+  }, [p.id, p.scopeRevision, session?.id]);
   // The confirmation closes on a failure; its reason sits below the button
   // and can be outside a small window.
   useEffect(() => {
@@ -118,7 +122,8 @@ export function WindowCapture({
     );
   async function choose() {
     if (!session) return;
-    const before = emergency.current;
+    const current = ++selection.current;
+    const valid = () => alive.current && current === selection.current;
     block(true);
     fail(undefined);
     try {
@@ -128,9 +133,9 @@ export function WindowCapture({
         scopeRevision: p.scopeRevision ?? 0,
         request: requestId(),
       });
-      if (alive.current && before === emergency.current) pick(v);
+      if (valid()) pick(v);
     } catch (code) {
-      if (alive.current) fail(String(code));
+      if (valid()) fail(String(code));
     } finally {
       if (alive.current) block(false);
     }
@@ -156,6 +161,7 @@ export function WindowCapture({
       className="solid"
       disabled={stopping.includes("all")}
       onClick={() => {
+        selection.current++;
         emergency.current++;
         pick(undefined);
         void halt("all", () => media("media_stop_all", {}));
@@ -469,6 +475,8 @@ function ConfirmWindow({
 }) {
   const dialog = useRef<HTMLDialogElement>(null);
   const title = useId();
+  const notice = useId();
+  const heading = useRef<HTMLHeadingElement>(null);
   const modes = support?.modes.length ? support.modes : (["smart"] as Mode[]);
   const intervals = support?.intervals.length ? support.intervals : [2];
   const [mode, setMode] = useState<Mode>(
@@ -479,9 +487,11 @@ function ConfirmWindow({
   const [timelapse, setTimelapse] = useState<AutoTimelapse>(
     auto ?? { enabled: true, seconds: 60 },
   );
-  useEffect(() => {
+  useLayoutEffect(() => {
     const el = dialog.current!;
     el.showModal();
+    // A keypress left over from the OS picker must not activate an action.
+    heading.current?.focus({ preventScroll: true });
     return () => el.close();
   }, []);
   const names = presets();
@@ -490,6 +500,7 @@ function ConfirmWindow({
       ref={dialog}
       className="deskDialog windowConfirm"
       aria-labelledby={title}
+      aria-describedby={notice}
       // Once the start is sent it can't be called back, so the dialog stays
       // until the answer arrives rather than looking cancelled.
       onCancel={(e) => {
@@ -502,7 +513,9 @@ function ConfirmWindow({
       }}
     >
       <div className="spread">
-        <h2 id={title}>{localize("windowCapture.recordThisWindow")}</h2>
+        <h2 ref={heading} tabIndex={-1} id={title}>
+          {localize("windowCapture.recordThisWindow")}
+        </h2>
         <button
           aria-label={localize("windowCapture.close")}
           disabled={busy}
@@ -511,149 +524,156 @@ function ConfirmWindow({
           <Icon name="close" />
         </button>
       </div>
-      <p>
-        <strong>{windowLabel(picked)}</strong>
-      </p>
-      <p>{localize("windowCapture.onlyTheChosenWindowIsRecordedOn")}</p>
-      <p>
-        <strong>
-          {localize("windowCapture.ifYouOpenOtherDocumentsInThis")}
-        </strong>
-      </p>
-      <p>{localize("windowCapture.pausingOrStoppingRecordingStopsTheVideo")}</p>
-      {!adding && (
+      <div className="captureNotice" id={notice} role="status">
+        {busy
+          ? localize(
+              "windowCapture.connectingToTheWindowRecordingStatusAppears",
+            )
+          : localize("windowCapture.notRecordingYet")}
+      </div>
+      <div className="captureOptions">
+        <p>
+          <strong>{windowLabel(picked)}</strong>
+        </p>
+        <p>{localize("windowCapture.onlyTheChosenWindowIsRecordedOn")}</p>
+        <p>
+          <strong>
+            {localize("windowCapture.ifYouOpenOtherDocumentsInThis")}
+          </strong>
+        </p>
+        <p>
+          {localize("windowCapture.pausingOrStoppingRecordingStopsTheVideo")}
+        </p>
+        {!adding && (
+          <fieldset>
+            <legend>{localize("windowCapture.recordingMode")}</legend>
+            {modes.map((m) => (
+              <label key={m}>
+                <input
+                  type="radio"
+                  name="mode"
+                  checked={mode === m}
+                  onChange={() => setMode(m)}
+                />{" "}
+                {modeText(m)[0]} <small>{modeText(m)[1]}</small>
+              </label>
+            ))}
+            {mode === "interval" && (
+              <label>
+                {localize("windowCapture.interval")}{" "}
+                <select
+                  value={interval}
+                  onChange={(e) => every(Number(e.target.value))}
+                >
+                  {intervals.map((s) => (
+                    <option key={s} value={s}>
+                      {localize("windowCapture.oneEverySS", { s: String(s) })}
+                    </option>
+                  ))}
+                </select>
+              </label>
+            )}
+          </fieldset>
+        )}
         <fieldset>
-          <legend>{localize("windowCapture.recordingMode")}</legend>
-          {modes.map((m) => (
-            <label key={m}>
-              <input
-                type="radio"
-                name="mode"
-                checked={mode === m}
-                onChange={() => setMode(m)}
-              />{" "}
-              {modeText(m)[0]} <small>{modeText(m)[1]}</small>
-            </label>
-          ))}
-          {mode === "interval" && (
+          <legend>{localize("windowCapture.areasToLeaveOut")}</legend>
+          <div className="maskPreview" aria-hidden="true">
+            {masks.map((m, i) => (
+              <i
+                key={i}
+                style={{
+                  left: m.x * 100 + "%",
+                  top: m.y * 100 + "%",
+                  width: m.w * 100 + "%",
+                  height: m.h * 100 + "%",
+                }}
+              />
+            ))}
+          </div>
+          {names.map(([name, mask]) => {
+            const on = masks.some(
+              (m) => JSON.stringify(m) === JSON.stringify(mask),
+            );
+            return (
+              <label key={name}>
+                <input
+                  type="checkbox"
+                  checked={on}
+                  onChange={() =>
+                    setMasks((v) =>
+                      on
+                        ? v.filter(
+                            (m) => JSON.stringify(m) !== JSON.stringify(mask),
+                          )
+                        : [...v, mask],
+                    )
+                  }
+                />{" "}
+                {name}
+              </label>
+            );
+          })}
+          <small>
+            {localize("windowCapture.coveredAreasAreRemovedBeforeSavingAnd")}
+          </small>
+        </fieldset>
+        <p>
+          {localize("windowCapture.estimatedStorage")}
+          {localize("windowCapture.about")}
+          {bytes(hourlyBytes(adding ? (running ?? mode) : mode, interval))}
+          {localize("affix.perHour")}
+          {remaining != null && (
+            <>
+              {" · "}
+              {localize("windowCapture.spaceLeft2")}
+              {bytes(remaining)}
+            </>
+          )}
+        </p>
+        {!adding && (
+          <fieldset>
+            <legend>{localize("windowCapture.timelapse")}</legend>
             <label>
-              {localize("windowCapture.interval")}{" "}
+              <input
+                type="checkbox"
+                checked={timelapse.enabled}
+                onChange={(e) =>
+                  setTimelapse((v) => ({ ...v, enabled: e.target.checked }))
+                }
+              />{" "}
+              {localize("windowCapture.makeAutomaticallyAfterStopping")} ·{" "}
+              {localize("windowCapture.secondsS", {
+                seconds: String(timelapse.seconds),
+              })}
+            </label>
+            <label>
+              {localize("windowCapture.length")}{" "}
               <select
-                value={interval}
-                onChange={(e) => every(Number(e.target.value))}
+                value={timelapse.seconds}
+                disabled={!timelapse.enabled}
+                onChange={(e) =>
+                  setTimelapse((v) => ({
+                    ...v,
+                    seconds: Number(e.target.value),
+                  }))
+                }
               >
-                {intervals.map((s) => (
+                {LENGTHS.map((s) => (
                   <option key={s} value={s}>
-                    {localize("windowCapture.oneEverySS", { s: String(s) })}
+                    {localize("windowCapture.sS", { s: String(s) })}
                   </option>
                 ))}
               </select>
             </label>
-          )}
-        </fieldset>
-      )}
-      <fieldset>
-        <legend>{localize("windowCapture.areasToLeaveOut")}</legend>
-        <div className="maskPreview" aria-hidden="true">
-          {masks.map((m, i) => (
-            <i
-              key={i}
-              style={{
-                left: m.x * 100 + "%",
-                top: m.y * 100 + "%",
-                width: m.w * 100 + "%",
-                height: m.h * 100 + "%",
-              }}
-            />
-          ))}
-        </div>
-        {names.map(([name, mask]) => {
-          const on = masks.some(
-            (m) => JSON.stringify(m) === JSON.stringify(mask),
-          );
-          return (
-            <label key={name}>
-              <input
-                type="checkbox"
-                checked={on}
-                onChange={() =>
-                  setMasks((v) =>
-                    on
-                      ? v.filter(
-                          (m) => JSON.stringify(m) !== JSON.stringify(mask),
-                        )
-                      : [...v, mask],
-                  )
-                }
-              />{" "}
-              {name}
-            </label>
-          );
-        })}
-        <small>
-          {localize("windowCapture.coveredAreasAreRemovedBeforeSavingAnd")}
-        </small>
-      </fieldset>
-      <p>
-        {localize("windowCapture.estimatedStorage")}
-        {localize("windowCapture.about")}
-        {bytes(hourlyBytes(adding ? (running ?? mode) : mode, interval))}
-        {localize("affix.perHour")}
-        {remaining != null && (
-          <>
-            {" · "}
-            {localize("windowCapture.spaceLeft2")}
-            {bytes(remaining)}
-          </>
+          </fieldset>
         )}
-      </p>
-      {!adding && (
-        <fieldset>
-          <legend>{localize("windowCapture.timelapse")}</legend>
-          <label>
-            <input
-              type="checkbox"
-              checked={timelapse.enabled}
-              onChange={(e) =>
-                setTimelapse((v) => ({ ...v, enabled: e.target.checked }))
-              }
-            />{" "}
-            {localize("windowCapture.makeAutomaticallyAfterStopping")} ·{" "}
-            {localize("windowCapture.secondsS", {
-              seconds: String(timelapse.seconds),
-            })}
-          </label>
-          <label>
-            {localize("windowCapture.length")}{" "}
-            <select
-              value={timelapse.seconds}
-              disabled={!timelapse.enabled}
-              onChange={(e) =>
-                setTimelapse((v) => ({ ...v, seconds: Number(e.target.value) }))
-              }
-            >
-              {LENGTHS.map((s) => (
-                <option key={s} value={s}>
-                  {localize("windowCapture.sS", { s: String(s) })}
-                </option>
-              ))}
-            </select>
-          </label>
-        </fieldset>
-      )}
-      {busy && (
-        <p role="status">
-          {localize(
-            "windowCapture.connectingToTheWindowRecordingStatusAppears",
-          )}
-        </p>
-      )}
+      </div>
       <div className="actions">
         <button disabled={busy} onClick={close}>
           {localize("windowCapture.cancel")}
         </button>
         <button
-          className="solid"
+          className="solid captureStart"
           disabled={busy}
           onClick={() =>
             confirm({
@@ -664,6 +684,7 @@ function ConfirmWindow({
             })
           }
         >
+          <Icon name="play" />
           {localize("windowCapture.startRecordingChosenWindow")}
         </button>
         {(busy || adding) && emergencyButton}

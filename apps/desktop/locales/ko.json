@@ -1011,6 +1011,7 @@
     "windowCapture.keepRecordingFilesOnly": "파일 기록만 계속",
     "windowCapture.finishThisRecording": "이번 창 녹화 마치기",
     "windowCapture.chooseAgain": "다시 선택",
+    "windowCapture.notRecordingYet": "이 창은 아직 녹화되지 않아요.",
     "windowCapture.recordThisWindow": "이 창을 녹화할까요?",
     "windowCapture.close": "닫기",
     "windowCapture.onlyTheChosenWindowIsRecordedOn": "고른 창의 화면만 소리 없이 이 기기에 녹화해요. 다른 창과 화면 전체는 녹화하지 않아요.",

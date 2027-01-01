@@ -182,6 +182,38 @@ fn generation(started: &Started) -> u64 {
 }
 
 #[test]
+fn recording_indicator_and_handoff_wait_for_a_real_frame() {
+    let rig = rig();
+    let (tx, rx) = mpsc::channel();
+    rig.svc
+        .on_recording(move |seconds| tx.send(seconds).unwrap())
+        .unwrap();
+    let started = rig.start(rig.pick(SESSION), "start").unwrap();
+    let window = rig.fake.window(started.generation);
+    assert_eq!(rig.status().tracks[0].state, "connecting");
+    assert!(rx.try_recv().is_err());
+    assert_eq!(window.lock().unwrap().first_frames, 0);
+    rig.frames(started.generation, 50, 0, 30);
+    assert_eq!(rx.recv_timeout(Duration::from_secs(5)).unwrap(), Some(0));
+    // Simulate a long-running recording without sleeping.
+    rig.svc
+        .call(|m| {
+            m.runs.get_mut(PROJECT).unwrap().tracks[0].first_frame =
+                Some(Instant::now() - Duration::from_secs(3601));
+            m.publish();
+            m.publish();
+            Ok(())
+        })
+        .unwrap();
+    assert_eq!(rx.try_recv().unwrap(), Some(3601));
+    assert!(rx.try_recv().is_err());
+    assert_eq!(window.lock().unwrap().first_frames, 1);
+    rig.svc.stop_all();
+    assert_eq!(rx.recv_timeout(Duration::from_secs(5)).unwrap(), None);
+    rig.svc.shutdown();
+}
+
+#[test]
 fn two_windows_a_save_stopping_one_then_all_and_an_auto_timelapse() {
     let rig = rig();
     let first = rig.start(rig.pick(SESSION), "r1").unwrap();

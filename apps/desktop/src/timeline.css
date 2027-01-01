@@ -65,7 +65,40 @@
 .studio .windowConfirm {
   overflow-wrap: anywhere;
 }
+.studio .windowConfirm[open] {
+  display: grid;
+  grid-template-rows: auto auto minmax(64px, 1fr) auto;
+  grid-template-columns: minmax(0, 1fr);
+  padding-block: 14px 18px;
+}
+.studio .windowConfirm .spread {
+  flex-wrap: nowrap;
+}
+.studio .windowConfirm h2:focus {
+  outline: none;
+}
+.studio .windowConfirm .captureNotice {
+  color: var(--warning);
+  font-weight: 600;
+  padding-bottom: 12px;
+}
+.studio .windowConfirm .captureOptions {
+  overflow: auto;
+  overscroll-behavior: contain;
+  border-block: 1px solid var(--line);
+  padding-inline: 5px;
+  margin-inline: -5px;
+  scroll-padding-block: 10px;
+}
+.studio .windowConfirm .actions {
+  margin-top: 14px;
+  justify-content: flex-end;
+}
+.studio .windowConfirm button.captureStart {
+  flex: 1 1 150px;
+}
 .studio .windowConfirm fieldset {
+  min-width: 0;
   border: 1px solid var(--line);
   border-radius: 10px;
   margin: 12px 0;

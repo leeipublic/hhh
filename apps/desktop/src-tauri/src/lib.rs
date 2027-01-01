@@ -534,6 +534,25 @@ async fn import_history(
     .await
 }
 
+#[cfg(all(target_os = "macos", feature = "screen-recording"))]
+fn recording_title(seconds: u64) -> String {
+    let minutes = seconds / 60;
+    let seconds = seconds % 60;
+    if minutes < 60 {
+        format!("🔴 {minutes:02}:{seconds:02}")
+    } else {
+        format!("🔴 {}:{:02}:{seconds:02}", minutes / 60, minutes % 60)
+    }
+}
+
+#[cfg(all(test, target_os = "macos", feature = "screen-recording"))]
+#[test]
+fn menu_bar_elapsed_time() {
+    assert_eq!(recording_title(0), "🔴 00:00");
+    assert_eq!(recording_title(3599), "🔴 59:59");
+    assert_eq!(recording_title(3601), "🔴 1:00:01");
+}
+
 fn show(app: &AppHandle) {
     if let Some(window) = app.get_webview_window("main") {
         let _ = window.unminimize();
@@ -727,7 +746,7 @@ pub fn run() {
                 .default_window_icon()
                 .ok_or("missing tray icon")?
                 .clone();
-            TrayIconBuilder::new()
+            let _tray = TrayIconBuilder::new()
                 .icon(icon)
                 .tooltip(hhh_edition::APP_NAME)
                 .menu(&menu)
@@ -758,6 +777,16 @@ pub fn run() {
             // An extension build sets up after the host runs, with the same
             // records folder.
             let media = media::service::launch(&directory)?;
+            #[cfg(all(target_os = "macos", feature = "screen-recording"))]
+            if media.running() {
+                let handle = app.handle().clone();
+                media.on_recording(move |seconds| {
+                    let tray = _tray.clone();
+                    let _ = handle.run_on_main_thread(move || {
+                        let _ = tray.set_title(seconds.map(recording_title));
+                    });
+                })?;
+            }
             let link = media.link();
             app.manage(media);
             app.manage(report::Jobs::default());

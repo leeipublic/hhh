@@ -1019,6 +1019,7 @@
     "windowCapture.keepRecordingFilesOnly": "Keep recording files only",
     "windowCapture.finishThisRecording": "Finish this recording",
     "windowCapture.chooseAgain": "Choose again",
+    "windowCapture.notRecordingYet": "This window is not being recorded yet.",
     "windowCapture.recordThisWindow": "Record this window?",
     "windowCapture.close": "Close",
     "windowCapture.onlyTheChosenWindowIsRecordedOn": "Only the chosen window is recorded on this device, without sound. Other windows and the full screen are not recorded.",

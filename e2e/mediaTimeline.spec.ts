@@ -37,7 +37,7 @@ async function openSession(page: Page) {
  * is not connected; `built: false` leaves every media command unanswered.
  * `paged` splits the timeline in two pages, the second holding row 3.
  * `forget` drops a finished render from the status, as the native side may.
- * Setting `__media.hold` keeps media_start and timeline_page waiting until
+ * Setting `__media.hold` keeps media_pick, media_start and timeline_page waiting until
  * `__media.release()` is called; `__media.stall` keeps renders from
  * advancing; `__media.refuse` fails a start with that code. A per-window build queues one job per window; the first job
  * advances fastest. */
@@ -174,6 +174,7 @@ async function mediaHost(
           intervals: [1, 2, 5, 10],
         };
       if (cmd === "media_pick") {
+        await held();
         if (media.deny) throw "permission";
         const n = (media.status?.tracks.length ?? 0) + 1;
         return {
@@ -379,6 +380,34 @@ test("a build whose capture is not connected explains why", async ({
   await expect(button(page, "창 추가")).toBeDisabled();
 });
 
+test("window selection keeps the pending state and start action visible until explicit consent", async ({
+  page,
+  host,
+}) => {
+  await host();
+  await mediaHost(page, { built: true, available: true, products: ["Canvas"] });
+  await page.goto("/");
+  await button(page, "기록 시작").click();
+  await button(page, "파일만 기록").click();
+  await button(page, "창 추가").click();
+  const dialog = page.getByRole("dialog", { name: "이 창을 녹화할까요?" });
+  await expect(dialog).toBeVisible();
+  await page.setViewportSize({ width: 390, height: 520 });
+  const start = button(page, "선택한 창 녹화 시작");
+  await expect(start).toBeInViewport({ ratio: 1 });
+  await expect(dialog.getByRole("heading")).toBeFocused();
+  await page.keyboard.press("Enter");
+  await expect(dialog).toHaveAccessibleDescription(/아직 녹화되지/);
+  await dialog.getByRole("checkbox", { name: /종료 후 자동 생성/ }).focus();
+  await expect(dialog.getByText(/아직 녹화되지/)).toBeInViewport({ ratio: 1 });
+  await expect(start).toBeInViewport({ ratio: 1 });
+  await page.keyboard.press("Escape");
+  await expect(dialog).toHaveCount(0);
+  expect(
+    await page.evaluate(() => Reflect.get(window, "__media").calls),
+  ).not.toContain("media_start");
+});
+
 test("windows are added, stopped one by one and all at once", async ({
   page,
   host,
@@ -423,6 +452,7 @@ test("windows are added, stopped one by one and all at once", async ({
   // A second window joins the run: no mode choice, same consent text.
   await button(page, "창 추가").click();
   await expect(dialog).toContainText("창 2");
+  await expect(dialog).toHaveAccessibleDescription(/이 창은 아직 녹화되지/);
   await expect(dialog.getByRole("radio")).toHaveCount(0);
   await button(page, "선택한 창 녹화 시작").click();
   await expect(panel).toContainText("창 2개 녹화 중");
@@ -858,6 +888,14 @@ test("a sent start can't be cancelled, and a pause discards the chosen window", 
     .dispatchEvent("click");
   await expect(dialog).toHaveCount(0);
   await button(page, "재개").click();
+  await expect(button(page, "창 추가")).toBeEnabled();
+  await expect(dialog).toHaveCount(0);
+  // The picker may also finish after the original session paused and resumed.
+  await page.evaluate(() => (Reflect.get(window, "__media").hold = true));
+  await button(page, "창 추가").click();
+  await button(page, "일시정지").click();
+  await button(page, "재개").click();
+  await page.evaluate(() => Reflect.get(window, "__media").release());
   await expect(button(page, "창 추가")).toBeEnabled();
   await expect(dialog).toHaveCount(0);
   // Once the start is sent, the dialog stays until the answer arrives.

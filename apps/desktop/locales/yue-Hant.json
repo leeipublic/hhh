@@ -1011,6 +1011,7 @@
     "windowCapture.keepRecordingFilesOnly": "只錄影檔案",
     "windowCapture.finishThisRecording": "完成此紀錄",
     "windowCapture.chooseAgain": "重新選擇",
+    "windowCapture.notRecordingYet": "呢個視窗仲未開始錄影。",
     "windowCapture.recordThisWindow": "要錄低呢個視窗嗎？",
     "windowCapture.close": "關閉",
     "windowCapture.onlyTheChosenWindowIsRecordedOn": "只會喺呢部裝置錄低你揀嘅視窗，唔會錄音，亦唔會錄低其他視窗或者成個螢幕。",

@@ -410,7 +410,10 @@ static void hhh_encoded(void *refcon, void *frame, OSStatus status, VTEncodeInfo
     CVPixelBufferRef pending;
     int64_t pendingPts;
     CGSize pendingNative;
-    BOOL pendingFull, busy, closed, lost, stopping;
+    BOOL pendingFull, busy, closed, lost;
+    atomic_bool stopping;
+    NSRunningApplication *owner;
+    NSTimeInterval returnDeadline;
 }
 @end
 
@@ -691,6 +694,11 @@ void *hhh_media_start(uint64_t token, const hhh_config *config, const hhh_sink *
         return NULL;
     }
     HHHStream *s = [HHHStream new];
+    if (@available(macOS 15.2, *)) {
+        SCRunningApplication *app = filter.includedWindows.firstObject.owningApplication;
+        s->owner = [NSRunningApplication runningApplicationWithProcessIdentifier:app.processID];
+        s->returnDeadline = NSProcessInfo.processInfo.systemUptime + 5;
+    }
     s->lock = OS_UNFAIR_LOCK_INIT;
     s->capture = dispatch_queue_create("hhh.media.capture", DISPATCH_QUEUE_SERIAL);
     s->pipe = [[HHHPipe alloc] initWithSink:sink config:config];
@@ -758,6 +766,19 @@ void *hhh_media_start(uint64_t token, const hhh_config *config, const hhh_sink *
     }
     *status = HHH_OK;
     return (__bridge_retained void *)s;
+}
+
+// Called once by the writer after it accepts this window's first encoded
+// sample. Only hand off while hhh still has focus and the start is fresh.
+void hhh_media_first_frame(void *handle) {
+    HHHStream *s = (__bridge HHHStream *)handle;
+    dispatch_async(dispatch_get_main_queue(), ^{
+        if (!NSApp.isActive || !NSApp.keyWindow || NSApp.modalWindow || atomic_load(&picking)
+            || atomic_load(&s->stopping) || !s->owner || s->owner.terminated
+            || NSProcessInfo.processInfo.systemUptime > s->returnDeadline) return;
+        [NSApp yieldActivationToApplication:s->owner];
+        [s->owner activateFromApplication:NSRunningApplication.currentApplication options:0];
+    });
 }
 
 // Stops a stream; the sink is released once the last sample is out.
