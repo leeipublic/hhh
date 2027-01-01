@@ -776,8 +776,9 @@ void hhh_media_first_frame(void *handle) {
         if (!NSApp.isActive || !NSApp.keyWindow || NSApp.modalWindow || atomic_load(&picking)
             || atomic_load(&s->stopping) || !s->owner || s->owner.terminated
             || NSProcessInfo.processInfo.systemUptime > s->returnDeadline) return;
-        [NSApp yieldActivationToApplication:s->owner];
-        [s->owner activateFromApplication:NSRunningApplication.currentApplication options:0];
+        // The editor is a third-party app and does not participate in a
+        // coordinated activation exchange. Request activation directly.
+        [s->owner activateWithOptions:0];
     });
 }
 
