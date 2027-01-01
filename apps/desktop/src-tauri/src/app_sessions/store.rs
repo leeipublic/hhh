@@ -142,6 +142,50 @@ CREATE TABLE IF NOT EXISTS preferences(key TEXT PRIMARY KEY,ciphertext BLOB NOT 
         }
         Ok(records)
     }
+    fn recording_blob(&self, key: &str) -> Result<Option<Vec<u8>>> {
+        self.conn
+            .query_row(
+                "SELECT ciphertext FROM preferences WHERE key=?",
+                [key],
+                |r| r.get(0),
+            )
+            .optional()
+            .map_err(db)
+    }
+    /// Rotated on an explicit "ask" or "never" so old project answers
+    /// cannot silently opt the person back in after a mode change.
+    pub(crate) fn recording_consent(&self) -> Result<Vec<u8>> {
+        let key = "recording-consent.v1";
+        self.recording_blob(key)?
+            .map(|blob| self.decrypt(key, &blob))
+            .transpose()
+            .map(Option::unwrap_or_default)
+    }
+    pub(crate) fn recording_choice(&self, scope: &str) -> Result<Option<Vec<u8>>> {
+        let key = format!("recording.v1.{scope}");
+        self.recording_blob(&key)?
+            .map(|blob| self.decrypt(&key, &blob))
+            .transpose()
+    }
+    pub(crate) fn save_recording_choice(
+        &self,
+        scope: &str,
+        previous: Option<&[u8]>,
+        consent: &[u8],
+        data: &[u8],
+    ) -> Result<()> {
+        let tx = self.conn.unchecked_transaction().map_err(db)?;
+        if self.recording_choice(scope)?.as_deref() != previous
+            || self.recording_consent()? != consent
+        {
+            return Err("stale");
+        }
+        let key = format!("recording.v1.{scope}");
+        let blob = self.encrypt(&key, data)?;
+        tx.execute("REPLACE INTO preferences VALUES (?,?)", params![key, blob])
+            .map_err(db)?;
+        tx.commit().map_err(db)
+    }
     pub fn preference(&self) -> Result<String> {
         let data: Option<Vec<u8>> = self
             .conn
@@ -161,13 +205,19 @@ CREATE TABLE IF NOT EXISTS preferences(key TEXT PRIMARY KEY,ciphertext BLOB NOT 
         if !matches!(mode, "ask" | "always" | "never") {
             return Err("invalid");
         }
-        self.conn
-            .execute(
-                "REPLACE INTO preferences VALUES ('mode',?)",
-                [self.encrypt("v1:mode", mode.as_bytes())?],
-            )
-            .map_err(db)?;
-        Ok(())
+        let tx = self.conn.unchecked_transaction().map_err(db)?;
+        tx.execute(
+            "REPLACE INTO preferences VALUES ('mode',?)",
+            [self.encrypt("v1:mode", mode.as_bytes())?],
+        )
+        .map_err(db)?;
+        if matches!(mode, "ask" | "never") {
+            let key = "recording-consent.v1";
+            let epoch = self.encrypt(key, uuid::Uuid::new_v4().as_bytes())?;
+            tx.execute("REPLACE INTO preferences VALUES (?,?)", params![key, epoch])
+                .map_err(db)?;
+        }
+        tx.commit().map_err(db)
     }
     fn read(&self, id: &str, state: &str) -> Result<Checkpoint> {
         let bytes: Vec<u8> = self

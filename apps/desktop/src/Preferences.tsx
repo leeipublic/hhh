@@ -10,6 +10,8 @@ import type { Snapshot, Project } from "./log";
 import type { Journal } from "./Journal";
 import { useSlots, useText } from "./slots";
 export function Preferences({
+  appsPage,
+  edit: editChoices,
   scopePage,
   privacy,
   journal: j,
@@ -23,6 +25,8 @@ export function Preferences({
   close,
   error,
 }: {
+  appsPage?: boolean;
+  edit?: (focus?: "apps") => void;
   scopePage: boolean;
   privacy?: boolean;
   journal: Journal;
@@ -47,7 +51,7 @@ export function Preferences({
         ?.focus({ preventScroll: true });
     };
   }, []);
-  const [page, set] = useState(scopePage ? 1 : privacy ? 3 : 0);
+  const [page, set] = useState(appsPage ? 2 : scopePage ? 1 : privacy ? 3 : 0);
   const added = useSlots().preferencePages?.(data) ?? [];
   const about = 5 + added.length;
   const wording = useText();
@@ -117,6 +121,19 @@ export function Preferences({
         </nav>
         <div className="prefBody">
           <h3>{names[page]}</h3>
+          {data.recordingChoices && p && (page === 1 || page === 2) && (
+            <button
+              disabled={!editChoices}
+              className="border"
+              onClick={() => {
+                close();
+                editChoices?.(page === 2 ? "apps" : undefined);
+              }}
+            >
+              <Icon name="settings" />
+              {p.name} · {localize("recordStart.edit")}
+            </button>
+          )}
           {page === 0 && (
             <>
               <Language />
@@ -231,6 +248,7 @@ export function Preferences({
             <>
               {data.appRecording && (
                 <RecordingSettings
+                  choices={data.recordingChoices}
                   status={data.appRecording}
                   set={(mode) => act("set_app_recording_preference", { mode })}
                 />

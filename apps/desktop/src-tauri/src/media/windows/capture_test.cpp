@@ -147,7 +147,7 @@ int windows() {
 
 struct Stats {
     int id;
-    std::atomic_int thumbs{}, samples{}, bad{}, stops{}, releases{}, resizes{}, gaps{};
+    std::atomic_int thumbs{}, samples{}, bad{}, stops{}, releases{}, resizes{}, gaps{}, images{};
     int hw = -1;
     int startStatus = Failed;
     int64_t startCode = 0, stopCode = 0;
@@ -238,7 +238,23 @@ struct Stats {
                 if (k == Resize) ++s.resizes;
                 if (k == SignalLost) ++s.gaps;
             },
-            [](void *ctx) { ++static_cast<Stats *>(ctx)->releases; }};
+            [](void *ctx) { ++static_cast<Stats *>(ctx)->releases; },
+            [](void *ctx, int64_t, const uint8_t *pixels, size_t n) {
+                auto &s = *static_cast<Stats *>(ctx);
+                if (!pixels || n != 160*90*4) { ++s.bad; return 0; }
+                auto center = pixels + (45*160+80)*4;
+                if (center[0] || center[1] || center[2]) ++s.bad;
+                ++s.thumbs;
+                return 1;
+            },
+            [](void *ctx, int64_t, const uint8_t *pixels, uint32_t w, uint32_t h, size_t pitch) {
+                auto &s = *static_cast<Stats *>(ctx);
+                if (!pixels || pitch < w * 4 || !w || !h) { ++s.bad; return; }
+                auto center = pixels + h/2*pitch + w/2*4;
+                if (center[0] || center[1] || center[2]) ++s.bad;
+                ++s.images;
+            },
+            [](void *) { return 0; }};
     }
     bool ok() {
         printf("id=%d thumbs=%d samples=%d bad=%d stopped=%d freed=%d resize=%d gaps=%d hw=%d\n",
@@ -299,7 +315,7 @@ void CALLBACK selectSynthetic(HWND, UINT, UINT_PTR, DWORD) {
     SendMessageW(dialog,WM_COMMAND,IDOK,0);
 }
 using Handle = std::unique_ptr<void, decltype(&hhh_media_stop)>;
-Handle start(HWND h, DWORD pid, Stats &s) {
+Handle start(HWND h, DWORD pid, Stats &s, bool imagesOnly = false) {
     Picker picker{{L"합성 창", L"Déplacez la fenêtre", L"選択(&S)", L"Annulla"}};
     picker.add(h);
     if (picker.choices.size() != 1 || picker.choices.front().second->pid != pid) {
@@ -318,7 +334,8 @@ Handle start(HWND h, DWORD pid, Stats &s) {
     if (seconds) s.locate(h);
     picker.choices[0].second->pending = std::make_unique<PendingSession>();
     auto token = remember(picker.choices[0].second);
-    Config config = stills ? Config{1,250000,500000,0} : Config{0,33333,66666,seconds?250000:0};
+    Config config = stills ? Config{1,250000,500000,0,0,250000} : Config{0,33333,66666,seconds?250000:0,0,33333};
+    if (imagesOnly) config = Config{1,250000,500000,0,1,0};
     auto callbacks = s.callbacks();
     int status = 0;
     int64_t code = 0;
@@ -498,6 +515,14 @@ int wmain(int argc, wchar_t **argv) try {
     if (coverage) return coverageChecks(child, first, second);
     if (blocked) return blockedChecks(child, first, second);
     if (slowStart) return slowStartChecks(child, first);
+    if (!seconds) {
+        Stats picture{1};
+        auto image = start(first, child.info.dwProcessId, picture, true);
+        if (!image) return 41;
+        image.reset();
+        if (!picture.thumbs || !picture.images || picture.bad || picture.releases != 1 ||
+            picture.samples || picture.bytes || encoderStarts || capturesStarted != 1) return 42;
+    }
     Stats red{1}, green{2};
     auto a = start(first,child.info.dwProcessId,red);
     if (!a) return 5;

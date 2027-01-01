@@ -1508,3 +1508,49 @@ fn report_guard_accepts_idle_ticks_and_rejects_media_writes() {
     store.start_run(WORK, &RunDetail::default()).unwrap();
     assert_eq!(guard.lock().err(), Some("report_stale"));
 }
+
+#[test]
+fn window_images_are_sealed_scoped_and_independent_of_video() {
+    let mut f = fixture();
+    let gate = super::gate::Gate::open(0, 2);
+    let mut stamp = ImageStamp {
+        stream: "stream".into(),
+        track: f.track,
+        generation: 2,
+        seq: 0,
+        pts: 1,
+        at: 5,
+        scope: 1,
+    };
+    let a = b"\x89PNG\r\n\x1a\nprivate synthetic pixels";
+    let b = b"\x89PNG\r\n\x1a\ndifferent pixels";
+    assert_eq!(f.store.keep_image(WORK, &stamp, a, &gate), Ok(true));
+    assert_eq!(f.store.keep_image(WORK, &stamp, a, &gate), Ok(false));
+    let first = f.store.images(None).unwrap().pop().unwrap();
+    let sealed: Vec<u8> = f
+        .store
+        .db
+        .query_row("SELECT png FROM window_image", [], |r| r.get(0))
+        .unwrap();
+    assert!(!sealed.windows(a.len()).any(|w| w == a));
+    assert!(f.store.image(&first.id, Some("other")).is_err());
+    for (seq, png) in [(1, b.as_slice()), (2, a.as_slice())] {
+        stamp.seq = seq;
+        stamp.pts += 1;
+        assert_eq!(f.store.keep_image(WORK, &stamp, png, &gate), Ok(true));
+    }
+    f.store.delete(&Target::Track(f.track)).unwrap();
+    assert_eq!(f.store.images(None).unwrap().len(), 3);
+    assert_eq!(f.store.image(&first.id, None).unwrap(), a);
+    stamp.seq += 1;
+    stamp.pts += 1;
+    f.store.set_probe(Box::new(|_| Some(1)));
+    assert_eq!(f.store.keep_image(WORK, &stamp, b, &gate), Err("disk"));
+    gate.revoke(10);
+    assert_eq!(f.store.keep_image(WORK, &stamp, b, &gate), Err("stale"));
+    let impact = f.store.deletion_impact(&Target::Work(WORK.into())).unwrap();
+    assert_eq!(impact.images, 3);
+    assert_eq!(impact.bytes, f.store.used_bytes().unwrap());
+    f.store.delete(&Target::Work(WORK.into())).unwrap();
+    assert!(f.store.images(None).unwrap().is_empty());
+}

@@ -149,12 +149,21 @@ pub(crate) fn extract(file: &std::fs::File, format: &str) -> Option<Picture> {
 }
 impl Store {
     pub fn set_capture(&mut self, on: bool) -> Result<()> {
-        let mut token = vec![0; if on { 16 } else { 0 }];
+        let mut token = vec![0; if on { 16 } else { 17 }];
         getrandom::fill(&mut token).map_err(|_| "random")?;
         let tx = self.db.transaction().map_err(storage)?;
         set(&tx, &self.cipher, 1, &token)?;
         set(&tx, &self.cipher, 2, b"")?;
         tx.commit().map_err(storage)
+    }
+    // A disabled setting has a distinct generation too, so a stop made
+    // during a one-session opt-in invalidates even in-flight pictures.
+    pub(crate) fn capture_generation(&self) -> Result<Vec<u8>> {
+        setting(&self.db, &self.cipher, 1)
+    }
+    pub fn capture_policy(&self) -> Result<(bool, [u8; 32])> {
+        let generation = self.capture_generation()?;
+        Ok((generation.len() == 16, Sha256::digest(generation).into()))
     }
     pub(crate) fn capture(&self) -> Result<Option<Vec<u8>>> {
         let value = setting(&self.db, &self.cipher, 1)?;

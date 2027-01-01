@@ -2,6 +2,7 @@ import { t as localize } from "./i18n.js";
 import { useCallback } from "react";
 import type { Panel } from "./ProjectPanel";
 import type { LocalAlbum } from "./activityRange";
+import { WindowImages } from "./WindowImages";
 import { Evidence } from "./Evidence";
 import { invoke } from "@tauri-apps/api/core";
 import { useEffect, useRef, useState } from "react";
@@ -120,11 +121,15 @@ export async function albumAction(
   }
 }
 export function SceneAlbum({
+  choices,
+  editChoices,
   panel,
   id,
   rows,
   onLink,
 }: {
+  choices?: boolean;
+  editChoices?: (focus: "files") => void;
   panel?: Panel;
   onLink: (album?: LocalAlbum) => void;
   id: string;
@@ -318,34 +323,49 @@ export function SceneAlbum({
         <fieldset disabled={busy}>
           {!editing && (
             <>
-              <details
-                className={styles.options}
-                open={panel?.previous?.screen === "record"}
-              >
-                <summary>
-                  {localize("sceneAlbum.keepProgressImages")}{" "}
-                  {album.enabled
-                    ? localize("sceneAlbum.on")
-                    : localize("sceneAlbum.off")}
-                </summary>
-                <label>
-                  <input
-                    type="checkbox"
-                    checked={album.enabled}
-                    onChange={() =>
-                      run(() => local(album.enabled ? "stop" : "start"))
-                    }
-                  />{" "}
-                  {localize(
-                    "sceneAlbum.encryptAndKeepIntermediateImagesFromThis",
+              {choices ? (
+                <>
+                  <button
+                    disabled={!editChoices}
+                    onClick={() => editChoices?.("files")}
+                  >
+                    {localize("recordStart.files")} ·{" "}
+                    {localize("recordStart.edit")}
+                  </button>
+                  {panel?.view.screen === "scenes" && (
+                    <WindowImages project={id} />
                   )}
-                </label>
-                <p>
-                  {localize(
-                    "sceneAlbum.appliesToSavesDetectedWhileRecordingThis",
-                  )}
-                </p>
-              </details>
+                </>
+              ) : (
+                <details
+                  className={styles.options}
+                  open={panel?.previous?.screen === "record"}
+                >
+                  <summary>
+                    {localize("sceneAlbum.keepProgressImages")}{" "}
+                    {album.enabled
+                      ? localize("sceneAlbum.on")
+                      : localize("sceneAlbum.off")}
+                  </summary>
+                  <label>
+                    <input
+                      type="checkbox"
+                      checked={album.enabled}
+                      onChange={() =>
+                        run(() => local(album.enabled ? "stop" : "start"))
+                      }
+                    />{" "}
+                    {localize(
+                      "sceneAlbum.encryptAndKeepIntermediateImagesFromThis",
+                    )}
+                  </label>
+                  <p>
+                    {localize(
+                      "sceneAlbum.appliesToSavesDetectedWhileRecordingThis",
+                    )}
+                  </p>
+                </details>
+              )}
               {items.length > 0 && (
                 <Evidence key={items.length} id={id} items={items} />
               )}

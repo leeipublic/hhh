@@ -250,6 +250,7 @@ pub enum Target {
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Impact {
+    pub images: u64,
     pub tracks: Vec<i64>,
     pub segments: u64,
     pub bytes: u64,
@@ -390,7 +391,12 @@ impl ReportGuard {
     }
 }
 
+#[path = "window_images.rs"]
+mod window_images;
+pub use window_images::{ImageStamp, WindowImage};
+
 pub struct Store {
+    image_cipher: Aes256Gcm,
     pub(super) db: Connection,
     cipher: Aes256Gcm,
     mac_key: [u8; 32],
@@ -455,6 +461,7 @@ impl Store {
         let subkey = mac(&key, b"hhh:local:media:1");
         let mut store = Self {
             db: conn,
+            image_cipher: Aes256Gcm::new(&mac(&subkey, b"hhh:window-images:1").into()),
             cipher: Aes256Gcm::new(&subkey.into()),
             mac_key: mac(&subkey, b"hhh:local:media:settings"),
             dir,
@@ -471,6 +478,7 @@ impl Store {
         // A wrong key or another project's index stops here, before
         // recovery could take every blob for damaged.
         store.check_key()?;
+        store.init_images()?;
         store.recovered = recovery::recover(&mut store)?;
         Ok(store)
     }
@@ -510,6 +518,7 @@ impl Store {
         .map_err(db)?;
         Ok(Store {
             db: conn,
+            image_cipher: self.image_cipher.clone(),
             cipher: self.cipher.clone(),
             mac_key: self.mac_key,
             dir: self.dir.clone(),
@@ -589,7 +598,8 @@ impl Store {
             .db
             .query_row(
                 "SELECT (SELECT COALESCE(SUM(byte_len),0) FROM media_segment)
-                      + (SELECT COALESCE(SUM(byte_len),0) FROM media_output)",
+                      + (SELECT COALESCE(SUM(byte_len),0) FROM media_output)
+                      + (SELECT COALESCE(SUM(length(png)+length(stamp)),0) FROM window_image)",
                 [],
                 |r| r.get(0),
             )
@@ -1687,6 +1697,11 @@ impl Store {
             impact.segments += uint(count)?;
             impact.bytes += uint(bytes)?;
         }
+        if matches!(target, Target::Work(_)) {
+            let (images,bytes):(i64,i64)=self.db.query_row("SELECT COUNT(*),COALESCE(SUM(length(stamp)+length(png)),0) FROM window_image WHERE work=?1",[&work],|r|Ok((r.get(0)?,r.get(1)?))).map_err(db)?;
+            impact.images = uint(images)?;
+            impact.bytes += uint(bytes)?;
+        }
         impact.tracks = tracks;
         Ok(impact)
     }
@@ -1709,6 +1724,8 @@ impl Store {
         .map_err(db)?;
         let id = tx.last_insert_rowid();
         if track.is_none() {
+            tx.execute("DELETE FROM window_image WHERE work=?1", [&work])
+                .map_err(db)?;
             tx.execute(
                 "UPDATE media_run SET state='deleting' WHERE work=?1",
                 [&work],

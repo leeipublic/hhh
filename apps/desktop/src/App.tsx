@@ -26,6 +26,7 @@ import {
 } from "./recordingChoice";
 import { AskApps, RecordingSettings, type Choice } from "./RecordingSettings";
 import { SessionApps } from "./SessionApps";
+import { useRecordingStart } from "./useRecordingStart";
 import { WindowCapture } from "./WindowCapture";
 import { Icon, FolderArt } from "./Icons";
 import { Control, FileLog, useSurvey } from "./Recording";
@@ -76,6 +77,7 @@ export function App({ snapshot }: { snapshot?: Snapshot }) {
   const [settings, show] = useState(false);
   const [privacy, privacyStart] = useState(false);
   const [scopePage, openScope] = useState(false);
+  const [appsPage, openApps] = useState(false);
   const [importId, openImport] = useState("");
   const [drawer, toggle] = useState(false);
   const drawerButton = useRef<HTMLButtonElement>(null);
@@ -262,6 +264,7 @@ export function App({ snapshot }: { snapshot?: Snapshot }) {
     name: string,
     args?: Record<string, unknown>,
     importing = false,
+    valid?: () => boolean,
   ) {
     if (commanding.current) return;
     const kind =
@@ -270,13 +273,20 @@ export function App({ snapshot }: { snapshot?: Snapshot }) {
         : name === "work_action" && args?.kind === "resume"
           ? "resume"
           : undefined;
-    const before = kind && slots.beforeStart;
+    // A prepared window already went through this gate. An expired standing
+    // must be checked again. The host validates every request independently.
+    const prepared = (args?.plan as { token?: string } | undefined)?.token;
+    const before =
+      kind &&
+      !(prepared && slots.recordingContext?.(data)?.valid) &&
+      slots.beforeStart;
     if (
       before &&
       (!(await before({ projectIds: [String(args?.id)], kind })) ||
         commanding.current)
     )
       return;
+    if (valid && !valid()) return;
     commanding.current = true;
     request.current++;
     if (name === "set_autostart" && typeof args?.enabled === "boolean")
@@ -298,6 +308,10 @@ export function App({ snapshot }: { snapshot?: Snapshot }) {
           true,
           args.id,
         );
+      if (args?.plan && typeof args.id === "string" && kind) {
+        area.show();
+        flow.move({ screen: "record" }, true, args.id);
+      }
       if (name === "start_tracking" && typeof args?.id === "string") {
         const id = args.id;
         if ((args.apps as Choice | undefined)?.enabled)
@@ -328,6 +342,7 @@ export function App({ snapshot }: { snapshot?: Snapshot }) {
         }
         toggle(false);
       }
+      return true;
     } catch (e) {
       fail({ command: name, code: e });
     } finally {
@@ -379,6 +394,18 @@ export function App({ snapshot }: { snapshot?: Snapshot }) {
       exclusions: (excluded[current.id] ?? "").split("\n").filter(Boolean),
       ...(apps && { apps }),
     });
+  const choices = useRecordingStart({
+    data,
+    p: current,
+    excluded: excluded[current?.id] ?? "",
+    busy: busy || stale || batch.busy || !!blockedBy,
+    button: trackingButton,
+    act,
+    settings: () => {
+      openApps(true);
+      show(true);
+    },
+  });
   const action = current && (
     <button
       ref={trackingButton}
@@ -553,8 +580,11 @@ export function App({ snapshot }: { snapshot?: Snapshot }) {
       {AppBody && <AppBody {...place} />}
       {(journal || area.shown) && (
         <div className="studio">
+          {choices?.dialog}
           {journal && settings && (
             <Preferences
+              appsPage={appsPage}
+              edit={choices?.edit}
               scopePage={scopePage}
               {...{
                 privacy,
@@ -569,6 +599,7 @@ export function App({ snapshot }: { snapshot?: Snapshot }) {
               close={() => {
                 show(false);
                 openScope(false);
+                openApps(false);
               }}
               value={current ? (excluded[current.id] ?? "") : ""}
               onChange={(value) =>
@@ -862,9 +893,12 @@ export function App({ snapshot }: { snapshot?: Snapshot }) {
                 {journal && current && recordingScreen && (
                   <SessionControl
                     {...{ act, counts, busy, stale, apps }}
+                    choices={choices}
                     resumeApps={
                       activeSession &&
-                      resumeChoice(recording, activeSession.apps)
+                      (choices
+                        ? undefined
+                        : resumeChoice(recording, activeSession.apps))
                     }
                     appsAfterIndex={
                       startMode === "include" || startMode === "ask"
@@ -903,24 +937,35 @@ export function App({ snapshot }: { snapshot?: Snapshot }) {
                     panel={flow}
                     refresh={() => reload((v) => v + 1)}
                   >
-                    {action}
+                    {choices?.actions ?? action}
                   </SessionControl>
                 )}
                 {journal && current && recordingScreen && (
                   <div className="recordOptions">
                     <OtherFiles
+                      choices={!!choices}
+                      edit={choices?.edit}
                       key={"other-" + current.id + "-" + current.scopeRevision}
                       p={current}
                       active={activeSession}
                       checked={checked}
-                      refresh={() => reload((v) => v + 1)}
+                      refresh={() => {
+                        reload((v) => v + 1);
+                        choices?.refresh();
+                      }}
                     />
-                    <WindowCapture
-                      key={"media-" + current.id}
-                      p={current}
-                      active={activeSession}
-                      status={data.media?.[current.id]}
-                    />
+                    {(!choices ||
+                      activeSession ||
+                      data.media?.[current.id]) && (
+                      <WindowCapture
+                        choices={!!choices}
+                        add={choices?.add}
+                        key={"media-" + current.id}
+                        p={current}
+                        active={activeSession}
+                        status={data.media?.[current.id]}
+                      />
+                    )}
                   </div>
                 )}
                 {!journal && current && (
@@ -1119,7 +1164,9 @@ export function App({ snapshot }: { snapshot?: Snapshot }) {
                         onClick={choose}
                       >
                         <Icon name="folder" />
-                        {localize("app.chooseFolder")}
+                        {data.recordingChoices
+                          ? localize("recordStart.folder")
+                          : localize("app.chooseFolder")}
                       </button>
                       {importButton}
                       <VerifyReport />
@@ -1154,6 +1201,8 @@ export function App({ snapshot }: { snapshot?: Snapshot }) {
                     }
                   >
                     <SceneAlbum
+                      choices={!!choices}
+                      editChoices={choices?.edit}
                       panel={journal ? flow : undefined}
                       onLink={linkAlbum}
                       key={`album:${current.id}`}

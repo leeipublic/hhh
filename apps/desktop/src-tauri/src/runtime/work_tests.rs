@@ -87,6 +87,7 @@ fn batch_resume(projects: &mut Projects, id: &str, apps: Option<Choice>) -> Resu
         .change(id, Phase::Manual, crate::now_ms(), false)
         .unwrap();
     let item = Item {
+        plan: None,
         request: uuid::Uuid::new_v4().to_string(),
         id: id.into(),
         revision: projects.items[0].view.scope_revision,
@@ -353,6 +354,7 @@ fn a_batch_start_keeps_the_screens_answer_and_remembers_it() {
         let dir = tempfile::tempdir().unwrap();
         let (mut projects, id) = ready(&dir.path().canonicalize().unwrap());
         let item = Item {
+            plan: None,
             request: uuid::Uuid::new_v4().to_string(),
             id: id.clone(),
             revision: projects.items[0].view.scope_revision,
@@ -504,6 +506,7 @@ fn idle(projects: &Projects, id: &str) {
 }
 fn batch_item(projects: &Projects, id: &str, kind: &str) -> Item {
     Item {
+        plan: None,
         request: uuid::Uuid::new_v4().to_string(),
         id: id.into(),
         revision: projects.items[0].view.scope_revision,
@@ -733,4 +736,191 @@ fn a_report_inside_a_recorded_folder_is_refused_for_that_reason() {
         );
     }
     assert_eq!(projects.report_check(&id, Some(base.path())), Ok(()));
+}
+
+fn queue_choices(
+    projects: &mut Projects,
+    id: &str,
+    account: &str,
+    owner: Option<&str>,
+    revision: u64,
+    options: RecordingOptions,
+) {
+    let approval = preferences::Approval {
+        window: None,
+        account: account.into(),
+        owner: owner.map(String::from),
+        revision,
+        scope: projects.items[0].view.scope_revision,
+    };
+    projects.check_approval(id, &approval, &options).unwrap();
+    projects
+        .begin_checked(id, &[], choice(options.apps, false), |_| Ok(()))
+        .unwrap();
+    let p = &mut projects.items[0];
+    p.configure_request(options, Some(approval)).unwrap();
+    p.open_index(KEY).unwrap();
+    let until = std::time::Instant::now() + Duration::from_secs(8);
+    while !p.index.ready() {
+        assert!(std::time::Instant::now() < until);
+        p.index
+            .warm
+            .as_mut()
+            .unwrap()
+            .tick(Duration::from_millis(10))
+            .unwrap();
+    }
+}
+
+#[test]
+fn recording_preferences_require_a_matching_start_and_guard_reset_undo_and_revocation() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (mut projects, id) = ready(&tmp.path().canonicalize().unwrap());
+    let settings = tmp.path().join("sessions.sqlite");
+    projects.sessions.test_storage_at(&settings);
+    let initial = projects.recording_preferences(&id, "one").unwrap();
+    assert!(
+        !initial.saved && !initial.options.apps && !initial.options.files && !initial.options.other
+    );
+    assert!(initial.revision < 1 << 53);
+    assert!(!initial.limited_apps);
+    let mut options = initial.options.clone();
+    options.apps = true;
+    options.other = true;
+    options.files = true;
+    options.mode = "interval".into();
+    options.seconds = 10;
+    assert_eq!(
+        projects
+            .save_recording_preferences(&id, "one", initial.revision, Some(options.clone()), None)
+            .unwrap_err(),
+        "stale"
+    );
+    queue_choices(
+        &mut projects,
+        &id,
+        "one",
+        None,
+        initial.revision,
+        options.clone(),
+    );
+    projects.prepare_round();
+    let sid = projects.journal.active[&id].id.clone();
+    assert!(projects.recording_started(&id, &sid, &options));
+    assert_eq!(projects.sessions.mode(), "ask");
+    let one = projects
+        .save_recording_preferences(
+            &id,
+            "one",
+            initial.revision,
+            Some(options.clone()),
+            Some(&sid),
+        )
+        .unwrap();
+    assert!(one.saved && !one.limited_apps);
+    assert_eq!(one.options, options);
+    assert!(!projects.recording_preferences(&id, "two").unwrap().saved);
+    assert_eq!(
+        projects
+            .save_recording_preferences(&id, "one", initial.revision, None, None)
+            .unwrap_err(),
+        "stale"
+    );
+    let cleared = projects
+        .save_recording_preferences(&id, "one", one.revision, None, None)
+        .unwrap();
+    assert!(!cleared.saved);
+    assert_eq!(cleared.options, initial.options);
+    assert_eq!(cleared.active, Some(options.clone()));
+    assert_eq!(
+        projects
+            .save_recording_preferences(&id, "one", cleared.revision, Some(initial.options), None)
+            .unwrap_err(),
+        "stale"
+    );
+    let restored = projects
+        .save_recording_preferences(&id, "one", cleared.revision, Some(options.clone()), None)
+        .unwrap();
+    assert_eq!(restored.options, options);
+    // A build lacking the app observer still reads the saved choices, but
+    // cannot silently use a reduced selection or overwrite the opt-in.
+    let available = std::mem::take(&mut projects.sessions);
+    projects.sessions.test_storage_at(&settings);
+    let unavailable = projects.recording_preferences(&id, "one").unwrap();
+    assert!(unavailable.limited_apps && !unavailable.options.apps);
+    projects.sessions = available;
+    assert_eq!(
+        projects.recording_preferences(&id, "one").unwrap().options,
+        options
+    );
+    projects.set_preference("ask").unwrap();
+    let revised = projects.recording_preferences(&id, "one").unwrap();
+    assert!(
+        revised.saved && !revised.options.apps && revised.options.files && revised.options.other
+    );
+    assert!(revised.limited_apps);
+    assert_eq!(serde_json::to_value(&revised).unwrap()["limitedApps"], true);
+    projects.stop_session_apps(&id).unwrap();
+    projects.set_preference("never").unwrap();
+    let blocked = projects.recording_preferences(&id, "one").unwrap();
+    assert!(blocked.limited_apps && !blocked.options.apps);
+    assert!(
+        !projects
+            .recording_preferences(&id, "two")
+            .unwrap()
+            .limited_apps
+    );
+    projects.set_preference("always").unwrap();
+    assert!(!pause_and_resume(&mut projects, &id, None));
+    let current = projects
+        .recording_preferences(&id, "one")
+        .unwrap()
+        .active
+        .unwrap();
+    assert!(!current.apps && current.files && current.other);
+}
+
+#[test]
+fn recording_preferences_reject_owner_change_and_old_file_policy_before_activation() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (mut projects, id) = ready(&tmp.path().canonicalize().unwrap());
+    let owner = Arc::new(AtomicBool::new(true));
+    let check = owner.clone();
+    projects.set_recording_owner(Box::new(move || {
+        ("one".into(), check.load(Ordering::SeqCst).to_string())
+    }));
+    let initial = projects.recording_preferences(&id, "one").unwrap();
+    queue_choices(
+        &mut projects,
+        &id,
+        "one",
+        Some("true"),
+        initial.revision,
+        initial.options,
+    );
+    owner.store(false, Ordering::SeqCst);
+    assert_eq!(projects.activate_pending(&id), Err("stale"));
+    owner.store(true, Ordering::SeqCst);
+    let p = &projects.items[0];
+    Store::open(&p.db, &p.root, KEY)
+        .unwrap()
+        .set_capture(true)
+        .unwrap();
+    assert_eq!(projects.activate_pending(&id), Err("stale"));
+    assert!(projects.journal.active.is_empty() && !projects.items[0].view.tracking);
+    let changed = projects.recording_preferences(&id, "one").unwrap();
+    assert!(changed.options.files && !changed.saved && initial.revision != changed.revision);
+    let mut invalid = changed.options;
+    invalid.seconds = 3;
+    assert_eq!(
+        projects.begin_with_options(
+            &id,
+            &[],
+            "one",
+            projects.items[0].view.scope_revision,
+            changed.revision,
+            invalid
+        ),
+        Err("invalid")
+    );
 }

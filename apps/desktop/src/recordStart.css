@@ -1,0 +1,236 @@
+.v3 .studio dialog.recordStart {
+  background: var(--paper);
+  color: var(--ink);
+  padding: 0;
+  border: 1px solid var(--divider);
+  border-radius: 16px;
+  box-shadow: 0 14px 50px #11182724;
+  width: min(510px, 100vw);
+  max-width: 100vw;
+  max-height: min(96dvh, 900px);
+  overflow: hidden;
+  font-size: 14px;
+  --pad: 24px;
+  &[open] {
+    display: flex;
+    flex-direction: column;
+  }
+  &::backdrop {
+    background: #11182760;
+  }
+  .choiceHeader,
+  .choiceBody,
+  .choiceBottom {
+    padding-inline: var(--pad);
+  }
+  .choiceHeader {
+    flex: none;
+    padding-top: 20px;
+    padding-bottom: 8px;
+    .choiceFolder {
+      display: inline-block;
+      vertical-align: middle;
+      max-width: 42%;
+      white-space: nowrap;
+      text-overflow: ellipsis;
+      overflow: hidden;
+    }
+    small {
+      max-height: 4.6em;
+      overflow: auto;
+    }
+  }
+  h2 {
+    font-size: 23px;
+    line-height: 1.3;
+    letter-spacing: -0.035em;
+    margin: 0 0 6px;
+    outline: none;
+  }
+  h3 {
+    margin: 12px 0 2px;
+    color: var(--sub);
+    font-size: 13px;
+  }
+  .choiceBody {
+    min-height: 0;
+    overflow: auto;
+    scrollbar-width: thin;
+    overscroll-behavior: contain;
+    padding-bottom: 14px;
+  }
+  small,
+  .choiceDetails {
+    display: block;
+    font-size: 13px;
+    color: var(--sub);
+    line-height: 1.45;
+    margin-top: 2px;
+  }
+  .choiceBody p {
+    margin-block: 9px;
+  }
+  button,
+  select {
+    font-size: 14px;
+    min-height: 44px;
+  }
+  button:not(.solid):not(.border) {
+    color: var(--activity);
+    padding-inline: 3px;
+  }
+  select {
+    border-color: var(--line);
+    background: var(--paper);
+    max-width: 100%;
+  }
+  summary {
+    cursor: pointer;
+    padding-block: 11px;
+  }
+  svg {
+    width: 18px;
+    height: 18px;
+  }
+  input[type="checkbox"] {
+    margin: 0;
+    width: 19px;
+    height: 19px;
+    flex: none;
+    cursor: pointer;
+    accent-color: var(--activity);
+  }
+  :is(summary, input, button, select):focus-visible {
+    outline: 3px solid var(--activity);
+    outline-offset: 2px;
+  }
+  .choiceOption,
+  .choiceKeep,
+  .choiceSide,
+  .choiceActions,
+  .choiceBottom {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+  }
+  .choiceOption {
+    min-height: 56px;
+    padding: 11px 3px;
+    gap: 14px;
+    border-bottom: 1px solid var(--divider);
+    font-size: 15px;
+    cursor: pointer;
+    > span {
+      flex: 1;
+    }
+    > svg {
+      width: 20px;
+      height: 20px;
+      align-self: flex-start;
+      margin-top: 2px;
+    }
+    &:has(:checked) > svg,
+    &:hover > svg {
+      color: var(--activity);
+    }
+    &:has(:disabled) {
+      color: var(--sub);
+      cursor: default;
+    }
+  }
+  .choiceKeep {
+    min-height: 40px;
+    cursor: pointer;
+  }
+  .choiceSide {
+    min-height: 50px;
+    flex-wrap: wrap;
+    margin-block: 6px;
+    :is(input, select) {
+      margin-left: auto;
+    }
+    input {
+      width: 72px;
+      min-height: 40px;
+      background: var(--paper);
+      border: 1px solid var(--line);
+      border-radius: 6px;
+      padding-inline: 8px;
+    }
+  }
+  .choiceDiagram {
+    border: 1px solid var(--line);
+    border-radius: 9px;
+    margin-block: 8px 14px;
+    overflow: hidden;
+    svg {
+      width: 100%;
+      height: auto;
+      display: block;
+    }
+  }
+  .choiceBottom {
+    flex: none;
+    flex-wrap: wrap;
+    padding-block: 12px;
+    gap: 6px;
+    border-top: 1px solid var(--divider);
+    [role="status"] {
+      width: 100%;
+    }
+    [role="status"]:empty {
+      display: none;
+    }
+  }
+  .choiceOutput {
+    color: var(--activity);
+    background: var(--selected);
+    padding: 8px 12px;
+    border-radius: 9px;
+    font-size: 13px;
+  }
+  .choiceActions {
+    margin-left: auto;
+  }
+  @media (max-width: 520px), (max-height: 660px) {
+    --pad: 16px;
+    max-height: 100dvh;
+    .choiceHeader {
+      padding-block: 12px 4px;
+    }
+    .choiceOption {
+      gap: 10px;
+      padding-block: 9px;
+    }
+    h2 {
+      font-size: 20px;
+    }
+    .choiceBottom {
+      padding-block: 8px;
+    }
+    .choiceActions button {
+      padding-inline: 10px;
+    }
+  }
+  @media (max-width: 405px) {
+    .choiceActions {
+      width: 100%;
+    }
+    .choiceActions .solid {
+      flex: 1;
+    }
+    .choiceActions button {
+      padding-inline: 6px;
+    }
+    .choiceOutput {
+      padding: 6px 8px;
+    }
+  }
+  @media (max-height: 375px), (max-width: 260px) {
+    overflow: auto;
+    .choiceBody {
+      overflow: visible;
+      flex: none;
+    }
+  }
+}

@@ -101,3 +101,37 @@ fn erase_is_session_wide() {
         0
     );
 }
+
+#[test]
+fn recording_preferences_persist_encrypted_and_refuse_stale_writes() {
+    let tmp = tempfile::tempdir().unwrap();
+    let file = tmp.path().join("settings.sqlite");
+    let data = br#"{"mode":"interval","seconds":10}"#;
+    let s = Store::open(&file, [3; 32]).unwrap();
+    s.save_recording_choice("a", None, &[], data).unwrap();
+    drop(s);
+    let s = Store::open(&file, [3; 32]).unwrap();
+    assert_eq!(
+        s.recording_choice("a").unwrap().as_deref(),
+        Some(data.as_slice())
+    );
+    assert_eq!(s.recording_choice("b").unwrap(), None);
+    assert_eq!(
+        s.save_recording_choice("a", None, &[], b"wrong"),
+        Err("stale")
+    );
+    s.set_preference("ask").unwrap();
+    assert_eq!(
+        s.save_recording_choice("a", Some(data), &[], b"wrong"),
+        Err("stale")
+    );
+    let bytes = s.recording_blob("recording.v1.a").unwrap().unwrap();
+    assert!(!bytes.windows(data.len()).any(|v| v == data));
+    s.conn
+        .execute(
+            "INSERT INTO preferences VALUES ('recording.v1.b',?)",
+            [bytes],
+        )
+        .unwrap();
+    assert_eq!(s.recording_choice("b"), Err("damaged"));
+}

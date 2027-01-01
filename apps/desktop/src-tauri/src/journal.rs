@@ -86,6 +86,10 @@ pub struct Session {
     pub rows: Vec<i64>,
     pub captures: Vec<String>,
     pub apps: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) options: Option<crate::runtime::RecordingOptions>,
+    #[serde(skip)]
+    pub(crate) approval: Option<crate::runtime::preferences::Approval>,
     /// The person stopped app recording for this session. A resume without
     /// an answer from the screen, such as the automatic one after idle, keeps
     /// it off. Not saved, because sessions do not stay open across a restart.
@@ -107,6 +111,8 @@ impl Session {
             rows: vec![],
             captures: vec![],
             apps: false,
+            options: None,
+            approval: None,
             apps_stopped: false,
         }
     }

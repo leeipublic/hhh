@@ -176,6 +176,9 @@ impl Consent {
             error: self.error,
         }
     }
+    pub(crate) fn available(&self) -> bool {
+        self.available && !self.error
+    }
     pub(crate) fn mode(&self) -> &str {
         &self.mode
     }

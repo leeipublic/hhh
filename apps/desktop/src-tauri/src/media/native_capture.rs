@@ -80,6 +80,11 @@ struct Sink {
     sample: extern "C" fn(*const c_void, i64, i32, *const u8, usize),
     event: extern "C" fn(*const c_void, u32, i64, i64),
     release: extern "C" fn(*const c_void),
+    inspect_image: extern "C" fn(*const c_void, i64, *const u8, usize) -> i32,
+    image_pixels: extern "C" fn(*const c_void, i64, *const u8, u32, u32, usize),
+    image_idle: extern "C" fn(*const c_void) -> i32,
+    #[cfg(target_os = "macos")]
+    console_active: extern "C" fn() -> i32,
 }
 
 /// Mirrors `hhh_config` in capture.m.
@@ -89,6 +94,8 @@ struct RawConfig {
     frame_interval_us: i64,
     confirm_us: i64,
     measure_us: i64,
+    images: i32,
+    video_interval_us: i64,
 }
 
 // The frameworks capture.m uses, linked only with this module.
@@ -122,6 +129,7 @@ unsafe extern "C" {
         capacity: usize,
         written: *mut usize,
     ) -> i32;
+    fn hhh_media_discard(token: u64);
     fn hhh_media_start(
         token: u64,
         config: *const RawConfig,
@@ -247,6 +255,38 @@ extern "C" fn decide(ctx: *const c_void, pts: i64, thumb: *const u8, len: usize)
     guard(0, || stream(ctx).decide(pts, bytes(thumb, len)))
 }
 
+extern "C" fn inspect_image(ctx: *const c_void, pts: i64, thumb: *const u8, len: usize) -> i32 {
+    guard(0, || {
+        i32::from(stream(ctx).inspect_image(pts, bytes(thumb, len)))
+    })
+}
+
+extern "C" fn image_pixels(
+    ctx: *const c_void,
+    pts: i64,
+    data: *const u8,
+    w: u32,
+    h: u32,
+    pitch: usize,
+) {
+    guard((), || {
+        let len = pitch
+            .checked_mul(h as usize)
+            .filter(|&len| len <= isize::MAX as usize)
+            .unwrap_or(0);
+        stream(ctx).image_pixels(pts, bytes(data, len), w as usize, h as usize, pitch);
+    })
+}
+
+extern "C" fn image_idle(ctx: *const c_void) -> i32 {
+    guard(0, || i32::from(stream(ctx).image_idle()))
+}
+
+#[cfg(target_os = "macos")]
+extern "C" fn console_active() -> i32 {
+    guard(0, || i32::from(crate::macos::console::console().is_ok()))
+}
+
 extern "C" fn confirm(ctx: *const c_void, stop: i32) -> u32 {
     guard(0, || stream(ctx).confirm(stop != 0))
 }
@@ -288,6 +328,11 @@ fn sink(stream: &Arc<Stream>) -> Sink {
         sample,
         event,
         release,
+        inspect_image,
+        image_pixels,
+        image_idle,
+        #[cfg(target_os = "macos")]
+        console_active,
     }
 }
 
@@ -298,6 +343,8 @@ fn config(stream: &Stream) -> RawConfig {
         frame_interval_us: mode.frame_interval_us(),
         confirm_us: mode.confirm_us(),
         measure_us: mode.measure_us(),
+        images: i32::from(mode.images()),
+        video_interval_us: mode.video().map_or(0, |v| v.frame_interval_us()),
     }
 }
 
@@ -326,6 +373,11 @@ pub struct Platform;
 pub use Platform as Mac;
 
 impl Capture for Platform {
+    fn discard(&self, token: Token) {
+        // SAFETY: removes only the matching, unclaimed native selection.
+        unsafe { hhh_media_discard(token.0) }
+    }
+
     fn pick(&self, excluded: &[&str]) -> Result<Picked, CaptureError> {
         let ids: Vec<CString> = excluded
             .iter()

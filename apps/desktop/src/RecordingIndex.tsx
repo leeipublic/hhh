@@ -4,6 +4,12 @@ import { useState, useEffect, useRef } from "react";
 import type { Project, Session, Snapshot } from "./log";
 import "./recordingIndex.css";
 
+import {
+  readChoices,
+  noWindow,
+  summary as optionSummary,
+  type RecordingPreferences,
+} from "./recordOptions";
 import { AskApps, type Choice } from "./RecordingSettings";
 import {
   decideStart,
@@ -39,6 +45,7 @@ export function useBatch(
     kind: Kind;
     targets: Project[];
     sessions: Record<string, Session>;
+    plans?: Record<string, RecordingPreferences>;
   }>();
   const lock = useRef(false),
     opener = useRef<HTMLElement | null>(null);
@@ -73,7 +80,8 @@ export function useBatch(
   };
   useEffect(() => {
     // The start question is a dialog that closes on Escape by itself.
-    if (!selection || confirm?.kind === "start") return;
+    if (!selection || (confirm?.kind === "start" && !data.recordingChoices))
+      return;
     const escape = (e: KeyboardEvent) => {
       if (e.key === "Escape") {
         e.preventDefault();
@@ -91,6 +99,7 @@ export function useBatch(
     list: Project[],
     snapshot: Record<string, Session>,
     choice: Choice = { enabled: false, remember: false },
+    plans?: Record<string, RecordingPreferences>,
   ) {
     if (lock.current || disabled || (kind === "start" && startMode === "wait"))
       return;
@@ -109,6 +118,7 @@ export function useBatch(
       for (const p of list) {
         setRunning(p.id);
         try {
+          const plan = plans?.[p.id];
           await invoke("recording_item", {
             item: {
               request,
@@ -117,8 +127,16 @@ export function useBatch(
               session: snapshot[p.id]?.id ?? null,
               revision: p.scopeRevision ?? 0,
               exclusions: (excluded[p.id] ?? "").split("\n").filter(Boolean),
-              apps:
-                kind === "resume"
+              ...(plan && {
+                plan: {
+                  owner: plan.owner,
+                  revision: plan.revision,
+                  options: plan.options,
+                },
+              }),
+              apps: plan
+                ? { enabled: plan.options.apps, remember: false }
+                : kind === "resume"
                   ? (resumeChoice(apps, !!snapshot[p.id]?.apps) ?? null)
                   : choice,
             },
@@ -139,8 +157,47 @@ export function useBatch(
       lock.current = false;
     }
   }
+  useEffect(() => {
+    if (
+      !data.recordingChoices ||
+      !confirm ||
+      confirm.plans ||
+      (confirm.kind !== "start" && confirm.kind !== "resume")
+    )
+      return;
+    let current = true;
+    void Promise.all(
+      confirm.targets.map(async (p) => {
+        const pref = await readChoices(p.id);
+        const live = confirm.sessions[p.id];
+        const options = noWindow(
+          live
+            ? (pref.active ?? { ...pref.options, apps: live.apps })
+            : pref.options,
+        );
+        return [p.id, { ...pref, options }] as const;
+      }),
+    ).then(
+      (entries) => {
+        if (current) ask({ ...confirm, plans: Object.fromEntries(entries) });
+      },
+      () => {
+        if (current) {
+          ask(undefined);
+          notify("consent_changed");
+        }
+      },
+    );
+    return () => {
+      current = false;
+    };
+  }, [data.recordingChoices, confirm]);
   function begin(kind: Kind, list: Project[]) {
-    if (kind === "stop" || (kind === "start" && startMode === "ask")) {
+    if (
+      kind === "stop" ||
+      (kind === "start" && startMode === "ask") ||
+      (data.recordingChoices && (kind === "start" || kind === "resume"))
+    ) {
       opener.current = document.activeElement as HTMLElement | null;
       ask({ kind, targets: list, sessions });
     } else
@@ -210,7 +267,7 @@ export function useBatch(
           {selected.filter((p) => p.index?.ticket).length}
         </small>
       )}
-      {confirm?.kind === "start" && (
+      {!data.recordingChoices && confirm?.kind === "start" && (
         <AskApps
           trial={apps?.localTrial}
           busy={busy}
@@ -232,7 +289,39 @@ export function useBatch(
           }}
         />
       )}
-      {confirm?.kind === "stop" ? (
+      {data.recordingChoices &&
+      confirm &&
+      (confirm.kind === "start" || confirm.kind === "resume") ? (
+        <div className="confirmList">
+          {confirm.targets.map((p) => (
+            <div key={p.id}>
+              <strong>{p.name}</strong> ·{" "}
+              {confirm.plans
+                ? optionSummary(confirm.plans[p.id].options)
+                : localize("recordingIndex.loading")}
+            </div>
+          ))}
+          <small>{localize("recordStart.batch")}</small>
+          <button onClick={() => ask(undefined)}>
+            {localize("recordingIndex.cancel")}
+          </button>
+          <button
+            className="solid"
+            disabled={busy || !confirm.plans}
+            onClick={() =>
+              void run(
+                confirm.kind,
+                confirm.targets,
+                confirm.sessions,
+                undefined,
+                confirm.plans,
+              )
+            }
+          >
+            {names[confirm.kind]}
+          </button>
+        </div>
+      ) : confirm?.kind === "stop" ? (
         <div className="confirmList">
           <strong>{confirm.targets.map((p) => p.name).join(", ")}</strong>
           <button
@@ -425,6 +514,8 @@ function useLookup<T>(key: string | undefined, read: () => Promise<T>) {
   };
 }
 export function OtherFiles({
+  choices: unified,
+  edit,
   p,
   active,
   checked,
@@ -432,6 +523,8 @@ export function OtherFiles({
 }: {
   p: Project;
   active?: Session;
+  choices?: boolean;
+  edit?: (focus: "other") => void;
   checked?: number;
   refresh: () => void;
 }) {
@@ -677,7 +770,11 @@ export function OtherFiles({
   const policy = report?.policy ?? { enabled: false, skip: true };
   const formats = report?.local?.formats ?? [];
   const choices = LOCAL_FORMATS.filter(
-    (f) => policy.enabled || PROJECT_FORMATS.includes(f) || formats.includes(f),
+    (f) =>
+      unified ||
+      policy.enabled ||
+      PROJECT_FORMATS.includes(f) ||
+      formats.includes(f),
   ).map((format) => ({
     format,
     found: candidates?.reduce((n, c) => n + (c.counts[format] ?? 0), 0),
@@ -711,7 +808,14 @@ export function OtherFiles({
       )}
       <div className="byteChoice">
         <strong>{title}</strong>
-        {report ? (
+        {unified ? (
+          <button
+            disabled={!edit || locked || busy}
+            onClick={() => edit?.("other")}
+          >
+            {localize("recordStart.edit")}
+          </button>
+        ) : report ? (
           <button
             type="button"
             role="switch"
@@ -731,7 +835,7 @@ export function OtherFiles({
       <small>
         {localize("recordingIndex.trackAdditionsDeletionsEditsAndSizeChanges")}
       </small>
-      {report && !policy.enabled && (
+      {!unified && report && !policy.enabled && (
         <small>
           {localize("recordingIndex.onlySupportedFilesAreBeingAnalyzed")}
         </small>
@@ -804,7 +908,7 @@ export function OtherFiles({
             </button>
           </div>
         )}
-        {policy.enabled && (
+        {(unified || policy.enabled) && (
           <label>
             <input
               type="checkbox"
@@ -830,7 +934,9 @@ export function OtherFiles({
             </strong>
             <small>
               {localize("formats.optIn")}{" "}
-              {!policy.enabled && localize("formats.others")}
+              {unified
+                ? localize("recordStart.otherFormats")
+                : !policy.enabled && localize("formats.others")}
             </small>
             <div className="formatChoices">
               {(showAll ? choices : suggested).map(({ format: f, found }) => {
@@ -858,7 +964,7 @@ export function OtherFiles({
             </div>
             {(suggested.length < choices.length ||
               showAll ||
-              !policy.enabled) && (
+              (!unified && !policy.enabled)) && (
               <button
                 type="button"
                 aria-expanded={showAll}

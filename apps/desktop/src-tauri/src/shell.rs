@@ -141,14 +141,14 @@ mod tests {
     fn tray_text_names_the_app_in_each_language() {
         assert_eq!(
             tray_text("ko"),
-            Some((APP_NAME.to_owned() + " 열기", "종료", "화면 녹화 중지"))
+            Some((APP_NAME.to_owned() + " 열기", "종료", "창 기록 모두 중지"))
         );
         assert_eq!(
             tray_text("en"),
             Some((
                 "Open ".to_owned() + APP_NAME,
                 "Quit",
-                "Stop window recording"
+                "Stop all window capture"
             ))
         );
         for (tag, messages) in super::MENUS.iter() {

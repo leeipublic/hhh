@@ -38,6 +38,7 @@ pub type Result<T> = std::result::Result<T, &'static str>;
 /// Opens a project's store: `(media dir, history database, project id)`.
 /// The app reads the project's existing key; tests pass a fixed one.
 pub type Opener = Box<dyn Fn(&Path, &Path, &str) -> Result<Store> + Send>;
+type Indicator = Box<dyn FnMut(Option<u64>, bool, bool) + Send>;
 pub type Capturer = Arc<dyn Capture + Send + Sync>;
 
 /// The consent revision the screen shows. A start with another is refused.
@@ -339,15 +340,23 @@ impl Service {
         self.shared.statuses()
     }
 
+    #[cfg(test)]
+    pub fn on_recording(&self, mut update: impl FnMut(Option<u64>) + Send + 'static) -> Result<()> {
+        self.on_capture(move |seconds, _, _| update(seconds))
+    }
+
     /// Observe elapsed seconds on the existing status cadence. Never wait
     /// on the UI from this callback: the writer also processes stops.
-    pub fn on_recording(&self, mut update: impl FnMut(Option<u64>) + Send + 'static) -> Result<()> {
+    pub fn on_capture(
+        &self,
+        mut update: impl FnMut(Option<u64>, bool, bool) + Send + 'static,
+    ) -> Result<()> {
         self.call(move |m| {
-            let mut previous = None;
-            m.indicator = Some(Box::new(move |seconds| {
-                if previous != seconds {
-                    previous = seconds;
-                    update(seconds);
+            let mut previous = (None, false, false);
+            m.indicator = Some(Box::new(move |seconds, images, video| {
+                if previous != (seconds, images, video) {
+                    previous = (seconds, images, video);
+                    update(seconds, images, video);
                 }
             }));
             Ok(())
@@ -523,7 +532,25 @@ fn platform_supported() -> bool {
 
 // ---- the media thread ----
 
+#[derive(Clone)]
+pub struct Preparation {
+    pub owner: String,
+    pub request: String,
+    pub options: crate::runtime::RecordingOptions,
+}
+pub struct PickGuard(pub Option<Capturer>, pub Token);
+impl Drop for PickGuard {
+    fn drop(&mut self) {
+        if let Some(capture) = self.0.as_ref() {
+            capture.discard(self.1);
+        }
+    }
+}
+
 struct Pending {
+    _release: PickGuard,
+    prepare: Option<Preparation>,
+    armed: bool,
     epoch: u64,
     token: String,
     capture: Token,
@@ -563,6 +590,10 @@ struct Writer {
     seq: u64,
     /// A flushed buffer that did not end at a keyframe: wait for one.
     need_key: bool,
+    stream_id: String,
+    image_error: Option<GapReason>,
+    image_count: u64,
+    scope: u64,
     frames: u64,
     bytes: u64,
     masks: u32,
@@ -636,7 +667,7 @@ pub struct Media {
     /// The last finished render by project, shown until the next one.
     last_render: BTreeMap<String, RenderStatus>,
     player: Option<jobs::PlayerLink>,
-    indicator: Option<Box<dyn FnMut(Option<u64>) + Send>>,
+    indicator: Option<Indicator>,
     published: Instant,
     dirty: bool,
 }
@@ -817,6 +848,10 @@ impl Media {
         Ok(self.stores.get_mut(project))
     }
 
+    pub fn image_store(&mut self, project: &str, db: &Path) -> Result<Option<&mut Store>> {
+        self.store(project, Some(db), false)
+    }
+
     fn existing(&mut self, project: &str) -> Result<&mut Store> {
         self.stores.get_mut(project).ok_or("unknown")
     }
@@ -838,6 +873,7 @@ impl Media {
         db: PathBuf,
         epoch: u64,
     ) -> Result<Picked> {
+        let release = PickGuard(self.capture.clone(), picked.token);
         if self.shared.epoch(&project) != epoch {
             return Err("stale");
         }
@@ -854,6 +890,9 @@ impl Media {
                 |n| n.preview(app.clone()),
             );
         self.tokens.push(Pending {
+            _release: release,
+            prepare: None,
+            armed: false,
             epoch,
             token: token.clone(),
             capture: picked.token,
@@ -869,6 +908,72 @@ impl Media {
             name,
             expires_at: now_ms() + ttl.as_millis() as u64,
         })
+    }
+
+    pub fn prepare(&mut self, token: &str, prep: Preparation) -> Result<()> {
+        let p = self
+            .tokens
+            .iter_mut()
+            .find(|p| p.token == token)
+            .ok_or("expired")?;
+        p.prepare = Some(prep);
+        Ok(())
+    }
+    pub fn discard(&mut self, token: &str) {
+        self.tokens.retain(|p| p.token != token);
+    }
+
+    pub fn arm(
+        &mut self,
+        token: &str,
+        project: &str,
+        session: &str,
+        scope: u64,
+        plan: Preparation,
+    ) -> Result<()> {
+        if self.peek(token, project)? != (session.to_owned(), scope) {
+            return Err("stale");
+        }
+        let p = self
+            .tokens
+            .iter_mut()
+            .find(|p| p.token == token)
+            .ok_or("expired")?;
+        let prev = p.prepare.as_ref().ok_or("stale")?;
+        if p.armed
+            || prev.owner != plan.owner
+            || prev.request != plan.request
+            || prev.options.images != plan.options.images
+            || prev.options.video != plan.options.video
+        {
+            return Err("stale");
+        }
+        p.prepare = Some(plan);
+        p.armed = true;
+        Ok(())
+    }
+
+    pub fn confirm_scope(&mut self, token: &str, original: u64, effective: u64) -> Result<()> {
+        let p = self
+            .tokens
+            .iter_mut()
+            .find(|p| p.token == token && p.armed && p.scope == original)
+            .ok_or("stale")?;
+        p.scope = effective;
+        Ok(())
+    }
+
+    pub fn prepared(&mut self, token: &str, project: &str) -> Result<(u64, Option<Preparation>)> {
+        let (_, scope) = self.peek(token, project)?;
+        let p = self
+            .tokens
+            .iter()
+            .find(|p| p.token == token)
+            .ok_or("expired")?;
+        if p.prepare.is_some() && !p.armed {
+            return Err("stale");
+        }
+        Ok((scope, p.prepare.clone()))
     }
 
     /// The session and scope revision a token was picked for.
@@ -895,7 +1000,7 @@ impl Media {
             .iter()
             .position(|p| p.token == token && p.project == project)
             .ok_or("expired")?;
-        if self.tokens[at].session != session {
+        if self.tokens[at].prepare.is_some() || self.tokens[at].session != session {
             return Err("session");
         }
         let picked = self.tokens.remove(at);
@@ -923,15 +1028,36 @@ impl Media {
     /// Starts a run with its first window. `epoch` is the project's block
     /// count the tracking thread read while it checked the session.
     pub fn start(&mut self, start: Start, epoch: u64) -> Result<Started> {
+        self.start_outputs(start, epoch, false, true)
+    }
+    pub fn start_outputs(
+        &mut self,
+        mut start: Start,
+        epoch: u64,
+        images: bool,
+        video: bool,
+    ) -> Result<Started> {
+        if !video {
+            if !images {
+                return Err("invalid");
+            }
+            start.auto.enabled = false;
+        }
         if let Some(answer) = self.remembered(&start.request) {
             return answer;
         }
         let request = start.request.clone();
-        let result = self.start_inner(start, epoch);
+        let result = self.start_inner(start, epoch, images, video);
         self.remember(request, result)
     }
 
-    fn start_inner(&mut self, start: Start, epoch: u64) -> Result<Started> {
+    fn start_inner(
+        &mut self,
+        start: Start,
+        epoch: u64,
+        images: bool,
+        video: bool,
+    ) -> Result<Started> {
         if start.consent != CONSENT {
             return Err("consent");
         }
@@ -943,26 +1069,62 @@ impl Media {
                 sampler::Mode::interval(seconds).ok_or("invalid")?
             }
         };
+        let sampler = match (images, video, sampler) {
+            (true, false, _) => sampler::Mode::Images,
+            (true, true, sampler::Mode::Smart) => sampler::Mode::ImagesSmart,
+            (true, true, sampler::Mode::Interval(s)) => sampler::Mode::ImagesInterval(s),
+            (true, true, sampler::Mode::Normal) => sampler::Mode::ImagesNormal,
+            _ => sampler,
+        };
         if start.auto.enabled && start.auto.seconds == 0 {
             return Err("invalid");
         }
+        if self.runs.get(&start.project).is_some_and(|r| {
+            r.session == start.session && r.tracks.iter().all(|w| w.ended_ms.is_some())
+        }) {
+            self.finalize_inner(&start.project, true);
+        }
         if self.runs.contains_key(&start.project) {
             return Err("running");
+        }
+        if let Some(p) = self.tokens.iter_mut().find(|p| p.token == start.token)
+            && let Some(prep) = &p.prepare
+        {
+            if !p.armed
+                || p.project != start.project
+                || (!p.session.is_empty() && p.session != start.session)
+                || prep.request != start.request
+                || prep.options.images != images
+                || prep.options.video != video
+                || (video
+                    && (prep.options.mode != format!("{:?}", start.mode).to_lowercase()
+                        || (start.mode == Mode::Interval
+                            && start.interval != Some(u32::from(prep.options.seconds)))))
+            {
+                return Err("stale");
+            }
+            p.session = start.session.clone();
+            p.prepare = None;
         }
         let pending = self.take(&start.token, &start.project, &start.session)?;
         let store = self
             .store(&start.project, Some(&pending.db), true)?
             .ok_or("unknown")?;
         let origin = now_ms() as i64;
-        let run = store.start_run(
-            &start.session,
-            &RunDetail {
-                scope_revision: pending.scope,
-                origin_utc_ms: origin,
-                consent_revision: u64::from(CONSENT),
-                mode: format!("{:?}", start.mode).to_lowercase(),
-            },
-        )?;
+        // Stills-only runs use process-local negative IDs. No video rows or markers.
+        let run = if !video {
+            -(next_generation() as i64)
+        } else {
+            store.start_run(
+                &start.session,
+                &RunDetail {
+                    scope_revision: pending.scope,
+                    origin_utc_ms: origin,
+                    consent_revision: u64::from(CONSENT),
+                    mode: format!("{:?}", start.mode).to_lowercase(),
+                },
+            )?
+        };
         self.runs.insert(
             start.project.clone(),
             Live {
@@ -983,6 +1145,7 @@ impl Media {
             Err(error) => {
                 // Nothing was admitted: the run ends empty.
                 if let Some(live) = self.runs.remove(&start.project)
+                    && live.run > 0
                     && let Ok(store) = self.existing(&live.project)
                 {
                     let _ = store.set_run_state(live.run, RunState::Stopped);
@@ -1061,21 +1224,25 @@ impl Media {
             }
         };
         let store = self.existing(project)?;
-        let id = match store.add_track(
-            run,
-            generation,
-            at,
-            &TrackDetail {
-                profile: format!("{sampler:?}").to_lowercase(),
-                mask_revision: masks.len() as u64,
-            },
-        ) {
-            Ok(id) => id,
-            Err(error) => {
-                gate.revoke(at);
-                self.shared.forget_gate(project, &gate);
-                drop(handle);
-                return Err(error);
+        let id = if sampler.video().is_none() {
+            -(generation as i64)
+        } else {
+            match store.add_track(
+                run,
+                generation,
+                at,
+                &TrackDetail {
+                    profile: format!("{sampler:?}").to_lowercase(),
+                    mask_revision: masks.len() as u64,
+                },
+            ) {
+                Ok(id) => id,
+                Err(error) => {
+                    gate.revoke(at);
+                    self.shared.forget_gate(project, &gate);
+                    drop(handle);
+                    return Err(error);
+                }
             }
         };
         // Keep names only for recent work sessions in this process. Never
@@ -1116,6 +1283,10 @@ impl Media {
             buffer: None,
             seq: 0,
             need_key: false,
+            stream_id: uuid::Uuid::new_v4().to_string(),
+            image_error: None,
+            image_count: 0,
+            scope: pending.scope,
             frames: 0,
             bytes: 0,
             masks: masks.len() as u32,
@@ -1238,7 +1409,9 @@ impl Media {
         };
         writer.reason = reason;
         let id = writer.id;
-        if let Some(store) = self.stores.get_mut(project) {
+        if live.run > 0
+            && let Some(store) = self.stores.get_mut(project)
+        {
             if let Some((from, reason)) = writer.final_gap.take()
                 && let Some(span) = Span::new(from, end)
             {
@@ -1279,6 +1452,11 @@ impl Media {
         let Some(live) = self.runs.remove(project) else {
             return;
         };
+        if live.run < 0 {
+            self.dirty = true;
+            self.publish();
+            return;
+        }
         let stop = live.clock.now_us().min(now);
         if let Some(store) = self.stores.get_mut(project) {
             let _ = store.set_run_state(live.run, RunState::Stopped);
@@ -1330,6 +1508,8 @@ impl Media {
     fn event(&mut self, event: Event) {
         let key = match &event {
             Event::Segment { track, .. }
+            | Event::Image { track, .. }
+            | Event::ImageReady { track }
             | Event::Sample { track, .. }
             | Event::Gap { track, .. }
             | Event::Stopped { track, .. } => *track,
@@ -1338,6 +1518,77 @@ impl Media {
             return;
         };
         match event {
+            Event::ImageReady { .. } => {
+                let writer = &mut self.runs.get_mut(&project).unwrap().tracks[i];
+                if writer.gate.is_open()
+                    && let Some(handle) = writer.handle.as_mut()
+                    && handle.stream().interruption().is_none()
+                {
+                    if writer.first_frame.is_none() {
+                        writer.first_frame = Some(Instant::now());
+                        handle.first_frame();
+                    }
+                    writer.state = "recording";
+                    writer.reason = None;
+                    self.dirty = true;
+                }
+            }
+            Event::Image {
+                generation,
+                pts,
+                png,
+                ..
+            } => {
+                let live = self.runs.get_mut(&project).unwrap();
+                let w = &mut live.tracks[i];
+                if !live.sampler.images() || !w.gate.is_open() || !w.gate.keeps(generation, pts) {
+                    return;
+                }
+                let Some(handle) = w.handle.as_ref() else {
+                    return;
+                };
+                if !handle.stream().image_pending(pts) {
+                    return;
+                }
+                let info = store::ImageStamp {
+                    stream: w.stream_id.clone(),
+                    track: w.id,
+                    generation,
+                    seq: w.image_count,
+                    pts,
+                    at: utc(live.clock.origin_utc_ms(), pts),
+                    scope: w.scope,
+                };
+                let Some(store) = self.stores.get_mut(&project) else {
+                    return;
+                };
+                match store.write_image(&live.session, &info, &png, &w.gate, Some(handle.stream()))
+                {
+                    Ok(new) => {
+                        handle.stream().image_committed(pts);
+                        if new {
+                            w.image_count += 1;
+                            self.dirty = true;
+                        }
+                    }
+                    Err("stale") => {}
+                    Err(code) => {
+                        let reason = if matches!(code, "limit" | "disk") {
+                            GapReason::Space
+                        } else {
+                            GapReason::Encoder
+                        };
+                        w.image_error = Some(reason);
+                        self.dirty = true;
+                        if live.sampler.video().is_some() {
+                            handle.stream().disable_images();
+                        } else {
+                            let id = w.id;
+                            let _ = self.stop_track(&project, id, Some(reason), true);
+                        }
+                    }
+                }
+            }
             Event::Segment { format, .. } => {
                 self.flush(&project, i, None);
                 let writer = &mut self.runs.get_mut(&project).unwrap().tracks[i];
@@ -1368,10 +1619,10 @@ impl Media {
                     let age = b.opened.elapsed();
                     sample.key
                         && !b.samples.is_empty()
-                        && match live.sampler {
-                            sampler::Mode::Smart => age >= SEGMENT - Duration::from_secs(2),
-                            sampler::Mode::Normal => age >= SEGMENT,
-                            sampler::Mode::Interval(_) => false,
+                        && match live.sampler.video() {
+                            Some(sampler::Mode::Smart) => age >= SEGMENT - Duration::from_secs(2),
+                            Some(sampler::Mode::Normal) => age >= SEGMENT,
+                            _ => false,
                         }
                 });
                 if due {
@@ -1415,7 +1666,9 @@ impl Media {
                 live.tracks[i].state = "gap";
                 live.tracks[i].reason = Some(reason);
                 self.dirty = true;
-                if let Some(store) = self.stores.get_mut(&project) {
+                if run > 0
+                    && let Some(store) = self.stores.get_mut(&project)
+                {
                     let _ = store.add_gap(run, Some(id), span, reason);
                 }
             }
@@ -1568,7 +1821,7 @@ impl Media {
         let found = self
             .runs
             .values()
-            .find(|l| l.project == saved.project && l.session == saved.session)
+            .find(|l| l.run > 0 && l.project == saved.project && l.session == saved.session)
             .map(|l| (l.run, at(&l.clock, Us::MAX)))
             .or_else(|| {
                 self.ended
@@ -1598,12 +1851,18 @@ impl Media {
 
     fn publish(&mut self) {
         let mut earliest: Option<Instant> = None;
+        let (mut images, mut video) = (false, false);
         let mut map = BTreeMap::new();
         for (project, live) in &self.runs {
             let mut status = MediaStatus::off(project.clone());
             status.session = Some(live.session.clone());
             status.run = Some(id_of(project, 'r', live.run));
             status.mode = live.mode;
+            status.image_error = live.tracks.iter().find_map(|w| w.image_error);
+            status.images =
+                live.sampler.images() && live.tracks.iter().any(|w| w.image_error.is_none());
+            status.video = live.sampler.video().is_some();
+            status.image_count = live.tracks.iter().map(|t| t.image_count).sum();
             status.state = if live.tracks.iter().any(|w| w.ended_ms.is_none()) {
                 "recording"
             } else {
@@ -1635,6 +1894,8 @@ impl Media {
                         && w.gate.is_open()
                         && let Some(first) = w.first_frame
                     {
+                        images |= live.sampler.images() && w.image_error.is_none();
+                        video |= live.sampler.video().is_some();
                         earliest = Some(earliest.map_or(first, |prev| prev.min(first)));
                     }
                     TrackStatus {
@@ -1686,7 +1947,11 @@ impl Media {
             }
         }
         if let Some(update) = &mut self.indicator {
-            update(earliest.map(|start| start.elapsed().as_secs()));
+            update(
+                earliest.map(|start| start.elapsed().as_secs()),
+                images,
+                video,
+            );
         }
         *lock(&self.shared.statuses) = map;
         self.published = Instant::now();

@@ -173,6 +173,10 @@ export type Slots = {
    * if this resolves to `true`; without it, it goes ahead at once.
    */
   beforeStart?: (request: StartRequest) => Promise<boolean>;
+  /** Invalidates drafts if the identity changes while choosing a window. */
+  recordingContext?: (
+    snapshot: Snapshot,
+  ) => { generation: number; valid: boolean } | undefined;
   /** After a project's name in the project list and in the title. */
   projectBadge?: (projectId: string) => ReactNode;
 };

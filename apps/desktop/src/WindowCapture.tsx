@@ -4,6 +4,7 @@
 // command can never hold them back.
 import { t as localize } from "./i18n.js";
 import { useEffect, useId, useLayoutEffect, useRef, useState } from "react";
+import { output } from "./recordOptions";
 import { Icon } from "./Icons";
 import { mediaMessage, gapText } from "./errorText";
 import type { Project, Session } from "./log";
@@ -61,10 +62,14 @@ const presets = (): [string, Mask][] => [
 ];
 
 export function WindowCapture({
+  choices,
+  add,
   p,
   active,
   status,
 }: {
+  choices?: boolean;
+  add?: () => void;
   p: Project;
   active?: Session;
   /** This project's entry in the state poll. */
@@ -156,6 +161,16 @@ export function WindowCapture({
     tracks.filter((t) => t.state === state).length;
   const recording = count("recording");
   const connecting = count("connecting");
+  const description = now?.images
+    ? [
+        now.imageCount
+          ? localize("recordStart.count", { n: now.imageCount })
+          : localize("recordStart.waiting"),
+        now.video && localize("recordStart.recording"),
+      ]
+        .filter(Boolean)
+        .join(" · ")
+    : localize("recordStart.recording");
   const emergencyButton = (
     <button
       className="solid"
@@ -168,7 +183,9 @@ export function WindowCapture({
       }}
     >
       <Icon name="stop" />
-      {localize("windowCapture.stopAllWindowRecordingNow")}
+      {choices
+        ? localize("recordStart.stopAll")
+        : localize("windowCapture.stopAllWindowRecordingNow")}
     </button>
   );
   const masks = live.reduce((n, t) => n + (t.masks ?? 0), 0);
@@ -176,23 +193,29 @@ export function WindowCapture({
     <section className="windowCapture" aria-labelledby={heading}>
       <div className="spread">
         <strong id={heading}>
-          {localize("windowCapture.windowRecording")}
+          {choices
+            ? localize("recordStart.capture")
+            : localize("windowCapture.windowRecording")}
         </strong>
         <small>
-          {recording
-            ? localize("windowCapture.recordingWindows", {
-                count: recording,
-                shown: String(recording),
-              })
-            : connecting
-              ? localize("windowCapture.connecting")
-              : live.length
-                ? localize("windowCapture.noWindowsRecordingRightNow")
-                : localize("windowCapture.off")}
+          {choices && recording
+            ? description
+            : recording
+              ? localize("windowCapture.recordingWindows", {
+                  count: recording,
+                  shown: String(recording),
+                })
+              : connecting
+                ? localize("windowCapture.connecting")
+                : live.length
+                  ? localize("windowCapture.noWindowsRecordingRightNow")
+                  : localize("windowCapture.off")}
         </small>
       </div>
       <small>
-        {localize("windowCapture.recordOnlyTheWindowsYouChooseWithout")}
+        {choices
+          ? localize("recordStart.alert")
+          : localize("windowCapture.recordOnlyTheWindowsYouChooseWithout")}
       </small>
       {support && !available && (
         <p className="mediaNote" role="status">
@@ -204,12 +227,14 @@ export function WindowCapture({
       )}
       {!!tracks.length && (
         <p className="mediaCounts">
-          <span>
-            <Icon name="play" />
-            {localize("windowCapture.recordingRecording", {
-              recording: String(recording),
-            })}
-          </span>
+          {(!choices || now?.video) && (
+            <span>
+              <Icon name="play" />
+              {localize("windowCapture.recordingRecording", {
+                recording: String(recording),
+              })}
+            </span>
+          )}
           {!!connecting && (
             <span>
               {localize("windowCapture.connectingConnecting", {
@@ -250,6 +275,13 @@ export function WindowCapture({
           )}
         </p>
       )}
+      {now?.imageError && (
+        <p role="alert">
+          {localize("windowImages.stopped", { n: now.imageCount ?? 0 })}{" "}
+          {now.imageError === "space" &&
+            localize("windowCapture.over80OfRecordingStorageIsUsed")}
+        </p>
+      )}
       {now?.warning && (
         <p role="alert">
           {now.warning === "space_80"
@@ -272,7 +304,12 @@ export function WindowCapture({
                   }
                 />
                 <span>
-                  <b>{windowLabel(t)}</b> · {trackText(t)}
+                  <b>{windowLabel(t)}</b> ·{" "}
+                  {choices && t.state === "recording"
+                    ? now?.video
+                      ? localize("recordStart.recording")
+                      : localize("recordStart.summaryImages")
+                    : trackText(t)}
                   {t.reason && " · " + gapText(t.reason)}
                 </span>
               </span>
@@ -336,8 +373,10 @@ export function WindowCapture({
       <div className="actions">
         <button
           className="border"
-          disabled={!available || !session || busy || full}
-          onClick={choose}
+          disabled={
+            !available || !session || busy || full || (choices && !run && !add)
+          }
+          onClick={choices && !run ? add : choose}
         >
           <Icon name="plus" />
           {localize("windowCapture.addWindow")}
@@ -355,9 +394,11 @@ export function WindowCapture({
               )
             }
           >
-            {live.length
-              ? localize("windowCapture.keepRecordingFilesOnly")
-              : localize("windowCapture.finishThisRecording")}
+            {choices
+              ? localize("recordStart.stop")
+              : live.length
+                ? localize("windowCapture.keepRecordingFilesOnly")
+                : localize("windowCapture.finishThisRecording")}
           </button>
         )}
         {!!live.length && !picked && emergencyButton}
@@ -377,6 +418,12 @@ export function WindowCapture({
         ))}
       {picked && session && (
         <ConfirmWindow
+          outputs={
+            choices && now
+              ? output({ images: !!now.images, video: !!now.video })
+              : undefined
+          }
+          video={now?.video}
           picked={picked}
           adding={!!run}
           emergencyButton={emergencyButton}
@@ -385,7 +432,13 @@ export function WindowCapture({
           remaining={now?.remainingBytes}
           auto={now?.autoTimelapse}
           busy={busy}
-          close={() => pick(undefined)}
+          close={() => {
+            if (choices)
+              void media("media_discard", { token: picked.token }).catch(
+                () => {},
+              );
+            pick(undefined);
+          }}
           confirm={async (choice) => {
             if (Date.now() > picked.expiresAt) {
               pick(undefined);
@@ -449,6 +502,8 @@ type Choice = {
 
 /** One chosen window, confirmed before any frame is kept. */
 function ConfirmWindow({
+  outputs,
+  video,
   picked,
   adding,
   emergencyButton,
@@ -460,6 +515,8 @@ function ConfirmWindow({
   close,
   confirm,
 }: {
+  outputs?: string;
+  video?: boolean;
   picked: Picked;
   /** A run is going: its mode and timelapse setting stay as they are. */
   adding: boolean;
@@ -514,7 +571,9 @@ function ConfirmWindow({
     >
       <div className="spread">
         <h2 ref={heading} tabIndex={-1} id={title}>
-          {localize("windowCapture.recordThisWindow")}
+          {outputs
+            ? localize("recordStart.review")
+            : localize("windowCapture.recordThisWindow")}
         </h2>
         <button
           aria-label={localize("windowCapture.close")}
@@ -529,21 +588,29 @@ function ConfirmWindow({
           ? localize(
               "windowCapture.connectingToTheWindowRecordingStatusAppears",
             )
-          : localize("windowCapture.notRecordingYet")}
+          : outputs || localize("windowCapture.notRecordingYet")}
       </div>
       <div className="captureOptions">
         <p>
           <strong>{windowLabel(picked)}</strong>
         </p>
-        <p>{localize("windowCapture.onlyTheChosenWindowIsRecordedOn")}</p>
-        <p>
-          <strong>
-            {localize("windowCapture.ifYouOpenOtherDocumentsInThis")}
-          </strong>
-        </p>
-        <p>
-          {localize("windowCapture.pausingOrStoppingRecordingStopsTheVideo")}
-        </p>
+        {outputs ? (
+          <p>{localize("recordStart.alert")}</p>
+        ) : (
+          <>
+            <p>{localize("windowCapture.onlyTheChosenWindowIsRecordedOn")}</p>
+            <p>
+              <strong>
+                {localize("windowCapture.ifYouOpenOtherDocumentsInThis")}
+              </strong>
+            </p>
+            <p>
+              {localize(
+                "windowCapture.pausingOrStoppingRecordingStopsTheVideo",
+              )}
+            </p>
+          </>
+        )}
         {!adding && (
           <fieldset>
             <legend>{localize("windowCapture.recordingMode")}</legend>
@@ -617,19 +684,21 @@ function ConfirmWindow({
             {localize("windowCapture.coveredAreasAreRemovedBeforeSavingAnd")}
           </small>
         </fieldset>
-        <p>
-          {localize("windowCapture.estimatedStorage")}
-          {localize("windowCapture.about")}
-          {bytes(hourlyBytes(adding ? (running ?? mode) : mode, interval))}
-          {localize("affix.perHour")}
-          {remaining != null && (
-            <>
-              {" · "}
-              {localize("windowCapture.spaceLeft2")}
-              {bytes(remaining)}
-            </>
-          )}
-        </p>
+        {video !== false && (
+          <p>
+            {localize("windowCapture.estimatedStorage")}
+            {localize("windowCapture.about")}
+            {bytes(hourlyBytes(adding ? (running ?? mode) : mode, interval))}
+            {localize("affix.perHour")}
+            {remaining != null && (
+              <>
+                {" · "}
+                {localize("windowCapture.spaceLeft2")}
+                {bytes(remaining)}
+              </>
+            )}
+          </p>
+        )}
         {!adding && (
           <fieldset>
             <legend>{localize("windowCapture.timelapse")}</legend>
@@ -685,7 +754,9 @@ function ConfirmWindow({
           }
         >
           <Icon name="play" />
-          {localize("windowCapture.startRecordingChosenWindow")}
+          {outputs
+            ? localize("windowCapture.addWindow")
+            : localize("windowCapture.startRecordingChosenWindow")}
         </button>
         {(busy || adding) && emergencyButton}
       </div>

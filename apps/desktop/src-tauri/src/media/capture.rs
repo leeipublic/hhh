@@ -1,12 +1,16 @@
 //! Window capture as both OSes provide it: one approved window per stream,
-//! masked and sampled natively, handed to storage as encoded H.264 samples.
+//! masked and sampled natively, handed to storage as H.264 samples or PNGs.
 //!
 //! The OS layer owns pixels and the encoder. It calls a [`Stream`] for every
 //! decision: the arrival check against the track's gate, the output size and
 //! mask rectangles, the sampler's verdict on a masked thumbnail, and finally
 //! the encoded samples, which are checked against the gate again and handed
-//! to a bounded channel. Raw frames never reach Rust; thumbnails stay inside
-//! the sampler.
+//! to a bounded channel. Only masked candidate pixels and thumbnails may
+//! cross the native boundary for PNG selection.
+
+#[path = "image_selector.rs"]
+mod image_selector;
+use image_selector::{Picture, Selector};
 
 use super::clock::{RunClock, SourceClock, Span, Us};
 use super::gate::Gate;
@@ -158,6 +162,16 @@ pub struct Format {
 /// [`Event::Segment`] and its first sample is a keyframe.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Event {
+    /// First valid masked baseline in an images-only stream.
+    ImageReady {
+        track: u64,
+    },
+    Image {
+        track: u64,
+        generation: u64,
+        pts: Us,
+        png: Vec<u8>,
+    },
     Segment {
         track: u64,
         format: Format,
@@ -229,6 +243,11 @@ pub mod kind {
     pub const RESIZE: u32 = 6;
     /// The encoder's rate control dropped a frame.
     pub const DROPPED: u32 = 7;
+    /// Image input failed independently of the video path.
+    pub const IMAGE_RESET: u32 = 8;
+    /// A newer real frame bypassed thumbnail measurement. Silence cannot
+    /// confirm a picture observed before it.
+    pub const IMAGE_UNMEASURED: u32 = 9;
 }
 
 /// OS stream-stop codes turned into a track's reason. ScreenCaptureKit
@@ -247,6 +266,9 @@ pub fn stop_reason(code: i64) -> Option<GapReason> {
 }
 
 struct State {
+    images: Selector,
+    image_ready: bool,
+    image_disabled: bool,
     sampler: Sampler,
     format: Option<Format>,
     /// Whether the current format's segment was opened in the channel.
@@ -271,10 +293,10 @@ pub struct Stream {
     masks: Vec<Mask>,
     sink: SyncSender<Event>,
     last: AtomicI64,
-    pub drops: Drops,
+    pub drops: Arc<Drops>,
     kept: AtomicU64,
     sent: AtomicU64,
-    state: Mutex<State>,
+    state: Arc<Mutex<State>>,
 }
 
 impl Stream {
@@ -300,10 +322,13 @@ impl Stream {
             masks: config.masks,
             sink,
             last: AtomicI64::new(Us::MIN),
-            drops: Drops::default(),
+            drops: Arc::new(Drops::default()),
             kept: AtomicU64::new(0),
             sent: AtomicU64::new(0),
-            state: Mutex::new(State {
+            state: Arc::new(Mutex::new(State {
+                images: Selector::default(),
+                image_ready: false,
+                image_disabled: false,
                 sampler: Sampler::new(config.mode),
                 format: None,
                 open: false,
@@ -311,7 +336,7 @@ impl Stream {
                 retry: None,
                 scores: VecDeque::new(),
                 ended: false,
-            }),
+            })),
         })
     }
 
@@ -371,13 +396,174 @@ impl Stream {
         })
     }
 
+    /// Called only on measured frames, after masking. Ask the native
+    /// backend for pixels only when replacing the latest candidate.
+    pub(super) fn inspect_image(&self, pts: Us, thumb: &[u8]) -> bool {
+        if !self.mode.images() {
+            return false;
+        }
+        let mut state = self.state();
+        if state.image_disabled
+            || state.ended
+            || !self.gate.is_open()
+            || !self.gate.keeps(self.generation, pts)
+        {
+            state.images.reset();
+            return false;
+        }
+        if thumb.len() != super::sampler::THUMB_LEN {
+            state.images.reset();
+            return false;
+        }
+        if self.mode == Mode::Images {
+            if state.broken.take().is_some() {
+                state.image_ready = false;
+            }
+            if !state.image_ready {
+                state.image_ready = self
+                    .sink
+                    .try_send(Event::ImageReady { track: self.track })
+                    .is_ok();
+            }
+        }
+        let backlogged = state.images.backlogged();
+        if state.images.observe(pts, thumb) {
+            if backlogged {
+                self.drops.stale.fetch_add(1, Ordering::Relaxed);
+            }
+            return true;
+        }
+        self.publish_image(&mut state, pts);
+        false
+    }
+
+    pub(super) fn image_pixels(
+        &self,
+        pts: Us,
+        bgra: &[u8],
+        width: usize,
+        height: usize,
+        pitch: usize,
+    ) {
+        let mut state = self.state();
+        if state.ended || !self.gate.is_open() || !self.gate.keeps(self.generation, pts) {
+            state.images.reset();
+            return;
+        }
+        let Some(picture) = Picture::copy(pts, bgra, width, height, pitch) else {
+            state.images.reset();
+            return;
+        };
+        state.images.attach(picture);
+        self.publish_image(&mut state, pts);
+    }
+
+    pub(super) fn image_idle(&self) -> bool {
+        let mut state = self.state();
+        self.publish_image(&mut state, self.clock.now_us());
+        !state.ended && self.gate.is_open() && (state.images.waiting() || state.images.in_flight())
+    }
+
+    /// A resize, lost signal, stop or invalid frame can invalidate an
+    /// encoded candidate even after it entered the storage queue.
+    pub(super) fn image_pending(&self, pts: Us) -> bool {
+        self.gate.is_open()
+            && self.gate.keeps(self.generation, pts)
+            && self.state().images.pending(pts)
+    }
+
+    pub(super) fn disable_images(&self) {
+        let mut state = self.state();
+        state.image_disabled = true;
+        state.images.reset();
+    }
+
+    /// Serialize only the final commit with source resets, after encoding,
+    /// encryption, quota and the SQLite insert have completed off the lock.
+    pub(super) fn commit_pending(
+        &self,
+        pts: Us,
+        commit: impl FnOnce() -> Result<(), &'static str>,
+    ) -> Result<(), &'static str> {
+        let state = self.state();
+        if state.ended
+            || !state.images.pending(pts)
+            || !self.gate.is_open()
+            || !self.gate.keeps(self.generation, pts)
+        {
+            return Err("stale");
+        }
+        commit()
+    }
+
+    pub(super) fn image_committed(&self, pts: Us) {
+        self.state().images.committed(pts);
+    }
+
+    /// At most one pending encode/transaction and one replaceable candidate
+    /// per stream. Do not hold the capture lock while compressing a picture.
+    fn publish_image(&self, state: &mut State, now: Us) {
+        if state.ended || !self.gate.is_open() {
+            return;
+        }
+        let Some(picture) = state.images.ready(now) else {
+            return;
+        };
+        let pts = picture.pts;
+        let (track, generation) = (self.track, self.generation);
+        let gate = self.gate.clone();
+        let sink = self.sink.clone();
+        let shared = self.state.clone();
+        let drops = self.drops.clone();
+        let worker = std::thread::Builder::new()
+            .name("window-image".into())
+            .spawn(move || {
+                if !gate.is_open() || !gate.keeps(generation, pts) {
+                    return;
+                }
+                let result = picture.encode();
+                let mut state = shared.lock().unwrap_or_else(|e| e.into_inner());
+                if !state.images.pending(pts)
+                    || state.ended
+                    || !gate.is_open()
+                    || !gate.keeps(generation, pts)
+                {
+                    return;
+                }
+                match result {
+                    Ok(png) => {
+                        if sink
+                            .try_send(Event::Image {
+                                track,
+                                generation,
+                                pts,
+                                png,
+                            })
+                            .is_ok()
+                        {
+                            return;
+                        }
+                        drops.full.fetch_add(1, Ordering::Relaxed);
+                    }
+                    Err(_) => {
+                        drops.encoder.fetch_add(1, Ordering::Relaxed);
+                    }
+                }
+                state.images.failed();
+            });
+        if worker.is_err() {
+            self.drops.encoder.fetch_add(1, Ordering::Relaxed);
+            state.images.failed();
+        }
+    }
+
     /// The sampler's verdict on a masked thumbnail.
     pub fn decide(&self, pts: Us, thumb: &[u8]) -> u32 {
         let mut state = self.state();
         if state.ended {
             return 0;
         }
-        // A thumbnail of the wrong size counts as a change, never as a skip.
+        // A thumbnail of the wrong size counts as a change for video only.
         let decision = state.sampler.frame(pts, thumb);
         self.note(&mut state, decision)
     }
@@ -387,6 +573,7 @@ impl Stream {
     pub fn confirm(&self, stop: bool) -> u32 {
         let mut state = self.state();
         let decision = if stop {
+            state.images.reset();
             state.sampler.boundary()
         } else {
             state.sampler.confirm()
@@ -426,7 +613,24 @@ impl Stream {
         } else {
             self.clock.now_us()
         };
+        if self.mode.images()
+            && matches!(
+                kind,
+                kind::RESIZE
+                    | kind::SIGNAL_LOST
+                    | kind::BOUNDARY
+                    | kind::STOPPED
+                    | kind::IMAGE_RESET
+            )
+        {
+            let mut state = self.state();
+            state.images.reset();
+            if kind == kind::SIGNAL_LOST {
+                state.image_ready = false;
+            }
+        }
         match kind {
+            kind::IMAGE_UNMEASURED => self.state().images.unmeasured(),
             kind::STALE => {
                 self.drops.stale.fetch_add(1, Ordering::Relaxed);
             }
@@ -538,7 +742,7 @@ impl Stream {
                 // Only the capture interval: a still or an idle window stays
                 // on screen until the next sample, which storage reads report
                 // as the duration (store `read_samples`).
-                duration_us: self.mode.frame_interval_us(),
+                duration_us: state.sampler.mode().frame_interval_us(),
                 key,
                 data,
             },
@@ -657,6 +861,9 @@ pub trait Capture {
     /// the apps in `excluded` (bundle or package ids) and of hhh itself.
     fn pick(&self, excluded: &[&str]) -> Result<Picked, CaptureError>;
 
+    /// Release a picker result. Already discarded or consumed tokens are harmless.
+    fn discard(&self, token: Token);
+
     /// Starts the picked window's stream, consuming the token.
     fn start(
         &self,
@@ -711,6 +918,10 @@ pub mod fake {
                 return;
             };
             let thumb = draw(colour, number, &layout);
+            if self.stream.inspect_image(pts, &thumb) {
+                self.stream
+                    .image_pixels(pts, &thumb, THUMB_W, THUMB_H, THUMB_W * 4);
+            }
             let flags = self.stream.decide(pts, &thumb);
             self.apply(flags, pts, number);
         }
@@ -806,6 +1017,10 @@ pub mod fake {
     }
 
     impl Capture for Fake {
+        fn discard(&self, token: Token) {
+            self.issued.lock().unwrap().retain(|&t| t != token);
+        }
+
         fn pick(&self, _excluded: &[&str]) -> Result<Picked, CaptureError> {
             self.picks.lock().unwrap().pop_front().unwrap_or(Ok(()))?;
             let alias = self.next.fetch_add(1, Ordering::Relaxed) as u32 + 1;
@@ -906,6 +1121,121 @@ mod tests {
                 _ => None,
             })
             .collect()
+    }
+
+    #[test]
+    fn discarded_picker_cannot_start_and_a_gap_requires_another_baseline() {
+        let fake = Fake::default();
+        let (tx, rx) = sync_channel(8);
+        let make = || {
+            config(
+                1,
+                Arc::new(Gate::open(0, 1)),
+                1,
+                RunClock::start(0),
+                Mode::Images,
+            )
+        };
+        let token = fake.pick(&[]).unwrap().token;
+        fake.discard(token);
+        fake.discard(token);
+        assert!(matches!(
+            fake.start(token, make(), tx.clone()),
+            Err(CaptureError::Expired)
+        ));
+        let token = fake.pick(&[]).unwrap().token;
+        let handle = fake.start(token, make(), tx).unwrap();
+        fake.discard(token);
+        let window = fake.window(1);
+        let mut w = window.lock().unwrap();
+        w.frame(0, 10, 0);
+        w.frame(250_000, 10, 1);
+        assert_eq!(drain(&rx), [Event::ImageReady { track: 1 }]);
+        handle
+            .stream()
+            .event(kind::SIGNAL_LOST, fake::ANCHOR + 500_000, 0);
+        assert_eq!(handle.stream().interruption(), Some(GapReason::Signal));
+        w.frame(5_000_000, 10, 1);
+        w.frame(10_000_000, 10, 1);
+        assert_eq!(handle.stream().interruption(), None);
+        assert_eq!(drain(&rx), [Event::ImageReady { track: 1 }]);
+    }
+
+    #[test]
+    fn one_stream_can_select_an_image_before_the_second_interval_sample() {
+        let fake = Fake::default();
+        let (tx, rx) = sync_channel(16);
+        let gate = Arc::new(Gate::open(0, 31));
+        let mode = Mode::ImagesInterval(10);
+        assert_eq!(mode.frame_interval_us(), 250_000);
+        assert!(!Mode::ImagesInterval(4).is_valid());
+        let handle = fake
+            .start(
+                fake.pick(&[]).unwrap().token,
+                config(1, gate, 31, RunClock::start(0), mode),
+                tx,
+            )
+            .unwrap();
+        let anchor = clock_anchor(&handle);
+        let w = fake.window(1);
+        let mut win = w.lock().unwrap();
+        win.frame(0, 10, 0);
+        win.frame(250_000, 10, 1);
+        win.frame(3_250_000, 10, 1);
+        assert_eq!(win.encoded, [0]);
+        assert!(matches!(rx.try_recv(), Ok(Event::Segment { .. })));
+        let Event::Sample { sample, .. } = rx.try_recv().unwrap() else {
+            panic!()
+        };
+        assert_eq!(sample.duration_us, 10_000_000);
+        let Event::Image {
+            track,
+            generation,
+            pts,
+            png,
+        } = rx.recv_timeout(std::time::Duration::from_secs(2)).unwrap()
+        else {
+            panic!()
+        };
+        assert_eq!((track, generation, pts), (1, 31, anchor + 250_000));
+        assert!(png.starts_with(b"\x89PNG"));
+        assert!(handle.stream().image_pending(pts));
+        handle.stream().image_committed(pts);
+        assert!(!handle.stream().image_pending(pts));
+        win.frame(10_000_000, 10, 1);
+        assert_eq!(win.encoded, [0, 1]);
+        drop(win);
+        handle.stop();
+        assert_eq!(samples(&drain(&rx), 1), [(anchor + 10_000_000, true)]);
+    }
+
+    #[test]
+    fn images_only_never_encode_video_and_discard_unconfirmed_candidates() {
+        for revoke in [false, true] {
+            let fake = Fake::default();
+            let (tx, rx) = sync_channel(16);
+            let gate = Arc::new(Gate::open(0, 7));
+            let handle = fake
+                .start(
+                    fake.pick(&[]).unwrap().token,
+                    config(1, gate.clone(), 7, RunClock::start(0), Mode::Images),
+                    tx,
+                )
+                .unwrap();
+            let w = fake.window(1);
+            {
+                let mut win = w.lock().unwrap();
+                win.frame(0, 10, 0);
+                win.frame(250_000, 10, 1);
+                if revoke {
+                    gate.revoke(500_000);
+                    win.frame(3_250_000, 10, 1);
+                }
+            }
+            handle.stop();
+            assert!(w.lock().unwrap().encoded.is_empty());
+            assert_eq!(drain(&rx), [Event::ImageReady { track: 1 }]);
+        }
     }
 
     #[test]
@@ -1217,7 +1547,7 @@ mod tests {
                     }
                     expect_key = false;
                 }
-                Event::Stopped { .. } => {}
+                Event::Stopped { .. } | Event::ImageReady { .. } | Event::Image { .. } => {}
             }
         }
         assert!(gaps >= 2, "{events:?}");

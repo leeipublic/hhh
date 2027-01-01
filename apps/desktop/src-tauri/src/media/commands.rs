@@ -145,6 +145,11 @@ pub struct RenderStatus {
 #[derive(Clone, Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct MediaStatus {
+    pub images: bool,
+    pub video: bool,
+    pub image_count: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub image_error: Option<GapReason>,
     pub project: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub session: Option<String>,
@@ -173,6 +178,10 @@ impl MediaStatus {
     pub fn off(project: String) -> Self {
         Self {
             project,
+            images: false,
+            video: false,
+            image_error: None,
+            image_count: 0,
             session: None,
             run: None,
             mode: Mode::Smart,
@@ -360,6 +369,71 @@ pub(crate) async fn media_status(app: AppHandle, project: String) -> Result<Medi
     .await
 }
 
+#[allow(clippy::too_many_arguments)]
+#[tauri::command]
+pub(crate) async fn media_prepare(
+    app: AppHandle,
+    project: String,
+    session: Option<String>,
+    scope_revision: u64,
+    owner: String,
+    request: String,
+    options: crate::runtime::RecordingOptions,
+) -> Result<Picked> {
+    background(move || {
+        if (!options.images && !options.video) || request.is_empty() {
+            return Err("invalid");
+        }
+        let capture = service(&app).capture()?;
+        let check = || {
+            crate::record_options::check(&app, &owner)?;
+            let (project, session) = (project.clone(), session.clone());
+            app.state::<Host>()
+                .call(move |p| p.prepare_window(&project, scope_revision, session.as_deref()))
+        };
+        let (epoch, db) = check()?;
+        let picked = capture.pick(&EXCLUDED).map_err(service::pick_error)?;
+        let mut release = service::PickGuard(Some(capture), picked.token);
+        if check()? != (epoch, db.clone()) {
+            return Err("stale");
+        }
+        let selection = service(&app).call(move |m| {
+            release.0.take();
+            let selection = m.register(
+                picked,
+                project,
+                session.unwrap_or_default(),
+                scope_revision,
+                db,
+                epoch,
+            )?;
+            m.prepare(
+                &selection.token,
+                service::Preparation {
+                    owner,
+                    request,
+                    options,
+                },
+            )?;
+            Ok(selection)
+        })?;
+        crate::show(&app);
+        Ok(selection)
+    })
+    .await
+}
+
+#[tauri::command]
+pub(crate) async fn media_discard(app: AppHandle, token: String) -> Result<()> {
+    background(move || {
+        service(&app).call(move |m| {
+            m.discard(&token);
+            Ok(())
+        })
+    })
+    .await
+}
+
 #[tauri::command]
 pub(crate) async fn media_pick(
     app: AppHandle,
@@ -378,10 +452,13 @@ pub(crate) async fn media_pick(
         let (epoch, db) = check(project.clone(), session.clone())?;
         // Waits for the person, off the main thread and every queue.
         let picked = capture.pick(&EXCLUDED).map_err(service::pick_error)?;
+        let mut release = service::PickGuard(Some(capture), picked.token);
         // The session may have stopped while the picker was open.
         check(project.clone(), session.clone())?;
-        let selection = service(&app)
-            .call(move |m| m.register(picked, project, session, scope_revision, db, epoch))?;
+        let selection = service(&app).call(move |m| {
+            release.0.take();
+            m.register(picked, project, session, scope_revision, db, epoch)
+        })?;
         // The system picker may have left the selected application in front.
         // Restore hhh once, only after the selection survived both checks.
         crate::show(&app);
@@ -410,21 +487,32 @@ pub(crate) async fn media_start(
     masks: Vec<Mask>,
     auto_timelapse: AutoTimelapse,
     request: String,
+    images: Option<bool>,
+    video: Option<bool>,
 ) -> Result<Started> {
     background(move || {
         let masks = self::masks(masks)?;
         let svc = service(&app);
         svc.capture()?;
         // A token picked for another session is refused when it is taken.
-        let (_, scope) = {
+        let (scope, prepared) = {
             let (project, token) = (project.clone(), token.clone());
-            svc.call(move |m| m.peek(&token, &project))?
+            svc.call(move |m| m.prepared(&token, &project))?
         };
-        let epoch = {
+        let (epoch, effective_scope) = {
             let (project, session) = (project.clone(), session.clone());
-            app.state::<Host>()
-                .call(move |p| p.media_check(&project, &session, Some(scope)))?
-                .0
+            let current = app.clone();
+            let candidate = prepared.clone();
+            app.state::<Host>().call(move |p| {
+                let effective = if let Some(prep) = candidate {
+                    crate::record_options::check(&current, &prep.owner)?;
+                    p.prepared_scope(&project, &session, scope, &prep)?
+                } else {
+                    scope
+                };
+                let (epoch, _) = p.media_check(&project, &session, Some(effective))?;
+                Ok((epoch, effective))
+            })?
         };
         let start = Start {
             project,
@@ -437,9 +525,103 @@ pub(crate) async fn media_start(
             auto: auto_timelapse,
             request,
         };
-        svc.call(move |m| m.start(start, epoch))
+        let current = app.clone();
+        svc.call(move |m| {
+            if let Some(prep) = prepared {
+                crate::record_options::check(&current, &prep.owner)?;
+                m.confirm_scope(&start.token, scope, effective_scope)?;
+            }
+            m.start_outputs(start, epoch, images.unwrap_or(false), video.unwrap_or(true))
+        })
     })
     .await
+}
+
+fn image_db(app: &AppHandle, project: &str, session: Option<&str>) -> Result<std::path::PathBuf> {
+    let project = project.to_owned();
+    let session = session.map(str::to_owned);
+    app.state::<Host>()
+        .call(move |p| p.window_image_db(&project, session.as_deref()))
+}
+
+#[tauri::command]
+pub(crate) async fn window_images(
+    app: AppHandle,
+    project: String,
+    session: Option<String>,
+) -> Result<Vec<super::store::WindowImage>> {
+    background(move || {
+        let svc = service(&app);
+        if !svc.running() {
+            return Ok(vec![]);
+        }
+        let db = image_db(&app, &project, session.as_deref())?;
+        svc.call(move |m| match m.image_store(&project, &db)? {
+            Some(store) => store.images(session.as_deref()),
+            None => Ok(vec![]),
+        })
+    })
+    .await
+}
+
+// Viewing is modal. Serialize deletion against a pending or visible native
+// viewer, including a second window on Windows.
+static VIEWER: std::sync::Mutex<()> = std::sync::Mutex::new(());
+#[tauri::command]
+pub(crate) async fn window_image_delete(
+    app: AppHandle,
+    project: String,
+    session: Option<String>,
+    id: String,
+) -> Result<()> {
+    background(move || {
+        let _guard = VIEWER.try_lock().map_err(|_| "busy")?;
+        let db = image_db(&app, &project, session.as_deref())?;
+        service(&app).call(move |m| {
+            m.image_store(&project, &db)?
+                .ok_or("unknown")?
+                .delete_image(&id, session.as_deref())
+        })
+    })
+    .await
+}
+
+#[tauri::command]
+pub(crate) async fn window_image_open(
+    app: AppHandle,
+    project: String,
+    session: Option<String>,
+    id: String,
+) -> Result<()> {
+    background(move || {
+        let db = image_db(&app, &project, session.as_deref())?;
+        let _guard = VIEWER.try_lock().map_err(|_| "busy")?;
+        let bytes = service(&app).call(move |m| {
+            m.image_store(&project, &db)?
+                .ok_or("unknown")?
+                .image(&id, session.as_deref())
+        })?;
+        show_image(&bytes)
+    })
+    .await
+}
+
+#[cfg(not(all(feature = "screen-recording", any(windows, target_os = "macos"))))]
+fn show_image(_bytes: &[u8]) -> Result<()> {
+    Err("unsupported")
+}
+
+#[cfg(all(feature = "screen-recording", any(windows, target_os = "macos")))]
+fn show_image(bytes: &[u8]) -> Result<()> {
+    unsafe extern "C" {
+        fn hhh_show_image(data: *const u8, len: usize) -> i32;
+    }
+    // SAFETY: platform code consumes the buffer synchronously without retaining its pointer.
+    if unsafe { hhh_show_image(bytes.as_ptr(), bytes.len()) } == 1 {
+        Ok(())
+    } else {
+        Err("invalid")
+    }
 }
 
 #[tauri::command]
@@ -848,7 +1030,7 @@ mod tests {
             serde_json::json!({
                 "project": "p",
                 "mode": "smart",
-                "state": "off",
+                "state": "off", "images":false, "video":false,"imageCount":0,
                 "tracks": [],
                 "usedBytes": 0,
                 "limitBytes": 10_000_000_000u64,

@@ -1,4 +1,12 @@
 const paths = {
+  apps: "M3 3h7v7H3z M14 3h7v7h-7Z M3 14h7v7H3z M14 14h7v7h-7Z",
+  other: "M8 3h9l4 4v10H8z M4 7v14h13 M14 3v5h6",
+  photo:
+    "M3 4h18v16H3z M3 17l6-6 5 5 3-3 4 4 M16 8a1 1 0 1 1-2 0 1 1 0 1 1 2 0",
+  screen:
+    "M7 3H2v5 M17 3h5v5 M2 16v5h5 M17 21h5v-5 M6 7h12v10H6Z M6 15l4-4 3 3 2-2 3 3",
+  video: "M3 6h12v12H3Z M15 10l6-3v10l-6-3",
+  region: "M8 3H3v5 M16 3h5v5 M3 16v5h5 M16 21h5v-5",
   stop: "M5 5h14v14H5Z",
   chart: "M4 4v16h16M9 15v-4m5 4V5m5 10V9",
   up: "M6 15l6-6 6 6",

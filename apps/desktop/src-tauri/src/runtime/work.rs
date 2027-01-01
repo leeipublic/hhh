@@ -5,9 +5,17 @@ use crate::media::run::GapReason;
 use crate::media::service::RowInfo;
 use crate::media::timeline::MarkerSource;
 #[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct BatchPlan {
+    revision: u64,
+    options: RecordingOptions,
+    pub(crate) owner: String,
+}
+#[derive(serde::Deserialize)]
 pub(crate) struct Item {
+    pub(crate) plan: Option<BatchPlan>,
     request: String,
-    id: String,
+    pub(crate) id: String,
     revision: u64,
     session: Option<String>,
     kind: String,
@@ -42,6 +50,24 @@ impl Projects {
             return Err("stale");
         }
         Ok((self.media.epoch(id), p.db.clone()))
+    }
+    pub(crate) fn window_image_db(&self, id: &str, session: Option<&str>) -> Result<PathBuf> {
+        let p = self
+            .items
+            .iter()
+            .find(|p| p.view.id == id)
+            .ok_or("unknown_project")?;
+        if let Some(session) = session
+            && !self
+                .journal
+                .active
+                .values()
+                .chain(&self.journal.history)
+                .any(|s| s.project == id && s.id == session)
+        {
+            return Err("stale");
+        }
+        Ok(p.db.clone())
     }
     /// A work session's saves for the timeline, with the first observation
     /// the record holds, and the project's history database.
@@ -84,17 +110,30 @@ impl Projects {
             .collect();
         Ok((p.db.clone(), rows))
     }
+    pub(crate) fn batch_for(&mut self, item: Item, account: &str) -> Result<()> {
+        self.batch_scoped(item, account, Project::check_folder)
+    }
     pub(crate) fn batch(&mut self, item: Item) -> Result<()> {
-        self.batch_checked(item, Project::check_folder)
+        self.batch_scoped(item, "", Project::check_folder)
     }
     /// Runs one project of a batch. A start passes the screen's answer on as
     /// is, so a remembered answer is saved the same way as a single start.
+    #[cfg(test)]
     fn batch_checked(
         &mut self,
         item: Item,
         check_folder: impl FnOnce(&Project) -> Result<()>,
     ) -> Result<()> {
+        self.batch_scoped(item, "", check_folder)
+    }
+    fn batch_scoped(
+        &mut self,
+        item: Item,
+        account: &str,
+        check_folder: impl FnOnce(&Project) -> Result<()>,
+    ) -> Result<()> {
         let Item {
+            plan,
             request,
             id,
             revision,
@@ -123,6 +162,30 @@ impl Projects {
                 || self.journal.active.get(&id).map(|s| &s.id) != session.as_ref()
             {
                 return Err("stale");
+            }
+            if let Some(plan) = plan {
+                if plan.options.images || plan.options.video {
+                    return Err("invalid");
+                }
+                return match (kind.as_str(), session.as_deref()) {
+                    ("start", None) => self.begin_with_options(
+                        &id,
+                        &exclusions,
+                        account,
+                        revision,
+                        plan.revision,
+                        plan.options,
+                    ),
+                    ("resume", Some(s)) => self.resume_with_options(
+                        &id,
+                        s,
+                        account,
+                        revision,
+                        plan.revision,
+                        plan.options,
+                    ),
+                    _ => Err("invalid"),
+                };
             }
             if kind == "start" && session.is_none() {
                 self.begin_checked(&id, &exclusions, apps, check_folder)
@@ -209,7 +272,10 @@ impl Projects {
     fn update_queued_choices(&mut self, mode: &str) {
         for p in &mut self.items {
             if let Some(r) = p.index.request.as_mut() {
-                if r.session.is_some() {
+                if r.approval.is_some() {
+                    p.discard_request();
+                    p.view.error = Some("consent_changed");
+                } else if r.session.is_some() {
                     // A queued resume follows the mode when it activates.
                     r.apps = None;
                 } else if mode == "ask" {
@@ -291,6 +357,11 @@ impl Projects {
             .session
             .clone()
             .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
+        let options = r.options.clone();
+        let approval = r.approval.clone();
+        if let Some(approval) = &approval {
+            self.check_approval(id, approval, options.as_ref().ok_or("stale")?)?;
+        }
         self.allow(Start::Run {
             project: id,
             session: &session,
@@ -301,7 +372,17 @@ impl Projects {
             p.index = Preparation::default();
         }
         if resume {
-            return self.shift(id, Running, crate::now_ms(), false, apps);
+            let s = self.journal.active.get_mut(id).ok_or("stale")?;
+            let previous = std::mem::replace(&mut s.options, options);
+            let prior_approval = std::mem::replace(&mut s.approval, approval);
+            let result = self.shift(id, Running, crate::now_ms(), false, apps);
+            if result.is_err()
+                && let Some(s) = self.journal.active.get_mut(id)
+            {
+                s.options = previous;
+                s.approval = prior_approval;
+            }
+            return result;
         }
         let now = self
             .items
@@ -311,6 +392,8 @@ impl Projects {
             .ok_or("stale")?;
         let mut s = Session::new(id, now);
         s.id = session;
+        s.options = options;
+        s.approval = approval;
         if self.journal.active.is_empty() {
             self.journal.last = None;
         }
@@ -349,6 +432,7 @@ impl Projects {
             ("never", _) => false,
             (_, Some(c)) => c.enabled,
             _ if s.apps_stopped => false,
+            _ if s.options.is_some() => s.apps,
             ("always", None) => true,
             _ => s.apps,
         }
@@ -402,10 +486,19 @@ impl Projects {
                     remember: false,
                     ..c
                 });
-                return p.reserve(&[], Some(s.id.clone()), apps);
+                if p.index.request.is_some() {
+                    return Err("busy");
+                }
+                p.reserve(&[], Some(s.id.clone()), apps)?;
+                if let Some(mut options) = s.options.clone() {
+                    options.images = false;
+                    options.video = false;
+                    p.configure_request(options, None)?;
+                }
+                return Ok(());
             }
-            if next != Running {
-                p.index.request = None;
+            if next != Running && p.index.request.is_some() {
+                p.discard_request();
             }
         }
         let mut result = Ok(());
@@ -438,6 +531,11 @@ impl Projects {
             )?;
         }
         let enabled = next == Running && self.resumed_apps(apps, &changed);
+        if next == Running
+            && let Some(options) = &mut changed.options
+        {
+            options.apps = enabled;
+        }
         if enabled {
             changed.apps_stopped = false;
         }
@@ -602,6 +700,9 @@ impl Projects {
             }
             if s.state == Running && gap {
                 let _ = self.change(&id, Auto, now, true);
+                continue;
+            }
+            if p.index.request.is_some() && s.state == Auto {
                 continue;
             }
             if let Some(next) = s.decision(cfg, sample, now) {

@@ -55,12 +55,23 @@ fn may_arrive(kind: EventKind) -> bool {
 }
 
 impl Worker {
+    #[cfg(test)]
     pub fn start(
         scope: &Scope,
         path: &Path,
         key: [u8; 32],
         session: Option<String>,
         started: std::time::SystemTime,
+    ) -> Result<Self> {
+        Self::start_using(scope, path, key, session, started, None)
+    }
+    pub fn start_using(
+        scope: &Scope,
+        path: &Path,
+        key: [u8; 32],
+        session: Option<String>,
+        started: std::time::SystemTime,
+        other: Option<bool>,
     ) -> Result<Self> {
         let (send, rx) = mpsc::sync_channel(4096);
         let (tx, recv) = mpsc::sync_channel(8);
@@ -102,7 +113,7 @@ impl Worker {
                     if scope.root_identity()? != id {
                         return Err("root_changed");
                     }
-                    state.run(&scope, &path, key)
+                    state.run(&scope, &path, key, other)
                 })();
                 if let Err(e) = result {
                     let _ = tx.send(Err(e));
@@ -462,12 +473,23 @@ impl State {
         let done = cat.transaction(write)?;
         fatal.map_or(Ok(Some(done)), Err)
     }
-    fn run(&mut self, scope: &Scope, path: &Path, key: [u8; 32]) -> Result<()> {
-        let mut cat = Catalog::open(path, scope, key)?;
+    fn run(
+        &mut self,
+        scope: &Scope,
+        path: &Path,
+        key: [u8; 32],
+        other: Option<bool>,
+    ) -> Result<()> {
+        let mut cat = Catalog::open_for_session(path, scope, key, other)?;
         cat.cancel = self.cancel.clone();
         self.skip.store(cat.policy.skip, Ordering::Release);
         self.enabled.store(cat.policy.enabled, Ordering::Release);
-        cat.flush_repairs(path, scope, true)?;
+        // A temporary opt-out cannot discard unresolved work from an
+        // earlier session. Finish that work before entering the quiet pass.
+        if other != Some(false) {
+            cat.flush_repairs(path, scope, true)?;
+        }
+        cat.quiet = other.is_some() && self.session.is_none();
         let mut pass = Some(InventoryPage::start(scope));
         let mut queue = BTreeMap::<PathBuf, Change>::new();
         let mut retired = BTreeSet::new();
@@ -1417,10 +1439,18 @@ impl Tracker {
     }
     pub(super) fn recording_marker(&self, active: bool) -> Result<()> {
         if let (Some(db), Some(w)) = (&self.streaming, &self.index)
-            && w.enabled.load(Ordering::Acquire)
+            && (w.enabled.load(Ordering::Acquire) || self.file_options.is_some())
             && (!active || !w.scanning)
         {
-            crate::store::catalog::recording(db, &self.scope, &self.key, active)?;
+            crate::store::catalog::recording(
+                db,
+                &self.scope,
+                &self.key,
+                // A new disabled session ends recovery of earlier sessions.
+                // Otherwise an old marker could log the opted-out gap later.
+                active && w.enabled.load(Ordering::Acquire),
+                self.file_options.map(|o| o.other),
+            )?;
         }
         Ok(())
     }

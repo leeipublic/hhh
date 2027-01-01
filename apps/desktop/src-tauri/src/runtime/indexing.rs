@@ -18,6 +18,8 @@ pub(super) struct RequestStart {
     pub(super) token: String,
     pub(super) session: Option<String>,
     pub(super) apps: Option<Choice>,
+    pub(super) options: Option<RecordingOptions>,
+    pub(super) approval: Option<preferences::Approval>,
 }
 impl Preparation {
     pub(super) fn queued() -> Self {
@@ -120,8 +122,18 @@ impl Project {
         Ok(())
     }
     pub(super) fn open_index(&mut self, key: [u8; 32]) -> Result<()> {
-        let mut t =
-            Tracker::start_selected_using(&self.root, &self.db, &[], &self.identity, |_| Ok(key))?;
+        let mut t = Tracker::start_for_session(
+            &self.root,
+            &self.db,
+            &[],
+            &self.identity,
+            |_| Ok(key),
+            self.index
+                .request
+                .as_ref()
+                .and_then(|r| r.options.as_ref())
+                .map(RecordingOptions::file_options),
+        )?;
         t.prepare_recording()?;
         self.index.warm = Some(t);
         self.index.queued = false;
@@ -161,18 +173,72 @@ impl Project {
             token: uuid::Uuid::new_v4().to_string(),
             session,
             apps,
+            options: None,
+            approval: None,
         });
         Ok(())
+    }
+    /// Rebuild a quiet baseline before changing policy. An observer with
+    /// temporary consent cannot be reused by a later, unrelated request.
+    pub(super) fn configure_request(
+        &mut self,
+        options: RecordingOptions,
+        approval: Option<preferences::Approval>,
+    ) -> Result<()> {
+        if self
+            .index
+            .warm
+            .as_ref()
+            .is_some_and(|t| t.file_options() != Some(options.file_options()))
+        {
+            self.discard_observer();
+        }
+        let request = self.index.request.as_mut().ok_or("stale")?;
+        request.options = Some(options);
+        request.approval = approval;
+        Ok(())
+    }
+    fn discard_observer(&mut self) {
+        if let Some(mut warm) = self.index.warm.take() {
+            warm.release_inventory();
+        }
+        self.index.queued = true;
+    }
+    pub(super) fn discard_request(&mut self) {
+        self.index.request = None;
+        if self
+            .index
+            .warm
+            .as_ref()
+            .is_some_and(|t| t.file_options().is_some())
+        {
+            self.discard_observer();
+        }
     }
     pub(super) fn cancel_start(&mut self, token: Option<&str>) -> Result<()> {
         let r = self.index.request.as_ref().ok_or("stale")?;
         if Some(r.token.as_str()) != token {
             return Err("stale");
         }
-        self.index.request = None;
+        self.discard_request();
         Ok(())
     }
     fn prepare_step(&mut self) -> Result<()> {
+        let selected = self
+            .index
+            .request
+            .as_ref()
+            .and_then(|r| r.options.as_ref())
+            .map(RecordingOptions::file_options);
+        if self.index.request.is_some()
+            && self
+                .index
+                .warm
+                .as_ref()
+                .is_some_and(|t| t.file_options() != selected)
+        {
+            self.discard_observer();
+        }
         if self.index.queued {
             self.check_folder()?;
             self.open_index(existing_project_key(&self.db)?)?;
@@ -264,6 +330,8 @@ mod tests {
                 token: "ticket".into(),
                 session: Some("session".into()),
                 apps: None,
+                options: None,
+                approval: None,
             }),
             ..Default::default()
         };
@@ -300,6 +368,8 @@ mod tests {
                     token: "ticket".into(),
                     session: None,
                     apps: None,
+                    options: None,
+                    approval: None,
                 }),
                 ..Default::default()
             };

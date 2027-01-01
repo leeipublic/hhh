@@ -18,10 +18,14 @@ pub(crate) async fn scene_action(app: AppHandle, id: String, input: Command) -> 
 fn handle(app: AppHandle, id: String, input: Command) -> Result<Value> {
     let host = app.state::<Host>();
     let op = input.op.clone();
-    let mut store = host.call(move |p| p.album(&id, &op, hhh_core::vault::existing_project_key))?;
+    let (mut store, effective) = host.call(move |p| {
+        let mut store = p.album(&id, &op, hhh_core::vault::existing_project_key)?;
+        let effective = p.scene_capture(&id, &op, &mut store)?;
+        Ok((store, effective))
+    })?;
     let scene = || input.scene.ok_or("invalid");
     match input.op.as_str() {
-        "list" => {}
+        "list" | "start" | "stop" => {}
         "verify" => return store.evidence(),
         "deliver" | "match" => {
             return Ok(json!(store.delivery(
@@ -30,7 +34,6 @@ fn handle(app: AppHandle, id: String, input: Command) -> Result<Value> {
                 input.op == "deliver"
             )?));
         }
-        "start" | "stop" => store.set_capture(input.op == "start")?,
         "favorite" | "delete" => store.edit_scene(scene()?, &input.op)?,
         "image" => return Ok(json!(STANDARD.encode(store.picture(scene()?)?))),
         "attach" => {
@@ -42,7 +45,11 @@ fn handle(app: AppHandle, id: String, input: Command) -> Result<Value> {
         }
         _ => return Err("invalid"),
     }
-    Ok(json!(store.scenes()?))
+    let mut album = store.scenes()?;
+    if let Some(enabled) = effective {
+        album.enabled = enabled;
+    }
+    Ok(json!(album))
 }
 
 #[tauri::command]

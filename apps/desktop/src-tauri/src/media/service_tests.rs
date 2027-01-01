@@ -1616,3 +1616,152 @@ fn numbered_products_and_duplicate_windows_stay_distinct() {
         .collect::<Vec<_>>();
     assert_eq!(listed, ["Studio 1", "Studio 1 1", "Studio 2", "Studio 2 1"]);
 }
+
+fn start_window(rig: &Rig, video: bool) -> Started {
+    let token = rig.pick("");
+    let start = Start {
+        project: PROJECT.into(),
+        session: SESSION.into(),
+        token,
+        consent: CONSENT,
+        mode: Mode::Normal,
+        interval: None,
+        masks: vec![],
+        auto: AutoTimelapse::default(),
+        request: "image".into(),
+    };
+    let epoch = rig.svc.link().unwrap().epoch(PROJECT);
+    rig.svc
+        .call(move |m| {
+            let prep = Preparation {
+                owner: "owner".into(),
+                request: start.request.clone(),
+                options: crate::runtime::RecordingOptions {
+                    apps: false,
+                    other: false,
+                    files: false,
+                    images: true,
+                    video,
+                    mode: "normal".into(),
+                    seconds: 2,
+                },
+            };
+            m.prepare(&start.token, prep.clone())?;
+            assert_eq!(m.prepared(&start.token, PROJECT).err(), Some("stale"));
+            let mut other = prep.clone();
+            other.owner = "other".into();
+            assert_eq!(m.arm(&start.token, PROJECT, "", 3, other), Err("stale"));
+            m.arm(&start.token, PROJECT, "", 3, prep.clone())?;
+            assert_eq!(m.arm(&start.token, PROJECT, "", 3, prep), Err("stale"));
+            m.start_outputs(start, epoch, true, video)
+        })
+        .unwrap()
+}
+
+#[test]
+fn window_images_save_without_a_file_or_video_and_survive_restart() {
+    let rig = rig();
+    let started = start_window(&rig, false);
+    let window = rig.fake.window(started.generation);
+    window.lock().unwrap().frame(0, 10, 0);
+    let baseline = rig.wait(|s| s.tracks[0].state == "recording");
+    assert!(baseline.images && !baseline.video && !baseline.auto_timelapse.enabled);
+    assert_eq!(baseline.image_count, 0);
+    assert_eq!(window.lock().unwrap().first_frames, 1);
+    window.lock().unwrap().frame(250_000, 100, 0);
+    window.lock().unwrap().frame(16_000_000, 100, 0);
+    let changed = rig.wait(|s| s.image_count == 1);
+    assert_eq!(changed.image_count, 1);
+    assert_eq!(changed.tracks[0].frames, 0);
+    rig.svc
+        .call(move |m| m.stop(PROJECT, &started.run, None))
+        .unwrap();
+    assert!(rig.page(vec![]).tracks.is_empty());
+    assert!(rig.status().renders.is_empty());
+    rig.svc.shutdown();
+    let dir = store::media_dir(&rig.root.join("records"), PROJECT).unwrap();
+    let mut store = Store::open_as(&dir, KEY, PROJECT, SERVICE).unwrap();
+    for table in [
+        "media_segment",
+        "media_run",
+        "media_track",
+        "media_output",
+        "edit_job",
+    ] {
+        assert_eq!(
+            store
+                .db
+                .query_row(&format!("SELECT COUNT(*) FROM {table}"), [], |r| r
+                    .get::<_, i64>(0))
+                .unwrap(),
+            0
+        );
+    }
+    assert!(store.images(Some("other")).unwrap().is_empty());
+    let images = store.images(Some(SESSION)).unwrap();
+    assert_eq!(images.len(), 1);
+    let png = store.image(&images[0].id, None).unwrap();
+    assert!(png.starts_with(b"\x89PNG"));
+    assert_eq!(store.used_bytes().unwrap(), images[0].bytes);
+    store.delete_image(&images[0].id, Some(SESSION)).unwrap();
+    drop(store);
+    let store = Store::open_as(&dir, KEY, PROJECT, SERVICE).unwrap();
+    assert!(store.images(None).unwrap().is_empty());
+}
+
+#[test]
+fn window_images_and_video_share_one_track() {
+    let rig = rig();
+    let started = start_window(&rig, true);
+    let window = rig.fake.window(started.generation);
+    for (at, c) in [(0, 10), (250_000, 100), (16_000_000, 100)] {
+        window.lock().unwrap().frame(at, c, 0);
+    }
+    let status = rig.wait(|s| s.image_count == 1 && s.tracks[0].frames > 0);
+    assert!(status.video && status.images);
+    assert_eq!(status.tracks.len(), 1);
+    assert_eq!(status.image_count, 1);
+    assert!(status.tracks[0].frames > 0);
+    rig.svc.stop_all();
+    rig.svc.shutdown();
+}
+
+#[test]
+fn window_images_emergency_stop_invalidates_a_prepared_window() {
+    let rig = rig();
+    let token = rig.pick("");
+    rig.svc.stop_all();
+    assert_eq!(rig.svc.call(move |m| m.peek(&token, PROJECT)), Err("stale"));
+    assert!(rig.status().tracks.is_empty());
+}
+
+#[test]
+fn window_images_low_space_stops_only_the_image_output() {
+    let rig = rig();
+    let started = start_window(&rig, true);
+    rig.svc
+        .call(|m| {
+            m.existing(PROJECT)?.set_probe(Box::new(|_| Some(1)));
+            Ok(())
+        })
+        .unwrap();
+    let window = rig.fake.window(started.generation);
+    for (at, c) in [(0, 10), (250_000, 100), (16_000_000, 100)] {
+        window.lock().unwrap().frame(at, c, 0);
+    }
+    let status = rig.wait(|s| s.image_error.is_some());
+    assert_eq!(status.image_error, Some(GapReason::Space));
+    assert!(status.video && !status.images);
+    assert_eq!(status.image_count, 0);
+    assert!(rig.gate(PROJECT, 0).is_open());
+    rig.svc
+        .call(|m| {
+            m.existing(PROJECT)?.set_probe(Box::new(|_| None));
+            Ok(())
+        })
+        .unwrap();
+    window.lock().unwrap().frame(17_000_000, 130, 1);
+    let later = rig.wait(|s| s.tracks[0].frames > status.tracks[0].frames);
+    assert!(later.tracks[0].frames > status.tracks[0].frames);
+    rig.svc.shutdown();
+}

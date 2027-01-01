@@ -209,3 +209,32 @@
 .album .head button:focus-visible {
   outline: 3px solid var(--green);
 }
+
+.stills {
+  min-width: 0;
+  overflow-wrap: anywhere;
+  padding: 8px 0;
+}
+.stills summary {
+  cursor: pointer;
+  font-size: 15px;
+  font-weight: 600;
+  padding: 12px 0;
+}
+.stills p {
+  font-size: 13px;
+  color: var(--muted);
+}
+.stills details > div {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  justify-content: space-between;
+  gap: 4px;
+  border-top: 1px solid var(--edge);
+}
+.stills button {
+  min-height: 44px;
+  white-space: normal;
+  margin: 0;
+}

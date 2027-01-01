@@ -1,8 +1,8 @@
 // Window capture on macOS: the ScreenCaptureKit picker and streams, masking,
 // thumbnails and VideoToolbox H.264. Rust makes every decision through the
 // sink; this file owns every pixel buffer, copies each OS frame once into an
-// encoder-pool buffer and returns the OS buffer straight away. Only encoded
-// samples and 160x90 masked thumbnails cross into Rust.
+// output buffer and returns the OS buffer straight away. Only masked
+// thumbnails, selected masked pictures and encoded samples cross into Rust.
 
 #import <AppKit/AppKit.h>
 #import <CoreMedia/CoreMedia.h>
@@ -23,7 +23,7 @@
 enum { HHH_EMIT_HELD = 1, HHH_DROP_HELD = 2, HHH_ADOPT = 4, HHH_HOLD = 8, HHH_KEY = 16 };
 enum {
     HHH_BOUNDARY = 1, HHH_SIGNAL_LOST = 2, HHH_STOPPED = 3, HHH_ENCODER = 4, HHH_STALE = 5, HHH_RESIZE = 6,
-    HHH_DROPPED = 7,
+    HHH_DROPPED = 7, HHH_IMAGE_RESET = 8, HHH_IMAGE_UNMEASURED = 9,
 };
 // Pick and start results, as media/macos.rs.
 enum {
@@ -49,6 +49,10 @@ typedef struct {
     void (*sample)(void *ctx, int64_t pts, int32_t key, const uint8_t *data, size_t len);
     void (*event)(void *ctx, uint32_t kind, int64_t tick, int64_t code);
     void (*release)(void *ctx);
+    int32_t (*inspect_image)(void *, int64_t, const uint8_t *, size_t);
+    void (*image_pixels)(void *, int64_t, const uint8_t *, uint32_t, uint32_t, size_t);
+    int32_t (*image_idle)(void *);
+    int32_t (*console_active)(void);
 } hhh_sink;
 
 typedef struct {
@@ -57,6 +61,8 @@ typedef struct {
     int64_t confirm_us;
     // Thumbnails at most this often (0: every frame); others pass none.
     int64_t measure_us;
+    int32_t images;
+    int64_t video_interval_us;
 } hhh_config;
 
 static void hhh_encoded(void *refcon, void *frame, OSStatus status, VTEncodeInfoFlags info, CMSampleBufferRef sample);
@@ -71,15 +77,18 @@ static void hhh_encoded(void *refcon, void *frame, OSStatus status, VTEncodeInfo
     VTPixelTransferSessionRef transfer, shrink;
     VTCompressionSessionRef encoder;
     CMFormatDescriptionRef format;
-    CVPixelBufferRef thumb, held;
+    CVPixelBufferRef thumb, held, picture;
+    CVPixelBufferPoolRef imagePool;
+    uint32_t videoStarts;
     int64_t heldPts, measuredPts;
-    uint64_t heldSerial;
+    uint64_t heldSerial, imageSerial;
     hhh_layout layout;
     uint32_t nativeW, nativeH;
     BOOL hardware, finished, dead;
     // Tests: masking fails as if the buffer could not be locked.
     BOOL failMask;
     void (^resized)(uint32_t width, uint32_t height);
+    BOOL (^imageActive)(void);
     uint8_t pixels[HHH_THUMB_W * HHH_THUMB_H * 4];
 }
 @end
@@ -104,7 +113,7 @@ static void hhh_encoded(void *refcon, void *frame, OSStatus status, VTEncodeInfo
     if (format) CFRelease(format);
 }
 
-- (BOOL)openEncoder {
+- (BOOL)openBuffers {
     uint32_t w = layout.width, h = layout.height;
     NSDictionary *source = @{
         (id)kCVPixelBufferPixelFormatTypeKey: @(kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange),
@@ -112,6 +121,19 @@ static void hhh_encoded(void *refcon, void *frame, OSStatus status, VTEncodeInfo
         (id)kCVPixelBufferHeightKey: @(h),
         (id)kCVPixelBufferIOSurfacePropertiesKey: @{},
     };
+    if (!transfer && VTPixelTransferSessionCreate(NULL, &transfer) != noErr) return NO;
+    if (!shrink && VTPixelTransferSessionCreate(NULL, &shrink) != noErr) shrink = NULL;
+    if (!thumb) {
+        NSDictionary *attrs = @{(id)kCVPixelBufferIOSurfacePropertiesKey: @{}};
+        if (CVPixelBufferCreate(NULL, HHH_THUMB_W, HHH_THUMB_H, kCVPixelFormatType_32BGRA,
+                (__bridge CFDictionaryRef)attrs, &thumb) != kCVReturnSuccess) thumb = NULL;
+    }
+    if (!config.video_interval_us) {
+        // Images alone must work without creating a compression session.
+        return CVPixelBufferPoolCreate(NULL, NULL, (__bridge CFDictionaryRef)source, &imagePool)
+            == kCVReturnSuccess;
+    }
+    ++videoStarts;
     NSDictionary *spec = @{(id)kVTVideoEncoderSpecification_RequireHardwareAcceleratedVideoEncoder: @YES};
     OSStatus status = VTCompressionSessionCreate(NULL, (int32_t)w, (int32_t)h, kCMVideoCodecType_H264,
         (__bridge CFDictionaryRef)spec, (__bridge CFDictionaryRef)source, NULL, hhh_encoded,
@@ -152,18 +174,13 @@ static void hhh_encoded(void *refcon, void *frame, OSStatus status, VTEncodeInfo
         CFRelease(used);
     }
     VTCompressionSessionPrepareToEncodeFrames(encoder);
-    if (!transfer && VTPixelTransferSessionCreate(NULL, &transfer) != noErr) transfer = NULL;
-    if (!shrink && VTPixelTransferSessionCreate(NULL, &shrink) != noErr) shrink = NULL;
-    if (!thumb) {
-        NSDictionary *attrs = @{(id)kCVPixelBufferIOSurfacePropertiesKey: @{}};
-        if (CVPixelBufferCreate(NULL, HHH_THUMB_W, HHH_THUMB_H, kCVPixelFormatType_32BGRA,
-                (__bridge CFDictionaryRef)attrs, &thumb) != kCVReturnSuccess) thumb = NULL;
-    }
-    return transfer != NULL;
+    return YES;
 }
 
 - (void)closeEncoder {
     if (held) { CVPixelBufferRelease(held); held = NULL; }
+    if (picture) { CVPixelBufferRelease(picture); picture = NULL; }
+    if (imagePool) { CVPixelBufferPoolRelease(imagePool); imagePool = NULL; }
     if (encoder) {
         VTCompressionSessionCompleteFrames(encoder, kCMTimeInvalid);
         VTCompressionSessionInvalidate(encoder);
@@ -173,11 +190,12 @@ static void hhh_encoded(void *refcon, void *frame, OSStatus status, VTEncodeInfo
 }
 
 - (void)fail:(OSStatus)status {
+    if (config.images) sink.event(sink.ctx, HHH_IMAGE_RESET, 0, status);
     sink.event(sink.ctx, HHH_ENCODER, 0, status);
     if (status == kVTInvalidSessionErr) {
         // The session died (GPU reset, sleep): one fresh try, else stop.
         [self closeEncoder];
-        if (![self openEncoder]) {
+        if (![self openBuffers]) {
             dead = YES;
             sink.event(sink.ctx, HHH_STOPPED, 0, status);
         }
@@ -256,7 +274,7 @@ static void hhh_encoded(void *refcon, void *frame, OSStatus status, VTEncodeInfo
 
 - (BOOL)thumbnail:(CVPixelBufferRef)frame {
     if (!shrink || !thumb || VTPixelTransferSessionTransferImage(shrink, frame, thumb) != noErr) return NO;
-    CVPixelBufferLockBaseAddress(thumb, kCVPixelBufferLock_ReadOnly);
+    if (CVPixelBufferLockBaseAddress(thumb, kCVPixelBufferLock_ReadOnly) != kCVReturnSuccess) return NO;
     const uint8_t *base = CVPixelBufferGetBaseAddress(thumb);
     size_t row = CVPixelBufferGetBytesPerRow(thumb);
     for (size_t y = 0; base && y < HHH_THUMB_H; y++) memcpy(pixels + y * HHH_THUMB_W * 4, base + y * row, HHH_THUMB_W * 4);
@@ -264,17 +282,54 @@ static void hhh_encoded(void *refcon, void *frame, OSStatus status, VTEncodeInfo
     return base != NULL;
 }
 
-// A new content size: close the segment, then size the encoder for it.
+// A static window can stop delivering complete frames. Check the selected
+// window and console again on the same queue before advancing a quiet timer.
+- (void)checkImage:(uint64_t)serial {
+    if (!imageActive) return;
+    __weak HHHPipe *weak = self;
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 250 * NSEC_PER_MSEC), queue, ^{
+        HHHPipe *p = weak;
+        if (!p || p->finished || p->dead || p->imageSerial != serial) return;
+        if (!p->imageActive || !p->imageActive()) {
+            p->sink.event(p->sink.ctx, HHH_IMAGE_RESET, 0, 0);
+            return;
+        }
+        if (p->sink.image_idle(p->sink.ctx)) [p checkImage:serial];
+    });
+}
+
+// Only an actual candidate incurs this conversion. Transfer from the same
+// masked frame that supplied the thumbnail, never a later screen read.
+- (BOOL)copyImage:(CVPixelBufferRef)frame pts:(int64_t)pts {
+    uint32_t edge = MAX(768, MAX(layout.width, layout.height));
+    uint32_t width = MAX(1, 768 * layout.width / edge);
+    uint32_t height = MAX(1, 768 * layout.height / edge);
+    if (!picture) {
+        NSDictionary *attrs = @{(id)kCVPixelBufferIOSurfacePropertiesKey: @{}};
+        if (CVPixelBufferCreate(NULL, width, height, kCVPixelFormatType_32BGRA,
+                (__bridge CFDictionaryRef)attrs, &picture) != kCVReturnSuccess) return NO;
+    }
+    if (VTPixelTransferSessionTransferImage(shrink, frame, picture) != noErr ||
+        CVPixelBufferLockBaseAddress(picture, kCVPixelBufferLock_ReadOnly) != kCVReturnSuccess) return NO;
+    const uint8_t *base = CVPixelBufferGetBaseAddress(picture);
+    if (base) sink.image_pixels(sink.ctx, pts, base, width, height, CVPixelBufferGetBytesPerRow(picture));
+    CVPixelBufferUnlockBaseAddress(picture, kCVPixelBufferLock_ReadOnly);
+    if (base) [self checkImage:++imageSerial];
+    return base != NULL;
+}
+
+// A new content size: close the segment, then size the buffers for it.
 - (BOOL)resize:(uint32_t)w height:(uint32_t)h {
     hhh_layout next = {0};
     if (!sink.layout(sink.ctx, w, h, &next)) return NO;
     nativeW = w;
     nativeH = h;
-    if (encoder && next.width == layout.width && next.height == layout.height) {
+    if (config.images) sink.event(sink.ctx, HHH_IMAGE_RESET, 0, 0);
+    if ((encoder || imagePool) && next.width == layout.width && next.height == layout.height) {
         layout = next;
         return YES;
     }
-    if (encoder) {
+    if (encoder || imagePool) {
         [self flush];
         [self closeEncoder];
         sink.event(sink.ctx, HHH_BOUNDARY, 0, 0);
@@ -282,22 +337,25 @@ static void hhh_encoded(void *refcon, void *frame, OSStatus status, VTEncodeInfo
     layout = next;
     measuredPts = INT64_MIN;
     if (resized) resized(layout.width, layout.height);
-    return [self openEncoder];
+    return [self openBuffers];
 }
 
 // One admitted frame. `source` is the OS buffer; it is only read here.
 - (void)frame:(CVPixelBufferRef)source native:(CGSize)native full:(BOOL)full pts:(int64_t)pts {
     if (finished || dead) return;
     uint32_t w = (uint32_t)llround(native.width), h = (uint32_t)llround(native.height);
-    if ((w != nativeW || h != nativeH || !encoder) && ![self resize:w height:h]) return;
-    if (!encoder) return;
+    if ((w != nativeW || h != nativeH || (!encoder && !imagePool)) && ![self resize:w height:h]) {
+        if (config.images) sink.event(sink.ctx, HHH_IMAGE_RESET, 0, 0);
+        return;
+    }
+    if (!encoder && !imagePool) return;
     // Until the source catches up with a new size its frames are scaled or
     // letterboxed for the old one; skip them rather than stretch or upscale.
     if (!full || CVPixelBufferGetWidth(source) + 2 < layout.width || CVPixelBufferGetHeight(source) + 2 < layout.height) {
         sink.event(sink.ctx, HHH_RESIZE, 0, 0);
         return;
     }
-    CVPixelBufferPoolRef pool = VTCompressionSessionGetPixelBufferPool(encoder);
+    CVPixelBufferPoolRef pool = imagePool ?: VTCompressionSessionGetPixelBufferPool(encoder);
     CVPixelBufferRef frame = NULL;
     if (!pool || CVPixelBufferPoolCreatePixelBuffer(NULL, pool, &frame) != kCVReturnSuccess) {
         [self fail:kCVReturnPoolAllocationFailed];
@@ -315,14 +373,26 @@ static void hhh_encoded(void *refcon, void *frame, OSStatus status, VTEncodeInfo
     // keyframe, so nothing from before it stands in for this time.
     if (![self mask:frame]) {
         CVPixelBufferRelease(frame);
+        if (config.images) sink.event(sink.ctx, HHH_IMAGE_RESET, 0, 0);
         sink.event(sink.ctx, HHH_ENCODER, 0, kCVReturnError);
         return;
     }
     BOOL measure = config.measure_us <= 0 || measuredPts == INT64_MIN || pts - measuredPts >= config.measure_us;
     BOOL ok = measure && [self thumbnail:frame];
     if (ok) measuredPts = pts;
-    uint32_t flags = sink.decide(sink.ctx, pts, ok ? pixels : NULL, ok ? sizeof pixels : 0);
-    [self apply:flags frame:frame pts:pts];
+    if (config.images && !measure) sink.event(sink.ctx, HHH_IMAGE_UNMEASURED, 0, 0);
+    if (config.images && measure) {
+        if (!ok || (imageActive && !imageActive())) {
+            sink.event(sink.ctx, HHH_IMAGE_RESET, 0, 0);
+        } else if (sink.inspect_image(sink.ctx, pts, pixels, sizeof pixels) &&
+                   ![self copyImage:frame pts:pts]) {
+            sink.event(sink.ctx, HHH_IMAGE_RESET, 0, 0);
+        }
+    }
+    if (encoder) {
+        uint32_t flags = sink.decide(sink.ctx, pts, ok ? pixels : NULL, ok ? sizeof pixels : 0);
+        [self apply:flags frame:frame pts:pts];
+    }
     CVPixelBufferRelease(frame);
 }
 
@@ -410,6 +480,8 @@ static void hhh_encoded(void *refcon, void *frame, OSStatus status, VTEncodeInfo
     CVPixelBufferRef pending;
     int64_t pendingPts;
     CGSize pendingNative;
+    double lastScale;
+    CGWindowID windowID;
     BOOL pendingFull, busy, closed, lost;
     atomic_bool stopping;
     NSRunningApplication *owner;
@@ -450,10 +522,16 @@ static void hhh_encoded(void *refcon, void *frame, OSStatus status, VTEncodeInfo
 - (void)stream:(SCStream *)s didOutputSampleBuffer:(CMSampleBufferRef)sample ofType:(SCStreamOutputType)type {
     if (type != SCStreamOutputTypeScreen || closed) return;
     CFArrayRef list = CMSampleBufferGetSampleAttachmentsArray(sample, false);
-    if (!list || !CFArrayGetCount(list)) return;
-    NSDictionary *info = (__bridge NSDictionary *)CFArrayGetValueAtIndex(list, 0);
-    SCFrameStatus status = (SCFrameStatus)[info[SCStreamFrameInfoStatus] integerValue];
-    if (status == SCFrameStatusBlank || status == SCFrameStatusSuspended) {
+    id info = list && CFArrayGetCount(list) ? (__bridge id)CFArrayGetValueAtIndex(list, 0) : nil;
+    id value = [info isKindOfClass:NSDictionary.class] ? info[SCStreamFrameInfoStatus] : nil;
+    // A missing NSNumber would return zero and appear to be a complete frame.
+    if (![value isKindOfClass:NSNumber.class]) {
+        if (pipe->config.images) pipe->sink.event(pipe->sink.ctx, HHH_IMAGE_RESET, 0, 0);
+        return;
+    }
+    SCFrameStatus status = (SCFrameStatus)[value integerValue];
+    if (status == SCFrameStatusBlank || status == SCFrameStatusSuspended ||
+        (pipe->config.images && status == SCFrameStatusStopped)) {
         if (!lost) {
             lost = YES;
             int64_t tick = (int64_t)mach_absolute_time();
@@ -463,20 +541,37 @@ static void hhh_encoded(void *refcon, void *frame, OSStatus status, VTEncodeInfo
         return;
     }
     // Idle frames mean nothing changed; started and stopped carry no image.
-    if (status != SCFrameStatusComplete) return;
+    if (status != SCFrameStatusComplete) {
+        if (pipe->config.images && status != SCFrameStatusIdle)
+            pipe->sink.event(pipe->sink.ctx, HHH_IMAGE_RESET, 0, 0);
+        return;
+    }
     lost = NO;
     uint64_t tick = [info[SCStreamFrameInfoDisplayTime] unsignedLongLongValue];
     CVPixelBufferRef image = CMSampleBufferGetImageBuffer(sample);
-    if (!image || !tick) return;
+    if (!image || !tick) {
+        if (pipe->config.images) pipe->sink.event(pipe->sink.ctx, HHH_IMAGE_RESET, 0, 0);
+        return;
+    }
     int64_t pts = pipe->sink.arrive(pipe->sink.ctx, (int64_t)tick);
-    if (pts < 0) return;
+    if (pts < 0) {
+        if (pipe->config.images) pipe->sink.event(pipe->sink.ctx, HHH_IMAGE_UNMEASURED, 0, 0);
+        return;
+    }
     // The content's rect in the buffer is in points; contentScale is how
     // much the source scaled it to fit, scaleFactor the display's backing.
     CGRect rect = CGRectZero;
     id rectInfo = info[SCStreamFrameInfoContentRect];
-    if (!rectInfo || !CGRectMakeWithDictionaryRepresentation((__bridge CFDictionaryRef)rectInfo, &rect)) return;
+    if (!rectInfo || !CGRectMakeWithDictionaryRepresentation((__bridge CFDictionaryRef)rectInfo, &rect)) {
+        if (pipe->config.images) pipe->sink.event(pipe->sink.ctx, HHH_IMAGE_RESET, 0, 0);
+        return;
+    }
     double scale = [info[SCStreamFrameInfoScaleFactor] doubleValue];
     double content = [info[SCStreamFrameInfoContentScale] doubleValue];
+    if (pipe->config.images && lastScale && scale != lastScale) {
+        pipe->sink.event(pipe->sink.ctx, HHH_IMAGE_RESET, 0, 0);
+    }
+    lastScale = scale;
     if (scale <= 0) scale = 1;
     if (content <= 0) content = 1;
     CGSize native = CGSizeMake(rect.size.width / content * scale, rect.size.height / content * scale);
@@ -534,14 +629,26 @@ static uint64_t hhh_keep(SCContentFilter *filter) {
     entry->expires = CFAbsoluteTimeGetCurrent() + HHH_TOKEN_SECONDS;
     os_unfair_lock_lock(&tokens_lock);
     if (!tokens) tokens = [NSMutableDictionary new];
-    // Expired entries go whenever another is added.
-    CFAbsoluteTime now = CFAbsoluteTimeGetCurrent();
-    for (NSNumber *key in tokens.allKeys) {
-        if (tokens[key]->expires < now) [tokens removeObjectForKey:key];
-    }
     tokens[@(token)] = entry;
     os_unfair_lock_unlock(&tokens_lock);
+    // Release an abandoned pick without waiting for another picker. The
+    // timer must not retain a filter after an explicit discard or start.
+    __weak HHHPicked *weak = entry;
+    dispatch_after(dispatch_walltime(NULL, (int64_t)(HHH_TOKEN_SECONDS * NSEC_PER_SEC)),
+                   dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
+        os_unfair_lock_lock(&tokens_lock);
+        if (tokens[@(token)] == weak) [tokens removeObjectForKey:@(token)];
+        os_unfair_lock_unlock(&tokens_lock);
+    });
     return token;
+}
+
+void hhh_media_discard(uint64_t token) {
+    @autoreleasepool {
+        os_unfair_lock_lock(&tokens_lock);
+        [tokens removeObjectForKey:@(token)];
+        os_unfair_lock_unlock(&tokens_lock);
+    }
 }
 
 static SCContentFilter *hhh_claim(uint64_t token) {
@@ -697,6 +804,7 @@ void *hhh_media_start(uint64_t token, const hhh_config *config, const hhh_sink *
     if (@available(macOS 15.2, *)) {
         SCRunningApplication *app = filter.includedWindows.firstObject.owningApplication;
         s->owner = [NSRunningApplication runningApplicationWithProcessIdentifier:app.processID];
+        s->windowID = filter.includedWindows.firstObject.windowID;
         s->returnDeadline = NSProcessInfo.processInfo.systemUptime + 5;
     }
     s->lock = OS_UNFAIR_LOCK_INIT;
@@ -726,6 +834,20 @@ void *hhh_media_start(uint64_t token, const hhh_config *config, const hhh_sink *
     c.ignoreShadowsSingleWindow = YES;
     s->configuration = c;
     __weak HHHStream *weak = s;
+    if (config->images) {
+        s->pipe->imageActive = ^BOOL{
+            HHHStream *strong = weak;
+            if (!strong || strong->stopping || !strong->owner || strong->owner.terminated ||
+                !strong->pipe->sink.console_active()) return NO;
+            @autoreleasepool {
+                NSArray *windows = CFBridgingRelease(CGWindowListCopyWindowInfo(
+                    kCGWindowListOptionIncludingWindow, strong->windowID));
+                NSDictionary *info = windows.firstObject;
+                return windows.count == 1 && [info[(id)kCGWindowIsOnscreen] boolValue] &&
+                    [info[(id)kCGWindowOwnerPID] intValue] == strong->owner.processIdentifier;
+            }
+        };
+    }
     s->pipe->resized = ^(uint32_t width, uint32_t height) {
         HHHStream *strong = weak;
         if (!strong || strong->stopping) return;
@@ -908,6 +1030,11 @@ int32_t hhh_media_pipe_feed(void *handle, uint32_t width, uint32_t height, uint8
     });
     CVPixelBufferRelease(source);
     return 1;
+}
+
+uint32_t hhh_media_pipe_video_starts(void *handle) {
+    HHHPipe *pipe = (__bridge HHHPipe *)handle;
+    return pipe->videoStarts;
 }
 
 // Makes every later mask of this pipe fail, as a buffer that cannot be locked.

@@ -48,6 +48,13 @@ const COMMANDS: &[&str] = &[
     "report_verify",
     "media_support",
     "media_status",
+    "recording_preferences",
+    "recording_remember",
+    "media_prepare",
+    "media_discard",
+    "window_images",
+    "window_image_open",
+    "window_image_delete",
     "media_pick",
     "media_start",
     "media_add",
@@ -350,6 +357,8 @@ fn windows_media() {
     }
     native.compile("hhh_media");
     for library in [
+        "windowscodecs",
+        "ole32",
         "d3d11",
         "d3dcompiler",
         "dxgi",

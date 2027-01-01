@@ -788,7 +788,15 @@ use fallback::Action;
 #[cfg(windows)]
 #[path = "watch_contention.rs"]
 mod contention;
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct FileOptions {
+    pub other: bool,
+    pub files: bool,
+}
+
 pub struct Tracker {
+    file_options: Option<FileOptions>,
+    capture_generation: Option<Vec<u8>>,
     #[cfg(windows)]
     capture_wait: Option<contention::Capture>,
     #[cfg(windows)]
@@ -1038,13 +1046,25 @@ impl Tracker {
         selected: &str,
         key_for: impl FnOnce(&Path) -> Result<[u8; 32]>,
     ) -> Result<Self> {
+        Self::start_for_session(root, db, exclusions, selected, key_for, None)
+    }
+    /// Session choices apply to the initial baseline, all recovery passes
+    /// and live notices. None preserves the original project settings.
+    pub fn start_for_session(
+        root: &Path,
+        db: &Path,
+        exclusions: &[PathBuf],
+        selected: &str,
+        key_for: impl FnOnce(&Path) -> Result<[u8; 32]>,
+        options: Option<FileOptions>,
+    ) -> Result<Self> {
         let scope = Scope::new(root, exclusions)?;
         if scope.root_identity()? != selected {
             return Err("root_changed");
         }
         let lock = observer_lock(db, true)?;
         let key = key_for(db)?;
-        let mut tracker = Self::open(scope, db, exclusions, key, true)?;
+        let mut tracker = Self::open(scope, db, exclusions, key, true, options)?;
         tracker._lock = Some(lock);
         Ok(tracker)
     }
@@ -1054,7 +1074,7 @@ impl Tracker {
         // The credential-injected host manages its own writers. A shared
         // lease tells importers to yield while allowing read-only inspection.
         let lock = observer_lock(db, false)?;
-        let mut tracker = Self::open(scope, db, exclusions, key, false)?;
+        let mut tracker = Self::open(scope, db, exclusions, key, false, None)?;
         tracker._lock = Some(lock);
         Ok(tracker)
     }
@@ -1064,6 +1084,7 @@ impl Tracker {
         exclusions: &[PathBuf],
         key: [u8; 32],
         stream: bool,
+        file_options: Option<FileOptions>,
     ) -> Result<Self> {
         let root = initial.root();
         let identity = initial.root_identity()?;
@@ -1148,6 +1169,8 @@ impl Tracker {
             .map_err(|_| "watch")?;
         let epoch = store.begin_epoch()?;
         let mut t = Self {
+            file_options,
+            capture_generation: None,
             ledger_path: db.to_owned(),
             staged: None,
             index: None,
@@ -1226,10 +1249,28 @@ impl Tracker {
         t.recover()?;
         Ok(t)
     }
+    pub fn file_options(&self) -> Option<FileOptions> {
+        self.file_options
+    }
+    /// Revocation in this session only. Discard pictures waiting on an
+    /// ordinary file commit as well as declining all future extraction.
+    pub fn stop_file_capture(&mut self) {
+        if let Some(options) = &mut self.file_options {
+            options.files = false;
+            self.capture_generation = None;
+        }
+    }
+    pub fn recording_defaults(&self) -> Result<(bool, u64, bool, [u8; 32])> {
+        let (other, selection) =
+            crate::store::catalog::recording_policy(&self.ledger_path, &self.key)?;
+        let (files, generation) = self.store.capture_policy()?;
+        Ok((other, selection, files, generation))
+    }
     pub fn prepare_recording(&mut self) -> Result<()> {
         #[cfg(windows)]
         self.can_switch()?;
         self.quiet()?;
+        self.capture_generation = None;
         self.staged = Some(BTreeMap::new());
         self.automatic_replacement = false;
         Ok(())
@@ -1268,6 +1309,9 @@ impl Tracker {
             return Err("busy");
         }
         self.scope.verified_selection()?;
+        if self.file_options.is_some_and(|o| o.files) {
+            self.capture_generation = Some(self.store.capture_generation()?);
+        }
         let staged = self.staged.as_ref().ok_or("index")?;
         self.store
             .commit_baselines(staged.values().map(|(relative, identity, write)| {
@@ -1777,12 +1821,13 @@ impl Tracker {
             if self.index.take().is_some() {
                 self.watch_started = std::time::SystemTime::now();
             }
-            self.index = Some(index::Worker::start(
+            self.index = Some(index::Worker::start_using(
                 &self.scope,
                 db,
                 self.key,
                 self.session.clone(),
                 self.watch_started,
+                self.file_options.map(|options| options.other),
             )?);
             if let Some(staged) = &mut self.staged {
                 staged.clear();
@@ -3419,10 +3464,21 @@ impl Tracker {
         version.extra.policy = self.store.detail_policy();
         // That list can be locked by a commit of its own thread. Only the
         // analysis of this file may wait for it, never the observer.
-        let choices =
-            crate::registry::version_only(version.format).then(|| self.ledger_path.clone());
+        let choices = (crate::registry::version_only(version.format)
+            && self.file_options.is_none_or(|o| o.other))
+        .then(|| self.ledger_path.clone());
         let capture = match crate::registry::format(path).filter(|_| self.staged.is_none()) {
-            Some(ext @ ("kra" | "psd")) => self.store.capture()?.map(|token| (ext, token)),
+            Some(ext @ ("kra" | "psd")) => {
+                let token = match self.file_options {
+                    None => self.store.capture()?,
+                    Some(o) if o.files => {
+                        let current = self.store.capture_generation()?;
+                        (Some(&current) == self.capture_generation.as_ref()).then_some(current)
+                    }
+                    Some(_) => None,
+                };
+                token.map(|token| (ext, token))
+            }
             _ => None,
         };
         #[cfg(windows)]
@@ -3577,7 +3633,9 @@ impl Tracker {
                 generation: job.intent,
                 source: if live { "local_snapshot" } else { "rescan" },
             }));
-            if let (Some(id), Some((token, picture, rescan))) = (inserted, write.scene) {
+            if let (Some(id), Some((token, picture, rescan))) = (inserted, write.scene)
+                && self.file_options.is_none_or(|o| o.files)
+            {
                 self.store
                     .captured(id, &write.hash, &token, picture, rescan)?;
             }

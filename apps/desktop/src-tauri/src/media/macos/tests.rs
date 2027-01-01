@@ -31,6 +31,7 @@ unsafe extern "C" {
     fn hhh_media_pipe_feed(pipe: *mut c_void, w: u32, h: u32, level: u8, tick: i64) -> i32;
     fn hhh_media_pipe_idle(pipe: *mut c_void);
     fn hhh_media_pipe_fail_mask(pipe: *mut c_void);
+    fn hhh_media_pipe_video_starts(pipe: *mut c_void) -> u32;
     fn hhh_media_pipe_close(pipe: *mut c_void);
     fn hhh_media_decode(
         avcc: *const u8,
@@ -181,6 +182,69 @@ fn quarter_mask() -> Vec<Mask> {
         width: 0.25,
         height: 0.25,
     }]
+}
+
+#[test]
+fn images_use_masked_pixels_without_any_video_compression_session() {
+    let (pipe, rx) = Pipe::open(Mode::Images, quarter_mask());
+    assert!(pipe.feed(0, 1280, 720, 40));
+    assert_eq!(rx.try_recv(), Ok(Event::ImageReady { track: 1 }));
+    assert!(pipe.feed(250_000, 1280, 720, 200));
+    assert!(rx.try_recv().is_err());
+    assert!(pipe.feed(15_250_000, 1280, 720, 200));
+    let Event::Image {
+        track,
+        generation,
+        pts,
+        png,
+    } = rx.recv_timeout(Duration::from_secs(3)).unwrap()
+    else {
+        panic!("expected image")
+    };
+    assert_eq!((track, generation), (1, 1));
+    assert!(
+        (250_000..500_000).contains(&pts),
+        "must use the changed frame time"
+    );
+    pipe.stream.image_committed(pts);
+    let mut reader = png::Decoder::new(std::io::Cursor::new(png))
+        .read_info()
+        .unwrap();
+    let mut pixels = vec![0; reader.output_buffer_size().unwrap()];
+    let info = reader.next_frame(&mut pixels).unwrap();
+    assert_eq!(
+        (info.width, info.height, info.color_type),
+        (768, 432, png::ColorType::Rgba)
+    );
+    assert!(pixels[..3].iter().all(|&v| v < 5));
+    assert_eq!(pixels[3], 255);
+    assert!(pixels[500 * 4..500 * 4 + 3].iter().all(|&v| v > 170));
+    // SAFETY: the feed calls above drained the queue, and the pipe is open.
+    assert_eq!(unsafe { hhh_media_pipe_video_starts(pipe.raw) }, 0);
+    let stats = pipe.close();
+    assert_eq!((stats.kept, stats.sent), (0, 0));
+    assert!(rx.try_recv().is_err());
+}
+
+#[test]
+fn images_do_not_survive_failed_mask_resize_or_stop() {
+    for failure in ["mask", "resize", "stop"] {
+        let (pipe, rx) = Pipe::open(Mode::Images, quarter_mask());
+        assert!(pipe.feed(0, 1280, 720, 40));
+        assert!(pipe.feed(250_000, 1280, 720, 200));
+        if failure == "mask" {
+            // SAFETY: only this synthetic pipe is modified.
+            unsafe { hhh_media_pipe_fail_mask(pipe.raw) };
+            assert!(pipe.feed(16_000_000, 1280, 720, 200));
+        } else if failure == "resize" {
+            assert!(pipe.feed(16_000_000, 640, 360, 200));
+        }
+        pipe.close();
+        assert_eq!(
+            rx.try_iter().collect::<Vec<_>>(),
+            [Event::ImageReady { track: 1 }]
+        );
+    }
 }
 
 #[test]

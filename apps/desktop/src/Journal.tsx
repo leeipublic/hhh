@@ -22,6 +22,9 @@ import {
 import { localDetailText, localVersionDetail, rowTime } from "./workSummary";
 import { importResult } from "./Import";
 import { ProjectReport } from "./ProjectReport";
+import { WindowImages } from "./WindowImages";
+import { useSnapshot } from "./slots";
+import { summary as optionSummary } from "./recordOptions";
 import { WorkTimeline } from "./WorkTimeline";
 import {
   indexFailureHint,
@@ -125,6 +128,7 @@ export function SessionControl({
   panel,
   apps,
   resumeApps,
+  choices,
   appsAfterIndex,
 }: {
   peerBusy?: boolean;
@@ -144,9 +148,14 @@ export function SessionControl({
   /** The app answer for Resume, from resumeChoice. */
   resumeApps?: Choice;
   /** A start would record apps, which waits for the index. */
+  choices?: ReturnType<typeof import("./useRecordingStart").useRecordingStart>;
   appsAfterIndex?: boolean;
 }) {
   const s = j.active[p.id];
+  const status = useSnapshot()?.media?.[p.id];
+  const capturing = !!status?.tracks.some(
+    (track) => track.state === "recording",
+  );
   const skipped = p.inventory?.skipped ?? 0;
   const unreadable = p.inventory?.unreadable ?? 0;
   const unreadablePaths = (p.inventory?.unreadablePaths ?? []).slice(0, 3);
@@ -249,7 +258,16 @@ export function SessionControl({
           ) : (
             <small>
               {stamp(began(s))} {t("affix.startDivider")}{" "}
-              {s.apps ? t("journal.filesAndApps") : t("journal.filesOnly")}
+              {choices?.active
+                ? optionSummary({
+                    ...choices.active,
+                    apps,
+                    images: !!status?.images && capturing,
+                    video: !!status?.video && capturing,
+                  })
+                : s.apps
+                  ? t("journal.filesAndApps")
+                  : t("journal.filesOnly")}
               {t("affix.recorded")}
             </small>
           )}
@@ -295,6 +313,13 @@ export function SessionControl({
                   {t("affix.records")}
                 </small>
               </>
+            ) : choices ? (
+              <div className="recordScope">
+                <strong>
+                  <Icon name="folder" /> {p.name}
+                </strong>
+                <span>{choices.scope}</span>
+              </div>
             ) : (
               <div className="recordScope">
                 <strong>
@@ -321,6 +346,7 @@ export function SessionControl({
           <div className="actions">
             {s ? (
               <>
+                {!p.tracking && choices?.actions}
                 <button
                   className="solid"
                   disabled={busy || ((peerBusy || stale) && !p.tracking)}
@@ -334,7 +360,11 @@ export function SessionControl({
                   }
                 >
                   <Icon name={p.tracking ? "pause" : "play"} />
-                  {p.tracking ? t("journal.pause") : t("journal.resume")}
+                  {p.tracking
+                    ? t("journal.pause")
+                    : choices
+                      ? t("recordStart.resume")
+                      : t("journal.resume")}
                 </button>
                 <button
                   className="border finish"
@@ -348,7 +378,9 @@ export function SessionControl({
                   }
                 >
                   <Icon name="stop" />
-                  {t("journal.stopRecording")}
+                  {choices
+                    ? t("recordStart.finish")
+                    : t("journal.stopRecording")}
                 </button>
               </>
             ) : (
@@ -356,6 +388,7 @@ export function SessionControl({
             )}
           </div>
         </div>
+        {choices?.status}
         {s && <Strip s={s} />}
         {s?.state === "auto" && (
           <small>
@@ -385,7 +418,14 @@ export function SessionControl({
             {t("journal.recordingSettings")}
           </button>
           {scenes !== undefined && (
-            <button onClick={() => panel.move({ screen: "scenes" })}>
+            <button
+              disabled={!!choices && !choices.edit}
+              onClick={() =>
+                choices
+                  ? choices.edit?.("files")
+                  : panel.move({ screen: "scenes" })
+              }
+            >
               {t("journal.progressImageSettings")}
             </button>
           )}
@@ -771,6 +811,7 @@ export function Detail({
     [editing, edit] = useState(false);
   const [title, rename] = useState(s?.title ?? "");
   useUnsavedEdit(editing && !!s && title !== s.title);
+  const windowImages = useSnapshot()?.recordingChoices;
   const finished = panel.view.screen === "result" && panel.view.finished;
   useEffect(() => {
     if (s?.title === title) edit(false);
@@ -975,6 +1016,14 @@ export function Detail({
             ))}
           </div>
         </>
+      )}
+      {windowImages && s && tab === 0 && (
+        <WindowImages
+          key={s.id}
+          project={s.project}
+          session={s.id}
+          showEmpty={!s.rows.length}
+        />
       )}
       {s?.media && (
         <WorkTimeline

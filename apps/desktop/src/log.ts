@@ -228,6 +228,7 @@ export type Journal = {
   supported: boolean;
 };
 export type Snapshot = {
+  recordingChoices?: boolean;
   appVersion?: string;
   journal?: Journal;
   appRecording?: Status;

@@ -1,6 +1,8 @@
 pub(crate) mod evidence;
 mod indexing;
 mod overlap;
+pub(crate) mod preferences;
+pub(crate) use preferences::{RecordingOptions, RecordingPreferences};
 mod settle;
 mod split;
 #[cfg(hhh_online)] #[rustfmt::skip] #[path = "online/runtime.rs"] mod online_ext;
@@ -570,6 +572,8 @@ pub(crate) struct Projects {
     cursor: usize,
     unavailable: std::collections::BTreeSet<String>,
     gate: Option<StartGate>,
+    recording_owner: Option<preferences::Owner>,
+    undo_recording: Option<preferences::Undo>,
 }
 
 impl Projects {

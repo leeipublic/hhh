@@ -1,5 +1,11 @@
 import { expect, it } from "vitest";
 import {
+  hasWindow,
+  noWindow,
+  summary,
+  output,
+} from "../apps/desktop/src/recordOptions.js";
+import {
   decideStart,
   filesOnlyNotice,
   resumeChoice,
@@ -65,4 +71,31 @@ it("resumes without asking: always adds apps, ask keeps the earlier answer", () 
       });
     }
   }
+});
+
+it("keeps window outputs independent for every combination, excluding both in batch", () => {
+  const seen = new Set<string>();
+  for (let flags = 0; flags < 32; flags++) {
+    const o = {
+      apps: !!(flags & 1),
+      other: !!(flags & 2),
+      files: !!(flags & 4),
+      images: !!(flags & 8),
+      video: !!(flags & 16),
+      mode: "smart" as const,
+      seconds: 2,
+    };
+    seen.add(summary(o));
+    expect(noWindow(o)).toEqual({ ...o, images: false, video: false });
+    expect(hasWindow(o)).toBe(flags >= 8);
+    expect(output(o)).toBe(
+      [
+        "",
+        "동영상 없이 화면 이미지만 남겨요.",
+        "무음 동영상을 남겨요. 화면 이미지는 따로 남기지 않아요.",
+        "이미지와 무음 동영상을 함께 저장해요.",
+      ][flags >> 3],
+    );
+  }
+  expect(seen.size).toBe(32);
 });

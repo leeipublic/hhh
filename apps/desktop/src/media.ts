@@ -75,6 +75,10 @@ export type MediaTrack = WindowName & {
   masks?: number;
 };
 export type MediaStatus = {
+  images?: boolean;
+  video?: boolean;
+  imageCount?: number;
+  imageError?: string;
   project: string;
   session?: string;
   run?: string;
@@ -151,6 +155,18 @@ export type Target = { track?: string; render?: string };
 type Commands = {
   media_support: [Record<string, never>, Support];
   media_status: [{ project: string }, MediaStatus];
+  media_prepare: [
+    {
+      project: string;
+      scopeRevision: number;
+      request: string;
+      owner: string;
+      options: import("./recordOptions.js").RecordingOptions;
+      session?: string;
+    },
+    Picked,
+  ];
+  media_discard: [{ token: string }, void];
   media_pick: [
     {
       project: string;
@@ -166,6 +182,8 @@ type Commands = {
       session: string;
       token: string;
       consent: number;
+      images?: boolean;
+      video?: boolean;
       mode: Mode;
       interval?: number;
       masks: Mask[];

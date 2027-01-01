@@ -21,6 +21,7 @@ mod journal;
 mod macos;
 mod media;
 mod native_icons;
+mod record_options;
 mod report;
 mod running;
 mod shell;
@@ -58,6 +59,7 @@ type Result<T> = std::result::Result<T, &'static str>;
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 struct Snapshot {
+    recording_choices: bool,
     app_version: String,
     journal: serde_json::Value,
     scenes: bool,
@@ -96,7 +98,17 @@ fn now_ms() -> u64 {
 
 #[tauri::command]
 async fn recording_item(app: AppHandle, item: runtime::Item) -> Result<()> {
-    background(move || app.state::<Host>().call(move |p| p.batch(item))).await
+    background(move || {
+        let current = app.clone();
+        app.state::<Host>().call(move |p| {
+            if let Some(plan) = &item.plan {
+                let account = record_options::check(&current, &plan.owner)?;
+                return p.batch_for(item, &account);
+            }
+            p.batch(item)
+        })
+    })
+    .await
 }
 #[tauri::command]
 async fn index_report(
@@ -187,6 +199,7 @@ async fn state(app: AppHandle, detail: Option<String>) -> Result<Snapshot> {
                 ))
             })?;
         Ok(Snapshot {
+            recording_choices: true,
             app_version: app.package_info().version.to_string(),
             journal,
             scenes: true,
@@ -380,8 +393,28 @@ async fn start_tracking(
     app: AppHandle,
     id: String,
     exclusions: Option<Vec<std::path::PathBuf>>,
+    plan: Option<record_options::Plan>,
 ) -> Result<()> {
     background(move || {
+        if let Some(plan) = plan {
+            let account = plan.validate(&app, &id, None)?;
+            let current = app.clone();
+            return app.state::<Host>().call(move |p| {
+                record_options::check(&current, &plan.owner)?;
+                p.begin_with_options(
+                    &id,
+                    &exclusions.unwrap_or_default(),
+                    &account,
+                    plan.scope_revision,
+                    plan.revision,
+                    plan.options,
+                )?;
+                if plan.token.is_some() {
+                    p.bind_window_request(&id, plan.request, plan.scope_revision)?;
+                }
+                Ok(())
+            });
+        }
         app.state::<Host>()
             .call(move |p| p.begin(&id, &exclusions.unwrap_or_default(), apps))
     })
@@ -402,6 +435,7 @@ async fn pause_tracking(app: AppHandle, id: String, session: Option<String>) -> 
     .await
 }
 
+#[allow(clippy::too_many_arguments)]
 #[tauri::command]
 async fn work_action(
     app: AppHandle,
@@ -411,8 +445,32 @@ async fn work_action(
     title: Option<String>,
     settings: Option<journal::Settings>,
     apps: Option<app_sessions::consent::Choice>,
+    plan: Option<record_options::Plan>,
 ) -> Result<()> {
     background(move || {
+        if let Some(plan) = plan {
+            if kind != "resume" {
+                return Err("invalid");
+            }
+            let session = session.ok_or("session")?;
+            let account = plan.validate(&app, &id, Some(&session))?;
+            let current = app.clone();
+            return app.state::<Host>().call(move |p| {
+                record_options::check(&current, &plan.owner)?;
+                p.resume_with_options(
+                    &id,
+                    &session,
+                    &account,
+                    plan.scope_revision,
+                    plan.revision,
+                    plan.options,
+                )?;
+                if plan.token.is_some() {
+                    p.bind_window_request(&id, plan.request, plan.scope_revision)?;
+                }
+                Ok(())
+            });
+        }
         app.state::<Host>()
             .call(move |p| p.work_action(&id, &kind, session.as_deref(), title, settings, apps))
     })
@@ -659,6 +717,13 @@ fn local_commands() -> impl Fn(tauri::ipc::Invoke) -> bool + Send + Sync + 'stat
         import_history,
         media::commands::media_support,
         media::commands::media_status,
+        record_options::recording_preferences,
+        record_options::recording_remember,
+        media::commands::media_prepare,
+        media::commands::media_discard,
+        media::commands::window_images,
+        media::commands::window_image_open,
+        media::commands::window_image_delete,
         media::commands::media_pick,
         media::commands::media_start,
         media::commands::media_add,
@@ -777,13 +842,29 @@ pub fn run() {
             // An extension build sets up after the host runs, with the same
             // records folder.
             let media = media::service::launch(&directory)?;
-            #[cfg(all(target_os = "macos", feature = "screen-recording"))]
+            #[cfg(all(any(windows, target_os = "macos"), feature = "screen-recording"))]
             if media.running() {
                 let handle = app.handle().clone();
-                media.on_recording(move |seconds| {
+                media.on_capture(move |seconds, images, video| {
+                    #[cfg(target_os = "macos")]
                     let tray = _tray.clone();
+                    #[cfg(windows)]
+                    let _ = seconds;
+                    let menu = handle.state::<shell::TrayText>().2.clone();
                     let _ = handle.run_on_main_thread(move || {
+                        #[cfg(target_os = "macos")]
                         let _ = tray.set_title(seconds.map(recording_title));
+                        let key = match (images, video) {
+                            (true, true) => "native.stopBoth",
+                            (true, false) => "native.stopImages",
+                            (false, true) => "native.stopVideo",
+                            _ => "native.stop",
+                        };
+                        if let Some(menu) = menu
+                            && let Some(label) = shell::native_text(shell::language(), key)
+                        {
+                            let _ = menu.set_text(label);
+                        }
                     });
                 })?;
             }
@@ -793,6 +874,13 @@ pub fn run() {
             app.manage(Host::launch(directory.clone(), link)?);
             #[cfg(hhh_online)]
             online::setup(app, &directory)?;
+            let handle = app.handle().clone();
+            app.state::<Host>()
+                .call(move |p| {
+                    p.set_recording_owner(Box::new(move || record_options::identity(&handle)));
+                    Ok(())
+                })
+                .map_err(std::io::Error::other)?;
             Ok(())
         })
         .on_window_event(|window, event| {

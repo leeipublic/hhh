@@ -31,9 +31,31 @@ pub enum Mode {
     Interval(u8),
     /// Stills where the masked picture changed, up to four per second.
     Smart,
+    /// Independent PNG selection, alone or sharing a window with video.
+    Images,
+    ImagesSmart,
+    ImagesInterval(u8),
+    ImagesNormal,
 }
 
 impl Mode {
+    pub fn images(self) -> bool {
+        matches!(
+            self,
+            Self::Images | Self::ImagesSmart | Self::ImagesInterval(_) | Self::ImagesNormal
+        )
+    }
+
+    pub fn video(self) -> Option<Self> {
+        match self {
+            Self::Images => None,
+            Self::ImagesSmart => Some(Self::Smart),
+            Self::ImagesNormal => Some(Self::Normal),
+            Self::ImagesInterval(seconds) => Some(Self::Interval(seconds)),
+            mode => Some(mode),
+        }
+    }
+
     /// Only the listed interval lengths are accepted.
     pub fn interval(seconds: u8) -> Option<Self> {
         INTERVALS
@@ -43,7 +65,7 @@ impl Mode {
 
     pub fn is_valid(self) -> bool {
         match self {
-            Self::Interval(seconds) => INTERVALS.contains(&seconds),
+            Self::Interval(seconds) | Self::ImagesInterval(seconds) => INTERVALS.contains(&seconds),
             _ => true,
         }
     }
@@ -51,18 +73,18 @@ impl Mode {
     /// The shortest spacing the capture source is asked for.
     pub fn frame_interval_us(self) -> Us {
         match self {
-            Self::Normal => 1_000_000 / NORMAL_FPS,
+            Self::Normal | Self::ImagesNormal => 1_000_000 / NORMAL_FPS,
             Self::Interval(seconds) => i64::from(seconds) * 1_000_000,
-            Self::Smart => 1_000_000 / SMART_PER_SECOND,
+            _ => 1_000_000 / SMART_PER_SECOND,
         }
     }
 
     /// Earliest spacing the sampler admits, including capture jitter.
     pub(super) fn minimum_spacing_us(self) -> Us {
         match self {
-            Self::Normal => 0,
-            Self::Smart => self.frame_interval_us() - SMART_SLACK_US,
+            Self::Normal | Self::ImagesNormal => 0,
             Self::Interval(_) => self.frame_interval_us() - INTERVAL_SLACK_US,
+            _ => self.frame_interval_us() - SMART_SLACK_US,
         }
     }
 
@@ -71,14 +93,14 @@ impl Mode {
     /// as normal video, so playback, rendering and export share one decoder
     /// path instead of a separate still-image format.
     pub fn stills(self) -> bool {
-        !matches!(self, Self::Normal)
+        !matches!(self, Self::Normal | Self::ImagesNormal)
     }
 
     /// Normal mode measures change on at most four frames a second; the
     /// other modes measure every frame they see.
     pub fn measure_us(self) -> Us {
         match self {
-            Self::Normal => 1_000_000 / SMART_PER_SECOND,
+            Self::Normal | Self::ImagesNormal => 1_000_000 / SMART_PER_SECOND,
             _ => 0,
         }
     }
@@ -185,7 +207,7 @@ fn has_detail(before: &[u8], after: &[u8]) -> bool {
     false
 }
 
-fn compare(mode: Mode, before: &[u8], after: &[u8]) -> (bool, f32) {
+pub(super) fn compare(mode: Mode, before: &[u8], after: &[u8]) -> (bool, f32) {
     let Some(means) = tile_means(before, after) else {
         return (true, 1.0);
     };
@@ -204,7 +226,7 @@ fn compare(mode: Mode, before: &[u8], after: &[u8]) -> (bool, f32) {
 impl Sampler {
     pub fn new(mode: Mode) -> Self {
         Self {
-            mode,
+            mode: mode.video().unwrap_or(Mode::Images),
             reference: None,
             last_checked: None,
             last_kept: None,
@@ -228,6 +250,9 @@ impl Sampler {
     /// [`Mode::measure_us`]); it is kept with no change score.
     pub fn frame(&mut self, pts: Us, thumb: &[u8]) -> Decision {
         let mut decision = Decision::default();
+        if self.mode == Mode::Images {
+            return decision;
+        }
         let spacing = self.mode.minimum_spacing_us();
         let base = match self.mode {
             Mode::Interval(_) => self.last_kept,
@@ -254,6 +279,9 @@ impl Sampler {
                 self.keep_video(pts, change, decision)
             }
             Mode::Interval(_) => self.adopt(pts, thumb, change, decision),
+            Mode::Images | Mode::ImagesInterval(_) | Mode::ImagesSmart | Mode::ImagesNormal => {
+                decision
+            }
             Mode::Smart => {
                 if let Some(held) = self.held.take() {
                     if !moved {

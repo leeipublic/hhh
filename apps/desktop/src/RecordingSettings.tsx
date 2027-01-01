@@ -15,9 +15,11 @@ export function TrialNotice() {
 }
 export function RecordingSettings({
   status,
+  choices,
   set,
 }: {
   status: Status;
+  choices?: boolean;
   set: (mode: Mode) => void;
 }) {
   const note = useId();
@@ -49,9 +51,14 @@ export function RecordingSettings({
           "recordingSettings.appRecordsIncludeRuntimeAndEstimatedInteraction",
         )}
       </small>
+      {choices && <small>{localize("recordStart.appPolicy")}</small>}
       {status.localTrial && <TrialNotice />}
     </fieldset>
   );
+}
+export function AppRecordingNotice() {
+  const wording = useText();
+  return <p>{wording("recording.apps")}</p>;
 }
 export function AskApps({
   choose,
@@ -66,7 +73,6 @@ export function AskApps({
   targets?: string[];
   choose: (choice?: Choice) => void;
 }) {
-  const wording = useText();
   const dialog = useRef<HTMLDialogElement>(null);
   const [remember, set] = useState(false);
   useEffect(() => {
@@ -100,7 +106,7 @@ export function AskApps({
         </p>
       )}
       <p>{localize("recordingSettings.thisDeviceStoresTheNamesOfDetected")}</p>
-      <p>{wording("recording.apps")}</p>
+      <AppRecordingNotice />
       {trial && <TrialNotice />}
       <label>
         <input

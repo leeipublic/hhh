@@ -77,13 +77,18 @@ struct Sink {
     void (*sample)(void *, int64_t, int, const uint8_t *, size_t);
     void (*event)(void *, uint32_t, int64_t, int64_t);
     void (*release)(void *);
+    int (*inspect_image)(void *, int64_t, const uint8_t *, size_t);
+    void (*image_pixels)(void *, int64_t, const uint8_t *, uint32_t, uint32_t, size_t);
+    int (*image_idle)(void *);
 };
 struct Config {
     int stills;
     int64_t frame_interval_us, confirm_us, measure_us;
+    int images;
+    int64_t video_interval_us;
 };
 enum { EmitHeld = 1, DropHeld = 2, Adopt = 4, Hold = 8, Key = 16 };
-enum { Boundary = 1, SignalLost, Stopped, EncoderFailure, Stale, Resize };
+enum { Boundary = 1, SignalLost, Stopped, EncoderFailure, Stale, Resize, ImageReset = 8, ImageUnmeasured = 9 };
 enum { Ok, Cancelled, Unsupported, Refused, Busy, Unused, Expired, Failed, Blocked };
 // Normalized stop codes understood by capture::stop_reason.
 enum StopCode { Permission = -3801, TargetGone = -3815, Paused = -3821, CodecError = -12900 };
@@ -713,6 +718,10 @@ int64_t nextDue(int64_t next, int64_t tick, int64_t interval, bool stills) {
     return std::max(next + interval, tick);
 }
 
+#ifdef HHH_CAPTURE_TEST
+std::atomic_int encoderStarts{0};
+#endif
+
 struct Pipeline {
     NormalSlot slot;
     Track &track;
@@ -745,8 +754,8 @@ struct Pipeline {
         return 0;
     }
     void encode(const uint8_t *pixels, uint32_t pitch, int64_t pts, bool key) {
-        if (!admitted()) return;
-        if (hhh_enc_bgra(encoder.get(), pixels, pitch, pts, track.config.frame_interval_us, key, emit, this)) {
+        if (!encoder || !admitted()) return;
+        if (hhh_enc_bgra(encoder.get(), pixels, pitch, pts, track.config.video_interval_us, key, emit, this)) {
             if (!admitted()) return;
             track.notify(EncoderFailure);
             throw CodecError;
@@ -784,6 +793,10 @@ struct Pipeline {
     void setup(Graphics &g, SizeInt32 size) {
         if (!sink.layout(sink.ctx, size.Width, size.Height, &layout) || layout.count > 16) throw TargetGone;
         g.setup(size, layout);
+        if (!track.config.video_interval_us) return;
+#ifdef HHH_CAPTURE_TEST
+        ++encoderStarts;
+#endif
         auto bitrate = std::clamp(layout.width * layout.height * 5u, 1000000u, 12000000u);
         encoder.reset(hhh_enc_new(layout.width, layout.height, 30, bitrate, track.config.stills ? 1 : 60));
         if (!encoder) throw CodecError;
@@ -793,11 +806,16 @@ struct Pipeline {
         int64_t tick = frame.SystemRelativeTime().count()/10;
         auto interval = track.config.frame_interval_us;
         if (tick < next - (track.config.stills ? 9000 : 2000)) {
+            if (track.config.images) track.notify(ImageUnmeasured);
             frame.Close();
             return;
         }
         auto pts = sink.arrive(sink.ctx, tick);
-        if (pts < 0) { frame.Close(); return; }
+        if (pts < 0) {
+            if (track.config.images) track.notify(ImageUnmeasured);
+            frame.Close();
+            return;
+        }
         next = nextDue(next, tick, interval, track.config.stills);
         g.transfer(frame, size, layout);
         Mapped surface(g);
@@ -806,15 +824,27 @@ struct Pipeline {
         bool measure = measured < 0 || pts - measured >= track.config.measure_us;
         if (measure) {
             // Interval mode has a minimum one-second cadence (sampler::Mode).
-            bool smart = track.config.stills && interval < 1'000'000;
+            bool smart = track.config.stills && track.config.video_interval_us < 1'000'000;
             thumbnail(pixels, pitch, layout.width, layout.height, smart, thumb);
             measured = pts;
         }
         // Transfer and Map can stall across a lock, revoke or stop. Do
         // not update the Rust sampler with pixels if admission changed.
         if (!admitted()) return;
-        auto flags = sink.decide(sink.ctx, pts, measure ? thumb.data() : nullptr, measure ? thumb.size() : 0);
-        apply(flags, pixels, pitch, pts);
+        if (track.config.video_interval_us) {
+            auto flags = sink.decide(sink.ctx, pts, measure ? thumb.data() : nullptr, measure ? thumb.size() : 0);
+            apply(flags, pixels, pitch, pts);
+        }
+        if (track.config.images && !measure) track.notify(ImageUnmeasured);
+        if (track.config.images && measure && admitted()) {
+            // Average the cells for image selection even when continuous
+            // video uses a point sample. Never reuse a video decision.
+            if (!track.config.stills || track.config.video_interval_us >= 1'000'000)
+                thumbnail(pixels, pitch, layout.width, layout.height, true, thumb);
+            if (sink.inspect_image(sink.ctx, pts, thumb.data(), thumb.size()) && admitted())
+                sink.image_pixels(sink.ctx, pts, pixels, layout.width, layout.height, pitch);
+            if (!track.config.video_interval_us) formatted = true;
+        }
     }
 };
 
@@ -904,6 +934,7 @@ void Track::run() {
                 if (!target->ready()) throw TargetGone;
                 Source source(graphics, size, *this, live, deadline);
                 bool lost = false;
+                UINT imageDpi = 0;
                 int64_t after = 0, lastFrame = hhh_media_tick();
                 while (!stop) {
                     HANDLE event = wake->get();
@@ -922,11 +953,23 @@ void Track::run() {
                         after = hhh_media_tick();
                         continue;
                     }
+                    if (config.images) {
+                        // A scale change need not change the frame size.
+                        UINT dpi = GetDpiForWindow(target->window);
+                        if (!dpi) throw TargetGone;
+                        if (imageDpi && imageDpi != dpi) notify(ImageReset);
+                        imageDpi = dpi;
+                    }
                     if (!frame) {
                         if (pipe.heldPts >= 0 && hhh_media_tick() >= pipe.due)
                             pipe.apply(sink.confirm(sink.ctx, 0));
                         check_hresult(graphics.dev->GetDeviceRemovedReason());
-                        if (!lost && live && hhh_media_tick() - lastFrame > 5000000) {
+                        // WGC may remain silent while a window is stationary. The target,
+                        // desktop, device, DPI and approval are still checked every pass.
+                        // Keep the latest already-masked candidate through its quiet period.
+                        bool pending = !lost && live && config.images && pipe.admitted() &&
+                            sink.image_idle(sink.ctx);
+                        if (!lost && live && !pending && hhh_media_tick() - lastFrame > 5000000) {
                             pipe.end(true);
                             lost = true;
                             after = hhh_media_tick();
@@ -956,7 +999,7 @@ void Track::run() {
                     }
                     lastFrame = hhh_media_tick();
                     pipe.process(graphics, frame, size);
-                    // Never report a running track before one encoded sample.
+                    // Require a video sample or an images-only masked baseline.
                     if (!live && pipe.formatted) {
                         if (!settle()) { stop = true; break; }
                         started.set_value(0);
@@ -1052,6 +1095,19 @@ extern "C" int hhh_media_pick(const char *const *excluded, size_t count, const P
         *token = remember(picker.chosen);
         return *token ? Ok : Busy;
     } catch (...) { return Failed; }
+}
+
+extern "C" void hhh_media_discard(uint64_t token) noexcept {
+    // PendingSession may join its observer. Release the registry lock first.
+    Choice unused;
+    auto &r = registry();
+    {
+        std::lock_guard lock(r.mutex);
+        auto entry = r.picks.extract(token);
+        if (entry.empty()) return;
+        unused = std::move(entry.mapped());
+        r.schedule();
+    }
 }
 
 extern "C" void *hhh_media_start(uint64_t token, const Config *config, const Sink *sink,

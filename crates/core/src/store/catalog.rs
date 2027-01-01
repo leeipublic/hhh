@@ -289,7 +289,13 @@ fn put(db: &Connection, key: &[u8; 32], name: &str, value: &impl Serialize) -> R
 fn recording_tag(scope_id: &[u8; 32], revision: u64) -> [u8; 32] {
     mac(scope_id, &revision.to_le_bytes())
 }
-pub(crate) fn recording(path: &Path, scope: &Scope, key: &[u8; 32], active: bool) -> Result<()> {
+pub(crate) fn recording(
+    path: &Path,
+    scope: &Scope,
+    key: &[u8; 32],
+    active: bool,
+    other: Option<bool>,
+) -> Result<()> {
     let path = resolved(path)?;
     let db = connection(&path.with_extension("activity-index"))?;
     db.execute(
@@ -298,7 +304,7 @@ pub(crate) fn recording(path: &Path, scope: &Scope, key: &[u8; 32], active: bool
     )
     .map_err(storage)?;
     if active {
-        let policy = get::<Policy>(&db, key, "policy")?.unwrap_or_default();
+        let policy = policy_for(&db, key, other)?;
         if policy.enabled {
             let tag = recording_tag(&scope_key(scope, key, &policy)?, selection(&db, key)?);
             db.execute("INSERT OR REPLACE INTO idx.recording VALUES(1,?)", [tag])
@@ -310,6 +316,22 @@ pub(crate) fn recording(path: &Path, scope: &Scope, key: &[u8; 32], active: bool
     }
     Ok(())
 }
+fn policy_for(db: &Connection, key: &[u8; 32], other: Option<bool>) -> Result<Policy> {
+    let mut policy = get::<Policy>(db, key, "policy")?.unwrap_or_default();
+    if let Some(enabled) = other {
+        policy.enabled = enabled;
+    }
+    Ok(policy)
+}
+
+/// A change to the saved policy, exclusion preset or selected comparisons
+/// invalidates an open recording dialog without modifying any setting.
+pub fn recording_policy(path: &Path, key: &[u8; 32]) -> Result<(bool, u64)> {
+    let db = connection(&path.with_extension("activity-index"))?;
+    let tx = db.unchecked_transaction().map_err(storage)?;
+    Ok((policy_for(&tx, key, None)?.enabled, selection(&tx, key)?))
+}
+
 fn scope_key(scope: &Scope, key: &[u8; 32], policy: &Policy) -> Result<[u8; 32]> {
     Ok(mac(
         key,
@@ -589,6 +611,14 @@ fn admit_detail<T>(cancel: &AtomicBool, reserve: impl Fn() -> Result<T>) -> Resu
 
 impl Catalog {
     pub fn open(path: &Path, scope: &Scope, key: [u8; 32]) -> Result<Self> {
+        Self::open_for_session(path, scope, key, None)
+    }
+    pub(crate) fn open_for_session(
+        path: &Path,
+        scope: &Scope,
+        key: [u8; 32],
+        other: Option<bool>,
+    ) -> Result<Self> {
         // The quarantine check and ATTACH below open these files with NOFOLLOW too.
         let path = &resolved(path)?;
         let cache = path.with_extension("inventory");
@@ -617,7 +647,7 @@ impl Catalog {
         }
         let db = connection(&path.with_extension("activity-index"))?;
         let selection = selection(&db, &key)?;
-        let policy = get::<Policy>(&db, &key, "policy")?.unwrap_or_default();
+        let policy = policy_for(&db, &key, other)?;
         let scope_id = scope_key(scope, &key, &policy)?;
         db.execute(
             "ATTACH DATABASE ? AS idx",
