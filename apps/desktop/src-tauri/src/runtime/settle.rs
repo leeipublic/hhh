@@ -515,6 +515,46 @@ mod tests {
         (gate, rx)
     }
 
+    #[test]
+    fn idle_rounds_preserve_window_selection_for_start_and_resume() {
+        use crate::media::service::{Link, Shared};
+        for kind in ["stop", "pause"] {
+            let tmp = tempfile::tempdir().unwrap();
+            let base = tmp.path().canonicalize().unwrap();
+            let (mut projects, id, _) = recording(&base);
+            let session = projects.journal.active[&id].id.clone();
+            let shared = std::sync::Arc::new(Shared::default());
+            let (tx, _rx) = std::sync::mpsc::sync_channel(16);
+            projects.media = crate::media::hub::Hub::linked(Some(Link::test(shared.clone(), tx)));
+            let live = projects.media.epoch(&id);
+            projects
+                .action(&id, kind, Some(&session), None, None)
+                .unwrap();
+            // media_prepare checks this epoch on both sides of the OS picker.
+            let before = projects.media.epoch(&id);
+            assert_ne!(before, live, "a real stop invalidates earlier picks");
+            for _ in 0..5 {
+                projects.service_round();
+            }
+            let after = projects.media.epoch(&id);
+            assert_eq!(before, after, "the system picker was open during {kind}");
+            shared.stop_all();
+            assert_ne!(projects.media.epoch(&id), before);
+        }
+    }
+
+    #[test]
+    fn a_lost_tracker_still_closes_windows_before_the_next_journal_tick() {
+        let tmp = tempfile::tempdir().unwrap();
+        let base = tmp.path().canonicalize().unwrap();
+        let (mut projects, id, _) = recording(&base);
+        let (gate, _messages) = window(&mut projects, &id);
+        projects.items[0].stop(Some("storage"));
+        projects.journal.last = Some((Instant::now(), crate::now_ms()));
+        projects.service_round();
+        assert!(!gate.is_open());
+    }
+
     /// A stop closes the windows' gates before it waits for saves in
     /// flight: the writer is told to seal the run before the save settled
     /// during the wait is passed on.

@@ -615,11 +615,19 @@ impl Projects {
                 .iter()
                 .any(|p| p.view.id == id && p.view.tracking)
         });
-        // Tracker errors, lost folders, splits and reopen failures stop a
-        // project without a journal transition: its windows stop too.
-        for p in self.items.iter().filter(|p| !p.view.tracking) {
-            self.media
-                .block(&p.view.id, crate::media::run::GapReason::Paused);
+        // A tracker can fail or disappear before journal_tick notices.
+        // Close a running session's gates immediately in that case. An idle
+        // or paused folder may be choosing a window for its next start:
+        // blocking it on every round would invalidate the picker's epoch.
+        for (id, session) in &self.journal.active {
+            if session.state == crate::journal::Phase::Running
+                && !self
+                    .items
+                    .iter()
+                    .any(|p| p.view.id == *id && p.view.tracking)
+            {
+                self.media.block(id, crate::media::run::GapReason::Paused);
+            }
         }
         let n = self.items.len();
         if n == 0 {
