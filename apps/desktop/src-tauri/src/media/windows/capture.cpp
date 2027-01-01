@@ -731,6 +731,9 @@ struct Pipeline {
     std::unique_ptr<hhh_enc, decltype(&hhh_enc_free)> encoder{nullptr, hhh_enc_free};
     bool formatted = false;
     int64_t measured = -1, heldPts = -1, due = 0, next = 0;
+    // A window need not repaint after the final edit. Reuse the already
+    // masked staging surface only until the next frame or a real boundary.
+    int64_t imagePts = -1, imageDue = 0, lastImage = -1;
     std::vector<uint8_t> held;
     Thumbnail thumb{};
     Pipeline(Track &t, SessionGuard &guard) : track(t), session(guard), sink(t.sink) {}
@@ -783,7 +786,7 @@ struct Pipeline {
             apply(sink.confirm(sink.ctx, 1));
             if (encoder && hhh_enc_finish(encoder.get(), emit, this) && admitted()) throw CodecError;
         }
-        heldPts = measured = -1;
+        heldPts = measured = imagePts = lastImage = -1;
         next = 0;
         encoder.reset();
         slot.release();
@@ -802,11 +805,27 @@ struct Pipeline {
         if (!encoder) throw CodecError;
         if (!track.config.stills) slot.acquire(hhh_enc_hardware(encoder.get()) != 0);
     }
+    void image(const uint8_t *pixels, uint32_t pitch, int64_t pts) {
+        if (!admitted()) return;
+        thumbnail(pixels, pitch, layout.width, layout.height, true, thumb);
+        lastImage = pts;
+        if (admitted() && sink.inspect_image(sink.ctx, pts, thumb.data(), thumb.size()) && admitted())
+            sink.image_pixels(sink.ctx, pts, pixels, layout.width, layout.height, pitch);
+        if (!track.config.video_interval_us) formatted = true;
+    }
+    void imageIdle(Graphics &g) {
+        if (imagePts < 0 || hhh_media_tick() < imageDue || !admitted()) return;
+        auto pts = imagePts;
+        imagePts = -1;
+        Mapped surface(g);
+        image(static_cast<const uint8_t *>(surface.data.pData), surface.data.RowPitch, pts);
+    }
     void process(Graphics &g, Direct3D11CaptureFrame frame, SizeInt32 size) {
         int64_t tick = frame.SystemRelativeTime().count()/10;
         auto interval = track.config.frame_interval_us;
-        if (tick < next - (track.config.stills ? 9000 : 2000)) {
-            if (track.config.images) track.notify(ImageUnmeasured);
+        imagePts = -1;
+        bool early = tick < next - (track.config.stills ? 9000 : 2000);
+        if (early && !track.config.images) {
             frame.Close();
             return;
         }
@@ -816,12 +835,23 @@ struct Pipeline {
             frame.Close();
             return;
         }
-        next = nextDue(next, tick, interval, track.config.stills);
+        if (!early) next = nextDue(next, tick, interval, track.config.stills);
         g.transfer(frame, size, layout);
+        // Rate-limit selection independently of the video sampler. An
+        // unmeasured frame must invalidate any earlier pending edit, but
+        // remains available for one final measurement if WGC goes quiet.
+        constexpr int64_t imageCheck = 250000;
+        if (track.config.images && lastImage >= 0 && pts - lastImage < imageCheck) {
+            track.notify(ImageUnmeasured);
+            imagePts = pts;
+            imageDue = hhh_media_tick() + imageCheck;
+            if (early) return;
+        }
         Mapped surface(g);
         auto pixels = static_cast<const uint8_t *>(surface.data.pData);
         uint32_t pitch = surface.data.RowPitch;
-        bool measure = measured < 0 || pts - measured >= track.config.measure_us;
+        bool measure = !early && track.config.video_interval_us &&
+            (measured < 0 || pts - measured >= track.config.measure_us);
         if (measure) {
             // Interval mode has a minimum one-second cadence (sampler::Mode).
             bool smart = track.config.stills && track.config.video_interval_us < 1'000'000;
@@ -831,20 +861,11 @@ struct Pipeline {
         // Transfer and Map can stall across a lock, revoke or stop. Do
         // not update the Rust sampler with pixels if admission changed.
         if (!admitted()) return;
-        if (track.config.video_interval_us) {
+        if (!early && track.config.video_interval_us) {
             auto flags = sink.decide(sink.ctx, pts, measure ? thumb.data() : nullptr, measure ? thumb.size() : 0);
             apply(flags, pixels, pitch, pts);
         }
-        if (track.config.images && !measure) track.notify(ImageUnmeasured);
-        if (track.config.images && measure && admitted()) {
-            // Average the cells for image selection even when continuous
-            // video uses a point sample. Never reuse a video decision.
-            if (!track.config.stills || track.config.video_interval_us >= 1'000'000)
-                thumbnail(pixels, pitch, layout.width, layout.height, true, thumb);
-            if (sink.inspect_image(sink.ctx, pts, thumb.data(), thumb.size()) && admitted())
-                sink.image_pixels(sink.ctx, pts, pixels, layout.width, layout.height, pitch);
-            if (!track.config.video_interval_us) formatted = true;
-        }
+        if (track.config.images && imagePts < 0) image(pixels, pitch, pts);
     }
 };
 
@@ -957,7 +978,10 @@ void Track::run() {
                         // A scale change need not change the frame size.
                         UINT dpi = GetDpiForWindow(target->window);
                         if (!dpi) throw TargetGone;
-                        if (imageDpi && imageDpi != dpi) notify(ImageReset);
+                        if (imageDpi && imageDpi != dpi) {
+                            pipe.imagePts = pipe.lastImage = -1;
+                            notify(ImageReset);
+                        }
                         imageDpi = dpi;
                     }
                     if (!frame) {
@@ -966,7 +990,8 @@ void Track::run() {
                         check_hresult(graphics.dev->GetDeviceRemovedReason());
                         // WGC may remain silent while a window is stationary. The target,
                         // desktop, device, DPI and approval are still checked every pass.
-                        // Keep the latest already-masked candidate through its quiet period.
+                        // Keep both the masked reference and any candidate while idle.
+                        if (!lost && live && config.images) pipe.imageIdle(graphics);
                         bool pending = !lost && live && config.images && pipe.admitted() &&
                             sink.image_idle(sink.ctx);
                         if (!lost && live && !pending && hhh_media_tick() - lastFrame > 5000000) {

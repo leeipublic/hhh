@@ -129,6 +129,19 @@ impl Selector {
         self.unverified = true;
     }
 
+    // WGC can deliver the last change inside the sampling interval and
+    // never send another frame. After a full interval of silence, measure
+    // that newer masked frame using its original observation time.
+    #[cfg(windows)]
+    pub fn allow_idle_sample(&mut self, pts: Us, now: Us) {
+        if self.unverified
+            && self.checked.is_some_and(|previous| pts > previous)
+            && now.saturating_sub(pts) >= CHECK
+        {
+            self.checked = None;
+        }
+    }
+
     /// True requests a masked copy of precisely this frame. Unchanged
     /// frames never replace a candidate or move its observation time.
     pub fn observe(&mut self, pts: Us, thumb: &[u8]) -> bool {
@@ -218,6 +231,11 @@ impl Selector {
         self.pending.is_some()
     }
 
+    #[cfg(windows)]
+    pub fn has_reference(&self) -> bool {
+        self.reference.is_some()
+    }
+
     pub fn waiting(&self) -> bool {
         self.candidate.is_some()
     }
@@ -260,6 +278,29 @@ mod tests {
         if s.observe(pts, frame) {
             s.attach(Picture::copy(pts, frame, THUMB_W, THUMB_H, THUMB_W * 4).unwrap());
         }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn idle_recheck_requires_a_newer_frame_and_a_quiet_interval() {
+        let (mut s, frame) = baseline();
+        let mut stroke = frame.clone();
+        paint(&mut stroke, 0, 0, 10, 2);
+        observe(&mut s, CHECK, &stroke);
+        let pts = CHECK + 85_000;
+        s.unmeasured();
+        s.allow_idle_sample(CHECK, 3 * CHECK);
+        s.allow_idle_sample(pts, pts + CHECK - 1);
+        assert_eq!(s.checked, Some(CHECK));
+        s.allow_idle_sample(pts, pts + CHECK);
+        observe(&mut s, pts, &frame);
+        assert!(s.ready(pts + QUIET).is_none());
+
+        let (mut s, _) = baseline();
+        s.unmeasured();
+        s.allow_idle_sample(85_000, 85_000 + CHECK);
+        observe(&mut s, 85_000, &stroke);
+        assert_eq!(s.ready(85_000 + QUIET).unwrap().pts, 85_000);
     }
 
     fn baseline() -> (Selector, Vec<u8>) {

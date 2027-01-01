@@ -428,6 +428,8 @@ impl Stream {
                     .is_ok();
             }
         }
+        #[cfg(windows)]
+        state.images.allow_idle_sample(pts, self.clock.now_us());
         let backlogged = state.images.backlogged();
         if state.images.observe(pts, thumb) {
             if backlogged {
@@ -463,7 +465,17 @@ impl Stream {
     pub(super) fn image_idle(&self) -> bool {
         let mut state = self.state();
         self.publish_image(&mut state, self.clock.now_us());
-        !state.ended && self.gate.is_open() && (state.images.waiting() || state.images.in_flight())
+        if state.ended || state.image_disabled || !self.gate.is_open() {
+            return false;
+        }
+        // A stationary WGC window can go silent indefinitely. Its masked
+        // reference is still needed to detect the first edit after a pause.
+        // Actual signal loss, resizing and permission changes reset it.
+        #[cfg(windows)]
+        if state.images.has_reference() {
+            return true;
+        }
+        state.images.waiting() || state.images.in_flight()
     }
 
     /// A resize, lost signal, stop or invalid frame can invalidate an
@@ -1139,6 +1151,32 @@ mod tests {
                 _ => None,
             })
             .collect()
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn wgc_quiet_window_keeps_image_reference_until_a_real_interruption() {
+        for mode in [Mode::Images, Mode::ImagesInterval(10)] {
+            let fake = Fake::default();
+            let (tx, _rx) = sync_channel(16);
+            let handle = fake
+                .start(
+                    fake.pick(&[]).unwrap().token,
+                    config(1, Arc::new(Gate::open(0, 1)), 1, RunClock::start(0), mode),
+                    tx,
+                )
+                .unwrap();
+            let stream = handle.stream();
+            let window = fake.window(1);
+            window.lock().unwrap().frame(0, 10, 0);
+            assert!(stream.image_idle());
+            stream.event(kind::SIGNAL_LOST, fake::ANCHOR + 8_000_000, 0);
+            assert!(!stream.image_idle());
+            window.lock().unwrap().frame(9_000_000, 10, 1);
+            assert!(stream.image_idle());
+            stream.disable_images();
+            assert!(!stream.image_idle());
+        }
     }
 
     #[test]
